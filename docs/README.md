@@ -58,6 +58,7 @@ How to build, package and run on each platform, and what works there today.
 | Windows reopen where they were left (`App::remember_window`) | X11, Wayland: size and state ¹⁰⁰ | ✅ ¹⁰⁰ | ✅ ¹⁰⁰ | — | — | — |
 | Packaged assets as a file range for media players and `mmap` (`Assets::open_fd`) | ✅ ¹⁰² | ✅ ¹⁰² | ✅ ¹⁰² | ✅ ¹⁰² | `AAsset_openFileDescriptor64` ¹⁰² | — ¹⁰² |
 | Window icon | ✅ ⁹ | ✅ ¹⁰ | Dock icon ¹⁰ | — | — | ❌ |
+| Translucent windows, blur behind (`App::transparent`, `App::blur`) | ✅ ¹⁰⁶ | ✅ ¹⁰⁶ | ✅ ¹⁰⁶ | — | ✅ ¹⁰⁶ | — |
 | Several windows, opened and closed at run time | ✅ ⁴⁵ | ✅ ⁴⁵ | ✅ ⁴⁵ | — | — | — |
 | Window titles at run time | ✅ ⁴⁵ | ✅ ⁴⁵ | ✅ ⁴⁵ | — | — | ❌ |
 | Window position, size, resize increments, state | X11 ⁴⁵, Wayland: size and state | ✅ ⁴⁵ | ✅ ⁴⁵ | — | — | ❌ |
@@ -1024,6 +1025,20 @@ plays through the null output. Verified under Xvfb and with ALSA locally;
 CI's `static-linux` job (non-blocking) builds with the fullrust action and
 runs the same checks, plus headless sway. See
 [platforms/linux.md](platforms/linux.md#static-builds).
+
+¹⁰⁶ What is behind the window shows through wherever the app paints with
+less than full alpha (a translucent theme background), on the CPU and the
+GPU renderers alike: X11's ARGB visual under a compositing manager (a
+Vulkan swapchain with a premultiplied `compositeAlpha`, an EGL config with
+alpha), Wayland's ARGB buffers (`dma-buf`s of a format with alpha), DWM's
+frame on Windows (Direct3D 11 through a premultiplied composition swap chain
+and DirectComposition), a non-opaque window and Metal layer on macOS, a
+translucent window over the wallpaper on Android. Blur where the system has
+one (vibrancy, acrylic, KWin's and `ext-background-effect`, Android 12's
+background blur). CI checks X11 (xcompmgr) and Wayland (sway) against the
+CPU's frame for Vulkan and OpenGL ES (the same pixels), Windows' Direct3D
+11 on WARP against the CPU's (the same pixels), and Android's emulator, all
+non-blocking; macOS was run by hand. See [windows-and-cursors.md](windows-and-cursors.md#translucent-windows).
 
 Where the clipboard isn't wired up, copy and paste still work inside the app.
 Where file dialogs aren't, `open_file` and friends return `None`, as if cancelled;
