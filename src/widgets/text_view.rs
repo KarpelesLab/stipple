@@ -71,7 +71,8 @@ impl FindOptions {
     /// Read the query as a regular expression (`true`), matched within each
     /// line: literal characters, `.`, classes `[a-z]` and `[^...]`, `\d`
     /// `\w` `\s` and their negations `\D` `\W` `\S`, anchors `^` and `$`
-    /// (the line's start and end), groups `(...)` with `|`, and `*`, `+`,
+    /// (the line's start and end), `\b` (a word's edge) and `\B`, groups
+    /// `(...)` with `|`, and `*`, `+`,
     /// `?`, `{m}`, `{m,}`, `{m,n}`, greedy or (followed by `?`) lazy. Case
     /// is ignored unless [`case_sensitive`](Self::case_sensitive). The
     /// engine runs in time linear in the text whatever the pattern (no

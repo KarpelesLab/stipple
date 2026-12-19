@@ -506,11 +506,7 @@ impl TouchGestures {
                 self.state = if velocity.abs() >= MIN_FLING && !crate::anim::reduced_motion() {
                     State::Flinging {
                         target,
-                        glide: Decay::new(
-                            0.0,
-                            velocity.clamp(-MAX_FLING, MAX_FLING),
-                            FLING_RATE,
-                        ),
+                        glide: Decay::new(0.0, velocity.clamp(-MAX_FLING, MAX_FLING), FLING_RATE),
                         start: now,
                         elapsed: 0.0,
                     }

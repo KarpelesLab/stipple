@@ -144,7 +144,10 @@ fn a_quick_release_flings_and_slows_to_a_stop() {
         assert!(frames < 600, "a fling ends");
     }
     // v / rate is how far a `Decay` travels in total.
-    assert!(total > 500.0 && total < 3000.0 / FLING_RATE, "flung {total}");
+    assert!(
+        total > 500.0 && total < 3000.0 / FLING_RATE,
+        "flung {total}"
+    );
     assert!(!s.flinging());
 }
 
@@ -190,7 +193,11 @@ fn a_fling_is_a_decay_whatever_the_frame_rate() {
     // It stops once slower than STOP_FLING: within that speed's remaining
     // glide (and a frame's) of the decay's resting point, at any frame rate.
     let rest = glide.target();
-    for (dt, total) in [(1.0 / 30.0, at_30), (1.0 / 60.0, at_60), (1.0 / 120.0, at_120)] {
+    for (dt, total) in [
+        (1.0 / 30.0, at_30),
+        (1.0 / 60.0, at_60),
+        (1.0 / 120.0, at_120),
+    ] {
         let short = rest - total;
         assert!(
             (0.0..=STOP_FLING / FLING_RATE).contains(&short),

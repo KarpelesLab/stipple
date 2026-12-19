@@ -2264,8 +2264,9 @@ Most input only works on X11 today.
   scroll ids (#84, #98). `text_view` shows a `TextView` of lines on the
   same engine: selection across lines, copy, append with a cap, find with
   `SpanStyle::background` highlights (#90), regex find
-  (`FindOptions::regex`: a hand-written Pike VM, linear in the text, invalid
-  patterns a `RegexError`), and long lines scrolling sideways (a vertical
+  (`FindOptions::regex`: a hand-written Pike VM, linear in the text, with
+  `\b` / `\B` word edges, invalid patterns a `RegexError`; `logview` has a
+  Regex toggle), and long lines scrolling sideways (a vertical
   scroll container that also scrolls sideways, `Element::scrollable_x`
   inside the crate: two offsets, two bars with a corner, wheel, Shift+wheel,
   trackpad, touch and keys; find and the selection reveal sideways).*

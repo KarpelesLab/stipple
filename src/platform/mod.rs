@@ -221,8 +221,8 @@ pub use pointer::{
 };
 pub use saved_state::{save_state, take_restored_state};
 pub use screen::{Orientation, Orientations};
-pub use secure::{secure_input, set_secure_input};
 pub(crate) use secure::set_password_focused;
+pub use secure::{secure_input, set_secure_input};
 pub use secure_store::{SecureStore, SecureStoreError, secure_store};
 pub use shell::{
     Haptic, Notification, NotificationTime, ScheduledNotification, Share, ShareFile, ShareOutcome,

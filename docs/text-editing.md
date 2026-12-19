@@ -368,8 +368,8 @@ log.push_line("Finished");
 - **Regex find**: with `FindOptions::default().regex(true)` the query is a
   regular expression, matched within each line (case ignored unless
   `case_sensitive(true)`): literals, `.`, classes `[a-z]` and `[^...]`,
-  `\d` `\w` `\s` and `\D` `\W` `\S`, anchors `^` `$` (the line's ends),
-  groups `(...)` / `(?:...)` with `|`, and `*` `+` `?` `{m}` `{m,}` `{m,n}`,
+  `\d` `\w` `\s` and `\D` `\W` `\S`, anchors `^` `$` (the line's ends), `\b`
+  (a word's edge) and `\B` (anywhere else), groups `(...)` / `(?:...)` with `|`, and `*` `+` `?` `{m}` `{m,}` `{m,n}`,
   greedy or lazy (`*?`, `{m,n}?`). Matching is leftmost-first, as in Perl.
   The engine is Stipple's own (`widgets/text_view/regex.rs`): a Pike VM, so
   no backtracking, and a search takes time linear in the line's length times

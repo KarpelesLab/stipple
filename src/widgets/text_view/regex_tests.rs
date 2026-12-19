@@ -86,6 +86,39 @@ fn anchors_match_the_line_ends() {
 }
 
 #[test]
+fn word_edges() {
+    assert_eq!(
+        all(r"\bcat\b", "cat concat cats (cat) cat"),
+        vec!["cat", "cat", "cat"]
+    );
+    assert_eq!(re(r"\bcat\b").find_all("concat cat"), vec![7..10]);
+    assert_eq!(all(r"\bfoo", "foo afoo foo_ _foo"), vec!["foo", "foo"]);
+    assert_eq!(all(r"foo\b", "foo foo1 foo."), vec!["foo", "foo"]);
+    // Anywhere but an edge.
+    assert_eq!(re(r"\Bcat").find_all("cat concat"), vec![7..10]);
+    assert_eq!(re(r"cat\B").find_all("cat cats"), vec![4..7]);
+    assert_eq!(all(r"\B.\B", "abc d"), vec!["b"]);
+    // The line's ends are edges next to a word character, and not otherwise.
+    assert_eq!(all(r"\b\w+\b", "one, two"), vec!["one", "two"]);
+    assert_eq!(all(r"\b.", "-a"), vec!["a"]);
+    assert_eq!(all(r".\b", "a-"), vec!["a"]);
+    assert_eq!(
+        all(r"\b", "a b"),
+        Vec::<String>::new(),
+        "empty: not reported"
+    );
+    assert_eq!(all(r"\B", ""), Vec::<String>::new());
+    // Letters of any script are word characters, each scalar value whole.
+    assert_eq!(all(r"\bété\b", "l'été, étés"), vec!["été"]);
+    assert_eq!(re(r"\b語").find_all("日本語 語"), vec![10..13]);
+    assert_eq!(all(r"\b\w", "😀a 😀 b😀"), vec!["a", "b"]);
+    // In alternations and loops, and with lazy repetitions.
+    assert_eq!(all(r"(\bx|y\b)+", "xy xx yy"), vec!["xy", "x", "y"]);
+    assert_eq!(all(r"\b\w+?\b", "ab cd"), vec!["ab", "cd"]);
+    assert_eq!(all(r"(\b|\B)+a", "ba"), vec!["a"]);
+}
+
+#[test]
 fn groups_and_alternation() {
     assert_eq!(all("cat|dog", "hotdog catalog"), vec!["dog", "cat"]);
     assert_eq!(all("gr(a|e)y", "grey gray groy"), vec!["grey", "gray"]);
@@ -161,7 +194,10 @@ fn invalid_patterns_are_errors_not_panics() {
         ("{2}", 0),
         ("a\\", 1),
         (r"\q", 0),
-        (r"\b", 0),
+        (r"\b+", 2),
+        (r"\B{2}", 2),
+        (r"[\b]", 1),
+        (r"[a-\B]", 3),
     ] {
         let e = err(pattern);
         assert_eq!(e.offset, offset, "{pattern}: {e}");

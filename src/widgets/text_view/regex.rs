@@ -15,7 +15,8 @@
 //! (ASCII digits), `\w` (letters, digits and `_`, in any script), `\s`
 //! (white space) and their negations `\D`, `\W`, `\S`; `\t`, `\n`, `\r` and
 //! `\` before punctuation for the character itself; anchors `^` and `$`
-//! (the line's start and end); groups `(...)` (and `(?:...)`, the same)
+//! (the line's start and end), `\b` (a word's edge: a `\w` character on
+//! one side only) and `\B` (anywhere else); groups `(...)` (and `(?:...)`, the same)
 //! with alternation `|`; and the repetitions `*`, `+`, `?`, `{m}`, `{m,}`
 //! and `{m,n}`, greedy, or lazy with a `?` after them. Matching is
 //! leftmost-first, as in Perl and most engines: of the matches starting
@@ -123,6 +124,8 @@ enum Node {
     Class(Class),
     LineStart,
     LineEnd,
+    /// `\b`, or `\B` when `true`.
+    Boundary(bool),
     Concat(Vec<Node>),
     Alt(Vec<Node>),
     Repeat {
@@ -142,6 +145,8 @@ enum Inst {
     Class(Box<Class>),
     LineStart,
     LineEnd,
+    /// At a word's edge (`\b`), or not at one (`\B`, when `true`).
+    Boundary(bool),
     /// Go on at both; the first is preferred.
     Split(usize, usize),
     Jump(usize),
@@ -226,7 +231,7 @@ impl Parser<'_> {
         if self.at == start {
             self.bump();
         }
-        if matches!(atom, Node::LineStart | Node::LineEnd) {
+        if matches!(atom, Node::LineStart | Node::LineEnd | Node::Boundary(_)) {
             return Err(RegexError {
                 offset: start,
                 message: "an anchor can't repeat",
@@ -360,6 +365,7 @@ impl Parser<'_> {
                     negated: false,
                     items: vec![item],
                 }),
+                Escape::Boundary(not) => Node::Boundary(not),
             },
             c => Node::Char(c),
         })
@@ -380,6 +386,8 @@ impl Parser<'_> {
             'W' => Escape::Item(ClassItem::Word(true)),
             's' => Escape::Item(ClassItem::Space(false)),
             'S' => Escape::Item(ClassItem::Space(true)),
+            'b' => Escape::Boundary(false),
+            'B' => Escape::Boundary(true),
             't' => Escape::Char('\t'),
             'n' => Escape::Char('\n'),
             'r' => Escape::Char('\r'),
@@ -399,6 +407,10 @@ impl Parser<'_> {
             offset: start,
             message: "unclosed character class",
         };
+        let in_class = |offset| RegexError {
+            offset,
+            message: "a word's edge (\\b) can't be in a class",
+        };
         let negated = self.eat('^');
         let mut items = Vec::new();
         let mut first = true;
@@ -417,6 +429,7 @@ impl Parser<'_> {
                         items.push(item);
                         continue;
                     }
+                    Escape::Boundary(_) => return Err(in_class(at)),
                 },
                 c => c,
             };
@@ -433,6 +446,7 @@ impl Parser<'_> {
                                 message: "a range can't end in a class",
                             });
                         }
+                        Escape::Boundary(_) => return Err(in_class(at)),
                     },
                     c => c,
                 };
@@ -454,6 +468,8 @@ impl Parser<'_> {
 enum Escape {
     Char(char),
     Item(ClassItem),
+    /// `\b`, or `\B` when `true`.
+    Boundary(bool),
 }
 
 /// Compiles a tree to a program, within [`MAX_PROGRAM`] instructions.
@@ -500,6 +516,9 @@ impl Compiler {
             }
             Node::LineEnd => {
                 self.emit(Inst::LineEnd)?;
+            }
+            Node::Boundary(not) => {
+                self.emit(Inst::Boundary(*not))?;
             }
             Node::Concat(items) => {
                 for item in items {
@@ -740,7 +759,7 @@ impl Regex {
 
     /// Add the thread at `pc` (its match started at `start`) to `list` at
     /// position `pos`, following jumps, splits (the preferred way first)
-    /// and the anchors that hold there; each instruction once a position.
+    /// and the anchors and word edges that hold there; each instruction once a position.
     fn add(
         &self,
         visit: &mut Visit,
@@ -770,6 +789,13 @@ impl Regex {
                 }
                 Inst::LineEnd => {
                     if pos == hay.len() {
+                        visit.stack.push(pc + 1);
+                    }
+                }
+                Inst::Boundary(not) => {
+                    let before = hay[..pos].chars().next_back().is_some_and(is_word);
+                    let after = hay[pos..].chars().next().is_some_and(is_word);
+                    if (before != after) != not {
                         visit.stack.push(pc + 1);
                     }
                 }

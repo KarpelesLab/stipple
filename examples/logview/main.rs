@@ -8,7 +8,8 @@
 //! - Drag across lines to select them, Ctrl/Cmd+C or right-click to copy,
 //!   Ctrl/Cmd+A to select all.
 //! - Type in Find to highlight the matches; Enter or Next/Previous jump to
-//!   them.
+//!   them. With Regex on, the query is a regular expression (`\b\d+ms\b`,
+//!   `^.*(WARN|ERROR)`); an invalid one says what's wrong.
 //!
 //! `cargo run --example logview`
 
@@ -21,6 +22,7 @@ struct Viewer {
     log: TextView,
     find: TextInput,
     case_sensitive: bool,
+    regex: bool,
     live: bool,
     seq: u64,
 }
@@ -65,6 +67,7 @@ impl Viewer {
             log,
             find: TextInput::new(),
             case_sensitive: false,
+            regex: false,
             live: true,
             seq: 10_000,
         }
@@ -82,7 +85,9 @@ impl Viewer {
     }
 
     fn refind(&mut self) {
-        let options = FindOptions::default().case_sensitive(self.case_sensitive);
+        let options = FindOptions::default()
+            .case_sensitive(self.case_sensitive)
+            .regex(self.regex);
         let query = self.find.text().to_string();
         self.log.find(&query, options);
     }
@@ -106,10 +111,20 @@ fn view(state: &Viewer, cx: &mut Cx<Viewer>) -> Element {
         s.case_sensitive = !s.case_sensitive;
         s.refind();
     });
+    let regex = checkbox(cx, "Regex", state.regex, |s| {
+        s.regex = !s.regex;
+        s.refind();
+    });
     let live = checkbox(cx, "Live", state.live, |s| s.live = !s.live);
     let clear = button(cx, "Clear").on_tap(cx, |s| s.log.clear());
     let matches = match (state.log.current_match(), state.log.matches().len()) {
         (_, 0) if state.find.text().is_empty() => String::new(),
+        // An invalid regular expression: what's wrong with it.
+        _ if state.log.find_error().is_some() => state
+            .log
+            .find_error()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
         (_, 0) => "No matches".to_string(),
         (Some((i, _)), n) => format!("{} of {n}", i + 1),
         (None, n) => format!("{n} matches"),
@@ -121,6 +136,7 @@ fn view(state: &Viewer, cx: &mut Cx<Viewer>) -> Element {
         label(cx, matches),
         spacer(),
         case,
+        regex,
         live,
         clear,
     ])
@@ -204,5 +220,41 @@ mod tests {
         let (_, m) = app.state().log.current_match().unwrap();
         let first = app.state().log.line(m.line).unwrap().to_string();
         assert!(shown(&app).contains(&first));
+    }
+
+    #[test]
+    fn finds_by_regex_and_says_why_a_pattern_is_invalid() {
+        let mut state = Viewer::new();
+        state.regex = true;
+        // Whole numbers of milliseconds, as words: "12ms" and "412ms", not
+        // the "ms" of a timestamp.
+        state.find.set_text(r"\b\d+ms\b");
+        state.refind();
+        let found: Vec<String> = state.log.matches()[..40]
+            .iter()
+            .map(|m| state.log.line(m.line).unwrap()[m.range.clone()].to_string())
+            .collect();
+        assert!(
+            found.iter().all(|m| m == "12ms" || m == "412ms"),
+            "{found:?}"
+        );
+        assert!(found.iter().any(|m| m == "412ms"));
+        // "ms" never stands alone as a word; inside one it's found.
+        state.find.set_text(r"\bms\b");
+        state.refind();
+        assert!(state.log.matches().is_empty());
+        assert!(state.log.find_error().is_none());
+        state.find.set_text(r"\Bms\b");
+        state.refind();
+        assert!(!state.log.matches().is_empty());
+        // An unclosed group: nothing found, and the reason to show.
+        state.find.set_text("(WARN|ERROR");
+        state.refind();
+        assert!(state.log.matches().is_empty());
+        assert!(state.log.find_error().is_some());
+        // Back to plain text, the same query is just text.
+        state.regex = false;
+        state.refind();
+        assert!(state.log.find_error().is_none());
     }
 }
