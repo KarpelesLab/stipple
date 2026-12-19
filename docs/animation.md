@@ -393,7 +393,9 @@ leave and glide when it's shuffled, sorted or pushed down by a panel;
 - A theme change cross-fades the window from the old frame to the new one over
   200 ms (`stipple::core::THEME_FADE`): the OS switching to dark mode under
   `Theme::native()`, or the app switching themes through `App::theme_with`.
-- A touch fling glides to a stop after the finger lifts.
+- A touch fling glides to a stop after the finger lifts: a `Decay` from the
+  release's velocity (its speed falling by 1/e every 0.325 s), sampled at
+  each frame's time, so it travels the same distance at any frame rate.
 
 ## Motion tokens
 

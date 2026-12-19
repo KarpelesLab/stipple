@@ -143,9 +143,76 @@ fn a_quick_release_flings_and_slows_to_a_stop() {
         frames += 1;
         assert!(frames < 600, "a fling ends");
     }
-    // v * DECAY is how far an exponential decay travels in total.
-    assert!(total > 500.0 && total < 3000.0 * DECAY, "flung {total}");
+    // v / rate is how far a `Decay` travels in total.
+    assert!(total > 500.0 && total < 3000.0 / FLING_RATE, "flung {total}");
     assert!(!s.flinging());
+}
+
+/// The glide a release starts, read back from the recognizer.
+fn glide_of(s: &TouchGestures) -> Decay<f64> {
+    match s.state {
+        State::Flinging { glide, .. } => glide,
+        ref other => panic!("not flinging: {other:?}"),
+    }
+}
+
+/// Fling the list and tick it every `dt` seconds until it stops: how far it
+/// went, and the glide it followed.
+fn fling_at(dt: f64) -> (f64, Decay<f64>) {
+    let mut s = TouchGestures::default();
+    let (_, end) = drag(&mut s, 500.0, 200.0, 6, 1.0 / 60.0);
+    s.touch(&touch(1, TouchPhase::Ended, 50.0, 200.0), end, over_list);
+    let glide = glide_of(&s);
+    let (mut total, mut frame) = (0.0, 0u32);
+    while let Some((_, dy)) = s.tick(end + f64::from(frame + 1) * dt) {
+        frame += 1;
+        total += dy;
+        // Every frame is where the `Decay` is at that time.
+        let at = glide.sample(f64::from(frame) * dt);
+        assert!((total - at).abs() < 1e-9, "frame {frame}: {total} vs {at}");
+        assert!(frame < 5000, "a fling ends");
+    }
+    (total, glide)
+}
+
+#[test]
+fn a_fling_is_a_decay_whatever_the_frame_rate() {
+    let (at_60, glide) = fling_at(1.0 / 60.0);
+    assert_eq!(glide.rate, FLING_RATE);
+    assert_eq!(glide.from, 0.0);
+    assert!(
+        (glide.velocity - 3000.0).abs() < 1.0,
+        "the release's velocity: {}",
+        glide.velocity
+    );
+    let (at_120, _) = fling_at(1.0 / 120.0);
+    let (at_30, _) = fling_at(1.0 / 30.0);
+    // It stops once slower than STOP_FLING: within that speed's remaining
+    // glide (and a frame's) of the decay's resting point, at any frame rate.
+    let rest = glide.target();
+    for (dt, total) in [(1.0 / 30.0, at_30), (1.0 / 60.0, at_60), (1.0 / 120.0, at_120)] {
+        let short = rest - total;
+        assert!(
+            (0.0..=STOP_FLING / FLING_RATE).contains(&short),
+            "{dt}: stopped {short} short of {rest}"
+        );
+    }
+    assert!((at_60 - at_120).abs() < STOP_FLING * (1.0 / 60.0));
+    assert!((at_60 - at_30).abs() < STOP_FLING * (1.0 / 30.0));
+}
+
+#[test]
+fn a_late_frame_catches_the_fling_up() {
+    let mut s = TouchGestures::default();
+    let (_, end) = drag(&mut s, 500.0, 200.0, 6, 1.0 / 60.0);
+    s.touch(&touch(1, TouchPhase::Ended, 50.0, 200.0), end, over_list);
+    let glide = glide_of(&s);
+    let (_, a) = s.tick(end + 0.016).unwrap();
+    // A frame 200 ms late covers what the frames in between would have.
+    let (_, b) = s.tick(end + 0.216).unwrap();
+    assert!((a + b - glide.sample(0.216)).abs() < 1e-9);
+    // A clock that steps back doesn't scroll back.
+    assert_eq!(s.tick(end + 0.1), Some((LIST, 0.0)));
 }
 
 #[test]

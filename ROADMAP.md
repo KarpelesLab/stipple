@@ -3218,8 +3218,10 @@ styling part of the toolkit.
   `Vec2`, `Size`, `Rect`, `Insets`, `[f64; N]`, tuples; open to other
   types); `Tween` and `Spring` are generic too, `Spring` in closed form with
   `SpringParams` presets. `Cx::animate` reads one at the frame time and asks
-  for frames only while it moves. Not yet wired into touch scrolling; the
-  built-in widgets use it (below).
+  for frames only while it moves. A touch scroll's fling is that `Decay`
+  too (`core::touch` samples one from the release, so the distance doesn't
+  depend on the frame rate; unit-tested at 30, 60 and 120 Hz and with a late
+  frame), and the built-in widgets use it (below).
 - ✅ Keyframes and sequences/staggers for richer effects (a shake on invalid
   input, a pulsing drop target, staggered list entrance). Every animation is a
   pure `Animation` (`sample(t)`, `velocity(t)`, `is_finished(t)`):

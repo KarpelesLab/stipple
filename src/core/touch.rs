@@ -38,6 +38,7 @@
 //! lifts; the other is then ignored until it lifts too. Without such an
 //! element a second finger is ignored, and the first goes on as before.
 
+use crate::anim::{Animation, Decay};
 use crate::geometry::{Point, Vec2};
 use crate::platform::{Touch, TouchPhase};
 
@@ -56,9 +57,10 @@ const MIN_FLING: f64 = 50.0;
 const MAX_FLING: f64 = 8000.0;
 /// A fling stops once it slows below this (logical px/s).
 const STOP_FLING: f64 = 20.0;
-/// How quickly a fling slows: its speed falls by `1/e` every `DECAY` seconds,
-/// roughly the deceleration of iOS's and Android's scroll views.
-const DECAY: f64 = 0.325;
+/// How quickly a fling slows, as a [`Decay`]'s rate per second: its speed
+/// falls by `1/e` every 0.325 s, roughly the deceleration of iOS's and
+/// Android's scroll views.
+const FLING_RATE: f64 = 1.0 / 0.325;
 /// The span of finger movement (seconds) the release velocity is measured over.
 const VELOCITY_WINDOW: f64 = 0.1;
 
@@ -239,12 +241,15 @@ enum State {
         horizontal: bool,
         at: Point,
     },
-    /// The finger lifted while moving; `target` keeps scrolling at `velocity`
-    /// (logical px/s, in offset terms), slowing down.
+    /// The finger lifted while moving; `target` keeps scrolling along
+    /// `glide`, a friction [`Decay`] of the distance scrolled since the
+    /// release at `start` (logical px, in offset terms), handed out up to
+    /// `elapsed` seconds into it so far.
     Flinging {
         target: ScrollId,
-        velocity: f64,
-        last: f64,
+        glide: Decay<f64>,
+        start: f64,
+        elapsed: f64,
     },
     /// The first finger became a long press: it is spent until it lifts.
     LongPressed {
@@ -501,8 +506,13 @@ impl TouchGestures {
                 self.state = if velocity.abs() >= MIN_FLING && !crate::anim::reduced_motion() {
                     State::Flinging {
                         target,
-                        velocity: velocity.clamp(-MAX_FLING, MAX_FLING),
-                        last: now,
+                        glide: Decay::new(
+                            0.0,
+                            velocity.clamp(-MAX_FLING, MAX_FLING),
+                            FLING_RATE,
+                        ),
+                        start: now,
+                        elapsed: 0.0,
                     }
                 } else {
                     State::Idle
@@ -592,27 +602,27 @@ impl TouchGestures {
     pub fn tick(&mut self, now: f64) -> Option<(ScrollId, f64)> {
         let State::Flinging {
             target,
-            velocity,
-            last,
+            glide,
+            start,
+            elapsed,
         } = self.state
         else {
             return None;
         };
-        let dt = (now - last).max(0.0);
-        let decay = (-dt / DECAY).exp();
-        // The distance covered while the speed decays exponentially over dt.
-        let delta = velocity * DECAY * (1.0 - decay);
-        let velocity = velocity * decay;
-        self.state = if velocity.abs() < STOP_FLING {
+        // Sampled from the release, so the distance doesn't depend on how
+        // the frames fall.
+        let t = (now - start).max(elapsed);
+        self.state = if glide.velocity(t).abs() < STOP_FLING {
             State::Idle
         } else {
             State::Flinging {
                 target,
-                velocity,
-                last: now,
+                glide,
+                start,
+                elapsed: t,
             }
         };
-        Some((target, delta))
+        Some((target, glide.sample(t) - glide.sample(elapsed)))
     }
 
     /// Stop a fling (it reached the end of its content).
