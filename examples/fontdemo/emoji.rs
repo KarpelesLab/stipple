@@ -52,9 +52,11 @@ const SEQUENCES: &[(&str, &str, bool)] = &[
     ("keycap #", "#\u{FE0F}\u{20E3}", UNVERIFIED),
 ];
 
-/// What has only run against Noto Color Emoji so far (the newer sequences,
-/// the caret's stops) is reported on the other systems, and fails on Linux.
-const UNVERIFIED: bool = !cfg!(target_os = "linux");
+/// The newer sequences and the caret's stops are required with Noto Color
+/// Emoji and Apple Color Emoji, where they pass. With Segoe UI Emoji they are
+/// reported only: CI's Windows image draws the family as its members, and the
+/// font has no flags.
+const UNVERIFIED: bool = cfg!(target_os = "windows");
 
 /// Joined but not always in color (recent fonts draw families as gray
 /// silhouettes, the pirate flag is black): one emoji wide is the check.
