@@ -655,8 +655,11 @@ password_field(cx, &state.password, |s| &mut s.password)
   see the password, and may learn it), so typing goes straight in.
 - On macOS, secure keyboard entry (`EnableSecureEventInput`) is on while it has
   focus, so other processes can't read the keystrokes through event taps
-  (`platform::secure_input()` tells). The other platforms have no equivalent
-  an app turns on.
+  (`platform::secure_input()` tells). An app that takes a secret elsewhere (a
+  PIN pad of its own) asks with `platform::set_secure_input(true)`: it then
+  stays on until the app says `false`, whatever has the focus, and a password
+  field's focus coming and going doesn't turn the app's request off (it is on
+  while either asks). The other platforms have no equivalent an app turns on.
 - `reveal_button(true)` adds an eye button that shows the text while on.
 
 ## Color picker

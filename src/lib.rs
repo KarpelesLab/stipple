@@ -2759,14 +2759,15 @@ impl<S: 'static> Pane<S> {
             window.set_ime(ime.as_ref());
             self.ime_sent = ime;
         }
-        // Secure keyboard entry (macOS) while a password field has focus.
+        // Secure keyboard entry (macOS) while a password field has focus,
+        // next to what the app asks for itself (`set_secure_input`).
         let secure = self.input_viewport.is_none()
             && self
                 .tree
                 .as_ref()
                 .is_some_and(|t| crate::core::secure_focused(t, self.focused));
         if secure != self.secure_sent {
-            crate::platform::set_secure_input(secure);
+            crate::platform::set_password_focused(secure);
             self.secure_sent = secure;
         }
     }

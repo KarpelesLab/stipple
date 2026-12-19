@@ -2233,7 +2233,8 @@ Most input only works on X11 today.
   the desktop point), a picture of the tab following the pointer outside on
   X11 and Windows; `sessionsdemo` detaches sessions into windows. macOS's
   native window tabs aren't used (a window per tab; see widgets.md)._ Password field (`password_field`: masked, no copy or cut,
-  no undo history, IME off, `EnableSecureEventInput` on macOS, a reveal
+  no undo history, IME off, `EnableSecureEventInput` on macOS (on too for as long as
+  the app asks with `platform::set_secure_input`, whatever has the focus), a reveal
   button, the `PasswordField` role) and color picker (`color_picker` /
   `color_button`: HSV area, hue and alpha strips, hex field, swatches).
   `examples/sessionsdemo` + `visual-sessions` CI.
