@@ -4,7 +4,7 @@
 
 use super::cff_tests::ttf_with;
 use crate::geometry::{Point, ScaleFactor, Size};
-use crate::render::{Color, Font, Pixmap, Scene, SoftwareRenderer, TextPaint};
+use crate::render::{Color, Font, Pixmap, Scene, SoftwareRenderer, TextDirection, TextPaint};
 
 fn be16(v: impl Into<i32>) -> [u8; 2] {
     (v.into() as u16).to_be_bytes()
@@ -257,6 +257,20 @@ pub(crate) const SEQUENCES: &[(&str, &str, bool)] = &[
         true,
     ),
     ("heart", "\u{2764}\u{FE0F}", true),
+    // Two people, two skin tones, two joiners. (Not a family: recent
+    // fonts draw those as gray silhouettes, and this checks for color.)
+    (
+        "people holding hands",
+        "\u{1F9D1}\u{1F3FB}\u{200D}\u{1F91D}\u{200D}\u{1F9D1}\u{1F3FF}",
+        false,
+    ),
+    ("firefighter", "\u{1F9D1}\u{1F3FD}\u{200D}\u{1F692}", false),
+    ("keycap #", "#\u{FE0F}\u{20E3}", true),
+    (
+        "Scotland",
+        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
+        false,
+    ),
 ];
 
 /// Checks an installed emoji font joins [`SEQUENCES`], alone and as the
@@ -303,6 +317,21 @@ fn joins_sequences(paths: &[&str]) -> Option<Vec<&'static str>> {
             (w - one).abs() < one * 0.25,
             "{name}: {w} wide, one emoji {one}"
         );
+        // One character to the caret and the pointer: stops around the
+        // sequence and none inside it, an emoji apart.
+        let text = format!("a{seq}b");
+        let layout = host.layout(&text, 40.0, TextDirection::Ltr, None);
+        let (before, after) = (1, 1 + seq.len());
+        let mut stops: Vec<usize> = (0..=(layout.size().width as usize + 4) * 2)
+            .map(|x| layout.index_at(Point::new(x as f64 / 2.0, 5.0)))
+            .collect();
+        stops.dedup();
+        assert_eq!(stops, [0, before, after, text.len()], "{name}: caret stops");
+        let span = layout.caret_position(after).x - layout.caret_position(before).x;
+        assert!((span - one).abs() < one * 0.25, "{name}: caret {span}");
+        let rects = layout.selection_rects(before, after);
+        assert_eq!(rects.len(), 1, "{name}: selection {rects:?}");
+        assert!((rects[0].width() - one).abs() < one * 0.25, "{name}");
         // Drawn in color: plenty of saturated pixels.
         let mut scene = Scene::new(Size::new(80.0, 80.0));
         scene.fill_text(
@@ -325,6 +354,34 @@ fn joins_sequences(paths: &[&str]) -> Option<Vec<&'static str>> {
         assert!(colored > 100, "{name}: {colored} colored pixels");
     }
     Some(split)
+}
+
+/// With no emoji font at all (the sequence draws as missing glyphs), and
+/// for a letter with a combining mark, the caret still takes each for one
+/// character: its stops are the clusters' edges.
+#[test]
+fn caret_stops_are_cluster_edges_whatever_the_font() {
+    let host = Font::from_bytes(ttf_with("Emoji Host", ['a', 'b'], vec![])).unwrap();
+    for cluster in ["\u{1F44D}\u{1F3FD}", "a\u{301}", "\u{1F1EF}\u{1F1F5}"] {
+        let text = format!("a{cluster}b");
+        let layout = host.layout(&text, 40.0, TextDirection::Ltr, None);
+        let mut stops: Vec<usize> = (0..=(layout.size().width as usize + 4) * 2)
+            .map(|x| layout.index_at(Point::new(x as f64 / 2.0, 5.0)))
+            .collect();
+        stops.sort_unstable();
+        stops.dedup();
+        let end = 1 + cluster.len();
+        assert!(
+            stops.iter().all(|s| [0, 1, end, text.len()].contains(s)),
+            "{cluster:?}: {stops:?}"
+        );
+        // A caret asked for inside the cluster is drawn at its end.
+        assert_eq!(
+            layout.caret_position(end - 1).x,
+            layout.caret_position(end).x,
+            "{cluster:?}"
+        );
+    }
 }
 
 fn assert_joined(font: &str, split: Option<Vec<&'static str>>) {

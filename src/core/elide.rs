@@ -87,7 +87,7 @@ pub(crate) fn elide(
                 let tails = boundaries(text, tail_from..rest_end);
                 let (nh, nt) = (heads.len() - 1, tails.len() - 1);
                 // Never all of it: the head and tail would meet.
-                let total = text[line.start..rest_end].chars().count();
+                let total = boundaries(text, line.start..rest_end).len() - 1;
                 let most = (nh + nt).min(total.saturating_sub(1));
                 let split = |k: usize| {
                     let h = k.div_ceil(2).min(nh);
@@ -140,14 +140,14 @@ pub(crate) fn elide(
     Some((shown, st))
 }
 
-/// The character boundaries of `text[range]`, from its start to its end.
+/// The character boundaries of `text[range]`, from its start to its end:
+/// those of its clusters, so the cut never falls inside an emoji sequence
+/// or between a letter and its marks.
 fn boundaries(text: &str, range: Range<usize>) -> Vec<usize> {
-    let mut v: Vec<usize> = text[range.clone()]
-        .char_indices()
-        .map(|(i, _)| range.start + i)
-        .collect();
-    v.push(range.end);
-    v
+    crate::render::grapheme::boundaries(&text[range.clone()])
+        .into_iter()
+        .map(|i| range.start + i)
+        .collect()
 }
 
 /// `end`, moved back over the spaces before it (but not before `start`).
@@ -278,6 +278,29 @@ mod tests {
         let node = lay(el, &font, 2000.0, 30.0);
         assert_eq!(shown(&node), LONG);
         assert_eq!(name(&node), LONG);
+    }
+
+    #[test]
+    fn the_cut_never_splits_a_cluster() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        // Technologists (a woman, a skin tone, a joiner, a laptop) and
+        // letters with a combining accent: whatever the font draws them
+        // as, each is cut whole or not at all.
+        for cluster in ["\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}", "e\u{301}"] {
+            let long = cluster.repeat(40);
+            for mode in [Ellipsis::End, Ellipsis::Middle] {
+                for width in [50.0, 77.0, 104.0, 131.0] {
+                    let node = lay(text(&long).ellipsis(mode), &font, width, 30.0);
+                    let s = shown(&node);
+                    assert!(s.contains('…'), "{s}");
+                    for part in s.split('…') {
+                        assert_eq!(part, cluster.repeat(part.len() / cluster.len()), "{s}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -875,17 +875,22 @@ impl EditBuffer {
         self.replace(range, s, kind);
     }
 
-    /// Delete the selection, or the character before the caret (Backspace).
+    /// Delete the selection, or the character before the caret (Backspace):
+    /// an emoji sequence whole (a family, a flag, a hand with its skin
+    /// tone), otherwise one character, so a combining accent goes without
+    /// its letter.
     pub fn backspace(&mut self) {
         if self.delete_selection() {
             return;
         }
-        if let Some(prev) = self.prev_boundary(self.caret) {
+        if self.caret > 0 {
+            let prev = crate::render::grapheme::backspace_start(&self.text, self.caret);
             self.replace(prev..self.caret, "", EditKind::Backspace);
         }
     }
 
-    /// Delete the selection, or the character at the caret (Delete).
+    /// Delete the selection, or the character at the caret (Delete), with
+    /// its combining marks; an emoji sequence whole.
     pub fn delete(&mut self) {
         if self.delete_selection() {
             return;
@@ -1267,14 +1272,11 @@ impl EditBuffer {
         self.seal();
     }
 
-    /// Snap a byte index to the nearest char boundary at or below it, clamped to
-    /// the text length.
+    /// Snap a byte index to the nearest character boundary at or below it
+    /// (a cluster's: never inside an emoji sequence or between a letter
+    /// and its marks), clamped to the text length.
     fn snap(&self, i: usize) -> usize {
-        let mut i = i.min(self.text.len());
-        while !self.text.is_char_boundary(i) {
-            i -= 1;
-        }
-        i
+        crate::render::grapheme::floor_boundary(&self.text, i)
     }
 
     /// Apply a [`KeyInput`]: insert/replace text, delete, or move/extend the
@@ -1347,28 +1349,16 @@ impl EditBuffer {
         self.selection().map(|(s, e)| self.text[s..e].to_string())
     }
 
-    /// The char boundary strictly before `i`, or `None` at the start.
+    /// The character boundary strictly before `i`, or `None` at the start.
+    /// Characters are grapheme clusters: a letter with its combining marks,
+    /// an emoji sequence (see [`grapheme`](crate::render::grapheme)).
     fn prev_boundary(&self, i: usize) -> Option<usize> {
-        if i == 0 {
-            return None;
-        }
-        let mut p = i - 1;
-        while !self.text.is_char_boundary(p) {
-            p -= 1;
-        }
-        Some(p)
+        (i > 0).then(|| crate::render::grapheme::prev_boundary(&self.text, i))
     }
 
-    /// The char boundary strictly after `i`, or `None` at the end.
+    /// The character boundary strictly after `i`, or `None` at the end.
     fn next_boundary(&self, i: usize) -> Option<usize> {
-        if i >= self.text.len() {
-            return None;
-        }
-        let mut n = i + 1;
-        while n < self.text.len() && !self.text.is_char_boundary(n) {
-            n += 1;
-        }
-        Some(n)
+        (i < self.text.len()).then(|| crate::render::grapheme::next_boundary(&self.text, i))
     }
 }
 
@@ -2451,6 +2441,84 @@ mod tests {
             b.word_left();
             assert!(text.is_char_boundary(b.caret()));
         }
+    }
+
+    #[test]
+    fn emoji_sequences_are_one_character_to_the_caret() {
+        // A family, a flag, a hand with its skin tone, a keycap, England's
+        // flag (tag characters), the rainbow flag.
+        let seqs = [
+            "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "\u{1F1EF}\u{1F1F5}",
+            "\u{1F44D}\u{1F3FD}",
+            "1\u{FE0F}\u{20E3}",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+        ];
+        let text = format!("a{}b", seqs.concat());
+        // The stops: around "a", after each sequence, after "b".
+        let mut stops = vec![0, 1];
+        for s in seqs {
+            stops.push(stops.last().unwrap() + s.len());
+        }
+        stops.push(text.len());
+
+        let mut b = EditBuffer::from_text(&text);
+        b.place_caret(0);
+        let mut seen = vec![0];
+        for _ in 0..stops.len() - 1 {
+            b.apply(&KeyInput::Right);
+            seen.push(b.caret());
+        }
+        assert_eq!(seen, stops, "Right");
+        let mut seen = vec![b.caret()];
+        for _ in 0..stops.len() - 1 {
+            b.apply(&KeyInput::Left);
+            seen.push(b.caret());
+        }
+        seen.reverse();
+        assert_eq!(seen, stops, "Left");
+
+        // Shift+Right selects a whole sequence; a caret set inside one (a
+        // pointer, an IME) snaps to its start.
+        b.place_caret(1);
+        b.apply(&KeyInput::SelectRight);
+        assert_eq!(b.selected_text().as_deref(), Some(seqs[0]));
+        b.place_caret(1 + 4);
+        assert_eq!(b.caret(), 1);
+        b.extend_to(1 + seqs[0].len() + 4);
+        assert_eq!(b.selected_text().as_deref(), Some(seqs[0]));
+
+        // Delete and Backspace take a sequence whole.
+        b.place_caret(1);
+        b.apply(&KeyInput::Delete);
+        assert_eq!(b.text(), format!("a{}b", seqs[1..].concat()));
+        b.place_caret(b.text().len() - 1);
+        b.apply(&KeyInput::Backspace);
+        assert_eq!(b.text(), format!("a{}b", seqs[1..5].concat()));
+        // Undo brings it back whole.
+        b.undo();
+        assert_eq!(b.text(), format!("a{}b", seqs[1..].concat()));
+    }
+
+    #[test]
+    fn combining_marks_move_with_their_letter() {
+        // e + acute, then a Devanagari consonant with a vowel sign.
+        let text = "e\u{301}\u{0915}\u{093F}x";
+        let mut b = EditBuffer::from_text(text);
+        b.place_caret(0);
+        b.apply(&KeyInput::Right);
+        assert_eq!(b.caret(), 3);
+        b.apply(&KeyInput::Right);
+        assert_eq!(b.caret(), 9);
+        b.apply(&KeyInput::Left);
+        assert_eq!(b.caret(), 3);
+        // Delete takes the letter with its mark; Backspace only the mark.
+        b.apply(&KeyInput::Delete);
+        assert_eq!(b.text(), "e\u{301}x");
+        b.apply(&KeyInput::Backspace);
+        assert_eq!(b.text(), "ex");
+        assert_eq!(b.caret(), 1);
     }
 
     #[test]

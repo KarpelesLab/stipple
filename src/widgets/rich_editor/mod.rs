@@ -406,12 +406,10 @@ impl RichEditor {
         }
     }
 
-    /// The character boundary before `i`.
+    /// The character boundary before `i` (a cluster's: an emoji sequence
+    /// and a letter with its marks are each one character).
     fn prev_boundary(&self, i: usize) -> usize {
-        self.doc.text[..i]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(p, _)| p)
+        crate::render::grapheme::prev_boundary(&self.doc.text, i)
     }
 
     /// What text typed at the caret looks like: the marks toggled there, or
@@ -566,7 +564,9 @@ impl RichEditor {
             self.splice(c - 1..c, &RichDocument::default());
             return;
         }
-        let prev = self.prev_boundary(c);
+        // An emoji sequence whole; otherwise one character (an accent
+        // without its letter).
+        let prev = crate::render::grapheme::backspace_start(&self.doc.text, c);
         self.begin(Step::Backspace);
         self.splice(prev..c, &RichDocument::default());
     }
@@ -586,7 +586,8 @@ impl RichEditor {
         } else {
             Step::Delete
         });
-        self.splice(c..c + ch.len_utf8(), &RichDocument::default());
+        let end = crate::render::grapheme::next_boundary(&self.doc.text, c);
+        self.splice(c..end, &RichDocument::default());
     }
 
     /// Delete from the caret to `to` (a word's edge), unless there's a

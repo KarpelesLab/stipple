@@ -250,7 +250,8 @@ pub(crate) fn visual_step(levels: &[u8], caret: usize, right: bool) -> Option<us
     }
 }
 
-/// The byte index one visual step left or right of `caret` (a byte index into
+/// The byte index one visual step (one cluster: see
+/// [`grapheme`](super::grapheme)) left or right of `caret` (a byte index into
 /// `line`, which holds no `\n`), with the paragraph direction `direction`.
 /// `None` at the line's visual edge.
 pub(crate) fn visual_step_in(
@@ -265,7 +266,19 @@ pub(crate) fn visual_step_in(
     let ci = offsets.partition_point(|&o| o < caret);
     let para = ParagraphLevels::new(line, direction);
     let levels = para.line_levels(0..n);
-    visual_step(&levels, ci, right).map(byte_of)
+    // A step lands between clusters: past the whole of an emoji sequence
+    // or a letter with its marks, never inside one.
+    let mut ci = ci;
+    loop {
+        ci = visual_step(&levels, ci, right)?;
+        let b = byte_of(ci);
+        if b == caret {
+            return None;
+        }
+        if line.is_ascii() || super::grapheme::is_boundary(line, b) {
+            return Some(b);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -356,6 +369,29 @@ mod tests {
         let l = levels("שלום", TextDirection::Auto);
         assert_eq!(visual_step(&l, 0, false), Some(1));
         assert_eq!(visual_step(&l, 0, true), None);
+    }
+
+    #[test]
+    fn visual_steps_cross_a_cluster_at_once() {
+        // "a", a family (three people joined), "b"; then the same after
+        // Hebrew, where Left moves forward.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let line = format!("a{family}b");
+        let end = 1 + family.len();
+        let step = |at, right| visual_step_in(&line, at, TextDirection::Ltr, right);
+        assert_eq!(step(0, true), Some(1));
+        assert_eq!(step(1, true), Some(end));
+        assert_eq!(step(end, false), Some(1));
+        assert_eq!(step(end + 1, true), None);
+        // From inside the sequence (a caret set by other means): out of it.
+        assert_eq!(step(5, true), Some(end));
+        assert_eq!(step(5, false), Some(1));
+        // A mark stays with its Hebrew letter: bet with a dagesh.
+        let line = "\u{5D0}\u{5D1}\u{5BC}\u{5D2}";
+        let step = |at, right| visual_step_in(line, at, TextDirection::Auto, right);
+        assert_eq!(step(0, false), Some(2));
+        assert_eq!(step(2, false), Some(6));
+        assert_eq!(step(6, true), Some(2));
     }
 
     #[test]

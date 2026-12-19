@@ -925,10 +925,12 @@ pub(super) struct GlyphRun {
     pub(super) face: usize,
 }
 
-/// One character's box on a line.
+/// The box of one cluster (a character with its marks, an emoji sequence:
+/// see [`grapheme`](crate::render::grapheme)) on a line: what the caret
+/// steps over and a selection covers whole.
 #[derive(Clone, Copy, Debug)]
 struct CharBox {
-    /// Byte range of the character in the layout's text.
+    /// Byte range of the cluster in the layout's text.
     start: usize,
     end: usize,
     left: f64,
@@ -1025,17 +1027,17 @@ impl TextLayout<'_> {
         }
     }
 
-    /// The boxes of a line's characters, in visual (left-to-right) order,
+    /// The boxes of a line's clusters, in visual (left-to-right) order,
     /// positioned within the text box.
     fn char_boxes(&self, line: &LayoutLine) -> Vec<CharBox> {
         let lx = self.line_x(line);
         let mut out = Vec::new();
         for run in &line.runs {
             let text = &self.text[run.range.clone()];
-            let advances = self.run_advances(run, text);
             let mut pen = 0.0;
+            let mut start = 0;
             let first = out.len();
-            for ((i, c), adv) in text.char_indices().zip(advances) {
+            for (end, adv) in self.run_advances(run, text) {
                 let (left, right) = if run.rtl {
                     let right = run.x + run.width - pen;
                     (right - adv, right)
@@ -1044,14 +1046,15 @@ impl TextLayout<'_> {
                 };
                 pen += adv;
                 out.push(CharBox {
-                    start: run.range.start + i,
-                    end: run.range.start + i + c.len_utf8(),
+                    start: run.range.start + start,
+                    end: run.range.start + end,
                     left: lx + left,
                     right: lx + right,
                     level: run.level,
                 });
+                start = end;
             }
-            // A right-to-left run's characters read right to left.
+            // A right-to-left run's clusters read right to left.
             if run.rtl {
                 out[first..].reverse();
             }
@@ -1076,39 +1079,53 @@ impl TextLayout<'_> {
         (boxes, vis, carets)
     }
 
-    /// The advance of each character of a run, in logical order.
+    /// Each cluster of a run, in logical order: where it ends in `text`
+    /// (the run's) and its advance.
     ///
     /// When the shaper made one glyph per character, glyph `i` is character
-    /// `i`. Otherwise (a ligature, or an Indic cluster) the shaper doesn't say
-    /// which glyphs came from which characters, so each character's advance is
-    /// measured as the growth of the shaped prefix ending with it.
-    fn run_advances(&self, run: &GlyphRun, text: &str) -> Vec<f64> {
-        let n = text.chars().count();
+    /// `i`, and a cluster's advance is the sum of its characters'. Otherwise
+    /// (a ligature, an emoji sequence, an Indic cluster) the shaper doesn't
+    /// say which glyphs came from which characters, so each cluster's
+    /// advance is measured as the growth of the shaped prefix ending with it.
+    fn run_advances(&self, run: &GlyphRun, text: &str) -> Vec<(usize, f64)> {
+        let bounds = crate::render::grapheme::boundaries(text);
+        let ends = &bounds[1..];
         let face = &self.styling.faces[run.face];
         if face.icon.is_some() {
-            return vec![run.width / n.max(1) as f64; n];
+            let each = run.width / ends.len().max(1) as f64;
+            return ends.iter().map(|&e| (e, each)).collect();
         }
-        if run.glyphs.len() == n {
-            let mut adv: Vec<f64> = run.glyphs.iter().map(|g| g.x_advance as f64).collect();
+        let mut out: Vec<(usize, f64)> = Vec::with_capacity(ends.len());
+        if run.glyphs.len() == text.chars().count() {
+            let mut glyphs: Vec<f64> = run.glyphs.iter().map(|g| g.x_advance as f64).collect();
             if run.rtl {
-                adv.reverse();
+                glyphs.reverse();
             }
-            return adv;
+            let mut k = 0;
+            let mut width = 0.0;
+            for ((i, c), adv) in text.char_indices().zip(glyphs) {
+                width += adv;
+                if i + c.len_utf8() == ends[k] {
+                    out.push((ends[k], width));
+                    width = 0.0;
+                    k += 1;
+                }
+            }
+            return out;
         }
-        let mut out = Vec::with_capacity(n);
+        // The shaped text has the run's characters (some mirrored), so the
+        // same count but not always the same bytes.
         let mut prev = 0.0;
-        let ends = run
-            .shaped
-            .char_indices()
-            .skip(1)
-            .map(|(i, _)| i)
-            .chain(std::iter::once(run.shaped.len()));
-        for end in ends {
+        for ((i, c), (si, sc)) in text.char_indices().zip(run.shaped.char_indices()) {
+            let end = i + c.len_utf8();
+            if end != ends[out.len()] {
+                continue;
+            }
             let w = face
                 .font
-                .line_width(&run.shaped[..end], face.size)
+                .line_width(&run.shaped[..si + sc.len_utf8()], face.size)
                 .max(prev);
-            out.push(w - prev);
+            out.push((end, w - prev));
             prev = w;
         }
         out
@@ -1170,6 +1187,11 @@ impl TextLayout<'_> {
             return Point::new(0.0, 0.0);
         };
         let (boxes, vis, carets) = self.caret_stops(line);
+        // Inside a cluster (an index from outside the layout): at its end.
+        let index = boxes
+            .iter()
+            .find(|b| b.start < index && index < b.end)
+            .map_or(index, |b| b.end);
         let v = caret_boundary(&vis, &carets, index);
         let x = match (boxes.get(v), boxes.last()) {
             (Some(b), _) => b.left,

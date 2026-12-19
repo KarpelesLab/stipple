@@ -35,6 +35,7 @@ pub(crate) mod flow;
 pub(crate) mod font;
 pub(crate) mod glyph_mask;
 pub(crate) mod glyphs;
+pub(crate) mod grapheme;
 mod image;
 pub(crate) mod lower;
 mod morx;
