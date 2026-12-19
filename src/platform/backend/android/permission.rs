@@ -8,16 +8,24 @@
 //! Notifications ([`notify`](super::notify)) ask through here too.
 //!
 //! Android doesn't tell "never asked" from "refused" (both are just not
-//! granted), so the permissions asked for are written down in a file of the
-//! app's (`stipple-permissions-asked`): not granted and never asked is
-//! [`NotDetermined`](PermissionStatus::NotDetermined), not granted after
-//! asking is [`Denied`](PermissionStatus::Denied). Before Android 6 every
-//! permission is granted at install.
+//! granted), so the permissions the user answered a prompt for are written
+//! down in a file of the app's (`stipple-permissions-asked`): not granted and
+//! never answered is [`NotDetermined`](PermissionStatus::NotDetermined), not
+//! granted after an answer is [`Denied`](PermissionStatus::Denied)
+//! ([`permission_state`](super::permission_state) decides). A request that
+//! was interrupted (no answer) isn't written down, so it can be made again.
+//! Before Android 6 every permission is granted at install.
+//!
+//! Notifications also have a switch in the settings
+//! (`areNotificationsEnabled()`), read only once the app may post: from
+//! Android 13 it is off until `POST_NOTIFICATIONS` is granted, which on an
+//! app that never asked is no refusal.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use super::jni::{self, Env, JObject, JValue, Jni};
+use super::permission_state::{self, Facts};
 use super::{classes, log, run_on_main, with_activity};
 use crate::platform::PlatformError;
 use crate::platform::permission::{Done, Permission, PermissionStatus};
@@ -30,8 +38,11 @@ pub(super) type Answer = Box<dyn FnOnce(&Jni, JObject, Option<bool>) + Send>;
 /// The first request code; the document picker's are under `0x8000`.
 const FIRST_CODE: i32 = 0x1_0000;
 
+/// A request out: the permissions asked for, and who hears the answer.
+type Request = (Vec<String>, Answer);
+
 /// Requests out, by request code, and the next code.
-static OUT: Mutex<Option<(i32, HashMap<i32, Answer>)>> = Mutex::new(None);
+static OUT: Mutex<Option<(i32, HashMap<i32, Request>)>> = Mutex::new(None);
 
 /// The file listing the permissions asked for, one per line.
 const ASKED_FILE: &str = "stipple-permissions-asked";
@@ -62,20 +73,17 @@ fn asked_path() -> Option<std::path::PathBuf> {
 fn was_asked(name: &str) -> bool {
     asked_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_some_and(|s| s.lines().any(|l| l == name))
+        .is_some_and(|s| permission_state::listed(&s, name))
 }
 
 fn mark_asked(names: &[&str]) {
     let Some(path) = asked_path() else {
         return;
     };
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-    for name in names {
-        if !text.lines().any(|l| l == *name) {
-            text.push_str(name);
-            text.push('\n');
-        }
-    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let Some(text) = permission_state::add(&text, names) else {
+        return;
+    };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -86,6 +94,13 @@ fn mark_asked(names: &[&str]) {
 /// tell `answer`. If there's no activity to ask from, `answer` isn't called
 /// and this returns `false`.
 pub(super) fn ask(names: &[&str], answer: Answer) -> bool {
+    // For the asked list, when the answer comes ([`notify`](super::notify)
+    // asks without going through [`status`]).
+    with_activity(|a| {
+        remember_dir(a);
+        Some(())
+    });
+    let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
     let code = {
         let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
         let (next, map) = out.get_or_insert_with(|| (FIRST_CODE, HashMap::new()));
@@ -95,10 +110,9 @@ pub(super) fn ask(names: &[&str], answer: Answer) -> bool {
         } else {
             *next + 1
         };
-        map.insert(code, answer);
+        map.insert(code, (owned.clone(), answer));
         code
     };
-    let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
     let queued = run_on_main(move |jni, activity| {
         let names: Vec<&str> = owned.iter().map(String::as_str).collect();
         let asked = (|| {
@@ -112,7 +126,6 @@ pub(super) fn ask(names: &[&str], answer: Answer) -> bool {
             )
         })();
         if asked.is_some() {
-            mark_asked(&names);
             log(&format!("stipple: asking for {names:?}"));
         } else {
             answered(jni, activity, code, None);
@@ -124,7 +137,7 @@ pub(super) fn ask(names: &[&str], answer: Answer) -> bool {
     queued
 }
 
-fn take(code: i32) -> Option<Answer> {
+fn take(code: i32) -> Option<Request> {
     OUT.lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_mut()
@@ -132,7 +145,12 @@ fn take(code: i32) -> Option<Answer> {
 }
 
 fn answered(jni: &Jni, activity: JObject, code: i32, granted: Option<bool>) {
-    if let Some(f) = take(code) {
+    if let Some((names, f)) = take(code) {
+        // Answered (not interrupted): what `status` tells a refusal by.
+        if granted.is_some() {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            mark_asked(&names);
+        }
         f(jni, activity, granted);
     }
 }
@@ -191,18 +209,17 @@ pub(super) fn granted(jni: &Jni, context: JObject, name: &str) -> bool {
 
 /// Where `permission` stands, with the env and the activity.
 fn status_with(jni: &Jni, context: JObject, sdk: i32, permission: Permission) -> PermissionStatus {
-    if permission == Permission::Notifications && !super::notify::enabled(jni, context) {
-        return PermissionStatus::Denied;
-    }
     let names = names(permission, sdk);
-    if sdk < 23 || names.is_empty() || names.iter().any(|n| granted(jni, context, n)) {
-        return PermissionStatus::Granted;
-    }
-    if names.iter().any(|n| was_asked(n)) {
-        PermissionStatus::Denied
-    } else {
-        PermissionStatus::NotDetermined
-    }
+    let held = sdk < 23 || names.is_empty() || names.iter().any(|n| granted(jni, context, n));
+    let facts = Facts {
+        held,
+        asked: !held && names.iter().any(|n| was_asked(n)),
+    };
+    // The notifications' switch says nothing until the app may post: from
+    // Android 13 it is off while POST_NOTIFICATIONS isn't granted.
+    permission_state::decide(facts, || {
+        permission != Permission::Notifications || super::notify::enabled(jni, context)
+    })
 }
 
 pub(crate) fn status(permission: Permission) -> PermissionStatus {

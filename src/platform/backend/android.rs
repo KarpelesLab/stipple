@@ -94,6 +94,9 @@ mod notify;
 mod open_url;
 /// Runtime permissions: `checkSelfPermission` and `requestPermissions`.
 pub(crate) mod permission;
+/// Where a permission stands, and the list of those asked for (JVM-free,
+/// tested on hosts).
+mod permission_state;
 /// The Storage Access Framework's document picker.
 mod pick;
 /// The app's activity-result requests by request code (JVM-free, tested on

@@ -82,6 +82,9 @@ mod android_dead_keys;
 #[path = "android/insets.rs"]
 mod android_insets;
 #[cfg(all(test, not(target_os = "android")))]
+#[path = "android/permission_state.rs"]
+mod android_permission_state;
+#[cfg(all(test, not(target_os = "android")))]
 #[path = "android/requests.rs"]
 mod android_requests;
 #[cfg(all(test, not(target_os = "android")))]
