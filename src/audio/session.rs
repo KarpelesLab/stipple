@@ -590,8 +590,8 @@ pub(crate) fn output_paused() -> bool {
     lock(&MACHINE).paused()
 }
 
-/// Say what the app's sound is. Best set before the first [`Audio`]
-/// (`super::Audio`) opens; set later, it applies from then on (except
+/// Say what the app's sound is. Best set before the first
+/// [`Audio`](super::Audio) opens; set later, it applies from then on (except
 /// Android's stream usage, which the open output keeps).
 pub fn set_kind(kind: SessionKind) {
     feed(Input::Kind(kind));

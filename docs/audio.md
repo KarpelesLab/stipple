@@ -138,10 +138,10 @@ in a release build, so prefer Vorbis for long music.
 | Platform | Output | Rate | Buffer |
 |---|---|---|---|
 | macOS | AudioToolbox: the default output `AudioUnit`, render callback | the device's | the unit's (512 frames, ~11 ms, usually) |
-| iOS | AudioToolbox: the RemoteIO `AudioUnit`; the `AVAudioSession` in the ambient category | the session's | the session's |
+| iOS | AudioToolbox: the RemoteIO `AudioUnit`; the `AVAudioSession` in the [session kind](#the-audio-session)'s category (ambient for a game) | the session's | the session's |
 | Windows | WASAPI, shared mode, event-driven, on a thread of ours (MMCSS "Pro Audio") | the mix format's | 20 ms |
 | Linux | ALSA's `default` PCM through `libasound.so.2`, loaded at run time; a thread writes with `snd_pcm_writei` | 48 kHz (ALSA or the sound server converts) | 40 ms |
-| Android | AAudio from `libaaudio.so`, loaded at run time (Android 8+), low-latency shared stream, usage "game" | the device's | AAudio's burst |
+| Android | AAudio from `libaaudio.so`, loaded at run time (Android 8+), low-latency shared stream, the [session kind](#the-audio-session)'s usage ("game") | the device's | AAudio's burst |
 | Web | Web Audio: a `ScriptProcessorNode` in `stipple.js` pulls the mix from the module | the `AudioContext`'s | 1024 frames (~21 ms) plus the browser's |
 | none | the null output: a thread pulls the mix in real time and drops it | 48 kHz | — |
 
@@ -167,11 +167,117 @@ disconnected; ALSA, if it can't recover, carries on like the null output.
 **Phones in the background.** Output stops when the app goes to the
 background (`Lifecycle::Background`) and starts again when it comes back:
 `AudioOutputUnitStop` and the session made inactive on iOS,
-`AAudioStream_requestPause` on Android. Voices hold where they were. On iOS,
-the ambient category mixes with other apps' audio (the user's music keeps
-playing) and follows the silent switch. Interruptions (a phone call) aren't
-followed yet beyond that: the unit restarts when the app returns to the
-foreground. Android audio focus isn't requested.
+`AAudioStream_requestPause` on Android (and the audio focus given back).
+Voices hold where they were. Interruptions stop it the same way: see
+[the audio session](#the-audio-session).
+
+## The audio session
+
+On a phone the output is shared with the rest of the system, which takes it
+away at times: a call comes in, an alarm rings, another app starts playing,
+the headphones come out. `stipple::audio::session` says what the app's sound
+is, follows those changes, and tells the app. It is the process's, like the
+OS's own (`AVAudioSession` on iOS, audio focus on Android), and covers every
+`Audio` playing through a device.
+
+With no settings, a game does the right thing: its sound stops while it's
+interrupted and starts again by itself when the interruption ends, and it
+turns down when the system asks for quieter sound.
+
+```rust,no_run
+use stipple::audio::session::{self, Interruption, InterruptionPolicy, SessionKind};
+
+// A music player: other apps' playback stops for ours. Before the first
+// `Audio` opens.
+session::set_kind(SessionKind::Media);
+// After a call, wait for the listener to press play.
+session::set_policy(InterruptionPolicy::default().resume(false));
+session::on_interruption(|change| match change {
+    Interruption::Began => { /* show the play button */ }
+    Interruption::Ended { should_resume } => { /* offer to carry on */ }
+    Interruption::OutputRemoved => { /* headphones out: the mixers are paused */ }
+    _ => {}
+});
+// The play button:
+session::resume();
+```
+
+**The kind** (`set_kind`, `kind`) decides how the sound shares the output:
+
+| `SessionKind` | iOS (`AVAudioSession` category) | Android (stream usage, focus asked for) |
+|---|---|---|
+| `Game` (the default) | ambient: mixes with other apps, follows the silent switch | "game", `AUDIOFOCUS_GAIN`: other players pause, as for games there |
+| `Ambient` | ambient | "game", no focus: plays alongside whatever plays |
+| `Media` | playback: others stop, the silent switch doesn't mute it | "media", `AUDIOFOCUS_GAIN` |
+| `Transient` | playback, ducking others | "assistance sonification", `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`: others turn down meanwhile |
+
+Set it before the first `Audio` opens. Set later, the iOS category and the
+Android focus follow at once; the Android stream's usage stays what it was
+opened with. An app whose only sounds are clicks and chimes should be
+`Ambient`, or on Android the user's music stops when it opens its output.
+
+**What it reports** (`on_interruption(|change| …)`, for the life of the
+process; the callback runs on a thread of the system's, usually the main
+one, after the policy has acted):
+
+- `Interruption::Began`: the system took the output. iOS's interruption
+  "began"; Android's `AUDIOFOCUS_LOSS_TRANSIENT`, `AUDIOFOCUS_LOSS`, or a
+  refused request (a call is going on).
+- `Interruption::Ended { should_resume }`: it's over. iOS's "ended", with
+  its `ShouldResume` option; Android's `AUDIOFOCUS_GAIN`. Also reported when
+  the app comes back to the foreground still interrupted: neither system
+  promises an end to every interruption, and the user chose the app again.
+  A loss for good (`AUDIOFOCUS_LOSS`: another app started playing) ends only
+  that way, or with `session::resume()`.
+- `Interruption::Ducked` / `Unducked`: Android's
+  `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` and the gain after it. (iOS turns
+  other apps down itself and has nothing to report.)
+- `Interruption::OutputRemoved`: the output the sound played on is gone and
+  it now comes out of another, often the speaker. iOS's route change with
+  reason "old device unavailable"; Android's `ACTION_AUDIO_BECOMING_NOISY`.
+
+`is_interrupted()` and `is_ducked()` say where things stand, for a game loop
+that would rather ask.
+
+**What it does by itself** is the `InterruptionPolicy` (`set_policy`):
+
+| Field | Default | |
+|---|---|---|
+| `pause` | `true` | Stop the output while interrupted; voices hold where they were. Off, an Android app plays on without the focus (iOS stops the output itself either way). |
+| `resume` | `true` | Start again when an interruption ends with `should_resume`, and on coming back to the foreground. Off, the output waits for `session::resume()`. |
+| `duck` | `0.25` | The gain over the master volume while ducked (`Group::MASTER`'s own volume isn't touched); 1 plays on at full volume. |
+| `pause_when_unplugged` | `None` | Call `pause_all` on every mixer when the output is removed, which the app undoes with `resume_all`. `None` follows the platforms' convention: pause for `Media`, play on for the others. |
+
+`InterruptionPolicy::manual()` turns all of it off and leaves the app with
+the events. `session::resume()` asks for the output back and plays: after
+an end the policy or the system left to the app, or a loss for good. Call
+it from a play button; it does nothing when nothing is interrupted, and if
+the system refuses (the call is still going on) `Began` is reported again.
+
+The output stopping for an interruption is apart from the mixer's own
+pauses: a `pause_all` or `pause_group` made meanwhile is still in force when
+the output starts again. An interruption that ends while the app is in the
+background starts nothing until it comes back.
+
+**iOS** also hears `AVAudioSessionMediaServicesWereResetNotification` (the
+audio server restarted): the category is set again and the output unit made
+anew, at the mixer's rate.
+
+**Elsewhere** (the desktops, the web) there is no session: the settings are
+kept and nothing interrupts.
+
+**What was run.** The policy is a state machine apart from any platform
+(`audio::session::Machine`), unit-tested on the host: interruptions begun
+and ended, nested, with and without resume, ducking, the background before,
+during and after, each kind's focus. On Android, on an API 34 emulator,
+`examples/audiodemo/test-on-device.sh` checks the focus is granted, an
+incoming call (`adb emu gsm call`) is a transient loss that pauses the
+AAudio stream and resumes it on hanging up, and going home gives the focus
+back and returning asks again; a loss for good, a duck (another process
+asking for the focus through `AudioManager`) and the "becoming noisy"
+broadcast were tried by hand on the same emulator. The request below
+Android 8 (the stream form) wasn't run. **On iOS none of it was run**: it
+is compile-checked only (`cargo clippy --target aarch64-apple-ios-sim`).
 
 ## Latency
 
@@ -199,4 +305,6 @@ on demand: the mixer's tests use it to check mixing, the pan law, group
 volumes, looping, fades, rate conversion, streaming with loop points and
 voices ending, exactly. `audiodemo --selftest` opens the real output, plays
 for half a second and checks the output pulled about as many frames as that
-takes (`--expect-backend alsa` also checks which output opened).
+takes (`--expect-backend alsa` also checks which output opened), then
+interrupts the session in the system's place (`session::simulate`, hidden
+from the docs) and checks the output stops, starts again and reports both.

@@ -195,6 +195,12 @@ whose `invoke` is native: behind `java.lang.reflect.Proxy` objects it
 implements the Play Billing Library's listener interfaces, which only the
 app's class loader has (see [In-app purchases](#in-app-purchases)).
 
+An app that plays sound gets its audio focus listener the same way: a
+`java.lang.reflect.Proxy` for `AudioManager.OnAudioFocusChangeListener`
+answered by `Invoke`, and a `Receiver` registered for
+`ACTION_AUDIO_BECOMING_NOISY` (headphones unplugged). See
+[Audio focus](#audio-focus).
+
 An app that watches the network (`platform::network`, `App::on_network`)
 gets `org.stipple.android.NetworkWatch` and `NetworkPolicy` (a receiver for
 Data Saver changes) as well, from a dex of their own: the first a
@@ -584,6 +590,37 @@ no Java, Android 7 (API 24) and later. `examples/cameraview` builds as an APK
 with `STIPPLE_APK_EXAMPLE=cameraview_android
 STIPPLE_APK_MANIFEST=examples/cameraview/AndroidManifest.xml
 examples/androiddemo/build-apk.sh`. See [camera.md](../camera.md).
+
+## Audio focus
+
+Sound plays through AAudio ([audio.md](../audio.md)). While an output is
+open and the app is in the foreground, the backend holds the audio focus for
+it: `AudioManager.requestAudioFocus` with an `AudioFocusRequest` (Android 8
+and later; the stream form with `STREAM_MUSIC` before), with the usage and
+gain of the app's [session kind](../audio.md#the-audio-session)
+(`audio::session::set_kind`; `SessionKind::Ambient` asks for none). It is
+given back (`abandonAudioFocusRequest`) when the app goes to the background
+or closes its outputs.
+
+| The listener hears | The session |
+|---|---|
+| `AUDIOFOCUS_LOSS_TRANSIENT` (a call, an alarm) | `Interruption::Began`; the stream is paused |
+| `AUDIOFOCUS_LOSS` (another app plays) | `Began`; paused, and the focus given back. It is asked for again when the app returns to the foreground or calls `session::resume()` |
+| `AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK` | `Ducked`; the mix turned down to the policy's `duck` |
+| `AUDIOFOCUS_GAIN` | `Unducked` and `Ended { should_resume: true }`; the stream started again |
+| a refused request | as `AUDIOFOCUS_LOSS` |
+| `ACTION_AUDIO_BECOMING_NOISY` | `OutputRemoved`; a `Media` session's mixers pause |
+
+Nothing is needed in the manifest. `adb logcat -s stipple` shows each step
+(`audio focus granted (Game)`, `audio focus change -2 (transient loss)`,
+`audio session: output stopped`), and `adb shell dumpsys audio` the focus
+stack and the AAudio player's state.
+`examples/audiodemo/test-on-device.sh audiodemo.apk` checks them on an
+emulator with an incoming call (`adb emu gsm call`); build the APK with
+`STIPPLE_APK_EXAMPLE=audiodemo_android
+STIPPLE_APK_MANIFEST=examples/audiodemo/AndroidManifest.xml
+examples/androiddemo/build-apk.sh x86_64 audiodemo.apk`. It passed on an API
+34 emulator; the request form below Android 8 wasn't run.
 
 ## Translucent windows
 

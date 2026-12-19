@@ -4,7 +4,7 @@
 //! | Platform | API |
 //! |---|---|
 //! | macOS | AudioToolbox: the default output `AudioUnit` |
-//! | iOS | AudioToolbox: the RemoteIO `AudioUnit`, in an ambient `AVAudioSession` |
+//! | iOS | AudioToolbox: the RemoteIO `AudioUnit`, in the app's `AVAudioSession` |
 //! | Windows | WASAPI, shared mode, event-driven |
 //! | Linux | ALSA's `default` device (`libasound.so.2`, loaded at run time) |
 //! | Linux, static (fullrust) | the same, loaded through the system's `ld.so` |

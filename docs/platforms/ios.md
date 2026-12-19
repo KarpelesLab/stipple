@@ -296,6 +296,33 @@ what must survive on `Background`: iOS may end a backgrounded app without
 warning. A memory warning also drops the cached OS-drawn controls. See
 [window-lifecycle.md](../window-lifecycle.md#going-to-the-background-mobile).
 
+## Audio interruptions
+
+The app's `AVAudioSession` gets the category of its
+[session kind](../audio.md#the-audio-session) (`audio::session::set_kind`:
+ambient for a game, playback for media) when the first `Audio` opens, and
+an observer object (`StippleAudioSessionObserver`, a class made at run time)
+hears its notifications:
+
+- `AVAudioSessionInterruptionNotification`: "began" stops the RemoteIO unit
+  (`Interruption::Began`); "ended" reports `Ended { should_resume }` from
+  `AVAudioSessionInterruptionOptionShouldResume` and, when it says to
+  resume, activates the session and starts the unit again.
+- `AVAudioSessionRouteChangeNotification` with reason "old device
+  unavailable" (headphones unplugged): `Interruption::OutputRemoved`; a
+  `Media` session's mixers pause, as the guidelines ask of players.
+- `AVAudioSessionMediaServicesWereResetNotification`: the category is set
+  again and the unit made anew.
+
+Coming back to the foreground ends an interruption no "ended" came for, as
+Apple's documentation says may happen.
+
+**None of this has been run**: no simulator or device was at hand when it
+was written. It is compile-checked (`cargo clippy --target
+aarch64-apple-ios-sim`), and the policy behind it is unit-tested on the
+host and run on Android. The simulator can't raise an interruption by
+itself; a device with a call or an alarm is the test.
+
 ## Keeping the state across process death
 
 With `App::save_state`, going to the background also asks the app for its

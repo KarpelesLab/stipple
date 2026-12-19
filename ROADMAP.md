@@ -3536,9 +3536,21 @@ game needs on top:
 - ✅ Pausing and resuming with the app's lifecycle, and following the audio
   session on iOS and Android (interruptions, the silent switch).
   *`Lifecycle::Background` stops every output (the unit and an inactive
-  session on iOS, `requestPause` on Android) and `Foreground` restarts it; the
-  iOS session is ambient (mixes with other apps, follows the silent switch).
-  Interruption notifications and Android audio focus aren't followed yet.*
+  session on iOS, `requestPause` on Android) and `Foreground` restarts it.
+  `audio::session` holds the session: a `SessionKind` (game, ambient, media,
+  transient: the iOS category, the Android stream usage and focus gain), an
+  `InterruptionPolicy` (pause, resume, duck gain, pause when unplugged; a
+  game's sound stops and starts again by default, `manual()` opts out) and
+  `on_interruption` (`Began`, `Ended { should_resume }`, `Ducked`,
+  `Unducked`, `OutputRemoved`), over a state machine unit-tested on the host.
+  iOS: interruption, route-change and media-services-reset notifications,
+  **compile-checked only, never run**. Android: audio focus
+  (`AudioFocusRequest`, the stream form below API 26) through a proxy
+  listener, and `ACTION_AUDIO_BECOMING_NOISY`; run on an API 34 emulator
+  (`examples/audiodemo/test-on-device.sh`: an incoming call pauses and
+  resumes; a loss for good, a duck and the noisy broadcast by hand), the
+  form below API 26 not run. See
+  [docs/audio.md](docs/audio.md#the-audio-session).*
 
 #### 9e — Game UI
 - ✅ A game theme: the game's own fonts (loaded from its files), colors,

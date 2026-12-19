@@ -138,6 +138,16 @@ stops, and asks for no frames at all (no CPU), while:
   (mobile, see [window-lifecycle.md](window-lifecycle.md#going-to-the-background-mobile)).
 - no window has keyboard focus, with `pause_when_unfocused(true)`.
 
+Sound follows on its own. The audio output stops with the app in the
+background, and on a phone also while the system interrupts it (a call,
+another app's playback on Android): the music holds where it was and carries
+on when the interruption ends, with nothing for the game to do. To pause the
+game itself during a call, or to keep silent afterwards until the player
+says so, see [the audio session](audio.md#the-audio-session)
+(`audio::session::on_interruption`, `InterruptionPolicy`). On Android a game
+takes the audio focus, so the player's own music pauses while it runs; a
+game with no soundtrack to speak of can be `SessionKind::Ambient` instead.
+
 On resuming, the first frame's `dt` is one refresh interval, not the time
 spent paused, and keys and buttons pressed while paused (the one that
 resumed) aren't reported as presses.

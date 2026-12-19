@@ -143,6 +143,9 @@ impl Demo {
     }
 
     fn toggle_music(&mut self) {
+        // Pressing play asks for the output back, if another app took it
+        // for good (nothing to do when it didn't).
+        session::resume();
         match self.music.take() {
             Some(v) if v.is_playing() => v.fade_out(Duration::from_millis(600)),
             _ => {
@@ -240,6 +243,7 @@ fn view(state: &Demo, cx: &mut Cx<Demo>) -> Element {
                 if s.paused {
                     s.audio.pause_all();
                 } else {
+                    session::resume();
                     s.audio.resume_all();
                 }
             }),
@@ -349,7 +353,7 @@ fn session_selftest(audio: &Audio) -> Result<String, String> {
     Ok(format!("session: interrupted at frame {held}, resumed"))
 }
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--selftest") {
         let expect = args
