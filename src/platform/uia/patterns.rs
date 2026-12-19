@@ -942,7 +942,12 @@ pub fn selftest_patterns() -> Result<(), String> {
         (vvt.set_value)(value, hi.as_ptr());
         let got = take_recorded();
         check(
-            got.len() == 5 && got[4] == Event::Ime(Ime::Commit("hi".into())),
+            // Focus (a click), the caret put down, everything deleted, then
+            // the text.
+            got.len() == 6
+                && matches!(got[3], Event::Ime(Ime::SetSelection { .. }))
+                && matches!(got[4], Event::Ime(Ime::DeleteSurrounding { .. }))
+                && got[5] == Event::Ime(Ime::Commit("hi".into())),
             &format!("SetValue focuses the field and types the text: {got:?}"),
         )?;
         release_through(value);

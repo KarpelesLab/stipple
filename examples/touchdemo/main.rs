@@ -1556,6 +1556,14 @@ mod selftest {
         // Tap beside the label, on nothing focusable: focus and the keyboard go.
         steps.run(2500, |_| tap(300.0, PAD + FIELD_H + 12.0 + 8.0));
         steps.until(|_| !holds_keyboard());
+        // The fling has to be over before the rows are looked at: a row's
+        // element is activated by its index, which a list still moving (a
+        // slow simulator) shifts, and a touch on a fling only stops it.
+        static SETTLED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+        steps.until(|_| {
+            let offset = OFFSET.load(Ordering::Relaxed);
+            SETTLED_AT.swap(offset, Ordering::Relaxed) == offset
+        });
         steps.run(0, |s| {
             let keyboard = simulate::keyboard_status();
             log(&format!("touchdemo: keyboard after {keyboard}"));
