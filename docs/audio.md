@@ -218,7 +218,14 @@ opened with. An app whose only sounds are clicks and chimes should be
 
 **What it reports** (`on_interruption(|change| …)`, for the life of the
 process; the callback runs on a thread of the system's, usually the main
-one, after the policy has acted):
+one, after the policy has acted, and may call back into the session).
+`on_interruption` returns a `HandlerId`, as timers return a `TimerId`: an
+app that listens for good ignores it, and a screen or a player that goes
+away gives it to `session::remove_handler(id)`, after which its callback
+isn't called again and is dropped (a handler can remove itself from inside
+its callback). Handlers hear each change in turn, in the order they were
+registered; a change one of them causes reaches all of them after the one
+being reported.
 
 - `Interruption::Began`: the system took the output. iOS's interruption
   "began"; Android's `AUDIOFOCUS_LOSS_TRANSIENT`, `AUDIOFOCUS_LOSS`, or a

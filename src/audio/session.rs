@@ -35,6 +35,7 @@
 //! On the desktops and the web there is no session: the settings are kept,
 //! and nothing interrupts.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, Weak};
 
 use super::mixer::Shared;
@@ -476,9 +477,137 @@ static MACHINE: Mutex<Machine> = Mutex::new(Machine::new(cfg!(target_os = "ios")
 /// don't interleave.
 static EXEC: Mutex<()> = Mutex::new(());
 
+/// Identifies a handler [`on_interruption`] registered, to
+/// [`remove_handler`] it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HandlerId(u64);
+
 type Callback = Box<dyn FnMut(Interruption) + Send>;
 
-static CALLBACKS: Mutex<Vec<Callback>> = Mutex::new(Vec::new());
+/// The handlers of [`on_interruption`], and the changes on their way to
+/// them.
+struct Handlers(Mutex<HandlerList>);
+
+struct HandlerList {
+    next_id: u64,
+    list: Vec<(HandlerId, Callback)>,
+    /// Changes not yet told, in order.
+    queue: VecDeque<Interruption>,
+    /// A thread is telling the handlers, with `list` taken out while they
+    /// run. It tells what joins `queue` meanwhile too (a handler calling
+    /// back into the session, another thread's change), so every handler
+    /// hears every change, in order.
+    telling: bool,
+    /// Handlers removed while `list` was out.
+    removed: Vec<HandlerId>,
+}
+
+impl HandlerList {
+    /// Put back the handlers taken out to run, less those removed
+    /// meanwhile; those added meanwhile come after.
+    fn give_back(&mut self, out: &mut Vec<(HandlerId, Callback)>) {
+        let removed = std::mem::take(&mut self.removed);
+        out.retain(|(id, _)| !removed.contains(id));
+        out.append(&mut self.list);
+        self.list = std::mem::take(out);
+    }
+}
+
+/// The handlers out being told; puts them back should one panic.
+struct Telling<'a> {
+    handlers: &'a Handlers,
+    out: Vec<(HandlerId, Callback)>,
+    done: bool,
+}
+
+impl Drop for Telling<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            let mut h = lock(&self.handlers.0);
+            h.give_back(&mut self.out);
+            h.telling = false;
+        }
+    }
+}
+
+impl Handlers {
+    const fn new() -> Self {
+        Self(Mutex::new(HandlerList {
+            next_id: 0,
+            list: Vec::new(),
+            queue: VecDeque::new(),
+            telling: false,
+            removed: Vec::new(),
+        }))
+    }
+
+    fn add(&self, f: Callback) -> HandlerId {
+        let mut h = lock(&self.0);
+        let id = HandlerId(h.next_id);
+        h.next_id += 1;
+        h.list.push((id, f));
+        id
+    }
+
+    /// Whether `id` was registered (and not removed yet).
+    fn remove(&self, id: HandlerId) -> bool {
+        let mut h = lock(&self.0);
+        let before = h.list.len();
+        h.list.retain(|(i, _)| *i != id);
+        if h.list.len() != before {
+            return true;
+        }
+        // Not in the list: out being told, unless it's gone already. It
+        // isn't called again, and is dropped when the list comes back.
+        if h.telling && id.0 < h.next_id && !h.removed.contains(&id) {
+            h.removed.push(id);
+            return true;
+        }
+        false
+    }
+
+    /// Tell every handler `events`, with nothing locked while one runs: it
+    /// may call back into the session, or add and remove handlers.
+    fn tell(&self, events: Vec<Interruption>) {
+        {
+            let mut h = lock(&self.0);
+            h.queue.extend(events);
+            if h.telling || h.queue.is_empty() {
+                // Whoever is telling tells these too.
+                return;
+            }
+            h.telling = true;
+        }
+        let mut telling = Telling {
+            handlers: self,
+            out: Vec::new(),
+            done: false,
+        };
+        loop {
+            let event = {
+                let mut h = lock(&self.0);
+                h.give_back(&mut telling.out);
+                let Some(event) = h.queue.pop_front() else {
+                    // Under the lock the queue was read with: a change
+                    // queued after this finds nobody telling, and tells.
+                    h.telling = false;
+                    telling.done = true;
+                    return;
+                };
+                telling.out = std::mem::take(&mut h.list);
+                event
+            };
+            for (id, f) in &mut telling.out {
+                if lock(&self.0).removed.contains(id) {
+                    continue;
+                }
+                f(event);
+            }
+        }
+    }
+}
+
+static HANDLERS: Handlers = Handlers::new();
 
 /// The mixers playing through a device, to duck and pause.
 static MIXERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
@@ -502,23 +631,11 @@ pub(crate) fn feed(input: Input) {
             }
         }
     }
-    // With nothing locked: a callback may call back into the session.
-    if events.is_empty() {
-        return;
-    }
+    // With nothing locked: a handler may call back into the session.
     for event in &events {
         log(&format!("stipple: audio session: {event:?}"));
     }
-    let mut callbacks = std::mem::take(&mut *lock(&CALLBACKS));
-    for event in events {
-        for f in &mut callbacks {
-            f(event);
-        }
-    }
-    let mut list = lock(&CALLBACKS);
-    // Those added meanwhile come after.
-    callbacks.append(&mut list);
-    *list = callbacks;
+    HANDLERS.tell(events);
 }
 
 fn perform(action: Action) {
@@ -612,11 +729,32 @@ pub fn policy() -> InterruptionPolicy {
     lock(&MACHINE).policy()
 }
 
-/// Call `f` at every change in the session, for the life of the process.
-/// It runs on a thread of the system's (the main thread, most often), after
-/// the policy has acted; it may call anything in [`audio`](super).
-pub fn on_interruption(f: impl FnMut(Interruption) + Send + 'static) {
-    lock(&CALLBACKS).push(Box::new(f));
+/// Call `f` at every change in the session, for the life of the process or
+/// until [`remove_handler`] is given the id this returns (which an app that
+/// listens for good can ignore). It runs on a thread of the system's (the
+/// main thread, most often), after the policy has acted; it may call
+/// anything in [`audio`](super), this module included. Handlers hear the
+/// changes one at a time, in the order they happened and the order they
+/// were registered.
+pub fn on_interruption(f: impl FnMut(Interruption) + Send + 'static) -> HandlerId {
+    HANDLERS.add(Box::new(f))
+}
+
+/// Stop calling a handler [`on_interruption`] registered, and drop it.
+/// Once this returns the handler isn't called again (a call running on
+/// another thread at that moment finishes); a handler may remove itself.
+/// Returns whether there was such a handler: `false` for one removed
+/// already.
+///
+/// ```no_run
+/// use stipple::audio::session;
+///
+/// let id = session::on_interruption(|change| println!("{change:?}"));
+/// // Later, when whatever was listening goes away:
+/// session::remove_handler(id);
+/// ```
+pub fn remove_handler(id: HandlerId) -> bool {
+    HANDLERS.remove(id)
 }
 
 /// Whether the output is interrupted: taken by the system, or given back
@@ -654,6 +792,118 @@ pub(crate) fn system(signal: Signal) {
 mod tests {
     use super::Action::*;
     use super::*;
+
+    /// A handler that records what it hears under `name`.
+    fn recorder(
+        log: &std::sync::Arc<Mutex<Vec<(&'static str, Interruption)>>>,
+        name: &'static str,
+    ) -> Callback {
+        let log = log.clone();
+        Box::new(move |e| lock(&log).push((name, e)))
+    }
+
+    #[test]
+    fn a_removed_handler_hears_nothing_more_and_the_others_carry_on() {
+        use Interruption::{Began, Ducked, Unducked};
+        let h = Handlers::new();
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let a = h.add(recorder(&log, "a"));
+        let b = h.add(recorder(&log, "b"));
+        assert_ne!(a, b);
+        h.tell(vec![Began]);
+        assert!(h.remove(a));
+        // Once: the id is spent.
+        assert!(!h.remove(a));
+        h.tell(vec![Ducked]);
+        // One registered later comes after, with an id of its own.
+        let c = h.add(recorder(&log, "c"));
+        assert!(c != a && c != b);
+        h.tell(vec![Unducked]);
+        assert_eq!(
+            *lock(&log),
+            [
+                ("a", Began),
+                ("b", Began),
+                ("b", Ducked),
+                ("b", Unducked),
+                ("c", Unducked)
+            ]
+        );
+        // An id that was never given out.
+        assert!(!h.remove(HandlerId(99)));
+        assert!(h.remove(b) && h.remove(c));
+        h.tell(vec![Began]);
+        assert_eq!(lock(&log).len(), 5);
+        assert!(lock(&h.0).queue.is_empty() && !lock(&h.0).telling);
+    }
+
+    /// From inside a handler: removing itself, removing one not yet called
+    /// for this change, adding one, and causing another change, which every
+    /// handler left hears after this one, in order.
+    #[test]
+    fn handlers_can_remove_add_and_cause_changes_while_being_told() {
+        use Interruption::{Began, Ducked, OutputRemoved};
+        static H: Handlers = Handlers::new();
+        let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let ids = std::sync::Arc::new(Mutex::new(Vec::<HandlerId>::new()));
+        let (l, i) = (log.clone(), ids.clone());
+        let first = H.add(Box::new(move |e| {
+            lock(&l).push(("first", e));
+            if e == Began {
+                let ids = lock(&i).clone();
+                // Itself, and the one after it, which hasn't heard `Began`.
+                assert!(H.remove(ids[0]));
+                assert!(H.remove(ids[1]));
+                assert!(!H.remove(ids[1]));
+                H.add(recorder(&l, "added"));
+                // As `session::resume()` in a handler would.
+                H.tell(vec![Ducked]);
+                assert_eq!(lock(&l).len(), 1, "told after this change, not inside it");
+            }
+        }));
+        let second = H.add(recorder(&log, "second"));
+        H.add(recorder(&log, "third"));
+        *lock(&ids) = vec![first, second];
+        H.tell(vec![Began, OutputRemoved]);
+        assert_eq!(
+            *lock(&log),
+            [
+                ("first", Began),
+                ("third", Began),
+                ("third", OutputRemoved),
+                ("added", OutputRemoved),
+                ("third", Ducked),
+                ("added", Ducked),
+            ]
+        );
+        let h = lock(&H.0);
+        assert_eq!(h.list.len(), 2);
+        assert!(h.removed.is_empty() && !h.telling);
+    }
+
+    /// The public pair, on the process's session: an unplugged output is
+    /// reported whatever state other tests leave the session in.
+    #[test]
+    fn on_interruption_gives_an_id_that_remove_handler_takes() {
+        let heard = std::sync::Arc::new(Mutex::new(0));
+        let h = heard.clone();
+        let id = on_interruption(move |e| {
+            if e == Interruption::OutputRemoved {
+                *lock(&h) += 1;
+            }
+        });
+        // (The policy is told not to pause the mixers of other tests.)
+        let kept = policy();
+        set_policy(kept.pause_when_unplugged(false));
+        simulate(Signal::OutputRemoved);
+        let once = *lock(&heard);
+        assert!(once >= 1);
+        assert!(remove_handler(id));
+        simulate(Signal::OutputRemoved);
+        assert_eq!(*lock(&heard), once);
+        assert!(!remove_handler(id));
+        set_policy(kept);
+    }
 
     fn sig(m: &mut Machine, s: Signal) -> Vec<Action> {
         m.step(Input::Signal(s))
