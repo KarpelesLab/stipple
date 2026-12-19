@@ -3848,6 +3848,14 @@ jobs:
           Write-Host "native views extras: $r"
           if ($r -ne 'ok') { exit 1 }
 
+      # A start or a step of the self-test that ran late (a slow runner) says
+      # so in the job's summary.
+      - name: The self-test's late starts and steps, in the summary
+        if: always()
+        shell: bash
+        run: |
+          grep -h 'nativegallery: note:' visual_output/native-views.log 2>/dev/null | tr -d '\r' | sed 's/^/- Windows: /' >> "$GITHUB_STEP_SUMMARY" || true
+
       # A mirrored (right-to-left) UI: bididemo --mirror-check renders it off
       # screen with the system font and checks it is laid out from the right
       # (the same checks the X11 job makes on its screenshot); then a real
@@ -4955,6 +4963,13 @@ jobs:
           grep 'extra check' visual_output/native-views.log || true
           grep -q 'nativegallery extra checks: passed' visual_output/native-views.log
 
+      # A start or a step of the self-test that ran late (a slow runner) says
+      # so in the job's summary.
+      - name: The self-test's late starts and steps, in the summary
+        if: always()
+        run: |
+          grep -h 'nativegallery: note:' visual_output/native-views.log 2>/dev/null | tr -d '\r' | sed 's/^/- macOS: /' >> "$GITHUB_STEP_SUMMARY" || true
+
       # A mirrored (right-to-left) UI: bididemo --mirror-check renders it off
       # screen with the system font and checks it is laid out from the right
       # (the same checks the X11 job makes on its screenshot); then a real
@@ -6004,6 +6019,14 @@ jobs:
           done
           grep -E 'extra check|level 2|after a tap|drag list|live UISlider|live UIButton|nativegallery: trace' "$DATA/tmp/nativegallery.log" || true
           grep -q 'nativegallery extra checks: passed' "$DATA/tmp/nativegallery.log"
+
+      # A start or a step of the self-test that ran late (a slow runner) says
+      # so in the job's summary.
+      - name: The self-test's late starts and steps, in the summary
+        if: always()
+        run: |
+          DATA=$(xcrun simctl get_app_container "$DEV" com.karpeleslab.stipple data 2>/dev/null) || exit 0
+          grep -h 'nativegallery: note:' "$DATA/tmp/nativegallery.log" 2>/dev/null | tr -d '\r' | sed 's/^/- iOS: /' >> "$GITHUB_STEP_SUMMARY" || true
 
       # The simulator can't script touches or typing, so touchdemo drives
       # itself (TOUCHDEMO_SELFTEST): it taps its text field, types through the
