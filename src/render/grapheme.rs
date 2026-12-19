@@ -246,18 +246,18 @@ fn cluster_end(text: &str, start: usize) -> usize {
 }
 
 /// A byte index at or before `i` where a cluster surely starts whatever
-/// comes before: the start of the text, or between two ASCII characters
-/// (other than `\r\n`). Segmenting from there finds the boundaries around
+/// comes before: the start of the text or of a line, or between two ASCII
+/// characters (other than `\r\n`). Segmenting from there finds the boundaries around
 /// `i` without reading the whole text.
 fn safe_start(text: &str, i: usize) -> usize {
     let bytes = text.as_bytes();
     let mut s = i.min(bytes.len());
     while s > 0 {
-        if s < bytes.len()
+        let after_ascii = s < bytes.len()
             && bytes[s] < 0x80
             && bytes[s - 1] < 0x80
-            && !(bytes[s - 1] == b'\r' && bytes[s] == b'\n')
-        {
+            && !(bytes[s - 1] == b'\r' && bytes[s] == b'\n');
+        if after_ascii || bytes[s - 1] == b'\n' {
             break;
         }
         s -= 1;
@@ -471,6 +471,12 @@ mod tests {
             assert_eq!(next_boundary(&text, i), next, "next_boundary({i})");
             assert_eq!(floor_boundary(&text, i), floor, "floor_boundary({i})");
         }
+        // The same line after others, with no ASCII to start from.
+        let lines = format!("\u{3042}\n{FAMILY}{FAMILY}\u{3042}");
+        let start = "\u{3042}\n".len();
+        assert_eq!(prev_boundary(&lines, lines.len() - 3), start + FAMILY.len());
+        assert_eq!(prev_boundary(&lines, start + FAMILY.len()), start);
+        assert_eq!(next_boundary(&lines, start + 4), start + FAMILY.len());
         // Past the end is the end.
         assert_eq!(next_boundary(&text, text.len() + 9), text.len());
         assert_eq!(prev_boundary("", 0), 0);
