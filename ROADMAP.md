@@ -903,7 +903,13 @@ abstraction is frozen at the end of Phase 2.
   (`fontdemo --emoji`). A sequence is one character to edit too: the
   caret, clicks, selection, Delete and the ellipsis go by grapheme cluster
   (UAX #29: emoji sequences, combining marks, Hangul jamo, Indic
-  conjuncts), in text fields, the rich editor and `TextLayout`. Checked
+  conjuncts), in text fields, the rich editor and `TextLayout`; so do
+  `TextView`'s selection and find matches, a password field's bullets,
+  word motion, `max_length`'s cut, inline completion, and the character
+  AT-SPI (`TEXT_BOUNDARY_CHAR`, `GetStringAtOffset`) and UIA
+  (`TextUnit_Character`) serve; an input method's delete-surrounding is
+  honoured as counted (whole code points and surrogate pairs, not widened
+  to clusters, as the platforms' own fields do). Checked
   with Noto Color Emoji only so far (every sequence of Emoji 17.0 is one
   glyph and one caret stop there); on Segoe UI Emoji and Apple Color Emoji
   the caret checks are reported, not yet required, until seen in CI.
@@ -2267,7 +2273,7 @@ Most input only works on X11 today.
   X11 and Windows; `sessionsdemo` detaches sessions into windows. macOS's
   native window tabs aren't used (a window per tab; see widgets.md)._ Password field (`password_field`: masked, no copy or cut,
   no undo history, IME off, `EnableSecureEventInput` on macOS (on too for as long as
-  the app asks with `platform::set_secure_input`, whatever has the focus), a reveal
+  the app asks with `platform::set_secure_input`, whatever has the focus, and counted per window, so a field focused in another window keeps it on), a reveal
   button, the `PasswordField` role) and color picker (`color_picker` /
   `color_button`: HSV area, hue and alpha strips, hex field, swatches).
   `examples/sessionsdemo` + `visual-sessions` CI.

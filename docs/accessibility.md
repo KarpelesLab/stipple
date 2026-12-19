@@ -350,6 +350,26 @@ Stipple's own and not live OS controls) for the out-of-process checks:
 "Volume" slider the Android probe reads and sets. Each is a required CI
 step.
 
+## Characters
+
+Where a platform's API speaks of a character as something to read or move
+by, it gets what the caret steps by: a grapheme cluster (an emoji sequence,
+a letter with its combining marks, `\r\n`; see
+[fonts.md](fonts.md#one-character-to-the-caret)). Offsets stay in the unit
+each API defines.
+
+| Platform | Offsets | A character |
+|---|---|---|
+| Linux (AT-SPI) | code points, as the protocol counts (`CharacterCount`, `CaretOffset`, `GetText`); `GetCharacterAtOffset` answers the one code point at the offset | `GetTextAtOffset` / `BeforeOffset` / `AfterOffset` with `TEXT_BOUNDARY_CHAR` and `GetStringAtOffset` with `CHAR` granularity return the whole cluster around the offset, with its start and end, as GTK does; words, sentences and lines end at cluster edges (a word keeps its last letter's accent) |
+| Windows (UIA) | none shown to clients (ranges; their text is UTF-16) | `TextUnit_Character`: `ExpandToEnclosingUnit`, `Move` and `MoveEndpointByUnit` go by cluster; no word, line or format unit starts inside one |
+| macOS | UTF-16 (`AXSelectedTextRange`, `AXNumberOfCharacters`, ranges for attributed strings) | VoiceOver finds characters in `AXValue` itself; the caret and selection it reads are at cluster edges |
+| iOS, Android, web | the text is given whole (a value, a node's text, an ARIA name) | the screen reader's own; nothing is asked of the app by character |
+
+A caret or selection an assistive technology sets (`SetCaretOffset`,
+`SetSelection`, a UIA range's `Select`, `AXSelectedTextRange`) lands on
+cluster edges: an offset inside a cluster is the cluster's start, which is
+what the next report then says.
+
 ## Keyboard focus
 
 Text fields, and other elements with a key handler, take keyboard focus.
@@ -470,6 +490,8 @@ the scroll math and the events a swap plans are worked out without COM in
   text, select it in the field, expand to and move by characters, words,
   lines and the whole text, compare their endpoints, find text and report
   their boxes (the node's box shared evenly between its characters). A
+  character (`TextUnit_Character`) is a grapheme cluster (see
+  [Characters](#characters)). A
   range is a COM object of its own, freed on its last release, holding a
   reference on its element. Its text attributes are its runs' (see [Text
   attribute runs](#range-values-tables-and-captions)): the run's value or
@@ -921,7 +943,8 @@ or `zbus`).
   tree items have `Action` with one "click", which clicks the middle of the
   node on the UI thread (handed over through the loop's wake, as UIA's Invoke
   on Windows). Labels, fields, password fields and spin buttons have `Text`
-  (the text by character, word, sentence and line); fields have
+  (the text by character, word, sentence and line; a character asked for
+  as a unit is a grapheme cluster, see [Characters](#characters)); fields have
   `EditableText` (setting, inserting or deleting text replaces the field's
   text through the input-method path, after a click to focus it); a slider,
   a progress bar and a spin button have `Value` with their range (setting a

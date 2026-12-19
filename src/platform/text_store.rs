@@ -17,10 +17,10 @@
 //! marks its target clause (display attributes) or else at its selection.
 //!
 //! What an input method deletes is deleted as it asked, in the document's
-//! own units: TSF's ranges are UTF-16 offsets and an edit control (and
-//! RichEdit) applies them as given, without widening them to a grapheme
-//! cluster, since the input method goes on addressing the document by the
-//! offsets it expects. The one thing kept whole is a surrogate pair: the
+//! own units: TSF's ranges are UTF-16 offsets, and a text store is to
+//! replace exactly the range it is given (`ITextStoreACP::SetText`), not
+//! widen it to a grapheme cluster, since the input method goes on
+//! addressing the document by the offsets it expects. The one thing kept whole is a surrogate pair: the
 //! App's text is UTF-8, where half a pair doesn't exist, so an edit that
 //! would start or end inside one takes the pair (see [`diff`]).
 //!

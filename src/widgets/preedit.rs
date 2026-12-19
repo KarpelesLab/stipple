@@ -236,7 +236,7 @@ mod tests {
     fn delete_surrounding_takes_what_was_asked_of_a_cluster() {
         // A family: man, joiner, woman; then a decomposed é.
         let family = "\u{1F468}\u{200D}\u{1F469}";
-        let mut b = EditBuffer::from_text(&format!("{family}e\u{301}"));
+        let mut b = EditBuffer::from_text(format!("{family}e\u{301}"));
         b.place_caret(family.len());
         // The woman and her joiner before the caret, the e after it: the
         // man and the accent stay.

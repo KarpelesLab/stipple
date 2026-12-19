@@ -18,7 +18,10 @@ An empty preedit ends the composition without committing anything.
 
 At the platform layer these are `Event::Ime(Ime::Preedit { text, cursor })`,
 `Event::Ime(Ime::Commit(text))` and `Event::Ime(Ime::DeleteSurrounding { .. })`
-(some Wayland IMEs delete text around the caret). The App delivers them to the
+(some Wayland IMEs delete text around the caret: what they ask is deleted as
+counted, whole code points but not whole grapheme clusters; see
+[text-editing.md](text-editing.md#input-methods) for each protocol's rule).
+The App delivers them to the
 focused element as `KeyInput::Preedit`, `KeyInput::Text` and
 `KeyInput::DeleteSurrounding`, which `EditBuffer::apply` handles; a custom key
 handler can handle them too.

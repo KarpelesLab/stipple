@@ -649,6 +649,9 @@ password_field(cx, &state.password, |s| &mut s.password)
 // read it with state.password.text(); clear() empties it
 ```
 
+- It shows a bullet per character, a character being a grapheme cluster (an
+  emoji sequence or an accented letter is one bullet, and one stop of the
+  caret).
 - Copy and cut do nothing (even revealed); paste works. Its edits keep no undo
   history, and word motions go to the ends.
 - It takes no input method: the IME is turned off while it has focus (it would
@@ -659,7 +662,9 @@ password_field(cx, &state.password, |s| &mut s.password)
   PIN pad of its own) asks with `platform::set_secure_input(true)`: it then
   stays on until the app says `false`, whatever has the focus, and a password
   field's focus coming and going doesn't turn the app's request off (it is on
-  while either asks). The other platforms have no equivalent an app turns on.
+  while either asks). Each window counts for itself: with a password field
+  focused in two windows, it stays on until neither has one (focus moving on
+  in one, or that window closing, leaves the other's). The other platforms have no equivalent an app turns on.
 - `reveal_button(true)` adds an eye button that shows the text while on.
 
 ## Color picker

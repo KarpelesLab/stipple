@@ -34,8 +34,9 @@ text_area(cx, &state.notes, |s| &mut s.notes);
   `password_field`); a `text_area` takes Enter as a new line.
 - `.on_change(cx, ..)` runs after each edit that changes the text, with the
   new text already in the state.
-- `TextInput::max_length(n)` cuts typing and pasting at `n` characters;
-  `read_only(true)` keeps selecting and copying but refuses edits.
+- `TextInput::max_length(n)` cuts typing and pasting at `n` characters
+  (code points, `char`s), never inside a grapheme cluster: an emoji sequence
+  that doesn't wholly fit is left out. `read_only(true)` keeps selecting and copying but refuses edits.
 - `text()`, `set_text()`, `clear()` and `take()` read and replace the text;
   `buffer()` and `buffer_mut()` reach the `EditBuffer` (caret, selection,
   direction, undo).
@@ -134,7 +135,7 @@ following each platform.
 
 | Action | Windows and Linux | macOS |
 |---|---|---|
-| Move by character / line | Arrow keys | Arrow keys |
+| Move by character (a grapheme cluster: an emoji sequence or an accented letter is one) / line | Arrow keys | Arrow keys |
 | Start / end of line | Home / End | Home / End |
 | Move by word | Ctrl+Left / Ctrl+Right | Option+Left / Option+Right |
 | Extend the selection | Shift + any of the above | Shift + any of the above |
@@ -361,10 +362,18 @@ log.push_line("Finished");
   Shift+arrows. Ctrl/Cmd+C or the context menu copies it as the lines joined
   by `\n`; Ctrl/Cmd+A selects all, Escape deselects. From code:
   `select(LinePos::new(line, byte), ..)`, `selection()`, `selected_text()`.
+  Its ends are always at a character's edge, a character being a grapheme
+  cluster as in the text fields: Shift+Left and Shift+Right step over an
+  emoji sequence or an accented letter whole, and a drag, a line up or down
+  or a `select` that would end inside one ends at its start; a
+  double-clicked word includes its last letter's combining marks.
 - **Find**: `find(query, FindOptions::default().case_sensitive(false))`
   highlights every match, in the lines appended later too; `find_next` and
   `find_previous` go to the next one (highlighted more) and scroll it into
-  view; `matches()` and `current_match()` read them.
+  view; `matches()` and `current_match()` read them. A match covers whole
+  characters: one that would end inside a grapheme cluster (an `e` found in
+  an `é` spelled with a combining accent, one person of a family emoji) is
+  widened to the cluster, and two in one cluster are one match.
 - **Regex find**: with `FindOptions::default().regex(true)` the query is a
   regular expression, matched within each line (case ignored unless
   `case_sensitive(true)`): literals, `.`, classes `[a-z]` and `[^...]`,
@@ -387,7 +396,7 @@ log.push_line("Finished");
   vertical wheel with Shift held, Left/Right (four characters) while the
   view has the focus, a sideways finger drag, or the bar along the bottom
   (dragged or paged, beside the vertical one with the corner between them).
-  The scroll width is the longest line's (counted in characters at the
+  The scroll width is the longest line's (counted in code points at the
   font's advance, exact in a monospaced font, or the lines on screen
   measured when wider), kept from the bottom by its own count of lines per
   length, so a megabyte log costs no measuring. `find_next` and
@@ -409,3 +418,23 @@ Chinese, Japanese and Korean input methods, dead keys and compose sequences show
 their composition at the caret, underlined, until it is committed; the
 composition isn't part of the text or the undo history until then. See
 [ime.md](ime.md).
+
+When an input method asks for text around the caret to be deleted
+(`Ime::DeleteSurrounding`, `KeyInput::DeleteSurrounding`), the field deletes
+what was asked, widened to whole code points but, unlike Backspace and
+Delete, not to grapheme clusters. That is what each platform's own fields
+do, and the input method counts on it: it asked for what it means to
+replace (a jamo, the last code point of a sequence) and goes on from the
+text it expects.
+
+| Protocol | The request | What is deleted |
+|---|---|---|
+| Wayland `text-input-v3` `delete_surrounding_text` | bytes before and after the cursor | those bytes (GTK and Qt count them as code points and delete those); a count ending inside a code point takes all of it |
+| Android `deleteSurroundingText` | UTF-16 units around the selection | those units, as `TextView` does, except that a surrogate pair the count reaches only half of stays whole (`TextView` would leave half; UTF-8 can't) |
+| Android `deleteSurroundingTextInCodePoints` | code points | those code points |
+| Windows TSF (`ITextStoreACP::SetText`, `InsertTextAtSelection`) | a UTF-16 range | the range; an edit that would begin or end inside a surrogate pair takes the pair |
+| iOS `replaceRange:withText:` | a UTF-16 range made from the document's own positions | the range; an end inside a surrogate pair moves to the pair's end |
+| Assistive technologies setting a field's text | the whole text | all of it |
+
+A password field shows a bullet per grapheme cluster, so its bullets are
+the caret's stops and a click between two bullets is a caret position.

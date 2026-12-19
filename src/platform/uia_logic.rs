@@ -423,8 +423,8 @@ fn class(c: char) -> Class {
 /// A character (`TextUnit_Character`) is a grapheme cluster, what the caret
 /// steps by: Narrator reading by character, or a client moving a range's
 /// end by one, gets an emoji sequence or a letter with its accents whole
-/// (as Windows' own edit controls serve them), and no other unit starts
-/// inside one.
+/// (UIA's own words for the unit: what a user perceives as a character),
+/// and no other unit starts inside one.
 pub(crate) fn boundaries(text: &[char], unit: Unit) -> Vec<usize> {
     let len = text.len();
     // The cluster edges, where the text has anything but one-code-point

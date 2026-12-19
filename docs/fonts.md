@@ -349,6 +349,23 @@ Backspace takes an emoji sequence whole, and from any other cluster only
 its last character, so an accent or a vowel sign just typed goes without
 its letter. Lines break at spaces only, so never inside a cluster.
 
+The rest of the toolkit counts characters the same way wherever a reader
+would: `TextView`'s selection (Shift+arrows, drags, `select`, a
+double-click's word) and its find matches end at cluster edges; a password
+field shows one bullet per cluster, so each bullet is one stop of the
+caret; word motion takes a letter's combining accent with its word;
+`TextInput::max_length` (which counts code points) never cuts a cluster; a
+combo box completes only from a cluster's edge; a game's `Typewriter`
+types a cluster at a time; a Wayland title bar's ellipsis and a taskbar
+badge's "one or two characters" count clusters. Screen readers get a
+cluster as their character too (see
+[accessibility.md](accessibility.md#characters)).
+
+One thing deliberately doesn't: what an input method asks to delete around
+the caret (`Ime::DeleteSurrounding`) is deleted as it counted it, whole code
+points but not whole clusters, as each platform's own fields do; see
+[text-editing.md](text-editing.md#input-methods).
+
 ### Checked on each system's font
 
 `fontdemo --emoji` draws each kind of sequence through the system's fonts
@@ -381,10 +398,7 @@ Segoe UI Emoji and Apple Color Emoji in CI.
   emoji is approximated with ranges, not Unicode's full property tables;
   grapheme clusters take any mark for an extending one and know a short
   list of prepended marks.
-- `TextView` (the read-only, selectable text) still extends its selection
-  by character with Shift+Left and Shift+Right, and a password field shows
-  a bullet per character of a sequence.
-  In a `COLR` version 1 glyph, sweep gradients draw as one color and
+- In a `COLR` version 1 glyph, sweep gradients draw as one color and
   composite modes other than source-over approximately.
 - OpenType features can't be chosen per text yet (`tnum`, `liga` off for
   code).

@@ -409,8 +409,8 @@ extern "C" fn text_in_range(_this: Id, _cmd: Sel, r: Id) -> Id {
 ///
 /// The range is UIKit's, in UTF-16, made from the positions this document
 /// gave it, and it is replaced as given (not widened to grapheme clusters:
-/// `UITextField` replaces what it is told too, and what follows from the
-/// keyboard counts on it). An end inside a surrogate pair moves to the
+/// the range is the system's choice, and what follows from the keyboard
+/// counts on it). An end inside a surrogate pair moves to the
 /// pair's end, since the text is UTF-8.
 extern "C" fn replace_range(_this: Id, _cmd: Sel, r: Id, text: Id) {
     let text = unsafe { string_arg(text) };
