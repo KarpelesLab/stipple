@@ -95,8 +95,11 @@ that DirectComposition shows over the window, a Vulkan swapchain with a
 premultiplied `compositeAlpha` (or `INHERIT`), an EGL window surface whose
 config has alpha, or Wayland `dma-buf`s of a format with alpha. Where the
 window's surface can't keep the alpha, that window alone goes through its
-bitmap (read back), which does. See
-[windows-and-cursors.md](windows-and-cursors.md#translucent-windows).
+bitmap (read back), which does. OpenGL ES on X11 and both renderers on
+Android's emulator were checked against the CPU's frame; Direct3D 11's,
+Wayland's and Vulkan's on X11 await CI. See
+[windows-and-cursors.md](windows-and-cursors.md#translucent-windows) and
+[what was checked](windows-and-cursors.md#what-ci-checks).
 
 What the GPU path doesn't do yet: the theme cross-fade (a theme switch is
 instant on the GPU), and embedded viewport content given as a `Pixmap` is

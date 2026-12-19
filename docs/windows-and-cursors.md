@@ -450,6 +450,26 @@ Windows, and checks the background differs (required on Windows and under
 looked at by hand on macOS, with and without blur. Blur is checked only by
 hand, on macOS.
 
+Under the GPU renderers, what was checked, by hand:
+
+- X11, Xvfb with xfwm4's compositor, `glass` over a magenta window, the
+  background's pixel at 0%, 70% and 100%: the CPU, OpenGL ES (Mesa's
+  llvmpipe, presenting straight to the ARGB window) and Vulkan give
+  255,0,255, then 249,173,250, then 247,247,248. Vulkan there was NVIDIA's,
+  which offers only an opaque `compositeAlpha` on Xvfb: it fell back to the
+  window's bitmap, as it says on stderr.
+- Android's emulator (API 34, SwiftShader), `examples/glass/test-android.sh`:
+  the CPU, Vulkan (`INHERIT`) and OpenGL ES give the same background over
+  the wallpaper (177,177,181 at 70%), the GPU renderers presenting straight.
+
+Not run yet with this code: Direct3D 11 through DirectComposition (it is
+build-checked for Windows only), Wayland's `dma-buf`s with alpha, and a
+Vulkan swapchain with a premultiplied `compositeAlpha` on X11 (Mesa's); the
+choice of format and of `compositeAlpha` is unit-tested. CI has a check for
+each, comparing the GPU's frame with the CPU's (X11 under `xcompmgr`, sway,
+Windows on WARP over a window behind, the Android emulator), non-blocking
+until they have passed on master.
+
 `multiwindow --selftest` changes its windows while it runs: the first
 window's title follows the state, the second is retitled, moved to 360,260
 and resized to 400x300, the first gets 8x16 resize increments, and a third

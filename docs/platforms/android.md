@@ -598,7 +598,10 @@ the activity below shows instead of the wallpaper. `App::blur(true)` blurs
 it on Android 12 and later (`Window.setBackgroundBlurRadius`) where the
 device blurs across windows. `examples/glass/android.rs` (`glass_android`)
 is the glass example as an APK; `examples/glass/test-android.sh` compares
-its CPU and GPU frames on a device.
+its CPU and GPU frames on a device. Run by hand on the emulator (API 34):
+the same background over the wallpaper on the CPU, with Vulkan and with
+OpenGL ES; CI's run of it is non-blocking. The blur wasn't checked (the
+emulator has no cross-window blur).
 
 ## Share sheet and haptics
 

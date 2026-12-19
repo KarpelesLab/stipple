@@ -608,10 +608,17 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   composition swap chain and DirectComposition, Vulkan swapchains with a
   premultiplied `compositeAlpha`, EGL configs with alpha, `dma-buf`s with
   alpha on Wayland; a surface that can't falls back to the window's bitmap.
-  CI compares them with the CPU's frame on X11 (xcompmgr), Wayland (sway),
-  Windows (WARP, over a window behind) and Android's emulator, non-blocking;
-  OpenGL ES on X11 was checked locally under Xvfb with a compositing
-  manager._
+  Checked locally: X11 under Xvfb with a compositing manager (xfwm4), over a
+  magenta window: OpenGL ES (Mesa's llvmpipe) presents straight and gives
+  the CPU's pixels at 0%, 70% and 100%; NVIDIA's Vulkan there offers only an
+  opaque `compositeAlpha` and falls back to the bitmap, the same pixels.
+  Android's emulator (API 34): the CPU, Vulkan and OpenGL ES give the same
+  background over the wallpaper. Not yet run with this code: Direct3D 11
+  with DirectComposition (build-checked only), Wayland's `dma-buf`s with
+  alpha and a Vulkan swapchain with a premultiplied `compositeAlpha` on X11
+  (unit-tested choices only); CI has non-blocking checks for each (xcompmgr,
+  sway, WARP over a window behind, the emulator), awaiting their first
+  run on master._
 - ✅ **iOS** runs full-screen in the safe area, with touch input (or edge to
   edge, with the safe area reported; it follows rotations).
 - ✅ **Title bars** match the content's light or dark on Windows and macOS.

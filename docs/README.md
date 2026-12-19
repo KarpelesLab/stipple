@@ -1035,10 +1035,13 @@ frame on Windows (Direct3D 11 through a premultiplied composition swap chain
 and DirectComposition), a non-opaque window and Metal layer on macOS, a
 translucent window over the wallpaper on Android. Blur where the system has
 one (vibrancy, acrylic, KWin's and `ext-background-effect`, Android 12's
-background blur). CI checks X11 (xcompmgr) and Wayland (sway) against the
-CPU's frame for Vulkan and OpenGL ES (the same pixels), Windows' Direct3D
-11 on WARP against the CPU's (the same pixels), and Android's emulator, all
-non-blocking; macOS was run by hand. See [windows-and-cursors.md](windows-and-cursors.md#translucent-windows).
+background blur). Checked locally against the CPU's frame: OpenGL ES on
+X11 (Xvfb, xfwm4's compositor: the same pixels), and Vulkan and OpenGL ES on
+Android's emulator (the same background over the wallpaper); macOS was run
+by hand. Direct3D 11 with DirectComposition is build-checked only, and
+Wayland's `dma-buf`s with alpha and Vulkan's premultiplied swapchain on X11
+are unit-tested only, until CI's checks of them (non-blocking: xcompmgr,
+sway, WARP, the emulator) have run on master. See [windows-and-cursors.md](windows-and-cursors.md#translucent-windows).
 
 Where the clipboard isn't wired up, copy and paste still work inside the app.
 Where file dialogs aren't, `open_file` and friends return `None`, as if cancelled;
