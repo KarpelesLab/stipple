@@ -17,6 +17,8 @@
 //! flags, keycaps and ZWJ sequences each drawn as one glyph, in color,
 //! through the system's fonts; it prints `fontdemo: emoji ok` and exits.
 //! `--emoji-png PATH` saves them in a strip.
+//! `--emoji-sweep FILE` (with `--emoji`) first reports how many sequences
+//! of a Unicode `emoji-test.txt` draw as one emoji.
 //!
 //! Rows are `ROW` high, row `k` spanning y = 16 + `ROW`·k, so the CI checks
 //! (the `visual-fonts` job) look at fixed places.
@@ -254,6 +256,15 @@ fn main() {
             .iter()
             .position(|a| a == "--emoji-png")
             .and_then(|i| args.get(i + 1));
+        let file = args
+            .iter()
+            .position(|a| a == "--emoji-sweep")
+            .and_then(|i| args.get(i + 1));
+        if let Some(file) = file
+            && let Err(e) = emoji::sweep(file)
+        {
+            println!("fontdemo: emoji sweep: {e}");
+        }
         match emoji::check(out.map(String::as_str)) {
             Ok(()) => println!("fontdemo: emoji ok"),
             Err(e) => {

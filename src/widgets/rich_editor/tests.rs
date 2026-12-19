@@ -56,6 +56,25 @@ fn para(inlines: Vec<Inline>) -> Block {
     Block::new(BlockKind::Paragraph, inlines)
 }
 
+#[test]
+fn an_emoji_sequence_is_one_character_to_edit() {
+    // A technologist (woman, skin tone, joiner, laptop) and a flag.
+    let (tech, flag) = ("\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}", "\u{1F1EF}\u{1F1F5}");
+    let mut ed = RichEditor::new();
+    typed(&mut ed, &format!("a{tech}{flag}e\u{301}"));
+    // Backspace: the accent alone, then the flag whole.
+    ed.apply(&KeyInput::Backspace);
+    assert_eq!(ed.to_markdown(), format!("a{tech}{flag}e\n"));
+    ed.apply(&KeyInput::Backspace);
+    ed.apply(&KeyInput::Backspace);
+    assert_eq!(ed.to_markdown(), format!("a{tech}\n"));
+    // Left steps over the technologist; Delete takes it whole.
+    ed.apply(&KeyInput::Left);
+    assert_eq!(ed.caret(), 1);
+    ed.apply(&KeyInput::Delete);
+    assert_eq!(ed.to_markdown(), "a\n");
+}
+
 // --- The model ---
 
 #[test]
