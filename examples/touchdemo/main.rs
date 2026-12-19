@@ -2128,7 +2128,11 @@ mod selftest {
                 *PERMISSION.lock().unwrap() = Some(status);
             });
         });
-        steps.until(|_| PERMISSION.lock().unwrap().is_some());
+        // The center answers from another process, which took over ten
+        // seconds on a slow simulator once: three waits, done as soon as it has.
+        for _ in 0..3 {
+            steps.until(|_| PERMISSION.lock().unwrap().is_some());
+        }
         steps.run(0, |_| {
             let status = *PERMISSION.lock().unwrap();
             check(
