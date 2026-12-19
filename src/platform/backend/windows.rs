@@ -469,8 +469,8 @@ struct PerWin {
     /// Minimized or cloaked, as the app was last told ([`occlusion`]).
     occluded: bool,
     /// The window keeps its frames' alpha ([`backdrop`]): the bitmap is
-    /// premultiplied, and the GPU renderer (whose swap chain is opaque)
-    /// leaves it to the CPU.
+    /// premultiplied, and the GPU renderer's swap chain is a premultiplied
+    /// one shown through DirectComposition.
     transparent: bool,
 }
 
