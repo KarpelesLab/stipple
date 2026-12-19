@@ -324,6 +324,29 @@ pub(crate) fn floor_boundary(text: &str, i: usize) -> usize {
     if at == i { i } else { before }
 }
 
+/// The cluster boundary at or after byte `i`.
+pub(crate) fn ceil_boundary(text: &str, i: usize) -> usize {
+    let i = i.min(text.len());
+    if is_boundary(text, i) {
+        i
+    } else {
+        next_boundary(text, i)
+    }
+}
+
+/// How many clusters `text` has: what a reader counts as its characters.
+pub(crate) fn count(text: &str) -> usize {
+    if text.is_ascii() && !text.contains('\r') {
+        return text.len();
+    }
+    let (mut n, mut at) = (0, 0);
+    while at < text.len() {
+        at = cluster_end(text, at);
+        n += 1;
+    }
+    n
+}
+
 /// Where Backspace at byte `i` deletes from. An emoji sequence (and
 /// `\r\n`) goes whole, since its parts mean nothing to the reader; from
 /// any other cluster only the last character goes, so the accent or the

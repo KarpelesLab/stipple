@@ -21,7 +21,7 @@ use crate::core::{Cx, Element, KeyInput, Role};
 use crate::geometry::Insets;
 use crate::platform::CursorIcon;
 use crate::platform::clipboard::{ClipboardContent, ClipboardKind};
-use crate::render::{Color, Font, FontStyle, RichText, SpanStyle};
+use crate::render::{Color, Font, FontStyle, RichText, SpanStyle, grapheme};
 
 /// A place in a [`TextView`]: a line, and a byte offset into it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -416,13 +416,16 @@ impl TextView {
         Some(from..to)
     }
 
-    /// `p`, on the text and at a character boundary.
+    /// `p`, on the text and at a character's edge: a grapheme cluster's
+    /// (see [`grapheme`]), so no end of the selection, however it got there
+    /// (a drag, an arrow, a line up or down, [`select`](Self::select)), is
+    /// inside an emoji sequence or between a letter and its accent.
     fn clamp(&self, p: LinePos) -> LinePos {
         let Some(last) = self.lines.len().checked_sub(1) else {
             return LinePos::default();
         };
         let line = p.line.min(last);
-        LinePos::new(line, floor_boundary(&self.lines[line], p.byte))
+        LinePos::new(line, grapheme::floor_boundary(&self.lines[line], p.byte))
     }
 
     /// A press (`extend` false) or drag (true) at `p`.
@@ -451,6 +454,10 @@ impl TextView {
             .char_indices()
             .find(|&(_, ch)| !word(ch))
             .map_or(text.len(), |(i, _)| c.byte + i);
+        // A mark isn't a word character by itself, but it belongs to the
+        // letter before it: the word ends after its last letter's cluster.
+        let start = grapheme::floor_boundary(text, start);
+        let end = grapheme::ceil_boundary(text, end);
         self.select(LinePos::new(c.line, start), LinePos::new(c.line, end));
     }
 
@@ -462,15 +469,16 @@ impl TextView {
         let c = self.caret.unwrap_or_default();
         let text = &self.lines[c.line];
         let to = match key {
-            KeyInput::SelectLeft => match text[..c.byte].chars().next_back() {
-                Some(ch) => LinePos::new(c.line, c.byte - ch.len_utf8()),
-                None if c.line > 0 => LinePos::new(c.line - 1, self.lines[c.line - 1].len()),
-                None => c,
+            // By character: a grapheme cluster, as the text fields step.
+            KeyInput::SelectLeft => match c.byte {
+                0 if c.line > 0 => LinePos::new(c.line - 1, self.lines[c.line - 1].len()),
+                0 => c,
+                at => LinePos::new(c.line, grapheme::prev_boundary(text, at)),
             },
-            KeyInput::SelectRight => match text[c.byte..].chars().next() {
-                Some(ch) => LinePos::new(c.line, c.byte + ch.len_utf8()),
-                None if c.line < last => LinePos::new(c.line + 1, 0),
-                None => c,
+            KeyInput::SelectRight => match c.byte {
+                at if at < text.len() => LinePos::new(c.line, grapheme::next_boundary(text, at)),
+                _ if c.line < last => LinePos::new(c.line + 1, 0),
+                _ => c,
             },
             KeyInput::SelectUp => LinePos::new(c.line.saturating_sub(1), c.byte),
             KeyInput::SelectDown => LinePos::new((c.line + 1).min(last), c.byte),
@@ -491,8 +499,10 @@ impl TextView {
 
     /// Find `query` in every line (and in lines appended from now on, until
     /// [`clear_find`](Self::clear_find)), highlighting the matches; returns
-    /// how many there are. Matches don't overlap, nor span lines. An empty
-    /// query finds nothing. With [`FindOptions::regex`] the query is a
+    /// how many there are. Matches don't overlap, nor span lines, and cover
+    /// whole characters: one that would end inside a grapheme cluster (an
+    /// `e` found in a decomposed `é`) covers the cluster. An empty query
+    /// finds nothing. With [`FindOptions::regex`] the query is a
     /// regular expression; an invalid one finds nothing, and
     /// [`find_error`](Self::find_error) says why.
     pub fn find(&mut self, query: &str, options: FindOptions) -> usize {
@@ -602,7 +612,20 @@ impl TextView {
             Some(pattern) => pattern.find_all(&self.lines[i]),
             None => find_in(&self.lines[i], query, options.case_sensitive),
         };
+        // A match is shown and gone to by whole characters: one that ends
+        // (or starts) inside a grapheme cluster, as "e" found in a
+        // decomposed "é" or one person of a family emoji, is widened to the
+        // cluster's edges, and a second match in the same cluster is the
+        // same match.
+        let line = &self.lines[i];
+        let mut end = 0;
         for range in found {
+            let range = grapheme::floor_boundary(line, range.start)
+                ..grapheme::ceil_boundary(line, range.end);
+            if range.start < end {
+                continue;
+            }
+            end = range.end;
             self.matches.push(LineMatch { line: i, range });
         }
     }
@@ -645,15 +668,6 @@ impl TextView {
         let last = self.lines.len().saturating_sub(1);
         self.scroll.scroll_to(last, ScrollAlign::End);
     }
-}
-
-/// The largest character boundary of `s` at or before `i`.
-fn floor_boundary(s: &str, i: usize) -> usize {
-    let mut i = i.min(s.len());
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
 }
 
 /// Drop a `\r` ending `line`, saying whether there was one.
@@ -985,7 +999,10 @@ pub fn text_view<S: 'static>(
         if let Some((line, from, to)) = state.sideways.reveal.take()
             && let Some(text) = state.lines.get(line)
         {
-            let (from, to) = (floor_boundary(text, from), floor_boundary(text, to));
+            let (from, to) = (
+                grapheme::floor_boundary(text, from),
+                grapheme::floor_boundary(text, to),
+            );
             let start = pad_x + measure(&text[..from]);
             let end = pad_x + measure(&text[..to]);
             let margin = (advance * 4.0).min(room / 4.0);
@@ -1209,6 +1226,71 @@ mod tests {
         assert_eq!(v.selected_text().as_deref(), Some("beta\ngamma"));
         v.clear_selection();
         assert_eq!(v.selection(), None);
+    }
+
+    #[test]
+    fn the_selection_moves_and_lands_by_cluster() {
+        // A family (four people joined), a decomposed é, a flag.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let line = format!("a{family}e\u{301}\u{1F1EF}\u{1F1F5}z");
+        let mut v = TextView::from_text(&format!("{line}\nxy"));
+        let stops = [
+            0,
+            1,
+            1 + family.len(),
+            1 + family.len() + 3,
+            1 + family.len() + 3 + 8,
+            line.len(),
+        ];
+        v.pointer(LinePos::new(0, 0), false);
+        for &stop in &stops[1..] {
+            v.extend(&KeyInput::SelectRight);
+            assert_eq!(v.caret, Some(LinePos::new(0, stop)));
+        }
+        v.extend(&KeyInput::SelectRight);
+        assert_eq!(v.caret, Some(LinePos::new(1, 0)), "on to the next line");
+        v.extend(&KeyInput::SelectLeft);
+        for &stop in stops[..5].iter().rev() {
+            v.extend(&KeyInput::SelectLeft);
+            assert_eq!(v.caret, Some(LinePos::new(0, stop)));
+        }
+        // A line up from a column inside the family lands at its start; a
+        // drag or `select` into it too.
+        v.pointer(LinePos::new(1, 2), false);
+        v.extend(&KeyInput::SelectUp);
+        assert_eq!(v.caret, Some(LinePos::new(0, 1)));
+        v.select(LinePos::new(0, 5), LinePos::new(0, line.len() - 2));
+        assert_eq!(
+            v.selection(),
+            Some((LinePos::new(0, 1), LinePos::new(0, line.len() - 9))),
+            "the end, inside the flag, at the flag's start"
+        );
+        // A double-click's word takes its last letter's accent.
+        let mut v = TextView::from_text("cafe\u{301} au lait");
+        v.pointer(LinePos::new(0, 2), false);
+        v.select_word();
+        assert_eq!(v.selected_text().as_deref(), Some("cafe\u{301}"));
+    }
+
+    #[test]
+    fn matches_cover_whole_clusters() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let mut v = TextView::from_text(&format!("e\u{301}e {family}"));
+        // The first "e" has an accent: the match covers both.
+        assert_eq!(v.find("e", FindOptions::default()), 2);
+        assert_eq!(v.matches()[0].range, 0..3);
+        assert_eq!(v.matches()[1].range, 3..4);
+        // Two people of one family are one match, the family.
+        assert_eq!(
+            v.find("[\u{1F468}\u{1F469}]", FindOptions::default().regex(true)),
+            1
+        );
+        assert_eq!(v.matches()[0].range, 5..5 + family.len());
+        // Text appended to the line is found in the same way.
+        v.append_text("e\u{301}");
+        assert_eq!(v.find("E", FindOptions::default()), 3);
+        let end = v.line(0).unwrap().len();
+        assert_eq!(v.matches()[2].range, end - 3..end);
     }
 
     #[test]
