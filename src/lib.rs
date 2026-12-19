@@ -551,7 +551,7 @@ struct Pane<S> {
     revealed: Option<(FocusId, usize, u64)>,
     // Whether secure keyboard entry was last turned on for a focused password
     // field.
-    secure_sent: bool,
+    secure_sent: Option<crate::platform::PasswordFocus>,
     // The primary window: where drawn message boxes show.
     primary: bool,
     // While a drawn message box is up, the focus to give back when it goes.
@@ -686,7 +686,7 @@ impl<S: 'static> Pane<S> {
             hints_sent: None,
             fonts_seen: 0,
             revealed: None,
-            secure_sent: false,
+            secure_sent: None,
             primary: false,
             alert_return: None,
             modal_layers: None,
@@ -2760,15 +2760,17 @@ impl<S: 'static> Pane<S> {
             self.ime_sent = ime;
         }
         // Secure keyboard entry (macOS) while a password field has focus,
-        // next to what the app asks for itself (`set_secure_input`).
+        // next to what the app asks for itself (`set_secure_input`) and to
+        // the other windows' password fields: this window holds its own
+        // request, given back when focus leaves the field or the window
+        // goes.
         let secure = self.input_viewport.is_none()
             && self
                 .tree
                 .as_ref()
                 .is_some_and(|t| crate::core::secure_focused(t, self.focused));
-        if secure != self.secure_sent {
-            crate::platform::set_password_focused(secure);
-            self.secure_sent = secure;
+        if secure != self.secure_sent.is_some() {
+            self.secure_sent = secure.then(crate::platform::PasswordFocus::new);
         }
     }
 

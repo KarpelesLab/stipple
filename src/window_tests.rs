@@ -618,6 +618,65 @@ fn the_focused_fields_keyboard_hints_reach_the_window_and_the_view_sees_the_keyb
     );
 }
 
+/// A password field focused in two windows at once: secure keyboard entry
+/// stays on until neither has one (each window holds its own request).
+/// Other tests' password fields can only keep the process-wide mode on, so
+/// only "on" is asserted of it.
+#[test]
+fn secure_input_stays_on_while_another_windows_password_field_has_focus() {
+    use crate::platform::KeyCode;
+    use crate::widgets::TextInput;
+    struct Form {
+        pin: crate::widgets::PasswordField,
+        note: TextInput,
+    }
+    fn form(s: &Form, cx: &mut Cx<Form>) -> Element {
+        crate::widgets::column(vec![
+            crate::widgets::password_field(cx, &s.pin, |s| &mut s.pin),
+            crate::widgets::text_field(cx, &s.note, |s| &mut s.note),
+        ])
+    }
+    let mut app = App::new(
+        Form {
+            pin: Default::default(),
+            note: TextInput::new(),
+        },
+        form,
+    )
+    .no_font();
+    app.open_window(WindowAttributes::new().title("Second"), form);
+    let handle = app.handle();
+    let mut run = run(app);
+    let none = crate::platform::Modifiers::default();
+    // Tab into the password field of each window.
+    for id in [100, 101] {
+        run.send(id, Event::RedrawRequested);
+        tap_key(&mut run, id, KeyCode::Tab, none);
+        run.send(id, Event::RedrawRequested);
+        assert!(crate::platform::secure_input());
+    }
+    // On to the first window's other field: the second's still has it.
+    tap_key(&mut run, 100, KeyCode::Tab, none);
+    run.send(100, Event::RedrawRequested);
+    let log = run.desk.take_log();
+    assert!(
+        log.iter()
+            .any(|l| l.contains("100") && l.ends_with("secure=false")),
+        "{log:?}"
+    );
+    assert!(
+        crate::platform::secure_input(),
+        "one window's field losing the focus isn't the other's"
+    );
+    // And back, then the first window closes with its field focused: its
+    // request goes with it, the second's stays.
+    tap_key(&mut run, 100, KeyCode::Tab, none);
+    run.send(100, Event::RedrawRequested);
+    run.send(100, Event::CloseRequested);
+    assert_eq!(handle.windows().len(), 1);
+    assert!(crate::platform::secure_input());
+}
+
 #[test]
 fn a_modal_window_belongs_to_its_parent_blocks_it_and_closes_with_it() {
     let app = App::new(doc(), titled)

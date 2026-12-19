@@ -17,14 +17,33 @@ pub fn set_secure_input(on: bool) {
     update(|r| r.app = on);
 }
 
-/// A password field took (`true`) or lost (`false`) the focus: the App
-/// calls this, apart from what the app asks through [`set_secure_input`].
-pub(crate) fn set_password_focused(on: bool) {
-    update(|r| r.focus = on);
+/// A window's focused password field, asking for secure keyboard entry for
+/// as long as this is kept: each window (each of the App's panes) holds its
+/// own while its focus is in a password field, and drops it when the focus
+/// leaves the field or the window goes. Several windows can have one at
+/// once (each window keeps its own focus, the inactive ones' too), so the
+/// requests are counted: one window's field losing the focus leaves the
+/// mode on for the others'. This is apart from what the app asks through
+/// [`set_secure_input`].
+#[derive(Debug)]
+pub(crate) struct PasswordFocus(());
+
+impl PasswordFocus {
+    /// A password field took the focus in a window.
+    pub(crate) fn new() -> Self {
+        update(|r| r.fields += 1);
+        Self(())
+    }
+}
+
+impl Drop for PasswordFocus {
+    fn drop(&mut self) {
+        update(|r| r.fields = r.fields.saturating_sub(1));
+    }
 }
 
 /// Whether secure keyboard entry is on (as far as Stipple turned it on):
-/// the app asked for it, or a password field has the focus.
+/// the app asked for it, or a password field has the focus in some window.
 pub fn secure_input() -> bool {
     os::get()
 }
@@ -34,20 +53,21 @@ pub fn secure_input() -> bool {
 struct Requests {
     /// The app, through [`set_secure_input`].
     app: bool,
-    /// A focused password field.
-    focus: bool,
+    /// How many windows have a focused password field (a [`PasswordFocus`]
+    /// each).
+    fields: usize,
 }
 
 impl Requests {
-    /// On while either asks.
+    /// On while the app or any window's field asks.
     const fn on(self) -> bool {
-        self.app || self.focus
+        self.app || self.fields > 0
     }
 }
 
 static REQUESTS: std::sync::Mutex<Requests> = std::sync::Mutex::new(Requests {
     app: false,
-    focus: false,
+    fields: 0,
 });
 
 /// Change who asks, and bring the system's mode in line (under the lock, so
@@ -115,17 +135,22 @@ mod tests {
     fn it_is_on_while_the_app_or_a_password_field_asks() {
         let mut r = Requests::default();
         assert!(!r.on());
-        r.focus = true;
+        r.fields = 1;
         assert!(r.on(), "a focused password field");
         r.app = true;
-        r.focus = false;
+        r.fields = 0;
         assert!(r.on(), "focus leaving the field doesn't undo the app's");
         r.app = false;
         assert!(!r.on());
         r.app = true;
-        r.focus = true;
+        r.fields = 1;
         r.app = false;
         assert!(r.on(), "nor the app's `false` the field's");
+        r.fields = 2;
+        r.fields -= 1;
+        assert!(r.on(), "nor one window's field another window's");
+        r.fields -= 1;
+        assert!(!r.on());
     }
 
     /// The process-wide switch: only what holds whatever other tests'
@@ -136,10 +161,27 @@ mod tests {
         assert!(secure_input());
         // Focus enters a password field, then leaves it: what the App
         // reports through `sync_ime`.
-        set_password_focused(true);
+        let field = PasswordFocus::new();
         assert!(secure_input());
-        set_password_focused(false);
+        drop(field);
         assert!(secure_input(), "still on: the app asked");
         set_secure_input(false);
+    }
+
+    /// Two windows with a password field focused in each: the mode stays on
+    /// until both have given it up. (Other tests' fields can only keep it
+    /// on, so only "on" is asserted of the process-wide switch; the count
+    /// says the rest.)
+    #[test]
+    fn a_second_windows_field_keeps_it_on() {
+        let fields = || REQUESTS.lock().unwrap().fields;
+        let first = PasswordFocus::new();
+        let second = PasswordFocus::new();
+        assert!(secure_input());
+        assert!(fields() >= 2);
+        drop(first);
+        assert!(secure_input(), "the other window's field still has it");
+        assert!(fields() >= 1);
+        drop(second);
     }
 }

@@ -221,7 +221,7 @@ pub use pointer::{
 };
 pub use saved_state::{save_state, take_restored_state};
 pub use screen::{Orientation, Orientations};
-pub(crate) use secure::set_password_focused;
+pub(crate) use secure::PasswordFocus;
 pub use secure::{secure_input, set_secure_input};
 pub use secure_store::{SecureStore, SecureStoreError, secure_store};
 pub use shell::{
