@@ -70,6 +70,29 @@ impl SessionKind {
     fn takes_focus(self) -> bool {
         self != SessionKind::Ambient
     }
+
+    /// What an output stream of this kind is opened as.
+    pub(crate) fn usage(self) -> Usage {
+        match self {
+            SessionKind::Game | SessionKind::Ambient => Usage::Game,
+            SessionKind::Media => Usage::Media,
+            SessionKind::Transient => Usage::Sonification,
+        }
+    }
+}
+
+/// What an output stream says it carries, where a stream says so when it
+/// is opened and keeps it (Android's stream usage, which decides the volume
+/// it follows and where it is routed): fewer than the kinds, since some
+/// differ only in how the session shares the output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Usage {
+    /// Android's `USAGE_GAME`.
+    Game,
+    /// `USAGE_MEDIA`.
+    Media,
+    /// `USAGE_ASSISTANCE_SONIFICATION`.
+    Sonification,
 }
 
 /// What the session does by itself when the output is interrupted (see
@@ -237,6 +260,10 @@ pub(crate) enum Action {
     AbandonFocus,
     /// Apply the kind to the OS's session (iOS's category).
     Configure(SessionKind),
+    /// Open every output's stream again as this usage, the kind having
+    /// changed to one that plays as another (Android, where a stream keeps
+    /// the usage it was opened with). The outputs stay stopped if they are.
+    Reopen(Usage),
     /// Make every output's OS objects again (iOS, after a reset).
     Rebuild,
     /// Pause every mixer: the output's device went away.
@@ -350,9 +377,17 @@ impl Machine {
             }
             Input::Kind(kind) => {
                 if kind != self.kind {
+                    let usage = self.kind.usage();
                     self.kind = kind;
                     if self.outputs > 0 {
                         out.push(Action::Configure(kind));
+                        // The streams first, then the focus: when the
+                        // focus is asked for as the new kind, what plays is
+                        // of that kind already. (An output opened from now
+                        // on reads the kind itself.)
+                        if kind.usage() != usage {
+                            out.push(Action::Reopen(kind.usage()));
+                        }
                     }
                     // Asked for again below, as the new kind does.
                     self.drop_focus(&mut out);
@@ -659,6 +694,12 @@ fn perform(action: Action) {
             }
         }
         Action::Rebuild => super::output::rebuild_all(),
+        Action::Reopen(usage) => {
+            log(&format!(
+                "stipple: audio session: outputs reopened as {usage:?}"
+            ));
+            super::output::reopen_all(usage);
+        }
         Action::RequestFocus(_kind) => {
             #[cfg(target_os = "android")]
             crate::platform::backend::android::audio_focus::request(_kind);
@@ -708,8 +749,11 @@ pub(crate) fn output_paused() -> bool {
 }
 
 /// Say what the app's sound is. Best set before the first
-/// [`Audio`](super::Audio) opens; set later, it applies from then on (except
-/// Android's stream usage, which the open output keeps).
+/// [`Audio`](super::Audio) opens; set later, it applies from then on: iOS's
+/// category changes, and on Android the focus is asked for again as the new
+/// kind and, when the kind plays as another stream usage, the open outputs'
+/// streams are opened again as it (a gap of a few milliseconds in the
+/// sound, the mix carrying on from where it was).
 pub fn set_kind(kind: SessionKind) {
     feed(Input::Kind(kind));
 }
@@ -1254,6 +1298,7 @@ mod tests {
             m.step(Input::Kind(SessionKind::Media)),
             [
                 Configure(SessionKind::Media),
+                Reopen(Usage::Media),
                 RequestFocus(SessionKind::Media)
             ]
         );
@@ -1261,12 +1306,121 @@ mod tests {
             m.step(Input::Kind(SessionKind::Transient)),
             [
                 Configure(SessionKind::Transient),
+                Reopen(Usage::Sonification),
                 AbandonFocus,
                 RequestFocus(SessionKind::Transient)
             ]
         );
         assert_eq!(m.step(Input::Kind(SessionKind::Transient)), []);
         assert_eq!(m.kind(), SessionKind::Transient);
+    }
+
+    /// A kind set while an output is open reaches the output: its stream
+    /// is opened again when the new kind plays as another usage, before
+    /// the focus is asked for as the new kind.
+    #[test]
+    fn a_kind_change_reopens_the_outputs_as_the_new_usage() {
+        use SessionKind::{Ambient, Game, Media, Transient};
+        let mut m = playing(false);
+        assert_eq!(
+            m.step(Input::Kind(Media)),
+            [
+                Configure(Media),
+                Reopen(Usage::Media),
+                AbandonFocus,
+                RequestFocus(Media)
+            ]
+        );
+        assert!(!m.paused(), "playing on");
+        assert_eq!(
+            m.step(Input::Kind(Transient)),
+            [
+                Configure(Transient),
+                Reopen(Usage::Sonification),
+                AbandonFocus,
+                RequestFocus(Transient)
+            ]
+        );
+        // Game and ambient sound are the same stream: only the focus
+        // differs.
+        assert_eq!(
+            m.step(Input::Kind(Game)),
+            [
+                Configure(Game),
+                Reopen(Usage::Game),
+                AbandonFocus,
+                RequestFocus(Game)
+            ]
+        );
+        assert_eq!(
+            m.step(Input::Kind(Ambient)),
+            [Configure(Ambient), AbandonFocus]
+        );
+        assert_eq!(
+            m.step(Input::Kind(Game)),
+            [Configure(Game), RequestFocus(Game)]
+        );
+        // The same kind again: nothing.
+        assert_eq!(m.step(Input::Kind(Game)), []);
+
+        // While interrupted the streams are reopened too (stopped, as the
+        // outputs are: no `Pause` comes of it), and the new kind's focus is
+        // what is waited for; the end starts the output as ever.
+        sig(&mut m, Signal::Began);
+        assert!(m.paused());
+        assert_eq!(
+            m.step(Input::Kind(Media)),
+            [
+                Configure(Media),
+                Reopen(Usage::Media),
+                AbandonFocus,
+                RequestFocus(Media)
+            ]
+        );
+        assert!(m.paused() && m.interrupted());
+        assert_eq!(
+            sig(
+                &mut m,
+                Signal::Ended {
+                    should_resume: true
+                }
+            ),
+            [ENDED, Pause(false)]
+        );
+
+        // Ducked for the old kind's focus: back up, since that focus is
+        // given back and nobody would say when.
+        sig(&mut m, Signal::Duck(true));
+        assert_eq!(
+            m.step(Input::Kind(Game)),
+            [
+                Configure(Game),
+                Reopen(Usage::Game),
+                AbandonFocus,
+                Duck(1.0),
+                Notify(Interruption::Unducked),
+                RequestFocus(Game)
+            ]
+        );
+
+        // In the background the streams change (stopped) and no focus is
+        // asked for until the app is back.
+        m.step(Input::Background(true));
+        assert_eq!(
+            m.step(Input::Kind(Media)),
+            [Configure(Media), Reopen(Usage::Media)]
+        );
+        assert_eq!(
+            m.step(Input::Background(false)),
+            [RequestFocus(Media), Pause(false)]
+        );
+
+        // With no output open there is nothing to reopen: the next one
+        // opens as the kind.
+        m.step(Input::Closed);
+        assert_eq!(m.step(Input::Kind(Transient)), []);
+        assert_eq!(m.kind().usage(), Usage::Sonification);
+        assert_eq!(m.step(Input::Opened), [RequestFocus(Transient)]);
     }
 
     #[test]

@@ -212,8 +212,14 @@ session::resume();
 | `Transient` | playback, ducking others | "assistance sonification", `AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`: others turn down meanwhile |
 
 Set it before the first `Audio` opens. Set later, the iOS category and the
-Android focus follow at once; the Android stream's usage stays what it was
-opened with. An app whose only sounds are clicks and chimes should be
+Android focus follow at once (the focus is given back and asked for again
+with the new kind's attributes). An AAudio stream keeps the usage it was
+opened with, so when the new kind plays as another usage (`Game` and
+`Ambient` share one) the open outputs' streams are opened again as it: the
+new stream is opened while the old one plays and started as soon as the old
+one is closed, a gap of a few milliseconds, and the mix carries on from
+where it was (stopped, if the output is). Should the new stream not open,
+the old one plays on. An app whose only sounds are clicks and chimes should be
 `Ambient`, or on Android the user's music stops when it opens its output.
 
 **What it reports** (`on_interruption(|change| …)`, for the life of the
@@ -266,6 +272,9 @@ pauses: a `pause_all` or `pause_group` made meanwhile is still in force when
 the output starts again. An interruption that ends while the app is in the
 background starts nothing until it comes back.
 
+A kind set while an output is open goes the same way: the machine has the
+outputs reopened as the new usage, then the focus asked for as the new kind.
+
 **iOS** also hears `AVAudioSessionMediaServicesWereResetNotification` (the
 audio server restarted): the category is set again and the output unit made
 anew, at the mixer's rate.
@@ -276,14 +285,22 @@ kept and nothing interrupts.
 **What was run.** The policy is a state machine apart from any platform
 (`audio::session::Machine`), unit-tested on the host: interruptions begun
 and ended, nested, with and without resume, ducking, the background before,
-during and after, each kind's focus. On Android, on an API 34 emulator,
+during and after, each kind's focus, and a kind changed while an output is
+open (playing, interrupted, ducked, in the background). On Android, on an API 34 emulator,
 `examples/audiodemo/test-on-device.sh` checks the focus is granted, an
 incoming call (`adb emu gsm call`) is a transient loss that pauses the
 AAudio stream and resumes it on hanging up, and going home gives the focus
 back and returning asks again; a loss for good, a duck (another process
 asking for the focus through `AudioManager`) and the "becoming noisy"
 broadcast were tried by hand on the same emulator. The request below
-Android 8 (the stream form) wasn't run. **On iOS none of it was run**: it
+Android 8 (the stream form) wasn't run. A kind changed while the output is
+open was tried by hand on the same emulator (audiodemo with a thread setting
+`Media`, `Transient`, `Ambient` and `Game` in turn, which isn't in the
+example): `dumpsys audio` showed the app's AAudio player change to
+`USAGE_MEDIA`, `USAGE_ASSISTANCE_SONIFICATION` and `USAGE_GAME`, started
+each time (or left unstarted while the output was stopped), and the focus
+stack's entry take the new kind's attributes and gain; `set_kind` returned
+3 to 6 ms later, the reopen included. Nobody listened to the gap. **On iOS none of it was run**: it
 is compile-checked only (`cargo clippy --target aarch64-apple-ios-sim`).
 
 ## Latency

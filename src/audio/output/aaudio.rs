@@ -4,12 +4,17 @@
 //! A low-latency shared float stream with a data callback, with the usage
 //! of the [session's kind](crate::audio::session::SessionKind). When the
 //! stream is disconnected (headphones unplugged, the route changed), it's
-//! reopened on another thread, as AAudio asks, at the same rate. The audio
+//! reopened on another thread, as AAudio asks, at the same rate. A stream
+//! keeps the usage it was opened with, so when the kind changes to one of
+//! another usage the session has the stream opened again
+//! ([`Device::reopen`]): the new one is opened while the old one plays, and
+//! started as soon as the old one is closed. The audio
 //! focus is the [session](crate::audio::session)'s business, through
 //! `backend::android::audio_focus`; it pauses this stream while the focus
 //! is away.
 
 use super::{Device, Render};
+use crate::audio::session::Usage;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -127,8 +132,14 @@ unsafe extern "C" fn error_cb(_s: Stream, user: *mut c_void, error: i32) {
         .spawn(move || reopen(&state));
 }
 
-/// Open a stream at `rate` (0 for the device's own), wired to `state`.
-fn open_stream(lib: &Lib, rate: u32, user: *mut c_void) -> Option<Stream> {
+/// The usage of the session's kind, now.
+fn session_usage() -> Usage {
+    crate::audio::session::kind().usage()
+}
+
+/// Open a stream at `rate` (0 for the device's own) playing as `usage`,
+/// wired to `state`.
+fn open_stream(lib: &Lib, rate: u32, usage: Usage, user: *mut c_void) -> Option<Stream> {
     unsafe {
         let mut b: Builder = std::ptr::null_mut();
         if lib.create_builder(&mut b) != 0 || b.is_null() {
@@ -142,11 +153,10 @@ fn open_stream(lib: &Lib, rate: u32, user: *mut c_void) -> Option<Stream> {
         lib.set_performance_mode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
         lib.set_sharing_mode(b, AAUDIO_SHARING_MODE_SHARED);
         // `None` before API 28, where streams keep the default usage.
-        use crate::audio::session::SessionKind;
-        let usage = match crate::audio::session::kind() {
-            SessionKind::Media => AAUDIO_USAGE_MEDIA,
-            SessionKind::Transient => AAUDIO_USAGE_ASSISTANCE_SONIFICATION,
-            _ => AAUDIO_USAGE_GAME,
+        let usage = match usage {
+            Usage::Media => AAUDIO_USAGE_MEDIA,
+            Usage::Sonification => AAUDIO_USAGE_ASSISTANCE_SONIFICATION,
+            Usage::Game => AAUDIO_USAGE_GAME,
         };
         let _ = lib.set_usage(b, usage);
         lib.set_data_callback(b, data_cb, user);
@@ -172,12 +182,43 @@ fn reopen(state: &State) {
     }
     stream.0 = std::ptr::null_mut();
     let user = (state as *const State).cast_mut().cast();
-    if let Some(s) = open_stream(lib, state.rate, user) {
+    if let Some(s) = open_stream(lib, state.rate, session_usage(), user) {
         if !state.paused.load(Ordering::Relaxed) {
             unsafe { lib.request_start(s) };
         }
         stream.0 = s;
     }
+}
+
+/// Play as `usage` from now on: a stream keeps the usage it was opened
+/// with, so another is opened in its place. It is opened while the old one
+/// still plays and started once that one is closed (two running streams
+/// would take turns at the mixer), so what is heard of it is the time it
+/// takes to close a stream. If none opens, the old stream plays on as it
+/// was.
+fn change_usage(state: &State, usage: Usage) {
+    let Some(lib) = lib() else { return };
+    // Held throughout: a disconnection meanwhile reopens after this, as
+    // the session's kind by then.
+    let mut stream = super::lock(&state.stream);
+    if state.closed.load(Ordering::Acquire) {
+        return;
+    }
+    let user = (state as *const State).cast_mut().cast();
+    let Some(new) = open_stream(lib, state.rate, usage, user) else {
+        return;
+    };
+    unsafe {
+        if !stream.0.is_null() {
+            lib.request_stop(stream.0);
+            // Returns once the old stream's callbacks are over.
+            lib.close(stream.0);
+        }
+        if !state.paused.load(Ordering::Relaxed) {
+            lib.request_start(new);
+        }
+    }
+    stream.0 = new;
 }
 
 struct AAudio {
@@ -188,7 +229,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
     let lib = lib()?;
     // Open once to learn the device's rate, then for real with the render
     // function in place.
-    let probe = open_stream(lib, 0, std::ptr::null_mut())?;
+    let probe = open_stream(lib, 0, session_usage(), std::ptr::null_mut())?;
     let rate = unsafe { lib.get_sample_rate(probe) };
     unsafe { lib.close(probe) };
     let rate = if rate >= 8000 { rate as u32 } else { 48_000 };
@@ -200,7 +241,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         closed: AtomicBool::new(false),
     });
     let user = Arc::as_ptr(&state).cast_mut().cast();
-    let s = open_stream(lib, rate, user)?;
+    let s = open_stream(lib, rate, session_usage(), user)?;
     if unsafe { lib.request_start(s) } != 0 {
         unsafe { lib.close(s) };
         return None;
@@ -230,6 +271,10 @@ impl Device for AAudio {
                 }
             }
         }
+    }
+
+    fn reopen(&mut self, usage: Usage) {
+        change_usage(&self.state, usage);
     }
 }
 

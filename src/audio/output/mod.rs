@@ -28,6 +28,10 @@ pub(crate) trait Device: Send {
     /// Make the OS's objects again, after the system's audio server
     /// restarted and took them with it (iOS's media services reset).
     fn rebuild(&mut self) {}
+    /// Play as `usage` from now on, where a stream keeps the usage it was
+    /// opened with and so has to be opened again (Android); stopped if the
+    /// output is. Elsewhere the session's kind isn't the stream's business.
+    fn reopen(&mut self, _usage: super::session::Usage) {}
 }
 
 #[cfg(target_os = "android")]
@@ -108,6 +112,13 @@ pub(crate) fn set_paused_all(paused: bool) {
 pub(crate) fn rebuild_all() {
     for d in devices() {
         lock(&d).rebuild();
+    }
+}
+
+/// Open every output's stream again as `usage`.
+pub(crate) fn reopen_all(usage: super::session::Usage) {
+    for d in devices() {
+        lock(&d).reopen(usage);
     }
 }
 
