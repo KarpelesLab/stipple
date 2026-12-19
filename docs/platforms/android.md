@@ -271,12 +271,12 @@ and `println!` doesn't reach logcat yet (Stipple sends stdout there when its
 activity starts; log through liblog's `__android_log_write` instead, as the
 example does). The app's `JNI_OnLoad` and native methods must work without
 any of it, and keep what they share with the UI (the VPN's state, say) in
-their own statics or files. `platform::android::java_vm()` and
-`application_context()` answer there from Android 12; before, `java_vm()` is
-null until one of Stipple's own entry points has run, so keep the `JavaVM`
-that `JNI_OnLoad` is handed (or call `GetJavaVM` on a native method's
-`JNIEnv`). If the activity starts later, it runs in the same
-process. Native methods run on the thread Java calls them on (a component's
+their own statics or files. Stipple's own JNI (`platform::secure_store()`,
+`platform::android::application_context()`, `run_on_ui_thread`) needs the
+`JavaVM` there, which it only finds by itself from Android 12: hand it over
+from `JNI_OnLoad` with `platform::android::set_java_vm(vm)` (see
+[Without an activity](#calling-android-apis-yourself)). If the activity
+starts later, it runs in the same process. Native methods run on the thread Java calls them on (a component's
 callbacks are on the process's main thread, the activity's too); the
 `JNIEnv` they get is only good on that thread and for that call.
 
@@ -555,11 +555,28 @@ background (its manifest claims `stipple-demo`).
 checks it with `checkSelfPermission` and asks with `requestPermissions` from
 the same headless fragment the pickers use, whose
 `onRequestPermissionsResult` brings the answer back (a `NativeActivity` has
-none). Declare each one asked for:
+none), so `request`'s callback hears it: the place to do what waited for the
+permission (post a foreground service's notification again, which stays
+hidden if it was posted before `POST_NOTIFICATIONS` was granted). Declare
+each one asked for:
 
 ```xml
 <uses-permission android:name="android.permission.CAMERA"/>
 ```
+
+A permission that isn't granted is `NotDetermined` until the user has
+answered a prompt for it and `Denied` after (Stipple writes the answered ones
+down, in `stipple-permissions-asked` in the app's files directory, since
+Android doesn't tell the two apart); a request that was interrupted without
+an answer leaves it `NotDetermined`. `Permission::Notifications` is
+`POST_NOTIFICATIONS` from Android 13, and also follows the app's notification
+switch in the settings (`areNotificationsEnabled()`): granted but switched
+off is `Denied`. The switch is only read once the permission is granted,
+since Android 13 reports it off on an app that never asked; before Android
+13, where there is nothing to ask, it alone decides. `androiddemo`'s *Notify*
+logs the status and asks through `permission::request`;
+`test-on-device.sh` requires `NotDetermined` on a fresh install and `Denied`
+from the callback once the prompt is refused.
 
 `stipple::camera` uses Camera2 through the NDK (`libcamera2ndk.so`, with
 `libmediandk.so`'s `AImageReader` for the frames, both loaded at run time):
@@ -615,6 +632,7 @@ function is callable from any thread.
 | | What it gives | Who deletes it |
 |---|---|---|
 | `java_vm()` | The process's `JavaVM*` (`*mut JavaVM`). Attach your threads to it as you need. | Nobody: it lives as long as the process. |
+| `set_java_vm(vm)` | Hands Stipple the `JavaVM*` the app's `JNI_OnLoad` got, for a process started without the activity. | — |
 | `activity()` | `Option<jobject>`: the current activity, the `NativeActivity`. It changes when Android recreates the activity, and is `None` while there is none (before `onCreate`, after `onDestroy`, in a process started for a receiver or a service). | **The caller**: it's a new global reference each time (`DeleteGlobalRef`). |
 | `application_context()` | `Option<jobject>`: the application `Context`, for code that runs without an activity. | Nobody: it's Stipple's global reference, kept for the life of the process. |
 | `start_activity_for_result(intent, callback)` | Starts `intent` and calls `callback(result_code, data)` with what `onActivityResult` gets. | The caller keeps its `intent`; `data` is a local reference valid during the callback. |
@@ -675,10 +693,43 @@ before that. To get back to the `App` from there, use an `AppHandle`
 **Without an activity.** A process Android starts for a receiver or a service
 (an always-on VPN's `VpnService`, after a reboot) has no activity:
 `activity()` is `None`, but `java_vm()` and `application_context()` still
-answer. The VM is kept from the first of Stipple's entry points that runs in
-the process, and from Android 12 asked of `libnativehelper`
-(`JNI_GetCreatedJavaVMs`) otherwise; the context is then
+answer, and so does what Stipple does over JNI without a window
+(`platform::secure_store()`). The VM is kept from the first of Stipple's entry
+points that runs in the process, and from Android 12 asked of
+`libnativehelper` (`JNI_GetCreatedJavaVMs`) otherwise; the context is then
 `ActivityThread.currentApplication()`.
+
+Before Android 12, when the process starts for one of the app's *own*
+components, none of Stipple's entry points has run and it can't find the VM:
+`java_vm()` is null, `application_context()` is `None`, the secure store
+answers `Unavailable`. The app has the VM, though, from its `JNI_OnLoad` (and
+from `GetJavaVM` on any native method's `JNIEnv`), so it hands it over with
+`set_java_vm`, once, before using any of that:
+
+```rust
+use std::ffi::c_void;
+use stipple::platform::android;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
+    // The VM this process runs in; null and repeated calls are ignored.
+    unsafe { android::set_java_vm(vm) };
+    0x0001_0006 // JNI_VERSION_1_6
+}
+```
+
+`JNI_OnLoad` runs when a Java class loads the library (`System.loadLibrary`
+in the service's static initializer), on the thread that loads it: for a
+component Android creates, the main thread. Called there, `set_java_vm` also
+starts watching the main thread's looper, so `run_on_ui_thread` works from
+any thread afterwards (called elsewhere, it only keeps the VM). Do it on
+every Android version: it costs nothing where Stipple would have found the VM
+anyway. It's `unsafe` because Stipple calls through the pointer: it must be
+the process's `JavaVM*`. [`examples/androidservice`](../../examples/androidservice)
+does it, and its service, started with no activity, writes and reads the
+secure store on a worker thread and runs a closure on the main thread
+(`test-on-device.sh`; passed on a local API 30 emulator, where `java_vm()`
+was null before the call).
 
 `examples/intentresult` asks for VPN consent this way, and
 `examples/intentresult/test-on-device.sh` drives it on an emulator: an intent

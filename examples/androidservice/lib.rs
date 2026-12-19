@@ -20,6 +20,16 @@
 //! - `androidservice: service started "TEXT" id=N (activity started: false)`
 //! - `androidservice: receiver ping "TEXT" (activity started: false)`
 //!
+//! Stipple's own JNI works there too, since `JNI_OnLoad` hands it the
+//! `JavaVM` (`platform::android::set_java_vm`; before Android 12 Stipple
+//! can't find it by itself in such a process). The service reads back a
+//! secret it writes to `platform::secure_store()` from a worker thread, which
+//! then runs a closure on Android's main thread:
+//!
+//! - `androidservice: java vm known before=BOOL after=true`
+//! - `androidservice: secure store "TEXT" context=true (activity started: false)`
+//! - `androidservice: ran on the main thread: true (activity started: false)`
+//!
 //! An app widget (`PingWidget`), whose layout, label and provider info are
 //! the app's own resources (`res/`, compiled by `cargo-stipple` with
 //! `aapt2`), logs `androidservice: widget update label="Stipple ping"
@@ -41,6 +51,7 @@
 mod app {
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use stipple::platform::android as java;
     use stipple::platform::backend::android::{self, ANativeActivity};
     use stipple::prelude::*;
 
@@ -119,6 +130,14 @@ mod app {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn JNI_OnLoad(vm: JavaVm, _reserved: *mut c_void) -> c_int {
         log("JNI_OnLoad");
+        // Hand Stipple the VM: in a process started for the service or the
+        // receiver alone it has no other way to find it before Android 12,
+        // and its secure store, application_context() and run_on_ui_thread
+        // need it. (`before` is only to show that.)
+        let before = !java::java_vm().is_null();
+        unsafe { java::set_java_vm(vm.cast()) };
+        let after = !java::java_vm().is_null();
+        log(&format!("java vm known before={before} after={after}"));
         unsafe {
             let get_env: unsafe extern "C" fn(JavaVm, *mut Env, c_int) -> c_int =
                 func(vm, VM_GET_ENV);
@@ -153,6 +172,34 @@ mod app {
     unsafe extern "C" fn service_started(env: Env, _class: JObject, text: JObject, id: c_int) {
         let text = unsafe { string(env, text) };
         log(&format!("service started {text:?} id={id}"));
+        // Stipple's own JNI, with no activity: a secret written and read
+        // back on a worker thread (which Stipple attaches to the VM for the
+        // call), then a closure on Android's main thread.
+        std::thread::spawn(move || {
+            let store = stipple::platform::secure_store();
+            let read = store
+                .set("androidservice-ping", text.as_bytes())
+                .and_then(|()| store.get("androidservice-ping"));
+            let context = java::application_context().is_some();
+            match read {
+                Ok(Some(bytes)) => log(&format!(
+                    "secure store {:?} context={context}",
+                    String::from_utf8_lossy(&bytes)
+                )),
+                other => log(&format!("secure store failed: {other:?} context={context}")),
+            }
+            let queued = java::run_on_ui_thread(|| {
+                let main = std::process::id() == unsafe { gettid() } as u32;
+                log(&format!("ran on the main thread: {main}"));
+            });
+            if !queued {
+                log("run_on_ui_thread: the main thread isn't watched");
+            }
+        });
+    }
+
+    unsafe extern "C" {
+        fn gettid() -> c_int;
     }
 
     /// `PingReceiver.ping(String)`, found by its name. Returns the reply the

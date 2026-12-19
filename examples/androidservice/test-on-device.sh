@@ -19,7 +19,12 @@
 #    starts it for the app's Java PingService alone, whose static initializer
 #    loads the library; the library's JNI_OnLoad binds the service's native
 #    method with RegisterNatives, and the Rust side logs the call, with
-#    ANativeActivity_onCreate never run.
+#    ANativeActivity_onCreate never run. JNI_OnLoad hands Stipple the JavaVM
+#    (platform::android::set_java_vm), so Stipple's own JNI works there: the
+#    service writes a secret to platform::secure_store() and reads it back on
+#    a worker thread, and runs a closure on Android's main thread. Before
+#    Android 12 Stipple doesn't find the VM by itself in that process
+#    ("before=false").
 # 3. A receiver: `am broadcast` to PingReceiver, whose native method is found
 #    by name; the Rust side logs it and its reply comes back as the
 #    broadcast's result data.
@@ -96,6 +101,12 @@ check "JNI_OnLoad ran without the activity" \
   wait_for 'androidservice: JNI_OnLoad \(activity started: false\)' 30
 check "the service's native method (RegisterNatives) ran without the activity" \
   wait_for 'androidservice: service started "boot" id=[0-9]+ \(activity started: false\)' 30
+check "Stipple has the JavaVM the app handed it (set_java_vm)" \
+  wait_for 'androidservice: java vm known before=(true|false) after=true' 30
+check "the secure store works without the activity" \
+  wait_for 'androidservice: secure store "boot" context=true \(activity started: false\)' 30
+check "run_on_ui_thread works without the activity" \
+  wait_for 'androidservice: ran on the main thread: true \(activity started: false\)' 30
 check "no activity was created" bash -c "! adb logcat -d -s androidservice:I | grep -q ANativeActivity_onCreate"
 
 # 3. The receiver (an explicit broadcast; -f 0x20, FLAG_INCLUDE_STOPPED_PACKAGES,

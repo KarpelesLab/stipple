@@ -763,7 +763,11 @@ the Java main thread, and `start_activity_for_result`, whose callback survives
 the activity being recreated meanwhile. `examples/intentresult` asks for VPN
 consent (`VpnService.prepare`), cancels it, then agrees after a font-scale
 change recreated the activity under the dialog: passed on local API 34 and 30
-emulators; CI runs it on API 34, 33 and 30, not blocking yet. See
+emulators; CI runs it on API 34, 33 and 30, not blocking yet. In a process
+started without the activity (a service, a receiver), the app hands over the
+`JavaVM` from its `JNI_OnLoad` (`set_java_vm`), which Stipple can't find by
+itself there before Android 12; `examples/androidservice` then uses the secure
+store from its service (passed on a local API 30 emulator). See
 [platforms/android.md](platforms/android.md#calling-android-apis-yourself).
 ⁸⁸ Custom schemes, universal links (iOS) and verified App Links (Android),
 claimed with cargo-stipple's `url-schemes` and `associated-domains`. iOS
