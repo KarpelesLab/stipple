@@ -362,6 +362,16 @@ back from the GPU, or drawn on the CPU), and the app says so once on
 stderr; other windows still present straight. iOS and the web ignore both
 settings.
 
+Where the window isn't transparent after all (X11 with no compositing
+manager: the window has the root's visual, and nothing would blend its
+frame), a translucent background shows as its own color, opaque, with the
+CPU and with the GPU renderers alike: the GPU's frame, which is
+premultiplied, is drawn over the background's color at full alpha rather
+than shown darkened by an alpha nothing applies (a wholly clear background
+is black). The compositing manager is looked for once, when the app
+starts: one that starts or stops later doesn't change the windows already
+open, with any renderer.
+
 `cargo run --example glass` opens a translucent window whose slider sets the
 background's opacity (`--blur` blurs what is behind, `--opacity N` starts at
 N%).
@@ -458,6 +468,11 @@ Under the GPU renderers, what was checked, by hand:
   255,0,255, then 249,173,250, then 247,247,248. Vulkan there was NVIDIA's,
   which offers only an opaque `compositeAlpha` on Xvfb: it fell back to the
   window's bitmap, as it says on stderr.
+- X11, Xvfb with no compositing manager (no window manager, and xfwm4 with
+  its compositor off), the same pixel: the CPU, OpenGL ES (llvmpipe) and
+  Vulkan (NVIDIA's, presenting straight to the opaque window) give 0,0,0 at
+  0% and 247,247,248 at 70% and 100%. The GPU renderers gave 173,173,174 at
+  70% before.
 - Android's emulator (API 34, SwiftShader), `examples/glass/test-android.sh`:
   the CPU, Vulkan (`INHERIT`) and OpenGL ES give the same background over
   the wallpaper (177,177,181 at 70%), the GPU renderers presenting straight.
@@ -466,9 +481,9 @@ Not run yet with this code: Direct3D 11 through DirectComposition (it is
 build-checked for Windows only), Wayland's `dma-buf`s with alpha, and a
 Vulkan swapchain with a premultiplied `compositeAlpha` on X11 (Mesa's); the
 choice of format and of `compositeAlpha` is unit-tested. CI has a check for
-each, comparing the GPU's frame with the CPU's (X11 under `xcompmgr`, sway,
-Windows on WARP over a window behind, the Android emulator), non-blocking
-until they have passed on master.
+each, comparing the GPU's frame with the CPU's (X11 under `xcompmgr` and
+with no compositing manager, sway, Windows on WARP over a window behind,
+the Android emulator), non-blocking until they have passed on master.
 
 `multiwindow --selftest` changes its windows while it runs: the first
 window's title follows the state, the second is retitled, moved to 360,260

@@ -15,6 +15,37 @@ use crate::geometry::{Rect, ScaleFactor};
 use crate::platform::GpuLayer;
 use crate::render::{Color, Pixmap, Scene};
 
+/// Whether nothing blends `layer`'s frames over what is behind the window:
+/// it wasn't asked to be transparent, or was on a system that shows no
+/// window as one (X11 with no compositing manager, where the backend gives
+/// the window the root's visual instead of the ARGB one). The layers that
+/// don't say are taken to keep their frames' alpha.
+pub(crate) fn layer_is_opaque(layer: &GpuLayer) -> bool {
+    match *layer {
+        GpuLayer::X11 { alpha, .. }
+        | GpuLayer::Android { alpha, .. }
+        | GpuLayer::Hwnd { alpha, .. } => !alpha,
+        _ => false,
+    }
+}
+
+/// The color to clear a frame presented to `layer` to. A frame is drawn
+/// premultiplied, and an opaque window shows its colors as they are, alpha
+/// ignored: a translucent `background` would come out darkened, as if over
+/// black. The CPU's frame, in straight alpha, shows the background's own
+/// color there, so an opaque window's frame is drawn over just that; and a
+/// wholly clear background, which has no color left in the CPU's frame,
+/// over black.
+pub(crate) fn presented_background(background: Color, layer: &GpuLayer) -> Color {
+    if !layer_is_opaque(layer) {
+        background
+    } else if background.a == 0 {
+        Color::rgb(0, 0, 0)
+    } else {
+        background.with_alpha(255)
+    }
+}
+
 /// A GPU API Stipple can render with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Api {
@@ -512,6 +543,7 @@ impl GpuRenderer {
         dirty: Option<[i32; 4]>,
     ) -> Result<(), GpuError> {
         self.lost()?;
+        let background = presented_background(background, layer);
         let mut plan = self.plan(scene, background, scale);
         let frame = self.exec.present(&mut plan, layer, scale, dirty);
         self.counted(frame)
@@ -633,6 +665,59 @@ mod tests {
             log.region(1, SIZE, Some([-5, 90, 10, 120])),
             Some([0, 90, 10, 100])
         );
+    }
+
+    #[test]
+    fn an_opaque_windows_frame_is_drawn_over_an_opaque_background() {
+        let glass = Color::rgba(247, 247, 248, 178);
+        // X11 with a compositing manager: the ARGB visual keeps the alpha.
+        let argb = GpuLayer::X11 {
+            window: 1,
+            alpha: true,
+        };
+        assert!(!layer_is_opaque(&argb));
+        assert_eq!(presented_background(glass, &argb), glass);
+        // Without one the window has the root's visual: nothing blends its
+        // frame, so the background is its own color, not darkened by alpha.
+        let root = GpuLayer::X11 {
+            window: 1,
+            alpha: false,
+        };
+        assert!(layer_is_opaque(&root));
+        assert_eq!(
+            presented_background(glass, &root),
+            Color::rgb(247, 247, 248)
+        );
+        // A clear background is black, as in the CPU's frame.
+        assert_eq!(
+            presented_background(glass.with_alpha(0), &root),
+            Color::rgb(0, 0, 0)
+        );
+        assert_eq!(
+            presented_background(glass.with_alpha(1), &root),
+            Color::rgb(247, 247, 248)
+        );
+        // An opaque background is left alone either way.
+        let solid = Color::rgb(10, 20, 30);
+        assert_eq!(presented_background(solid, &root), solid);
+        assert_eq!(presented_background(solid, &argb), solid);
+        // Android and Windows say the same of their windows.
+        let android = |alpha| GpuLayer::Android {
+            window: std::ptr::null_mut(),
+            size: (1, 1),
+            content: [0, 0, 1, 1],
+            alpha,
+        };
+        assert_eq!(presented_background(glass, &android(true)), glass);
+        assert_eq!(presented_background(glass, &android(false)).a, 255);
+        let hwnd = |alpha| GpuLayer::Hwnd {
+            hwnd: std::ptr::null_mut(),
+            alpha,
+        };
+        assert_eq!(presented_background(glass, &hwnd(true)), glass);
+        assert_eq!(presented_background(glass, &hwnd(false)).a, 255);
+        // Layers that don't say (the web's canvas) keep what they are given.
+        assert_eq!(presented_background(glass, &GpuLayer::Web), glass);
     }
 
     #[test]

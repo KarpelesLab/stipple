@@ -2097,6 +2097,44 @@ jobs:
           done
           [ "$(px visual_output/stipple-x11-glass-${{ matrix.renderer }}-0.png)" != "$(px visual_output/stipple-x11-glass-${{ matrix.renderer }}-100.png)" ]
 
+      # The same window with no compositing manager: it is opaque (the
+      # root's visual), nothing blends its frame, and ${{ matrix.api }}
+      # draws it over the background's own color as the CPU's frame shows
+      # it, not premultiplied over black (173 for 247 at 70%). Not blocking
+      # yet.
+      - name: A transparent window with no compositing manager, presented with ${{ matrix.api }}
+        continue-on-error: true
+        env:
+          DISPLAY: ":99"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+          STIPPLE_X11_DEBUG: "1"
+        run: |
+          cargo build --release --example glass --features gl,vk
+          for r in ${{ matrix.renderer }} software; do
+            for o in 0 70 100; do
+              STIPPLE_RENDERER=$r ./target/release/examples/glass --opacity $o > visual_output/glass-nocm-$r-$o.log 2>&1 &
+              GLASS_PID=$!
+              sleep 5
+              import -window root -crop 960x640+0+0 +repage visual_output/stipple-x11-glass-nocm-$r-$o.png
+              kill "$GLASS_PID" 2>/dev/null || true
+              sleep 1
+            done
+          done
+          LOG=visual_output/glass-nocm-${{ matrix.renderer }}-70.log
+          grep -v "raw key" "$LOG" | grep "stipple: \|compositing manager" | head -20
+          grep -q 'compositing manager: false' "$LOG"
+          grep -q "stipple: presenting with ${{ matrix.api }} straight to the window" "$LOG"
+          px() { convert "$1" -format '%[fx:round(255*p{20,20}.r)] %[fx:round(255*p{20,20}.g)] %[fx:round(255*p{20,20}.b)]' info:; }
+          for o in 0 70 100; do
+            gpu=$(px visual_output/stipple-x11-glass-nocm-${{ matrix.renderer }}-$o.png)
+            cpu=$(px visual_output/stipple-x11-glass-nocm-software-$o.png)
+            echo "background at $o% with no compositing manager: ${{ matrix.api }} $gpu, CPU $cpu"
+            echo "$gpu $cpu" | awk '{ for (i = 1; i <= 3; i++) { d = $i - $(i + 3); if (d < -3 || d > 3) exit 1 } }'
+          done
+          # Opaque: 70% shows the background's color, as 100% does.
+          [ "$(px visual_output/stipple-x11-glass-nocm-${{ matrix.renderer }}-70.png)" = "$(px visual_output/stipple-x11-glass-nocm-${{ matrix.renderer }}-100.png)" ]
+
       - name: Frame pacing drawn with ${{ matrix.api }}; idle, no GPU work
         env:
           DISPLAY: ":99"

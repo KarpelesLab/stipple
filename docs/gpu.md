@@ -95,7 +95,10 @@ that DirectComposition shows over the window, a Vulkan swapchain with a
 premultiplied `compositeAlpha` (or `INHERIT`), an EGL window surface whose
 config has alpha, or Wayland `dma-buf`s of a format with alpha. Where the
 window's surface can't keep the alpha, that window alone goes through its
-bitmap (read back), which does. OpenGL ES on X11 and both renderers on
+bitmap (read back), which does. A window that is opaque after all (asked
+to be transparent on X11 with no compositing manager) has its frame drawn
+over the background's color at full alpha, as the CPU's frame shows there.
+OpenGL ES on X11 and both renderers on
 Android's emulator were checked against the CPU's frame; Direct3D 11's,
 Wayland's and Vulkan's on X11 await CI. See
 [windows-and-cursors.md](windows-and-cursors.md#translucent-windows) and
