@@ -16,6 +16,14 @@
 //! `Commit`, the composition as `Preedit`, highlighted where the input method
 //! marks its target clause (display attributes) or else at its selection.
 //!
+//! What an input method deletes is deleted as it asked, in the document's
+//! own units: TSF's ranges are UTF-16 offsets and an edit control (and
+//! RichEdit) applies them as given, without widening them to a grapheme
+//! cluster, since the input method goes on addressing the document by the
+//! offsets it expects. The one thing kept whole is a surrogate pair: the
+//! App's text is UTF-8, where half a pair doesn't exist, so an edit that
+//! would start or end inside one takes the pair (see [`diff`]).
+//!
 //! The App reports its field with `Window::set_ime` after it has applied the
 //! events, and [`TextStore::sync`] compares that with the text it predicted:
 //! the same means in step, an older prediction means the report came before
@@ -609,9 +617,25 @@ fn diff(app: &AppText, desired: &[u16], want: usize) -> (Edit, usize) {
     let k = (a.len() + want)
         .saturating_sub(desired.len())
         .clamp(lo, a.len());
+    // The edit is the App's, in UTF-8: neither end may be inside a
+    // surrogate pair (two emoji often share their high surrogate, or their
+    // low one), where there is no byte offset to give and half a character
+    // would be deleted and half inserted. The whole pair is edited instead.
+    let high = |u: Option<&u16>| u.is_some_and(|u| (0xD800..0xDC00).contains(u));
+    let low = |u: Option<&u16>| u.is_some_and(|u| (0xDC00..0xE000).contains(u));
+    let k = if k > c && low(a.get(k)) && high(a.get(k - 1)) {
+        k + 1
+    } else {
+        k
+    };
     let p = desired.len() + k - a.len();
     // Keep `a[..j]`, which is `desired[..j]`.
     let j = prefix.min(c).min(p);
+    let j = if j > 0 && high(a.get(j - 1)) && (low(a.get(j)) || low(desired.get(j))) {
+        j - 1
+    } else {
+        j
+    };
     let bytes = |s: &[u16]| String::from_utf16_lossy(s).len();
     let edit = Edit {
         before: bytes(&a[j..c]),
@@ -1059,5 +1083,51 @@ mod tests {
             }
         );
         assert_eq!(caret, 1);
+    }
+
+    /// One emoji replaced by another that shares its high surrogate (or
+    /// its low one): the edit takes the whole pair, not the half that
+    /// differs (which has no UTF-8 of its own).
+    #[test]
+    fn diff_never_splits_a_surrogate_pair() {
+        // U+1F600 is D83D DE00, U+1F601 D83D DE01, U+1F200 D83C DE00.
+        for (from, to) in [
+            ("a\u{1F600}b", "a\u{1F601}b"),
+            ("a\u{1F600}b", "a\u{1F200}b"),
+            ("a\u{1F600}", "a\u{1F601}"),
+            ("a\u{1F600}b", "ab"),
+            ("ab", "a\u{1F601}b"),
+        ] {
+            for caret in [1, 3] {
+                let caret = caret.min(u(from).len());
+                let app = AppText {
+                    text: u(from),
+                    caret,
+                    anchor: caret,
+                };
+                let (edit, _) = diff(&app, &u(to), u(to).len());
+                assert!(
+                    !edit.insert.contains('\u{FFFD}'),
+                    "{from} to {to}: {edit:?}"
+                );
+                let mut doc = (from.to_string(), byte_of(from, caret), None);
+                apply(
+                    &mut doc,
+                    &[
+                        Ime::DeleteSurrounding {
+                            before: edit.before,
+                            after: edit.after,
+                        },
+                        Ime::Commit(edit.insert.clone()),
+                    ],
+                );
+                assert_eq!(doc.0, to, "{from} to {to} from {caret}: {edit:?}");
+            }
+        }
+    }
+
+    /// The byte offset of UTF-16 offset `units` in `s`.
+    fn byte_of(s: &str, units: usize) -> usize {
+        String::from_utf16_lossy(&u(s)[..units]).len()
     }
 }

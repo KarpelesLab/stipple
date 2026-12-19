@@ -81,9 +81,19 @@ impl EditBuffer {
         self.insert(text);
     }
 
-    /// Delete `before` bytes before the caret and `after` bytes after it
-    /// (snapped to char boundaries), as one undo step. An input method asks
-    /// for this, for example to replace text it is re-converting.
+    /// Delete `before` bytes before the caret and `after` bytes after it,
+    /// as one undo step. An input method asks for this, for example to
+    /// replace text it is re-converting.
+    ///
+    /// The count is honoured as given, widened only to whole code points
+    /// (UTF-8 can't hold part of one, and so never half a surrogate pair):
+    /// not to grapheme clusters, unlike Backspace and Delete. The platforms'
+    /// own fields do the same with their input methods' requests (GTK counts
+    /// `delete_surrounding_text`'s bytes as code points, Android's
+    /// `deleteSurroundingText` takes the code units asked for, TSF's and
+    /// UIKit's ranges are replaced as given), and the input method counts on
+    /// it: it asked for what it means to replace, a jamo or the last code
+    /// point of a sequence at times, and goes on from the text it expects.
     pub fn delete_surrounding(&mut self, before: usize, after: usize) {
         self.anchor = None;
         let start = floor_boundary(&self.text, self.caret.saturating_sub(before));
@@ -218,5 +228,32 @@ mod tests {
         assert_eq!(b.caret(), 1);
         assert!(b.undo());
         assert_eq!(b.text(), "héllo");
+    }
+
+    /// An input method's count isn't widened to the cluster (it knows what
+    /// it asked for), only to whole code points.
+    #[test]
+    fn delete_surrounding_takes_what_was_asked_of_a_cluster() {
+        // A family: man, joiner, woman; then a decomposed é.
+        let family = "\u{1F468}\u{200D}\u{1F469}";
+        let mut b = EditBuffer::from_text(&format!("{family}e\u{301}"));
+        b.place_caret(family.len());
+        // The woman and her joiner before the caret, the e after it: the
+        // man and the accent stay.
+        b.apply(&KeyInput::DeleteSurrounding {
+            before: 7,
+            after: 1,
+        });
+        assert_eq!(b.text(), "\u{1F468}\u{301}");
+        assert_eq!(b.caret(), 4);
+        // A count that ends inside a code point takes all of it.
+        b.apply(&KeyInput::DeleteSurrounding {
+            before: 1,
+            after: 1,
+        });
+        assert_eq!(b.text(), "");
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.text(), format!("{family}e\u{301}"));
     }
 }

@@ -200,6 +200,13 @@ pub(super) fn handle(
                 conn.text_input.commit = Some(text);
             }
         }
+        // In bytes around the cursor, passed on as counted: GTK and Qt turn
+        // the bytes into code points and delete those, without widening to
+        // a grapheme cluster, and the input method (a Hangul one taking
+        // back a syllable, one re-converting a word) goes on from the text
+        // it expects. The field keeps code points whole (the protocol asks
+        // the input method for UTF-8 boundaries; one that misses gets the
+        // whole character).
         DELETE_SURROUNDING_TEXT => {
             conn.text_input.delete = Some((word(0), word(4)));
         }

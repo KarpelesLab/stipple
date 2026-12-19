@@ -676,6 +676,8 @@ impl RichEditor {
                 self.nav.set_preedit(text, *cursor);
                 self.history.open = None;
             }
+            // As asked, widened to whole code points but not to clusters:
+            // see `EditBuffer::delete_surrounding`.
             KeyInput::DeleteSurrounding { before, after } => {
                 let c = self.nav.caret;
                 let t = &self.doc.text;

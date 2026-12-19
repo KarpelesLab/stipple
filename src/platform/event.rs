@@ -817,6 +817,9 @@ pub enum Ime {
     Commit(String),
     /// Delete `before` bytes before the caret and `after` bytes after it (the
     /// preedit not counted), as Wayland's `text-input-v3` asks some IMEs to.
+    /// The field deletes what is asked, widened to whole code points only:
+    /// not to grapheme clusters, which the input method may mean to take
+    /// part of (the platforms' own fields don't widen either).
     DeleteSurrounding { before: usize, after: usize },
     /// Select `anchor..caret` (byte indices into the field's text, the caret
     /// being the moving end; equal for a plain caret), as an assistive

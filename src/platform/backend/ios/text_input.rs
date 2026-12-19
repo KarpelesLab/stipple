@@ -406,6 +406,12 @@ extern "C" fn text_in_range(_this: Id, _cmd: Sel, r: Id) -> Id {
 /// `replaceRange:withText:`: autocorrect, QuickType and dictation replacing
 /// a word. Expressed as deleting around the caret and committing, which only
 /// works for a range that touches the caret; others are ignored.
+///
+/// The range is UIKit's, in UTF-16, made from the positions this document
+/// gave it, and it is replaced as given (not widened to grapheme clusters:
+/// `UITextField` replaces what it is told too, and what follows from the
+/// keyboard counts on it). An end inside a surrogate pair moves to the
+/// pair's end, since the text is UTF-8.
 extern "C" fn replace_range(_this: Id, _cmd: Sel, r: Id, text: Id) {
     let text = unsafe { string_arg(text) };
     let Some((a, b)) = range_of(r) else {

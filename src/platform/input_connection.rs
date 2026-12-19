@@ -275,6 +275,16 @@ impl Editor {
 
     /// `deleteSurroundingText`: delete `before` UTF-16 units before the
     /// selection and `after` after it (the composition stays).
+    ///
+    /// The request is honoured as counted, not widened to grapheme
+    /// clusters: Android's own fields (`BaseInputConnection`, so `TextView`)
+    /// delete exactly the code units asked for, and the keyboard goes on
+    /// from what it believes the text to be (it works out itself how much a
+    /// Backspace takes of an emoji sequence, and may well mean to take one
+    /// code point from a cluster). The exception is a surrogate pair, which
+    /// `TextView` would cut (leaving a lone surrogate, as the documentation
+    /// warns keyboards) and UTF-8 text can't: a pair the count reaches only
+    /// half of stays whole, and nothing past it is deleted.
     pub(crate) fn delete_surrounding(&mut self, before: usize, after: usize) -> Vec<Ime> {
         let (s, e) = self.selection();
         let head = &self.text[..s];
@@ -283,7 +293,10 @@ impl Editor {
         self.delete_bytes(head.len() - b, a)
     }
 
-    /// `deleteSurroundingTextInCodePoints`: the same, in characters.
+    /// `deleteSurroundingTextInCodePoints`: the same, in code points, as
+    /// the platform counts them (`BaseInputConnection` walks code points,
+    /// not clusters): two code points before a family emoji's end are its
+    /// last person and the joiner, which is what the keyboard asked for.
     pub(crate) fn delete_surrounding_chars(&mut self, before: usize, after: usize) -> Vec<Ime> {
         let (s, e) = self.selection();
         let b: usize = self.text[..s]
@@ -469,6 +482,50 @@ mod tests {
         );
         assert_eq!(e.editable(), "");
         assert_eq!(e.delete_surrounding(3, 3), [], "nothing to delete");
+    }
+
+    /// What the keyboard counts is what goes: clusters aren't widened to
+    /// (Android's own fields don't), and a surrogate pair is never cut.
+    #[test]
+    fn deleting_around_the_caret_honours_the_count_but_keeps_pairs_whole() {
+        // A family: man, joiner, woman (5 UTF-16 units, 11 bytes).
+        let family = "\u{1F468}\u{200D}\u{1F469}";
+        let text = format!("a{family}b");
+        // Three units before the caret: the woman and the joiner, though
+        // they are part of one cluster with the man.
+        let mut e = editor(&text, 1 + family.len());
+        assert_eq!(
+            e.delete_surrounding(3, 0),
+            [Ime::DeleteSurrounding {
+                before: 7,
+                after: 0
+            }]
+        );
+        assert_eq!(e.text, "a\u{1F468}b");
+        // One unit is half of the man: he stays, whole.
+        assert_eq!(e.delete_surrounding(1, 0), []);
+        assert_eq!(e.text, "a\u{1F468}b");
+        // And after the caret the same.
+        let mut e = editor(&text, 1);
+        assert_eq!(e.delete_surrounding(0, 1), []);
+        assert_eq!(
+            e.delete_surrounding(0, 3),
+            [Ime::DeleteSurrounding {
+                before: 0,
+                after: 7
+            }]
+        );
+        assert_eq!(e.text, "a\u{1F469}b");
+        // In code points: two of the family's three.
+        let mut e = editor(&text, 1 + family.len());
+        assert_eq!(
+            e.delete_surrounding_chars(2, 0),
+            [Ime::DeleteSurrounding {
+                before: 7,
+                after: 0
+            }]
+        );
+        assert_eq!(e.text, "a\u{1F468}b");
     }
 
     #[test]
