@@ -1,5 +1,6 @@
 //! A password field: a single-line text field that shows a bullet per
-//! character, keeps its text off the clipboard and out of the input method,
+//! character (a grapheme cluster: an emoji sequence or an accented letter is
+//! one bullet, as it is one stop of the caret), keeps its text off the clipboard and out of the input method,
 //! and can be revealed with an eye button.
 
 use std::cell::RefCell;
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 use crate::core::{Align, Axis, Cx, Element, KeyInput, Role};
 use crate::geometry::Insets;
-use crate::render::{Color, Svg, TextDirection};
+use crate::render::{Color, Svg, TextDirection, grapheme};
 use crate::style::Theme;
 
 use super::{EditBuffer, field_text};
@@ -102,8 +103,9 @@ impl PasswordField {
         self.revealed = !self.revealed;
     }
 
-    /// The text as the field draws it: a bullet per character, or the text
-    /// itself while revealed.
+    /// The text as the field draws it: a bullet per character (per grapheme
+    /// cluster, so the bullets are the caret's stops), or the text itself
+    /// while revealed.
     pub fn shown(&self) -> String {
         if self.revealed {
             self.buffer.text().to_string()
@@ -155,7 +157,7 @@ impl PasswordField {
         let index = if self.revealed {
             shown_index.min(self.buffer.text().len())
         } else {
-            byte_of_char(self.buffer.text(), shown_index / BULLET.len_utf8())
+            byte_of_cluster(self.buffer.text(), shown_index / BULLET.len_utf8())
         };
         if extend {
             self.buffer.extend_to(index);
@@ -170,19 +172,30 @@ impl PasswordField {
         if self.revealed {
             return (b.caret(), b.selection());
         }
-        let at = |i: usize| b.text()[..i].chars().count() * BULLET.len_utf8();
+        // The caret and the selection's ends are at cluster edges, so the
+        // clusters before one are the bullets before it.
+        let at = |i: usize| grapheme::count(&b.text()[..i]) * BULLET.len_utf8();
         (at(b.caret()), b.selection().map(|(s, e)| (at(s), at(e))))
     }
 }
 
-/// A bullet per character of `text`.
+/// A bullet per character of `text`: per grapheme cluster, the unit the
+/// caret steps and Delete deletes by, so each bullet is one caret stop (and
+/// the bullets don't tell an emoji sequence from a letter).
 fn mask(text: &str) -> String {
-    std::iter::repeat_n(BULLET, text.chars().count()).collect()
+    std::iter::repeat_n(BULLET, grapheme::count(text)).collect()
 }
 
-/// The byte offset of character `n` of `text` (its length past the end).
-fn byte_of_char(text: &str, n: usize) -> usize {
-    text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
+/// The byte offset of cluster `n` of `text` (its length past the end).
+fn byte_of_cluster(text: &str, n: usize) -> usize {
+    let mut at = 0;
+    for _ in 0..n {
+        if at == text.len() {
+            break;
+        }
+        at = grapheme::next_boundary(text, at);
+    }
+    at
 }
 
 thread_local! {
@@ -333,6 +346,41 @@ mod tests {
         pw.set_revealed(true);
         assert_eq!(pw.shown(), "héllo");
         assert_eq!(pw.shown_marks().1, Some(("hé".len(), "héll".len())));
+    }
+
+    #[test]
+    fn a_cluster_is_one_bullet() {
+        // A family, a decomposed é, a flag, a keycap: seven clusters with
+        // the letters around them.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let text = format!("a{family}e\u{301}\u{1F1EF}\u{1F1F5}1\u{FE0F}\u{20E3}z");
+        let mut pw = PasswordField::new();
+        pw.apply(&KeyInput::Text(text.clone()));
+        assert_eq!(pw.shown(), "••••••");
+        assert_eq!(pw.shown_marks().0, 6 * 3, "the caret after the last");
+        // Every stop of the caret is a bullet's edge, and a click there
+        // puts the caret back where it was.
+        pw.apply(&KeyInput::Home);
+        for bullet in 0..=6 {
+            assert_eq!(pw.shown_marks().0, bullet * 3);
+            let caret = pw.buffer.caret();
+            pw.place(bullet * 3, false);
+            assert_eq!(pw.buffer.caret(), caret);
+            pw.apply(&KeyInput::Right);
+        }
+        // A click after the second bullet is after the family, and a drag
+        // to the fourth's end selects the é and the flag.
+        pw.place(2 * 3, false);
+        assert_eq!(pw.buffer.caret(), 1 + family.len());
+        pw.place(4 * 3, true);
+        assert_eq!(pw.shown_marks().1, Some((6, 12)));
+        assert_eq!(
+            pw.buffer.selection(),
+            Some((1 + family.len(), 1 + family.len() + 11))
+        );
+        // Past the end is the end.
+        pw.place(99, false);
+        assert_eq!(pw.buffer.caret(), text.len());
     }
 
     #[test]
