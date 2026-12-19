@@ -3576,7 +3576,7 @@ jobs:
           cargo build --release --example glass
           foreach ($o in 0, 100) {
             .github\scripts\capture-window.ps1 -Exe target\release\examples\glass.exe `
-              -Out "visual_output\glass-windows-$o.png" -Title "Glass" -Arguments "--opacity $o"
+              -Out "visual_output\glass-windows-$o.png" -Title "Glass" -Arguments "--opacity $o" -Topmost
           }
           Add-Type -AssemblyName System.Drawing
           $clear = [System.Drawing.Bitmap]::new((Join-Path $PWD "visual_output\glass-windows-0.png")).GetPixel(30, 120)
