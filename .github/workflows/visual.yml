@@ -7200,9 +7200,13 @@ jobs:
 
       # An app with its own Java Service and BroadcastReceiver (cargo-stipple's
       # android.java and android.manifest-fragment), for
-      # examples/androidservice/test-on-device.sh on API 34.
+      # examples/androidservice/test-on-device.sh on API 34, and on API 30:
+      # before Android 12 Stipple doesn't find the JavaVM by itself in a
+      # process started for the service alone, so what the service does there
+      # (the secure store, run_on_ui_thread) rests on the VM the app's
+      # JNI_OnLoad hands over (platform::android::set_java_vm).
       - name: Package androidservice for the emulator
-        if: matrix.api-level == 34
+        if: matrix.api-level == 34 || matrix.api-level == 30
         run: tools/package/cargo-stipple android --abi x86_64 --example androidservice --config examples/androidservice/package.toml --out androidservice
 
       # The same with Android libraries (package-libraries.sh fetches
@@ -7302,6 +7306,9 @@ jobs:
             bash .github/billing/android/test-billing.sh stipple.apk visual_output || echo "::warning::test-billing.sh failed (non-blocking)"
             # The app's own Java Service and BroadcastReceiver calling into Rust, the service in a process with no activity: not blocking until it has passed on CI's emulators.
             if [ "${{ matrix.api-level }}" = 34 ]; then bash examples/androidservice/test-on-device.sh "androidservice/Stipple-service-1.0.0-universal.apk" visual_output || echo "::warning::androidservice's Java components didn't reach Rust on the emulator (non-blocking)"; fi
+            # The same before Android 12, where only set_java_vm gives Stipple the JavaVM in the service's process ("before=false"; the secure store and run_on_ui_thread with no activity are among the script's checks): not blocking until it has passed on CI's emulator.
+            if [ "${{ matrix.api-level }}" = 30 ]; then bash examples/androidservice/test-on-device.sh "androidservice/Stipple-service-1.0.0-universal.apk" visual_output || echo "::warning::androidservice's service didn't pass on API 30, where set_java_vm alone gives Stipple the JavaVM (non-blocking)"; fi
+            if [ "${{ matrix.api-level }}" = 30 ]; then grep -q 'java vm known before=false after=true' visual_output/androidservice-logcat.log || echo "::warning::on API 30 the service's process didn't log the JavaVM as unknown before set_java_vm and known after (non-blocking)"; fi
             # The same with AARs and a jar on its Java class path: androidx.startup runs the app's initializer with the library's own resource: not blocking until it has passed on CI's emulators.
             if [ "${{ matrix.api-level }}" = 34 ] && [ -f androidservice-libraries/Stipple-service-1.0.0-universal.apk ]; then LIBRARIES=1 bash examples/androidservice/test-on-device.sh "androidservice-libraries/Stipple-service-1.0.0-universal.apk" visual_output || echo "::warning::androidservice with Android libraries didn't pass on the emulator (non-blocking)"; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash .github/a11y/android/test-probe.sh a11yprobe.apk visual_output; fi
