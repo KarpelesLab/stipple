@@ -6,9 +6,18 @@
 //! second, checks the output pulled about as many frames as that takes, and
 //! prints `audiodemo selftest: ok` (CI runs it; with no sound device the null
 //! output stands in). `--expect-backend alsa` (or `coreaudio`, `null`, ...)
-//! also fails unless that output opened.
+//! also fails unless that output opened. It then stands in for the system
+//! and interrupts the session: the output must stop, start again when the
+//! interruption ends, and report both.
+//!
+//! On a phone the session line says when the system interrupted the sound (a
+//! call, another app playing) or turned it down, and every change is printed
+//! (`audiodemo: session Began`, in logcat on Android):
+//! `examples/audiodemo/test-on-device.sh` reads them back. `android.rs` is
+//! this example as an Android app.
 
 use std::time::{Duration, Instant};
+use stipple::audio::session::{self, Interruption, Signal};
 use stipple::audio::{
     Audio, Group, MusicParams, PlayParams, Sound, Tone, Voice, Waveform, note_frequency,
 };
@@ -190,6 +199,23 @@ fn view(state: &Demo, cx: &mut Cx<Demo>) -> Element {
                 stats.voices
             ),
         ),
+        label(
+            cx,
+            format!(
+                "Session: {:?}{}{}",
+                session::kind(),
+                if session::is_interrupted() {
+                    " · interrupted"
+                } else {
+                    ""
+                },
+                if session::is_ducked() {
+                    " · turned down"
+                } else {
+                    ""
+                },
+            ),
+        ),
         row(vec![
             effect(cx, "Coin", |f| &f.coin),
             effect(cx, "Jump", |f| &f.jump),
@@ -262,7 +288,65 @@ fn selftest(expect_backend: Option<&str>) -> Result<String, String> {
     if !demo.music.as_ref().is_some_and(Voice::is_playing) {
         return Err(format!("{line}; the music stopped"));
     }
-    Ok(line)
+    let session = session_selftest(&audio)?;
+    Ok(format!("{line}; {session}"))
+}
+
+/// Interrupt the session as the system would, and check the output stops,
+/// starts again, and the app is told.
+fn session_selftest(audio: &Audio) -> Result<String, String> {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = seen.clone();
+    session::on_interruption(move |change| s.lock().unwrap().push(change));
+    // Whether the output pulls anything within `within`.
+    let moves = |within: Duration| {
+        let from = audio.stats().frames;
+        let start = Instant::now();
+        while start.elapsed() < within {
+            if audio.stats().frames != from {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    };
+    session::simulate(Signal::Began);
+    if !session::is_interrupted() {
+        return Err("the session isn't interrupted".into());
+    }
+    // A buffer under way may finish; then nothing more is pulled.
+    let start = Instant::now();
+    while moves(Duration::from_millis(150)) {
+        if start.elapsed() > Duration::from_secs(5) {
+            return Err("the output still runs while interrupted".into());
+        }
+    }
+    let held = audio.stats().frames;
+    session::simulate(Signal::Ended {
+        should_resume: true,
+    });
+    if session::is_interrupted() || !moves(Duration::from_secs(5)) {
+        return Err("the output didn't start again after the interruption".into());
+    }
+    session::simulate(Signal::Duck(true));
+    let ducked = session::is_ducked();
+    session::simulate(Signal::Duck(false));
+    if !ducked || session::is_ducked() {
+        return Err("ducking didn't take, or didn't end".into());
+    }
+    let want = [
+        Interruption::Began,
+        Interruption::Ended {
+            should_resume: true,
+        },
+        Interruption::Ducked,
+        Interruption::Unducked,
+    ];
+    let seen = seen.lock().unwrap().clone();
+    if seen != want {
+        return Err(format!("the session reported {seen:?}"));
+    }
+    Ok(format!("session: interrupted at frame {held}, resumed"))
 }
 
 fn main() {
@@ -282,8 +366,16 @@ fn main() {
         }
         return;
     }
-    let demo = Demo::new(Audio::shared());
+    // Every change in the session, for whoever reads the log (logcat on
+    // Android). The default policy does the pausing and resuming.
+    session::on_interruption(|change| println!("audiodemo: session {change:?}"));
+    #[allow(unused_mut)]
+    let mut demo = Demo::new(Audio::shared());
     demo.apply_volumes();
+    // On a phone the music starts by itself, so there is something to
+    // interrupt (and the device test needs no tap).
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    demo.toggle_music();
     let app = App::new(demo, view)
         .title("Stipple Audio")
         .logical_size(Size::new(560.0, 420.0));

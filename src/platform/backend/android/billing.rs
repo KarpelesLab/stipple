@@ -481,7 +481,12 @@ pub(super) unsafe extern "C" fn invoke(
                         &[JValue { z: same as u8 }],
                     )
                 }
-                "toString" => jni.string("stipple billing listener"),
+                "toString" => jni.string("stipple listener"),
+                // The audio session's focus listener shares the handler.
+                "onAudioFocusChange" => {
+                    super::audio_focus::changed(jni, args.first().copied()?);
+                    None
+                }
                 _ => {
                     heard(jni, proxy, &name, &args);
                     None

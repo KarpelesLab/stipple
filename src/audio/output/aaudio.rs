@@ -1,9 +1,13 @@
 //! Android: AAudio (Android 8, API 26, and later), from `libaaudio.so`
 //! loaded at run time, so older devices start fine and play silence.
 //!
-//! A low-latency shared float stream with a data callback. When the stream
-//! is disconnected (headphones unplugged, the route changed), it's reopened
-//! on another thread, as AAudio asks, at the same rate.
+//! A low-latency shared float stream with a data callback, with the usage
+//! of the [session's kind](crate::audio::session::SessionKind). When the
+//! stream is disconnected (headphones unplugged, the route changed), it's
+//! reopened on another thread, as AAudio asks, at the same rate. The audio
+//! focus is the [session](crate::audio::session)'s business, through
+//! `backend::android::audio_focus`; it pauses this stream while the focus
+//! is away.
 
 use super::{Device, Render};
 use std::ffi::c_void;
@@ -18,6 +22,8 @@ type ErrorCallback = unsafe extern "C" fn(Stream, *mut c_void, i32);
 const AAUDIO_FORMAT_PCM_FLOAT: i32 = 2;
 const AAUDIO_PERFORMANCE_MODE_LOW_LATENCY: i32 = 12;
 const AAUDIO_SHARING_MODE_SHARED: i32 = 1;
+const AAUDIO_USAGE_MEDIA: i32 = 1;
+const AAUDIO_USAGE_ASSISTANCE_SONIFICATION: i32 = 13;
 const AAUDIO_USAGE_GAME: i32 = 14;
 const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
 const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
@@ -136,7 +142,13 @@ fn open_stream(lib: &Lib, rate: u32, user: *mut c_void) -> Option<Stream> {
         lib.set_performance_mode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
         lib.set_sharing_mode(b, AAUDIO_SHARING_MODE_SHARED);
         // `None` before API 28, where streams keep the default usage.
-        let _ = lib.set_usage(b, AAUDIO_USAGE_GAME);
+        use crate::audio::session::SessionKind;
+        let usage = match crate::audio::session::kind() {
+            SessionKind::Media => AAUDIO_USAGE_MEDIA,
+            SessionKind::Transient => AAUDIO_USAGE_ASSISTANCE_SONIFICATION,
+            _ => AAUDIO_USAGE_GAME,
+        };
+        let _ = lib.set_usage(b, usage);
         lib.set_data_callback(b, data_cb, user);
         lib.set_error_callback(b, error_cb, user);
         let mut s: Stream = std::ptr::null_mut();
@@ -194,6 +206,9 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         return None;
     }
     super::lock(&state.stream).0 = s;
+    // Headphones coming out are the session's to hear of; so is the audio
+    // focus, which it asks for once this output is counted.
+    crate::platform::backend::android::audio_focus::output_opened();
     Some(Box::new(AAudio { state }))
 }
 

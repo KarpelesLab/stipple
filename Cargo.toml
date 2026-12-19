@@ -280,6 +280,14 @@ name = "cameraview_android"
 path = "examples/cameraview/android.rs"
 crate-type = ["cdylib"]
 
+# examples/audiodemo as an Android app: libaudiodemo_android.so, which
+# `STIPPLE_APK_EXAMPLE=audiodemo_android examples/androiddemo/build-apk.sh`
+# packages with examples/audiodemo/AndroidManifest.xml.
+[[example]]
+name = "audiodemo_android"
+path = "examples/audiodemo/android.rs"
+crate-type = ["cdylib"]
+
 # examples/glass as an Android app: libglass_android.so, which
 # `STIPPLE_APK_EXAMPLE=glass_android examples/androiddemo/build-apk.sh`
 # packages with examples/glass/AndroidManifest.xml.

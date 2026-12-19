@@ -561,6 +561,7 @@ fn received(jni: &Jni, context: JObject, intent: JObject) -> Option<()> {
             )?;
             super::share::chosen(share as u32);
         }
+        super::audio_focus::NOISY_ACTION => super::audio_focus::becoming_noisy(),
         "android.intent.action.BOOT_COMPLETED"
         | "android.intent.action.LOCKED_BOOT_COMPLETED"
         | "android.intent.action.MY_PACKAGE_REPLACED" => {

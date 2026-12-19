@@ -60,6 +60,8 @@ use crate::render::{Pixmap, Surface};
 mod a11y;
 /// Scheduled notifications: `AlarmManager` and the broadcast receivers.
 mod alarm;
+/// Audio focus and the "becoming noisy" broadcast, for the audio session.
+pub(crate) mod audio_focus;
 /// Predictive back: the `OnBackInvokedCallback` (Android 13 and later).
 mod back;
 /// In-app purchases: the Play Billing Library over JNI.

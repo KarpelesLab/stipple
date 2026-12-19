@@ -1,9 +1,13 @@
 //! macOS and iOS: an output `AudioUnit` (the default output on macOS,
 //! RemoteIO on iOS) with a render callback, through AudioToolbox.
 //!
-//! On iOS the app's `AVAudioSession` is set to the ambient category first:
-//! game audio mixes with other apps' (the user's music keeps playing) and
-//! follows the silent switch.
+//! On iOS the app's `AVAudioSession` is given the category of the
+//! [session's kind](crate::audio::session::SessionKind) first (ambient for a
+//! game: its audio mixes with other apps' and follows the silent switch),
+//! and its notifications are observed: interruptions, the old output going
+//! away, the media services restarting. They go to the
+//! [session](crate::audio::session), which stops and restarts the unit
+//! through [`Device::set_paused`] and has it made again after a reset.
 
 use super::{Device, Render};
 use std::ffi::c_void;
@@ -140,17 +144,17 @@ unsafe extern "C" fn render_cb(
 struct CoreAudio {
     unit: AudioUnit,
     render: *mut Render,
+    /// The rate the mixer renders at, which the unit is told to take.
+    rate: u32,
     running: bool,
 }
 
 // SAFETY: the unit may be started, stopped and disposed from any thread.
 unsafe impl Send for CoreAudio {}
 
-pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device>> {
-    #[cfg(target_os = "ios")]
-    let session_rate = ios::activate_session();
-    #[cfg(not(target_os = "ios"))]
-    let session_rate: Option<f64> = None;
+/// A new output unit, taking stereo `f32` at `rate`, or at the session's or
+/// the hardware's rate when `rate` is `None`; the unit and that rate.
+fn new_unit(rate: Option<u32>, session_rate: Option<f64>) -> Option<(AudioUnit, u32)> {
     unsafe {
         let desc = AudioComponentDescription {
             component_type: K_AUDIO_UNIT_TYPE_OUTPUT,
@@ -167,22 +171,24 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         if AudioComponentInstanceNew(component, &mut unit) != 0 || unit.is_null() {
             return None;
         }
-        // The hardware's rate: the output side of the unit.
-        let mut hw = AudioStreamBasicDescription::default();
-        let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
-        let got = AudioUnitGetProperty(
-            unit,
-            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
-            K_AUDIO_UNIT_SCOPE_OUTPUT,
-            0,
-            (&raw mut hw).cast(),
-            &mut size,
-        );
-        let rate = session_rate
-            .filter(|r| *r >= 8000.0)
-            .or((got == 0 && hw.sample_rate >= 8000.0).then_some(hw.sample_rate))
-            .unwrap_or(48_000.0)
-            .round() as u32;
+        let rate = rate.unwrap_or_else(|| {
+            // The hardware's rate: the output side of the unit.
+            let mut hw = AudioStreamBasicDescription::default();
+            let mut size = std::mem::size_of::<AudioStreamBasicDescription>() as u32;
+            let got = AudioUnitGetProperty(
+                unit,
+                K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+                K_AUDIO_UNIT_SCOPE_OUTPUT,
+                0,
+                (&raw mut hw).cast(),
+                &mut size,
+            );
+            session_rate
+                .filter(|r| *r >= 8000.0)
+                .or((got == 0 && hw.sample_rate >= 8000.0).then_some(hw.sample_rate))
+                .unwrap_or(48_000.0)
+                .round() as u32
+        });
         let format = AudioStreamBasicDescription {
             sample_rate: f64::from(rate),
             format_id: K_AUDIO_FORMAT_LINEAR_PCM,
@@ -206,15 +212,21 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
             AudioComponentInstanceDispose(unit);
             return None;
         }
-        let render: *mut Render = Box::into_raw(Box::new(make(rate)));
-        let callback = AuRenderCallbackStruct {
-            input_proc: render_cb,
-            input_proc_ref_con: render.cast(),
-        };
-        let fail = |unit: AudioUnit, render: *mut Render| {
-            AudioComponentInstanceDispose(unit);
-            drop(Box::from_raw(render));
-        };
+        Some((unit, rate))
+    }
+}
+
+/// Give `unit` its render function and initialize it. Disposes of it if
+/// that fails.
+///
+/// # Safety
+/// `render` must stay valid until the unit is disposed.
+unsafe fn attach(unit: AudioUnit, render: *mut Render) -> bool {
+    let callback = AuRenderCallbackStruct {
+        input_proc: render_cb,
+        input_proc_ref_con: render.cast(),
+    };
+    unsafe {
         if AudioUnitSetProperty(
             unit,
             K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK,
@@ -225,20 +237,38 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         ) != 0
             || AudioUnitInitialize(unit) != 0
         {
-            fail(unit, render);
+            AudioComponentInstanceDispose(unit);
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device>> {
+    #[cfg(target_os = "ios")]
+    let session_rate = ios::activate_session();
+    #[cfg(not(target_os = "ios"))]
+    let session_rate: Option<f64> = None;
+    let (unit, rate) = new_unit(None, session_rate)?;
+    let render: *mut Render = Box::into_raw(Box::new(make(rate)));
+    unsafe {
+        if !attach(unit, render) {
+            drop(Box::from_raw(render));
             return None;
         }
         if AudioOutputUnitStart(unit) != 0 {
             AudioUnitUninitialize(unit);
-            fail(unit, render);
+            AudioComponentInstanceDispose(unit);
+            drop(Box::from_raw(render));
             return None;
         }
-        Some(Box::new(CoreAudio {
-            unit,
-            render,
-            running: true,
-        }))
     }
+    Some(Box::new(CoreAudio {
+        unit,
+        render,
+        rate,
+        running: true,
+    }))
 }
 
 impl Device for CoreAudio {
@@ -250,20 +280,52 @@ impl Device for CoreAudio {
         if paused == !self.running {
             return;
         }
+        self.running = !paused;
+        if self.unit.is_null() {
+            return;
+        }
         unsafe {
             if paused {
                 AudioOutputUnitStop(self.unit);
                 #[cfg(target_os = "ios")]
                 ios::set_active(false);
             } else {
-                // Back from the background (or an interruption the
-                // background covered): the session must be active again.
+                // Back from the background or an interruption: the session
+                // must be active again.
                 #[cfg(target_os = "ios")]
                 ios::set_active(true);
                 AudioOutputUnitStart(self.unit);
             }
         }
-        self.running = !paused;
+    }
+
+    fn rebuild(&mut self) {
+        unsafe {
+            // The old unit is an orphan of the server that died; stopping
+            // waits for a callback in progress all the same.
+            if !self.unit.is_null() {
+                AudioOutputUnitStop(self.unit);
+                AudioUnitUninitialize(self.unit);
+                AudioComponentInstanceDispose(self.unit);
+                self.unit = std::ptr::null_mut();
+            }
+            #[cfg(target_os = "ios")]
+            if self.running {
+                ios::set_active(true);
+            }
+            // At the mixer's rate, whatever the hardware's is now: the
+            // unit converts.
+            let Some((unit, _)) = new_unit(Some(self.rate), None) else {
+                return;
+            };
+            if !attach(unit, self.render) {
+                return;
+            }
+            self.unit = unit;
+            if self.running {
+                AudioOutputUnitStart(unit);
+            }
+        }
     }
 }
 
@@ -272,45 +334,93 @@ impl Drop for CoreAudio {
         unsafe {
             // Stopping waits for a callback in progress, so the render
             // function is free to go after it.
-            AudioOutputUnitStop(self.unit);
-            AudioUnitUninitialize(self.unit);
-            AudioComponentInstanceDispose(self.unit);
+            if !self.unit.is_null() {
+                AudioOutputUnitStop(self.unit);
+                AudioUnitUninitialize(self.unit);
+                AudioComponentInstanceDispose(self.unit);
+            }
             drop(Box::from_raw(self.render));
         }
     }
 }
 
+/// Apply the session's kind to the app's `AVAudioSession`.
+#[cfg(target_os = "ios")]
+pub(super) fn configure_session(kind: crate::audio::session::SessionKind) {
+    ios::configure(kind);
+}
+
 #[cfg(target_os = "ios")]
 mod ios {
-    //! The app's `AVAudioSession`.
+    //! The app's `AVAudioSession`: its category, and its notifications.
 
-    use crate::platform::native::objc::{Id, class, msg};
+    use crate::audio::session::{self, SessionKind, Signal};
+    use crate::platform::native::objc::{Id, Sel, class, msg, sel};
+    use std::ffi::c_void;
 
     #[link(name = "AVFoundation", kind = "framework")]
     unsafe extern "C" {
         static AVAudioSessionCategoryAmbient: Id;
+        static AVAudioSessionCategoryPlayback: Id;
+        static AVAudioSessionInterruptionNotification: Id;
+        static AVAudioSessionInterruptionTypeKey: Id;
+        static AVAudioSessionInterruptionOptionKey: Id;
+        static AVAudioSessionRouteChangeNotification: Id;
+        static AVAudioSessionRouteChangeReasonKey: Id;
+        static AVAudioSessionMediaServicesWereResetNotification: Id;
     }
+
+    #[link(name = "objc", kind = "dylib")]
+    unsafe extern "C" {
+        fn objc_allocateClassPair(superclass: Id, name: *const i8, extra: usize) -> Id;
+        fn objc_registerClassPair(cls: Id);
+        fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const i8) -> bool;
+    }
+
+    /// `AVAudioSessionCategoryOptionDuckOthers`.
+    const DUCK_OTHERS: usize = 0x2;
+    /// `AVAudioSessionInterruptionTypeBegan`.
+    const INTERRUPTION_BEGAN: usize = 1;
+    /// `AVAudioSessionInterruptionOptionShouldResume`.
+    const SHOULD_RESUME: usize = 1;
+    /// `AVAudioSessionRouteChangeReasonOldDeviceUnavailable`.
+    const OLD_DEVICE_UNAVAILABLE: usize = 2;
 
     fn session() -> Id {
         unsafe { msg!(class("AVAudioSession"), "sharedInstance", () -> Id) }
     }
 
-    /// Set the ambient category and activate the session; the hardware's
-    /// sample rate.
+    /// Set the session's category for `kind`.
+    pub(super) fn configure(kind: SessionKind) {
+        let s = session();
+        if s.is_null() {
+            return;
+        }
+        unsafe {
+            let (category, options) = match kind {
+                SessionKind::Media => (AVAudioSessionCategoryPlayback, 0),
+                SessionKind::Transient => (AVAudioSessionCategoryPlayback, DUCK_OTHERS),
+                _ => (AVAudioSessionCategoryAmbient, 0),
+            };
+            let mut err: Id = std::ptr::null_mut();
+            let e = &raw mut err;
+            let _: bool = msg!(s, "setCategory:withOptions:error:",
+                (category: Id, options: usize, e: *mut Id) -> bool);
+        }
+    }
+
+    /// Set the category, activate the session and start observing it; the
+    /// hardware's sample rate.
     pub(super) fn activate_session() -> Option<f64> {
         let s = session();
         if s.is_null() {
             return None;
         }
-        unsafe {
-            let mut err: Id = std::ptr::null_mut();
-            let e = &raw mut err;
-            let category = AVAudioSessionCategoryAmbient;
-            let _: bool = msg!(s, "setCategory:error:", (category: Id, e: *mut Id) -> bool);
-            set_active(true);
-            let rate: f64 = msg!(s, "sampleRate", () -> f64);
-            Some(rate)
-        }
+        observe(s);
+        configure(session::kind());
+        set_active(true);
+        let rate: f64 = unsafe { msg!(s, "sampleRate", () -> f64) };
+        Some(rate)
     }
 
     pub(super) fn set_active(active: bool) {
@@ -323,5 +433,106 @@ mod ios {
         unsafe {
             let _: bool = msg!(s, "setActive:error:", (active: bool, e: *mut Id) -> bool);
         }
+    }
+
+    /// The unsigned integer under `key` in `notification`'s user info.
+    fn info(notification: Id, key: Id) -> Option<usize> {
+        if notification.is_null() {
+            return None;
+        }
+        unsafe {
+            let info: Id = msg!(notification, "userInfo", () -> Id);
+            if info.is_null() {
+                return None;
+            }
+            let number: Id = msg!(info, "objectForKey:", (key: Id) -> Id);
+            if number.is_null() {
+                return None;
+            }
+            Some(msg!(number, "unsignedIntegerValue", () -> usize))
+        }
+    }
+
+    /// A call, an alarm, another app's playback took the output, or gave it
+    /// back.
+    extern "C" fn interrupted(_this: Id, _cmd: Sel, notification: Id) {
+        let key = |k: Id| info(notification, k);
+        let Some(kind) = key(unsafe { AVAudioSessionInterruptionTypeKey }) else {
+            return;
+        };
+        if kind == INTERRUPTION_BEGAN {
+            session::system(Signal::Began);
+        } else {
+            let options = key(unsafe { AVAudioSessionInterruptionOptionKey }).unwrap_or(0);
+            session::system(Signal::Ended {
+                should_resume: options & SHOULD_RESUME != 0,
+            });
+        }
+    }
+
+    /// The route changed: only the old output going away (headphones
+    /// unplugged) matters here.
+    extern "C" fn route_changed(_this: Id, _cmd: Sel, notification: Id) {
+        let reason = info(notification, unsafe { AVAudioSessionRouteChangeReasonKey });
+        if reason == Some(OLD_DEVICE_UNAVAILABLE) {
+            session::system(Signal::OutputRemoved);
+        }
+    }
+
+    /// The audio server restarted: every unit is dead.
+    extern "C" fn services_reset(_this: Id, _cmd: Sel, _notification: Id) {
+        session::system(Signal::Reset);
+    }
+
+    /// Observe the session's notifications, once per process, with an
+    /// object of a class made for it (kept for good).
+    fn observe(s: Id) {
+        static DONE: std::sync::Once = std::sync::Once::new();
+        DONE.call_once(|| unsafe {
+            let cls = objc_allocateClassPair(
+                class("NSObject"),
+                c"StippleAudioSessionObserver".as_ptr().cast(),
+                0,
+            );
+            if cls.is_null() {
+                return;
+            }
+            let handlers: [(&str, extern "C" fn(Id, Sel, Id), Id); 3] = [
+                (
+                    "stippleAudioInterrupted:",
+                    interrupted,
+                    AVAudioSessionInterruptionNotification,
+                ),
+                (
+                    "stippleAudioRouteChanged:",
+                    route_changed,
+                    AVAudioSessionRouteChangeNotification,
+                ),
+                (
+                    "stippleAudioServicesReset:",
+                    services_reset,
+                    AVAudioSessionMediaServicesWereResetNotification,
+                ),
+            ];
+            for (name, imp, _) in handlers {
+                class_addMethod(
+                    cls,
+                    sel(name),
+                    imp as *const c_void,
+                    c"v@:@".as_ptr().cast(),
+                );
+            }
+            objc_registerClassPair(cls);
+            let observer: Id = msg!(cls, "new", () -> Id);
+            if observer.is_null() {
+                return;
+            }
+            let center: Id = msg!(class("NSNotificationCenter"), "defaultCenter", () -> Id);
+            for (name, _, notification) in handlers {
+                let selector = sel(name);
+                let _: () = msg!(center, "addObserver:selector:name:object:",
+                    (observer: Id, selector: Sel, notification: Id, s: Id) -> ());
+            }
+        });
     }
 }
