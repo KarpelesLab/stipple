@@ -5,7 +5,8 @@
 //! - **The `JavaVM`** is kept from the first of Stipple's entry points that
 //!   runs in the process (the activity's `ANativeActivity_onCreate`, or one of
 //!   the APK's components: the `Alarm` receiver, the `Tapped` activity, the
-//!   `Files` provider), and otherwise asked of `libnativehelper`
+//!   `Files` provider), or from the app, which has it from its `JNI_OnLoad`
+//!   ([`set_java_vm`]), and otherwise asked of `libnativehelper`
 //!   (`JNI_GetCreatedJavaVMs`, public from Android 12).
 //! - **Results.** An intent is started from the [`Results`](crate::platform::dex::RESULTS)
 //!   fragment ([`classes::results_fragment`]) with a request code of the
@@ -144,11 +145,47 @@ fn keep_context(jni: &Jni, global: usize) -> usize {
 /// Null only if Stipple hasn't seen the VM: before Android 12, in a process
 /// where none of its entry points has run yet (the activity's
 /// `ANativeActivity_onCreate`, the `Alarm` receiver, the `Tapped` activity,
-/// the `Files` provider). From Android 12 it's asked of `libnativehelper`
+/// the `Files` provider) and the app hasn't handed it over
+/// ([`set_java_vm`]). From Android 12 it's asked of `libnativehelper`
 /// otherwise. Callable from any thread.
 pub fn java_vm() -> *mut JavaVM {
     main_thread_entered();
     vm().unwrap_or(std::ptr::null_mut())
+}
+
+/// Hand Stipple the process's `JavaVM`, for a process Android starts
+/// without the app's activity: a `Service` (an always-on VPN's, at boot), a
+/// `BroadcastReceiver`, a tile. There, before Android 12, Stipple has no
+/// way to find the VM by itself, and what needs it fails:
+/// [`secure_store`](crate::platform::secure_store) answers `Unavailable`,
+/// [`application_context`] `None`, [`java_vm`] null.
+///
+/// Call it from the app's `JNI_OnLoad`, with the VM it is given, or from the
+/// first native method Java calls, with `GetJavaVM` of its `JNIEnv`:
+///
+/// ```ignore
+/// #[unsafe(no_mangle)]
+/// pub unsafe extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
+///     unsafe { stipple::platform::android::set_java_vm(vm) };
+///     0x0001_0006 // JNI_VERSION_1_6
+/// }
+/// ```
+///
+/// Called on Android's main thread (where a component's static initializer,
+/// and so its `System.loadLibrary` and `JNI_OnLoad`, runs, as do its
+/// `onCreate` and the like), it also starts watching that thread's looper,
+/// so [`run_on_ui_thread`] works from then on from any thread.
+///
+/// Calling it again, or when Stipple knows the VM already, is harmless: a
+/// process has one VM, and the first one kept stays. A null `vm` is ignored.
+/// Callable from any thread.
+///
+/// # Safety
+/// `vm` must be null or the process's `JavaVM*`: what `JNI_OnLoad` is given,
+/// or `GetJavaVM` returns.
+pub unsafe fn set_java_vm(vm: *mut JavaVM) {
+    record_vm(vm);
+    main_thread_entered();
 }
 
 fn vm() -> Option<*mut c_void> {
@@ -238,7 +275,8 @@ pub fn application_context() -> Option<jobject> {
 /// Works without an activity, once Stipple has run on the main thread in
 /// this process (the activity's `onCreate`, or the `Alarm` receiver, the
 /// `Tapped` activity or the `Files` provider being created; or a call to
-/// any of this module's functions from the main thread). `false` before that,
+/// any of this module's functions from the main thread, [`set_java_vm`] in
+/// the app's `JNI_OnLoad` for one). `false` before that,
 /// and `f` is dropped. A panic in `f` is caught and logged. Callable from any
 /// thread.
 pub fn run_on_ui_thread(f: impl FnOnce() + Send + 'static) -> bool {

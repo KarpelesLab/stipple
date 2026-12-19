@@ -33,6 +33,10 @@
 //! during the callback. See `docs/platforms/android.md`, "Calling Android APIs
 //! yourself".
 //!
+//! In a process Android starts without the activity (a service, a receiver),
+//! hand Stipple the VM from your `JNI_OnLoad` with [`set_java_vm`]: before
+//! Android 12 it has no other way to find it there.
+//!
 //! Android only.
 //!
 //! [`jobject`]: crate::platform::android::jobject
@@ -40,8 +44,9 @@
 //! [`activity`]: crate::platform::android::activity()
 //! [`application_context`]: crate::platform::android::application_context()
 //! [`start_activity_for_result`]: crate::platform::android::start_activity_for_result()
+//! [`set_java_vm`]: crate::platform::android::set_java_vm()
 
 pub use crate::platform::backend::android::java::{
     JavaVM, RESULT_CANCELED, RESULT_OK, activity, application_context, java_vm, jobject,
-    run_on_ui_thread, start_activity_for_result,
+    run_on_ui_thread, set_java_vm, start_activity_for_result,
 };
