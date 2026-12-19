@@ -6722,7 +6722,9 @@ jobs:
       # with a notification service extension written in Rust in
       # PlugIns/Service.appex, the two sharing an app group. The bundles are
       # checked (the extension's Info.plist, both signatures and their
-      # app-group entitlements, the .ipa's layout); then the simulator .app is
+      # app-group entitlements, the .ipa's layout; the restricted entitlement
+      # their entitlements files hold, which a simulator build carries in its
+      # executables and not in its signatures); then the simulator .app is
       # installed and launched (the app writes into the group's container), and
       # the extension's executable is run inside its bundle in self-test mode:
       # Stipple's non-UI parts answer without App::run (its own bundle id,
@@ -6751,6 +6753,23 @@ jobs:
               codesign -d --entitlements - --xml "$B" > ent.xml 2>/dev/null || codesign -d --entitlements :- "$B" > ent.xml
               cat ent.xml; echo
               grep -q "group.com.karpeleslab.stipple.extdemo" ent.xml
+              # The restricted entitlement of the bundles' entitlements
+              # files (#105): signed in for a device; for the simulator
+              # linked into the executable and kept out of the ad hoc
+              # signature, which the simulator wouldn't launch with it.
+              case "$B" in *.appex) EXE="$B/extensiondemo_ext" ;; *) EXE="$B/extensiondemo" ;; esac
+              case "$APP" in
+                */ios-sim/*)
+                  if grep -q "com.apple.developer\|application-identifier" ent.xml; then
+                    echo "::error::$B: a restricted entitlement in the simulator build's signature"; exit 1
+                  fi
+                  otool -l "$EXE" | grep -A2 -E "sectname __(entitlements|ents_der)"
+                  otool -l "$EXE" | grep -q "sectname __entitlements"
+                  grep -a -q "com.apple.developer.networking.networkextension" "$EXE"
+                  grep -a -q "SIMULATOR.$(plutil -extract CFBundleIdentifier raw "$B/Info.plist")" "$EXE"
+                  ;;
+                *) grep -q "com.apple.developer.networking.networkextension" ent.xml ;;
+              esac
             done
           done
           unzip -l "target/stipple-package/ios/Stipple Extensions-1.0.0.ipa" > ipa.txt

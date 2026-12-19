@@ -19,6 +19,11 @@ minimum-os = "15.0"
 # com.apple.security.application-groups on the app, and on each extension
 # that sets app-groups = true.
 app-groups = ["group.com.karpeleslab.stipple.extdemo"]
+# A restricted entitlement, as an app with a Network Extension has (the
+# extension's file holds it too). The demo makes no use of it: it is here
+# for CI, which checks that the simulator build still launches (there it is
+# linked into the executables and kept out of the ad hoc signatures).
+entitlements = "ios/app.entitlements"
 
 [[ios.extension]]
 name = "Service"                    # PlugIns/Service.appex
@@ -27,4 +32,5 @@ example = "extensiondemo_ext"       # the Cargo target (bin = "..." for a binary
 point = "com.apple.usernotifications.service"
 principal-class = "ExtensionDemoService"
 app-groups = true
+entitlements = "ios/service.entitlements"
 # Signed with STIPPLE_IOS_PROVISIONING_PROFILE_SERVICE for a device.
