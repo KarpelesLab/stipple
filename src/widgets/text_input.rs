@@ -46,6 +46,11 @@ impl TextInput {
 
     /// Accept at most `chars` characters: typing and pasting past it are cut
     /// short. Text already longer than that is left as it is.
+    ///
+    /// The limit counts code points (`char`s), what a store that limits a
+    /// column counts too, but the cut is never inside a grapheme cluster: an
+    /// emoji sequence or an accented letter that doesn't wholly fit is left
+    /// out.
     pub fn max_length(mut self, chars: usize) -> Self {
         self.max_length = Some(chars);
         self
@@ -183,7 +188,19 @@ impl TextInput {
             .selection()
             .map_or(0, |(s, e)| b.text()[s..e].chars().count());
         let room = max.saturating_sub(b.text().chars().count() - selected);
-        text.chars().take(room).collect()
+        // The clusters that wholly fit: a cut inside one would leave half
+        // an emoji sequence, or a letter without its accent.
+        let mut end = 0;
+        let mut used = 0;
+        while end < text.len() {
+            let next = crate::render::grapheme::next_boundary(text, end);
+            used += text[end..next].chars().count();
+            if used > room {
+                break;
+            }
+            end = next;
+        }
+        text[..end].to_string()
     }
 }
 
@@ -670,6 +687,29 @@ mod tests {
         app.render_once();
         let b = bounds(&app);
         assert!(b.max_y() <= 150.0, "typing brings it back: {b:?}");
+    }
+
+    #[test]
+    fn max_length_never_cuts_a_cluster() {
+        // A family of three is five code points.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let mut t = TextInput::new().max_length(6);
+        t.apply(&KeyInput::Text(format!("ab{family}")));
+        assert_eq!(t.text(), "ab", "the family doesn't fit whole: none of it");
+        t.apply(&KeyInput::Backspace);
+        t.apply(&KeyInput::Text(format!("{family}e\u{301}")));
+        assert_eq!(
+            t.text(),
+            format!("a{family}"),
+            "it fits; the é after it doesn't"
+        );
+        // Word motion takes an accented last letter with its word.
+        let mut t = TextInput::from_text("un cafe\u{301}");
+        t.apply(&KeyInput::WordLeft);
+        assert_eq!(t.buffer().caret(), 3);
+        t.apply(&KeyInput::WordRight);
+        assert_eq!(t.buffer().caret(), t.text().len());
+        assert_eq!(t.buffer().word_range_at(4), (3, t.text().len()));
     }
 
     #[test]

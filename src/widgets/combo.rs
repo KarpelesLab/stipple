@@ -353,7 +353,10 @@ fn rest_after_prefix<'a>(suggestion: &'a str, typed: &str) -> Option<&'a str> {
         }
     }
     let at = rest.next().map(|(i, _)| i)?;
-    Some(&suggestion[at..])
+    // The rest is typed ahead and selected: it starts at a character's edge
+    // (a grapheme cluster's), or "e" would complete to an "é" spelled with
+    // a combining accent with the caret between the two.
+    crate::render::grapheme::is_boundary(suggestion, at).then(|| &suggestion[at..])
 }
 
 /// An editable combo box: a text field editing the text of `state` (the
@@ -795,6 +798,17 @@ mod tests {
         assert_eq!(combo.completion(), Some("amp"));
         assert_eq!(rest_after_prefix("Ünïcode", "üNÏ"), Some("code"));
         assert_eq!(rest_after_prefix("abc", "abc"), None);
+        // Not from inside a cluster: an "e" isn't the start of an é spelled
+        // with a combining accent, nor a man of a family.
+        assert_eq!(rest_after_prefix("e\u{301}clair", "e"), None);
+        assert_eq!(
+            rest_after_prefix("e\u{301}clair", "e\u{301}c"),
+            Some("lair")
+        );
+        assert_eq!(
+            rest_after_prefix("\u{1F468}\u{200D}\u{1F469} us", "\u{1F468}"),
+            None
+        );
         assert_eq!(rest_after_prefix("abc", "abd"), None);
     }
 }

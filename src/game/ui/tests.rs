@@ -602,6 +602,16 @@ fn a_typewriter_reveals_characters_over_frame_time_and_skips() {
     assert!(!tw.advance());
     assert_eq!(tw.visible_at(t0 + 260 * MS), "Héllo there");
     assert!(tw.advance());
+    // An emoji sequence and an accent spelled apart come whole, each one
+    // character of the count.
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    let tw = Typewriter::new(format!("{family}e\u{301}!")).speed(20.0);
+    assert_eq!(tw.len(), 3);
+    tw.shown_at(t0);
+    assert_eq!(tw.visible_at(t0 + 50 * MS), family);
+    assert_eq!(tw.visible_at(t0 + 100 * MS), format!("{family}e\u{301}"));
+    assert_eq!(tw.visible_at(t0 + 150 * MS), tw.text());
+    assert!(tw.is_done());
     // Typed out on its own, it is done.
     let tw = Typewriter::new("Hi").speed(10.0);
     tw.shown_at(t0);

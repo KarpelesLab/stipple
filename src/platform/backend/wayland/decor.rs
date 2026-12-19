@@ -689,7 +689,10 @@ impl Decor {
                 while !title.is_empty()
                     && font.measure(&format!("{title}\u{2026}"), size).width > room
                 {
-                    title.pop();
+                    // A character at a time as the reader counts them (a
+                    // grapheme cluster): no half emoji before the ellipsis.
+                    let cut = crate::render::grapheme::prev_boundary(&title, title.len());
+                    title.truncate(cut);
                 }
                 title.push('\u{2026}');
             }

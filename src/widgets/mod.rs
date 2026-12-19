@@ -974,9 +974,14 @@ impl EditBuffer {
         self.text[i..].chars().next().map(char_class)
     }
 
-    /// The class of the char ending at byte `i`, or `None` at the start.
+    /// The class of the character (the grapheme cluster) ending at byte
+    /// `i`, or `None` at the start: its first code point's, as
+    /// [`class_after`](Self::class_after) reads it from the other side, so a
+    /// letter with a combining accent is a letter from both (its accent
+    /// alone would be punctuation, and end the word before its last letter).
     fn class_before(&self, i: usize) -> Option<CharClass> {
-        self.text[..i].chars().next_back().map(char_class)
+        let start = self.prev_boundary(i)?;
+        self.text[start..i].chars().next().map(char_class)
     }
 
     /// The start of the word at or before `i`: skip whitespace backwards, then

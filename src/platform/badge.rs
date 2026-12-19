@@ -26,7 +26,8 @@ pub(crate) fn look(label: &str) -> BadgeLook {
             _ => BadgeLook::Text("99+".into()),
         };
     }
-    match label.chars().count() {
+    // Characters as read: an emoji sequence is one (a grapheme cluster).
+    match crate::render::grapheme::count(label) {
         1 | 2 => BadgeLook::Text(label.into()),
         _ => BadgeLook::Dot,
     }
@@ -45,7 +46,12 @@ pub(crate) fn render(label: &str, px: u32, font: Option<&Font>) -> Pixmap {
     scene.fill_round_rect(disc, side / 2.0, BADGE_RED);
     if let (BadgeLook::Text(text), Some(font)) = (look(label), font) {
         // As large as fits across the disc, inside a small margin.
-        let room = side * if text.chars().count() > 2 { 0.95 } else { 0.8 };
+        let room = side
+            * if crate::render::grapheme::count(&text) > 2 {
+                0.95
+            } else {
+                0.8
+            };
         let mut size = side * 0.72;
         let mut measured = font.measure(&text, size);
         if measured.width > room && measured.width > 0.0 {
@@ -78,6 +84,10 @@ mod tests {
         assert_eq!(look("100"), text("99+"));
         assert_eq!(look("!"), text("!"));
         assert_eq!(look("é!"), text("é!"));
+        // One emoji sequence, or two, is as short as it reads.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(look(family), text(family));
+        assert_eq!(look("\u{1F1EF}\u{1F1F5}!"), text("\u{1F1EF}\u{1F1F5}!"));
         assert_eq!(look("New"), BadgeLook::Dot);
         assert_eq!(look(""), BadgeLook::Dot);
     }

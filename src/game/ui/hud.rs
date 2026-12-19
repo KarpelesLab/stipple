@@ -394,9 +394,10 @@ impl Typewriter {
         &self.text
     }
 
-    /// How many characters it has.
+    /// How many characters it has, as they are typed out: grapheme
+    /// clusters, so an emoji sequence or an accented letter appears at once.
     pub fn len(&self) -> usize {
-        self.text.chars().count()
+        crate::render::grapheme::count(&self.text)
     }
 
     /// Whether it has none.
@@ -426,10 +427,14 @@ impl Typewriter {
     /// The text showing at `now` (see [`shown_at`](Self::shown_at)).
     pub fn visible_at(&self, now: Duration) -> &str {
         let n = self.shown_at(now);
-        match self.text.char_indices().nth(n) {
-            Some((i, _)) => &self.text[..i],
-            None => &self.text,
+        let mut end = 0;
+        for _ in 0..n {
+            if end == self.text.len() {
+                break;
+            }
+            end = crate::render::grapheme::next_boundary(&self.text, end);
         }
+        &self.text[..end]
     }
 
     /// Whether the whole text showed in the last frame built.
