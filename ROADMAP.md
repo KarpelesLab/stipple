@@ -2200,8 +2200,11 @@ Most input only works on X11 today.
   settled or flung away by its release velocity, its scrolled-to-top content
   handing a touch pull to the sheet; the scrim, Back and Escape close it;
   `Dialog` role with focus kept inside; a centered dialog on wide windows.
-  *Not yet lifted above the soft keyboard, and its bottom inset is passed by
-  hand until #38.*
+  *The on-screen keyboard lifts it (it sits on the keyboard, keeping its
+  height while that fits, its detents those of the whole window; a focused
+  field in it is scrolled into view), its content is padded by the window's
+  bottom safe area and it stops below the top one; unit-tested with a
+  pretended keyboard and insets, not yet looked at on a phone.*
 - ✅ Toasts on phones (#43): a snackbar placement (`ToastPlacement::Bottom`,
   automatic below 600 px; the newest alone, centered, up to 560 wide), a
   bottom offset to clear a navigation bar, an action button

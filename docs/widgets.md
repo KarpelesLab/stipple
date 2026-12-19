@@ -620,10 +620,15 @@ fn view(state: &App, cx: &mut Cx<App>) -> Element {
 - **On a wide window** (at least `SHEET_WIDE`, 640 px) it shows as a centered
   dialog instead, without the handle or detents; `.adaptive(false)` keeps the
   sheet (up to 640 px wide, centered).
+- **Insets and the keyboard.** Its content is padded clear of the window's
+  bottom safe area (the home indicator, a navigation bar; `Cx::safe_area`),
+  and it stops 48 px below the top one (the status bar). The on-screen
+  keyboard lifts it: it sits on the keyboard, as tall as before (its detents
+  stay those of the whole window) while that fits above the keyboard, cut to
+  what fits otherwise, and a focused field in it is scrolled into view.
 - `.handle(false)` hides the handle, `.bottom_inset(px)` pads the content
-  above the home indicator (until the window's safe area is reported,
-  [#38](https://github.com/KarpelesLab/stipple/issues/38)), and `.id(…)` tells
-  two sheets' animations apart.
+  that much more at the bottom, and `.id(…)` tells two sheets' animations
+  apart.
 
 `navdemo` shows both: a history list drilling into a scan's details, a
 result sheet on its content's height and a filter sheet on half the window:

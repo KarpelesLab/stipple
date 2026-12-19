@@ -454,3 +454,151 @@ fn a_press_on_the_content_with_a_mouse_doesnt_drag() {
     );
     assert!(s.sheet.is_open());
 }
+
+fn dialog_bounds<T: 'static>(app: &App<T>) -> crate::geometry::Rect {
+    find(&app.accessibility_tree().unwrap(), Role::Dialog)
+        .expect("a dialog")
+        .bounds
+}
+
+#[test]
+fn the_keyboard_lifts_it_and_it_keeps_its_height_while_it_fits() {
+    let mut app = app();
+    assert_eq!(dialog_bounds(&app).max_y(), H);
+    // The keyboard covers the bottom 250: the half sheet (320 tall) sits on
+    // it, as tall as before.
+    app.set_keyboard_inset(250.0);
+    app.render_once();
+    let b = dialog_bounds(&app);
+    assert_eq!(b.max_y(), H - 250.0);
+    assert_eq!(b.height(), H / 2.0);
+    // A taller keyboard leaves less than that above it: the sheet takes
+    // what there is, less the gap at the top.
+    app.set_keyboard_inset(400.0);
+    app.render_once();
+    let b = dialog_bounds(&app);
+    assert_eq!(b.max_y(), H - 400.0);
+    assert_eq!(b.min_y(), 48.0);
+    // The keyboard gone, it is back on the window's bottom edge.
+    app.set_keyboard_inset(0.0);
+    app.render_once();
+    let b = dialog_bounds(&app);
+    assert_eq!((b.min_y(), b.max_y()), (HALF_TOP, H));
+    crate::anim::set_reduced_motion(None);
+}
+
+#[test]
+fn over_the_keyboard_a_drag_still_settles_on_the_windows_detents() {
+    let mut app = app();
+    app.set_keyboard_inset(100.0);
+    app.render_once();
+    // The half sheet's top is at 540 - 320 = 220; dragged up 150 it heads
+    // for the full detent: all there is above the keyboard, less the gap.
+    assert_eq!(dialog_bounds(&app).min_y(), 220.0);
+    mouse_drag(&mut app, 230.0, &[200.0, 120.0, 80.0]);
+    app.render_once();
+    assert_eq!(app.state().sheet.detent(), 1);
+    let b = dialog_bounds(&app);
+    assert_eq!((b.min_y(), b.max_y()), (48.0, H - 100.0));
+    // And back down a little, it settles on the window's half (320), not
+    // half of what the keyboard left.
+    mouse_drag(&mut app, 58.0, &[100.0, 180.0, 210.0]);
+    app.render_once();
+    assert_eq!(app.state().sheet.detent(), 0);
+    assert_eq!(dialog_bounds(&app).height(), H / 2.0);
+    crate::anim::set_reduced_motion(None);
+}
+
+/// A sheet on its content's height, holding one text field.
+#[derive(Default)]
+struct Form {
+    sheet: BottomSheet,
+    name: super::TextInput,
+    lines: usize,
+}
+
+fn form_view(s: &Form, cx: &mut Cx<Form>) -> Element {
+    let mut rows: Vec<Element> = (0..s.lines)
+        .map(|i| super::label(cx, format!("Line {i}")).height(40.0))
+        .collect();
+    rows.push(super::text_field(cx, &s.name, |s| &mut s.name).height(40.0));
+    bottom_sheet(cx, &s.sheet, |s| &mut s.sheet)
+        .detents(vec![SheetDetent::Fit])
+        .children(rows)
+        .open(cx);
+    super::label(cx, "Behind")
+}
+
+fn form_of(lines: usize) -> App<Form> {
+    crate::anim::set_reduced_motion(Some(true));
+    let mut state = Form {
+        lines,
+        ..Form::default()
+    };
+    state.sheet.open();
+    let mut app = App::new(state, form_view)
+        .no_font()
+        .logical_size(Size::new(W, H));
+    app.render_once();
+    app
+}
+
+fn focused_bounds<T: 'static>(app: &App<T>) -> crate::geometry::Rect {
+    app.accessibility_tree()
+        .unwrap()
+        .descendants()
+        .into_iter()
+        .find(|n| n.focused)
+        .map(|n| n.bounds)
+        .expect("a focused field")
+}
+
+#[test]
+fn a_field_in_it_stays_above_the_keyboard() {
+    let mut app = form_of(12);
+    let rest = dialog_bounds(&app);
+    assert_eq!(rest.max_y(), H);
+    assert!(app.focus_next());
+    app.render_once();
+    // The keyboard comes up under the focused field: the sheet is lifted,
+    // cut to what fits, and its content scrolled so the field shows.
+    app.set_keyboard_inset(300.0);
+    app.render_once();
+    let b = dialog_bounds(&app);
+    assert_eq!(b.max_y(), H - 300.0);
+    assert!(b.min_y() >= 48.0, "{b:?}");
+    let f = focused_bounds(&app);
+    assert!(f.min_y() >= b.min_y() && f.max_y() <= H - 300.0, "{f:?}");
+    crate::anim::set_reduced_motion(None);
+}
+
+#[test]
+fn its_content_clears_the_bottom_safe_area_until_the_keyboard_covers_it() {
+    let mut app = form_of(2);
+    let plain = dialog_bounds(&app).height();
+    // A home indicator's 34 px: a sheet on its content's height is padded,
+    // so taller, by as much.
+    app.set_safe_area(crate::geometry::Insets::new(0.0, 0.0, 34.0, 0.0));
+    app.render_once();
+    let b = dialog_bounds(&app);
+    assert_eq!((b.height(), b.max_y()), (plain + 34.0, H));
+    // The keyboard covers the indicator: no padding for it, and the sheet
+    // sits on the keyboard.
+    app.set_keyboard_inset(250.0);
+    app.render_once();
+    let b = dialog_bounds(&app);
+    assert_eq!((b.height(), b.max_y()), (plain, H - 250.0));
+    crate::anim::set_reduced_motion(None);
+}
+
+#[test]
+fn it_stops_below_the_status_bar() {
+    let mut app = app();
+    app.panes[0].info.safe_area = crate::geometry::Insets::new(47.0, 0.0, 0.0, 0.0);
+    app.state_mut().sheet.open_at(1);
+    app.panes[0].dirty = true;
+    app.render_once();
+    let b = dialog_bounds(&app);
+    assert_eq!((b.min_y(), b.max_y()), (48.0 + 47.0, H));
+    crate::anim::set_reduced_motion(None);
+}

@@ -4,7 +4,10 @@
 //! of it), follows a drag on its handle (or, on a touch screen, on its
 //! content scrolled to the top) and settles on the nearest detent, or goes
 //! away when dragged or flung down; a tap on the scrim, Back and Escape
-//! close it too. On a wide window it shows as a centered dialog instead.
+//! close it too. The on-screen keyboard lifts it (it keeps its height while
+//! there is room above the keyboard), and its content is padded clear of the
+//! window's bottom safe area. On a wide window it shows as a centered dialog
+//! instead.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -38,8 +41,9 @@ pub enum SheetDetent {
 }
 
 impl SheetDetent {
-    /// The height in logical pixels, in a window `window` tall where a
-    /// sheet gets `max` tall; `fit` is the content's height, if known.
+    /// The height in logical pixels, in a window `window` tall (the
+    /// on-screen keyboard's part included) where a sheet gets `max` tall;
+    /// `fit` is the content's height, if known.
     fn px(self, window: f64, max: f64, fit: Option<f64>) -> Option<f64> {
         match self {
             Self::Fit => fit.map(|h| h.min(max)),
@@ -50,7 +54,8 @@ impl SheetDetent {
     }
 }
 
-/// How far below the window's top a sheet stops (logical pixels).
+/// How far below the window's top (its safe area's, under a status bar) a
+/// sheet stops (logical pixels).
 const TOP_GAP: f64 = 48.0;
 /// From this window width (logical pixels) a sheet shows as a centered
 /// dialog, unless [`BottomSheetView::adaptive`] says otherwise.
@@ -296,9 +301,10 @@ impl<S: 'static> BottomSheetView<'_, S> {
         self
     }
 
-    /// Pad the content `inset` logical pixels above the bottom edge: the
-    /// home indicator's area (until the window's safe area is reported,
-    /// [#38](https://github.com/KarpelesLab/stipple/issues/38)).
+    /// Pad the content `inset` more logical pixels above the bottom edge
+    /// (over a bar of the app's that stays in front, say). The window's
+    /// [safe area](Cx::safe_area) (the home indicator's, the navigation
+    /// bar's) is padded already, and the on-screen keyboard lifts the sheet.
     pub fn bottom_inset(mut self, inset: f64) -> Self {
         self.bottom_inset = inset.max(0.0);
         self
@@ -373,11 +379,19 @@ impl<S: 'static> BottomSheetView<'_, S> {
         }
 
         let ios = NavLook::of(&theme) == NavLook::Ios;
-        let max = (win.height - TOP_GAP).max(0.0);
+        // The window is laid out above the on-screen keyboard, so the sheet
+        // (on that area's bottom edge) sits on the keyboard. Its detents
+        // stay those of the whole window, so the keyboard lifts it rather
+        // than shrinking it, down to what fits between the keyboard and the
+        // gap under the status bar.
+        let keyboard = cx.keyboard_inset().max(0.0);
+        let safe = cx.safe_area();
+        let window = win.height + keyboard;
+        let max = (win.height - TOP_GAP - safe.top).max(0.0);
         let px: Vec<Option<f64>> = self
             .detents
             .iter()
-            .map(|d| d.px(win.height, max, sheet.fit))
+            .map(|d| d.px(window, max, sheet.fit))
             .collect();
         let detent = sheet.detent.min(px.len() - 1);
         let now = cx.frame_time();
@@ -447,7 +461,9 @@ impl<S: 'static> BottomSheetView<'_, S> {
                 .padding(Insets::new(
                     theme.spacing.sm,
                     theme.spacing.lg,
-                    theme.spacing.lg + self.bottom_inset,
+                    // Clear of the home indicator (none while the keyboard
+                    // covers it: the safe area ends where that starts).
+                    theme.spacing.lg + safe.bottom + self.bottom_inset,
                     theme.spacing.lg,
                 )),
         );
@@ -473,7 +489,7 @@ impl<S: 'static> BottomSheetView<'_, S> {
             access: self.access.clone(),
             close,
             detents: self.detents.clone(),
-            window: win.height,
+            window,
             max,
             header: header_h,
             motion: m.sheet,
@@ -506,6 +522,7 @@ pub(super) struct Dragger<S> {
     pub(super) access: Access<S>,
     pub(super) close: Close<S>,
     pub(super) detents: Vec<SheetDetent>,
+    /// The window's height, the on-screen keyboard's part included.
     pub(super) window: f64,
     pub(super) max: f64,
     /// The height of the handle and title, from the sheet's top.
