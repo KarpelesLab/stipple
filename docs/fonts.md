@@ -329,10 +329,46 @@ ASCII text, most of a UI's) skips the search for sequences altogether, and
 the shaping cache remembers whether a run may have one, so a cached run
 costs nothing more for it.
 
+A selector asking for the text form (U+FE0E, ❤︎) keeps the character out of
+the color font where a text or symbol font has it, drawn in the text's
+color.
+
+### One character to the caret
+
+A sequence is also one character to edit, whether or not the font joins
+it: text is segmented into grapheme clusters (UAX #29, in
+`src/render/grapheme.rs`), and a cluster is what the caret steps over, a
+click lands beside, a selection covers, Delete removes and an ellipsis cuts
+around. A cluster is an emoji sequence (a pictograph with its selector,
+skin tone and tag characters; pictographs joined by zero-width joiners; a
+pair of regional indicators; a keycap), a letter with its combining marks,
+a Hangul syllable written as jamo, an Indic conjunct, or `\r\n`. This holds
+in `EditBuffer` (text fields, the text area), the rich editor, and
+`TextLayout`'s `index_at`, `caret_position` and `selection_rects`.
+Backspace takes an emoji sequence whole, and from any other cluster only
+its last character, so an accent or a vowel sign just typed goes without
+its letter. Lines break at spaces only, so never inside a cluster.
+
+### Checked on each system's font
+
 `fontdemo --emoji` draws each kind of sequence through the system's fonts
-and checks it is one emoji wide and in color; CI runs it on Linux (Noto
-Color Emoji), Windows (Segoe UI Emoji, which has no country flags: they stay
-letters there) and macOS (Apple Color Emoji).
+and checks it is one emoji wide, in color, and one character to the caret
+(a click anywhere along it lands before or after it); CI runs it on Linux
+(Noto Color Emoji), Windows (Segoe UI Emoji, which has no country flags:
+they stay letters there) and macOS (Apple Color Emoji). The unit tests ask
+the same of whichever of the three fonts is installed, and build `morx`
+tables by hand for the rest. `fontdemo --emoji --emoji-sweep
+emoji-test.txt` reports how many sequences of Unicode's list draw as one
+emoji: with Noto Color Emoji, all 2760 of Emoji 17.0's.
+
+What has run where: the joining and the color of a skin tone, a flag, a
+keycap, ZWJ sequences, a tag flag and a heart, on all three fonts in CI.
+The caret's stops and the sequences added with them (two people holding
+hands with two skin tones, a firefighter, the `#` keycap, a family, the
+pirate flag) only with Noto Color Emoji so far, on a Linux desktop: on
+Windows and macOS `fontdemo --emoji` and the unit tests print those
+results without failing on them, until they have been seen to pass on
+Segoe UI Emoji and Apple Color Emoji in CI.
 
 ## Limits
 
@@ -342,7 +378,12 @@ letters there) and macOS (Apple Color Emoji).
   style.
 - `morx` insertion subtables aren't applied, nor features other than a
   chain's defaults; `kerx` (AAT kerning) isn't read. Which characters are
-  emoji is approximated with ranges, not Unicode's full property tables.
+  emoji is approximated with ranges, not Unicode's full property tables;
+  grapheme clusters take any mark for an extending one and know a short
+  list of prepended marks.
+- `TextView` (the read-only, selectable text) still extends its selection
+  by character with Shift+Left and Shift+Right, and a password field shows
+  a bullet per character of a sequence.
   In a `COLR` version 1 glyph, sweep gradients draw as one color and
   composite modes other than source-over approximately.
 - OpenType features can't be chosen per text yet (`tnum`, `liga` off for

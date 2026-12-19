@@ -904,7 +904,9 @@ See [os-integration.md](os-integration.md#one-instance-reopening-and-the-dock).
 whole to the color font that has it and is joined by its `GSUB` (Noto Color
 Emoji, Segoe UI Emoji) or `morx` (Apple Color Emoji, read by hand). CI's
 `fontdemo --emoji` draws them through the system's fonts on Linux, Windows
-and macOS and checks each is one emoji wide and in color (Segoe UI Emoji has
+and macOS and checks each is one emoji wide and in color, and (required on
+Linux, reported elsewhere until seen in CI) one character to the caret
+(Segoe UI Emoji has
 no country flags: they stay letters on Windows); iOS (Apple Color Emoji), Android
 and the web (the fonts the app passes) use the same code, untested there.
 See [fonts.md](fonts.md#emoji-sequences).

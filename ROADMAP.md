@@ -886,7 +886,14 @@ abstraction is frozen at the end of Phase 2.
   each sequence shaped in the color font that has it, joined by its `GSUB`
   or, for Apple Color Emoji, its `morx` (read by hand); checked on CI with
   Noto Color Emoji, Segoe UI Emoji and Apple Color Emoji
-  (`fontdemo --emoji`). Per-text OpenType features are still to come.*
+  (`fontdemo --emoji`). A sequence is one character to edit too: the
+  caret, clicks, selection, Delete and the ellipsis go by grapheme cluster
+  (UAX #29: emoji sequences, combining marks, Hangul jamo, Indic
+  conjuncts), in text fields, the rich editor and `TextLayout`. Checked
+  with Noto Color Emoji only so far (every sequence of Emoji 17.0 is one
+  glyph and one caret stop there); on Segoe UI Emoji and Apple Color Emoji
+  the caret checks are reported, not yet required, until seen in CI.
+  Per-text OpenType features are still to come.*
 - ✅ **Text flowing around shapes**: an engine laying plain and rich text
   (runs, inline images, bidi) into a region around exclusions, line band by
   line band, a band split into pieces around a shape in the middle and
