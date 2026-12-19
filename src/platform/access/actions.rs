@@ -226,13 +226,10 @@ impl A11yNode {
         if !editable(self.role) || self.caret.is_none() {
             return None;
         }
-        let snap = |i: usize| {
-            let mut i = i.min(self.name.len());
-            while !self.name.is_char_boundary(i) {
-                i -= 1;
-            }
-            i
-        };
+        // To a character's edge as the field's caret knows them (a
+        // grapheme cluster's): where the field would put it anyway, so what
+        // is asked for is what the next report says.
+        let snap = |i: usize| crate::render::grapheme::floor_boundary(&self.name, i);
         let mut out = self.focus_events();
         out.push(Event::Ime(Ime::SetSelection {
             anchor: snap(anchor),
@@ -404,6 +401,24 @@ mod tests {
                 caret: 6
             }),
             "snapped to characters and the text"
+        );
+        // An offset inside an emoji sequence is the sequence's start.
+        let family = "\u{1F468}\u{200D}\u{1F469}";
+        let emoji = A11yNode {
+            caret: Some(0),
+            focused: true,
+            ..A11yNode::new(
+                A11yRole::TextField,
+                format!("a{family}b"),
+                (0.0, 0.0, 10.0, 10.0),
+            )
+        };
+        assert_eq!(
+            emoji.select_events(5, 1 + family.len()).unwrap(),
+            [Event::Ime(Ime::SetSelection {
+                anchor: 1,
+                caret: 1 + family.len()
+            })]
         );
         let focused = A11yNode {
             focused: true,

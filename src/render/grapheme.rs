@@ -334,6 +334,27 @@ pub(crate) fn ceil_boundary(text: &str, i: usize) -> usize {
     }
 }
 
+/// Every cluster boundary of `text` as an offset in code points (what
+/// AT-SPI and the UIA bridge count in), from 0 to its length in them.
+pub(crate) fn char_boundaries(text: &str) -> Vec<usize> {
+    let bytes = boundaries(text);
+    if bytes.len() == text.len() + 1 {
+        // A byte each: the offsets are the same.
+        return bytes;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut edges = bytes.into_iter().peekable();
+    let mut chars = 0;
+    for (i, _) in text.char_indices() {
+        if edges.next_if_eq(&i).is_some() {
+            out.push(chars);
+        }
+        chars += 1;
+    }
+    out.push(chars);
+    out
+}
+
 /// How many clusters `text` has: what a reader counts as its characters.
 pub(crate) fn count(text: &str) -> usize {
     if text.is_ascii() && !text.contains('\r') {

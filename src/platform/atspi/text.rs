@@ -1,6 +1,16 @@
 //! The `org.a11y.atspi.Text` reading of a node's text: offsets in characters,
 //! and the character / word / sentence / line around an offset, as a screen
 //! reader asks for them while it reads by word or line.
+//!
+//! AT-SPI's offsets count code points (as GLib's UTF-8 offsets do), and so
+//! do these, `GetCharacterAtOffset` answering with the one code point there.
+//! The character a screen reader asks for as a unit (`TEXT_BOUNDARY_CHAR`,
+//! `GetStringAtOffset` with `CHAR` granularity) is what the caret steps by
+//! instead: a grapheme cluster, so an emoji sequence or a letter with its
+//! accents is read whole, as GTK serves it (by Pango's cursor positions).
+//! The larger units end at cluster edges too.
+
+use crate::render::grapheme;
 
 /// `AtspiTextBoundaryType`, the older `Get…AtOffset` calls' unit.
 const BOUNDARY_CHAR: u32 = 0;
@@ -65,8 +75,26 @@ enum Unit {
     Line,
 }
 
-/// The `[start, end)` character range of the `unit` that holds `offset`.
-fn range_at(chars: &[char], offset: usize, unit: Unit) -> (usize, usize) {
+/// The `[start, end)` character range of the `unit` that holds `offset`,
+/// `edges` being the text's cluster boundaries (see
+/// [`grapheme::char_boundaries`]): a character is a cluster, and no unit
+/// ends inside one (a word doesn't leave its last letter's accent out).
+fn range_at(chars: &[char], edges: &[usize], offset: usize, unit: Unit) -> (usize, usize) {
+    // The last edge at or before an offset, the first at or after it.
+    let floor = |i: usize| edges[edges.partition_point(|&e| e <= i).saturating_sub(1)];
+    let ceil = |i: usize| edges[edges.partition_point(|&e| e < i).min(edges.len() - 1)];
+    // An offset inside a cluster stands for the cluster (its first code
+    // point says what kind of character it is).
+    let (start, end) = units_at(chars, floor(offset.min(chars.len())), unit);
+    if start == end {
+        (start, end)
+    } else {
+        (floor(start), ceil(end))
+    }
+}
+
+/// [`range_at`], by code points alone.
+fn units_at(chars: &[char], offset: usize, unit: Unit) -> (usize, usize) {
     let n = chars.len();
     let offset = offset.min(n);
     match unit {
@@ -182,13 +210,14 @@ fn unit_at(text: &str, offset: i32, unit: Unit, which: Which) -> (String, i32, i
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
     let offset = usize::try_from(offset).unwrap_or(0).min(n);
-    let (mut start, mut end) = range_at(&chars, offset, unit);
+    let edges = grapheme::char_boundaries(text);
+    let (mut start, mut end) = range_at(&chars, &edges, offset, unit);
     match which {
         Which::At => {}
         Which::Before if start == 0 => (start, end) = (0, 0),
-        Which::Before => (start, end) = range_at(&chars, start - 1, unit),
+        Which::Before => (start, end) = range_at(&chars, &edges, start - 1, unit),
         Which::After if end >= n => (start, end) = (n, n),
-        Which::After => (start, end) = range_at(&chars, end, unit),
+        Which::After => (start, end) = range_at(&chars, &edges, end, unit),
     }
     let s: String = chars[start..end].iter().collect();
     (s, start as i32, end as i32)
@@ -214,6 +243,75 @@ pub(super) fn change(old: &str, new: &str) -> (i32, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A character is a cluster: asked for at any of its code points, the
+    /// whole emoji sequence (or the letter with its accent) comes back,
+    /// with its offsets in code points; the one before and after likewise.
+    #[test]
+    fn a_character_is_a_grapheme_cluster() {
+        // a, a family (5 code points), a decomposed é (2), a flag (2), z.
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        let t = format!("a{family}e\u{301}\u{1F1EF}\u{1F1F5}z");
+        assert_eq!(char_count(&t), 11);
+        for at in 1..6 {
+            assert_eq!(
+                text_at(&t, at, BOUNDARY_CHAR, Which::At),
+                (family.to_string(), 1, 6),
+                "from offset {at}"
+            );
+            assert_eq!(
+                string_at(&t, at, GRANULARITY_CHAR),
+                (family.to_string(), 1, 6)
+            );
+        }
+        assert_eq!(
+            string_at(&t, 7, GRANULARITY_CHAR),
+            ("e\u{301}".into(), 6, 8)
+        );
+        assert_eq!(
+            text_at(&t, 3, BOUNDARY_CHAR, Which::After),
+            ("e\u{301}".into(), 6, 8)
+        );
+        assert_eq!(
+            text_at(&t, 9, BOUNDARY_CHAR, Which::Before),
+            ("e\u{301}".into(), 6, 8)
+        );
+        assert_eq!(
+            text_at(&t, 7, BOUNDARY_CHAR, Which::Before),
+            (family.to_string(), 1, 6)
+        );
+        assert_eq!(
+            text_at(&t, 10, BOUNDARY_CHAR, Which::At),
+            ("z".into(), 10, 11)
+        );
+        assert_eq!(
+            text_at(&t, 11, BOUNDARY_CHAR, Which::At),
+            (String::new(), 11, 11)
+        );
+        // Reading by character from the start visits each cluster once.
+        let mut read = Vec::new();
+        let mut at = 0;
+        while at < char_count(&t) {
+            let (s, _, end) = string_at(&t, at, GRANULARITY_CHAR);
+            read.push(s);
+            at = end;
+        }
+        assert_eq!(read.len(), 5);
+        // The code point at an offset stays a code point.
+        assert_eq!(char_at(&t, 2), 0x200D);
+        // A word keeps its last letter's accent, and "\r\n" is one.
+        let w = "cafe\u{301} noir\r\nx";
+        assert_eq!(
+            string_at(w, 1, GRANULARITY_WORD),
+            ("cafe\u{301}".into(), 0, 5)
+        );
+        assert_eq!(
+            string_at(w, 4, GRANULARITY_WORD),
+            ("cafe\u{301}".into(), 0, 5)
+        );
+        assert_eq!(string_at(w, 10, GRANULARITY_CHAR), ("\r\n".into(), 10, 12));
+        assert_eq!(string_at(w, 11, GRANULARITY_CHAR), ("\r\n".into(), 10, 12));
+    }
 
     #[test]
     fn slices_by_character() {

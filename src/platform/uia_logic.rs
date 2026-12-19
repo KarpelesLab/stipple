@@ -419,7 +419,33 @@ fn class(c: char) -> Class {
 /// Where `text`'s units start, in order, with `len` at the end: a word
 /// starts where a run of letters or of punctuation begins (its spaces belong
 /// to the word before), a line after each newline.
+///
+/// A character (`TextUnit_Character`) is a grapheme cluster, what the caret
+/// steps by: Narrator reading by character, or a client moving a range's
+/// end by one, gets an emoji sequence or a letter with its accents whole
+/// (as Windows' own edit controls serve them), and no other unit starts
+/// inside one.
 pub(crate) fn boundaries(text: &[char], unit: Unit) -> Vec<usize> {
+    let len = text.len();
+    // The cluster edges, where the text has anything but one-code-point
+    // clusters to find (ASCII without a carriage return doesn't).
+    let clusters = text
+        .iter()
+        .any(|&c| !c.is_ascii() || c == '\r')
+        .then(|| crate::render::grapheme::char_boundaries(&text.iter().collect::<String>()));
+    if unit == Unit::Character {
+        return clusters.unwrap_or_else(|| (0..=len).collect());
+    }
+    let mut out = boundaries_by_code_point(text, unit);
+    if let Some(clusters) = clusters {
+        out.retain(|x| clusters.binary_search(x).is_ok());
+    }
+    out
+}
+
+/// [`boundaries`] of the units larger than a character, from the code
+/// points alone.
+fn boundaries_by_code_point(text: &[char], unit: Unit) -> Vec<usize> {
     let len = text.len();
     let mut out = vec![0];
     match unit {
@@ -903,6 +929,44 @@ mod tests {
         assert_eq!(unit(5, &[]), Unit::Document);
         let empty: Vec<char> = Vec::new();
         assert_eq!(enclosing(&empty, 0, Unit::Word), (0, 0));
+    }
+
+    /// `TextUnit_Character` is a grapheme cluster: a range expands to one,
+    /// moves by one, and an endpoint steps over one, whatever it's made of.
+    #[test]
+    fn a_character_is_a_grapheme_cluster() {
+        // a, a family (5 code points), a decomposed é (2), a flag (2), z.
+        let t = chars("a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}e\u{301}\u{1F1EF}\u{1F1F5}z");
+        let ch = Unit::Character;
+        assert_eq!(boundaries(&t, ch), [0, 1, 6, 8, 10, 11]);
+        for at in 1..6 {
+            assert_eq!(expand(&t, at, ch), (1, 6), "from inside the family");
+        }
+        assert_eq!(expand(&t, 7, ch), (6, 8));
+        // By character from the start: each cluster once.
+        let mut range = expand(&t, 0, ch);
+        let mut seen = vec![range];
+        loop {
+            let (next, moved) = move_range(&t, range, ch, 1);
+            if moved == 0 {
+                break;
+            }
+            range = next;
+            seen.push(range);
+        }
+        assert_eq!(seen, [(0, 1), (1, 6), (6, 8), (8, 10), (10, 11)]);
+        assert_eq!(move_range(&t, (10, 11), ch, -2), ((6, 8), -2));
+        // A caret (a degenerate range) and an endpoint step over clusters.
+        assert_eq!(move_range(&t, (1, 1), ch, 1), ((6, 6), 1));
+        assert_eq!(move_point(&t, 6, ch, -1), (1, -1));
+        assert_eq!(move_endpoint(&t, (0, 1), 1, ch, 2), ((0, 8), 2));
+        // A word keeps its last letter's accent; "\r\n" is one character.
+        let w = chars("cafe\u{301} noir\r\nx");
+        assert_eq!(boundaries(&w, Unit::Word), [0, 6, 12, 13]);
+        assert_eq!(expand(&w, 2, Unit::Word), (0, 6));
+        assert_eq!(expand(&w, 11, ch), (10, 12));
+        // Plain text is a code point each, as before.
+        assert_eq!(boundaries(&chars("abc"), ch), [0, 1, 2, 3]);
     }
 
     #[test]
