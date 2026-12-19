@@ -366,6 +366,15 @@ fn asked() -> Option<Id> {
     })
 }
 
+/// The newest picker of ours that isn't on top yet: one UIKit holds back
+/// (see [`asked`]), or one [`show`] has still to present, as what is on top
+/// is leaving (the picker before it, answered but mid-dismissal, is on top
+/// and no longer ours: a self-test must not take it for the one it waits
+/// for).
+fn held_back() -> Option<Id> {
+    asked().or_else(|| PENDING.with(|p| p.borrow().last().map(|x| x.picker)))
+}
+
 /// Run `f` on the main queue in `ms` milliseconds.
 fn after_ms(ms: i64, f: impl FnOnce() + 'static) {
     extern "C" fn trampoline(context: *mut c_void) {
@@ -503,7 +512,7 @@ pub(crate) fn presented_class() -> String {
             return String::new();
         }
         let ours = PENDING.with(|p| p.borrow().iter().any(|x| x.picker == top));
-        if !ours && asked().is_some() {
+        if !ours && held_back().is_some() {
             return "UIDocumentPickerViewController (presentation delayed)".into();
         }
         let name = object_getClassName(top);
@@ -540,16 +549,18 @@ fn answer_presented(path: Option<&str>) -> bool {
     with_pool(|| unsafe {
         let mut top = presenter();
         let ours = !top.is_null() && PENDING.with(|p| p.borrow().iter().any(|x| x.picker == top));
-        let waiting = asked();
+        let waiting = held_back();
         debug(format_args!(
             "picker: answering {path:?}: on top {} (ours {ours}), asked {}, pending {}",
             class_name(top),
-            waiting.is_some(),
+            asked().is_some(),
             PENDING.with(|p| p.borrow().len())
         ));
         if !ours {
-            // A picker whose presentation UIKit still holds back: answer it
-            // all the same (dismissing it cancels the pending presentation).
+            // A picker whose presentation UIKit still holds back, or that
+            // waits for the one before it to be gone: answer it all the
+            // same (dismissing it cancels the pending presentation, and
+            // `show` drops a picker that was answered).
             match waiting {
                 Some(picker) => top = picker,
                 None => return false,
