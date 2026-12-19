@@ -574,6 +574,81 @@ class IosTests(unittest.TestCase):
         ent = ios.simulator_entitlements(m, env={"STIPPLE_IOS_TEAM_ID": "ABCDE12345"})
         self.assertEqual(ent["keychain-access-groups"], ["ABCDE12345.com.example.app"])
 
+    def test_simulator_signature(self):
+        # A restricted entitlement in the manifest's file (#105): linked into
+        # the simulator build's executable, kept out of its signature, which
+        # carries the app groups alone. A device's signature has them all.
+        groups = "com.apple.security.application-groups"
+        vpn = "com.apple.developer.networking.networkextension"
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / "app.entitlements"
+            file.write_bytes(plistlib.dumps({vpn: ["packet-tunnel-provider"]}))
+            m = manifest(ios={"app-groups": ["group.com.example.app"]})
+            m.ios_entitlements = file
+            linked = ios.simulator_entitlements(m, env={})
+            self.assertEqual(linked[vpn], ["packet-tunnel-provider"])
+            self.assertEqual(linked[groups], ["group.com.example.app"])
+            self.assertEqual(linked["application-identifier"], "SIMULATOR.com.example.app")
+
+            def sig(simulator, g=m.ios_app_groups):
+                return ios.signature_entitlements(m.ios_bundle_id, None, file, g, None, simulator)
+
+            self.assertEqual(sig(True), {groups: ["group.com.example.app"]})
+            self.assertEqual(sig(False), {groups: ["group.com.example.app"],
+                                          vpn: ["packet-tunnel-provider"]})
+            # Without groups the simulator's signature has no entitlements.
+            self.assertEqual(sig(True, g=[]), {})
+            # Groups the file itself lists are the simulator's to read too.
+            file.write_bytes(plistlib.dumps({vpn: ["x"], groups: ["group.com.example.file"]}))
+            self.assertEqual(sig(True, g=[]), {groups: ["group.com.example.file"]})
+            # A profile's entitlements (application-identifier, get-task-allow)
+            # stay out as well.
+            profile = {"TeamIdentifier": ["T"], "Entitlements": {
+                "application-identifier": "T.*", "get-task-allow": True}}
+            self.assertEqual(
+                ios.signature_entitlements(m.ios_bundle_id, profile, None, [], None, True), {})
+            self.assertIn(
+                "application-identifier",
+                ios.signature_entitlements(m.ios_bundle_id, profile, None, [], None, False))
+
+    def test_sign_bundle_simulator(self):
+        # What codesign is run with, ad hoc: for the simulator, an
+        # entitlements file holding the app groups alone, or none at all.
+        vpn = "com.apple.developer.networking.networkextension"
+        groups = "com.apple.security.application-groups"
+        calls = []
+        run, env = ios.run, dict(os.environ)
+        ios.run = lambda cmd, **kw: calls.append([str(c) for c in cmd])
+        for var in ("STIPPLE_IOS_SIGN_IDENTITY", "STIPPLE_IOS_PROVISIONING_PROFILE",
+                    "STIPPLE_IOS_TEAM_ID"):
+            os.environ.pop(var, None)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                file = d / "app.entitlements"
+                file.write_bytes(plistlib.dumps({vpn: ["packet-tunnel-provider"]}))
+                out = d / "signed.plist"
+                args = ("com.example.app", file, ["group.com.example.app"],
+                        "STIPPLE_IOS_PROVISIONING_PROFILE", out)
+                self.assertFalse(ios.sign_bundle(d / "A.app", *args, True, "the app"))
+                cmd = calls.pop()
+                self.assertEqual(cmd[:4], ["codesign", "--force", "--sign", "-"])
+                self.assertEqual(cmd[cmd.index("--entitlements") + 1], str(out))
+                self.assertEqual(plistlib.loads(out.read_bytes()),
+                                 {groups: ["group.com.example.app"]})
+                # No groups: nothing to sign in, restricted entitlement or not.
+                args = ("com.example.app", file, [], "STIPPLE_IOS_PROVISIONING_PROFILE", out)
+                ios.sign_bundle(d / "A.app", *args, True, "the app")
+                self.assertNotIn("--entitlements", calls.pop())
+                # A device build, ad hoc: the file's entitlements as before.
+                ios.sign_bundle(d / "A.app", *args, False, "an extension")
+                self.assertIn("--entitlements", calls.pop())
+                self.assertEqual(plistlib.loads(out.read_bytes()), {vpn: ["packet-tunnel-provider"]})
+        finally:
+            ios.run = run
+            os.environ.clear()
+            os.environ.update(env)
+
     def test_simulator_link_args(self):
         ent = {"application-identifier": "T.com.example.app"}
         with tempfile.TemporaryDirectory() as d:
@@ -735,6 +810,45 @@ class IosExtensionTests(unittest.TestCase):
         tail = cmd[cmd.index("--") + 1:]
         self.assertIn("link-arg=_NSExtensionMain", tail)
         self.assertIn("link-arg=Foundation", tail)
+        # A simulator build's entitlements are linked into the extension's
+        # executable too (#105), whichever its entry point.
+        link = ["-C", "link-arg=-Xlinker", "-C", "link-arg=-sectcreate"]
+        cmd = ios_extensions.cargo_command(Args, Target(package, "example", "ext"),
+                                           "aarch64-apple-ios-sim", e, link)
+        tail = cmd[cmd.index("--") + 1:]
+        self.assertIn("link-arg=_NSExtensionMain", tail)
+        self.assertEqual(tail[-4:], link)
+        e = with_extension().ios_extensions[0]
+        cmd = ios_extensions.cargo_command(Args, Target(package, "bin", "tunnel"),
+                                           "aarch64-apple-ios-sim", e, link)
+        self.assertEqual(cmd[:2], ["cargo", "rustc"])
+        self.assertEqual(cmd[cmd.index("--") + 1:], link)
+
+    def test_simulator_link_args(self):
+        # The extension's own identifier, its groups and its file's
+        # entitlements, in the sections linked into its executable.
+        vpn = "com.apple.developer.networking.networkextension"
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d) / "tunnel.entitlements"
+            file.write_bytes(plistlib.dumps({vpn: ["packet-tunnel-provider"]}))
+            e = with_extension(**{"app-groups": True}).ios_extensions[0]
+            e.entitlements = file
+            env = dict(os.environ)
+            os.environ.pop("STIPPLE_IOS_TEAM_ID", None)
+            try:
+                args = ios_extensions.simulator_link_args(e, d)
+            finally:
+                os.environ.clear()
+                os.environ.update(env)
+            self.assertIn("link-arg=__entitlements", args)
+            xcent = next(Path(d).glob("simulator-*.xcent"))
+            self.assertIn(f"link-arg={xcent}", args)
+            self.assertEqual(plistlib.loads(xcent.read_bytes()), {
+                "application-identifier": "SIMULATOR.com.example.app.tunnel",
+                "keychain-access-groups": ["SIMULATOR.com.example.app.tunnel"],
+                "com.apple.security.application-groups": ["group.com.example.app"],
+                vpn: ["packet-tunnel-provider"],
+            })
 
 
 class XcodeSigningTests(unittest.TestCase):

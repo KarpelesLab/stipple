@@ -327,16 +327,43 @@ def bundle_entitlements(bundle_id, profile, file, groups, extra=None):
 SIMULATOR_TEAM = "SIMULATOR"
 
 
+# What of a simulator build's entitlements its signature carries: the app
+# groups, which the simulator reads there (the shared container). The rest it
+# reads from the executable (simulator_link_args). An ad hoc signature that
+# claims a restricted entitlement (application-identifier,
+# com.apple.developer.*) is refused when the process starts: a simulator
+# process is a macOS process, and the app doesn't launch.
+SIMULATOR_SIGNED = (ios_extensions.APP_GROUPS_KEY,)
+
+
 def simulator_entitlements(m, env=os.environ):
-    """What a simulator build is entitled to: its application identifier and
-    keychain access group (the Keychain refuses an app with neither:
-    errSecMissingEntitlement), then the app's own entitlements."""
+    """What a simulator build of the app is entitled to
+    (simulator_bundle_entitlements)."""
+    return simulator_bundle_entitlements(m.ios_bundle_id, m.ios_entitlements, m.ios_app_groups,
+                                         link_entitlements(m), env)
+
+
+def simulator_bundle_entitlements(bundle_id, file, groups, extra=None, env=os.environ):
+    """What a simulator build of a bundle (the app or an extension) is
+    entitled to: its application identifier and keychain access group (the
+    Keychain refuses an app with neither: errSecMissingEntitlement), then
+    the bundle's own entitlements, its file's included. They are linked into
+    its executable (simulator_link_args), not signed in."""
     team = env.get("STIPPLE_IOS_TEAM_ID") or SIMULATOR_TEAM
-    app_id = f"{team}.{m.ios_bundle_id}"
+    app_id = f"{team}.{bundle_id}"
     ent = {"application-identifier": app_id, "keychain-access-groups": [app_id]}
-    ent.update(bundle_entitlements(m.ios_bundle_id, None, m.ios_entitlements, m.ios_app_groups,
-                                   link_entitlements(m)))
+    ent.update(bundle_entitlements(bundle_id, None, file, groups, extra))
     return ent
+
+
+def signature_entitlements(bundle_id, profile, file, groups, extra, simulator):
+    """The entitlements a bundle is signed with: all of them for a device
+    (bundle_entitlements), and for the simulator only the ones it reads from
+    the signature (SIMULATOR_SIGNED), whatever the manifest's file holds."""
+    if not simulator:
+        return bundle_entitlements(bundle_id, profile, file, groups, extra)
+    ent = bundle_entitlements(bundle_id, None, file, groups, extra)
+    return {k: v for k, v in ent.items() if k in SIMULATOR_SIGNED}
 
 
 def simulator_link_args(ent, work, derq="derq"):
@@ -344,8 +371,9 @@ def simulator_link_args(ent, work, derq="derq"):
     simulator build: the XML plist as `__TEXT,__entitlements`, and its DER
     form (when macOS's derq is there) as `__TEXT,__ents_der`. The simulator
     reads them there, not from the signature (an ad hoc signature carrying
-    application-identifier doesn't launch). The files are named by their
-    content, so that a change relinks."""
+    application-identifier or another restricted entitlement doesn't
+    launch: see SIMULATOR_SIGNED). The files are named by their content, so
+    that a change relinks."""
     xml = plistlib.dumps(ent)
     path = Path(work) / f"simulator-{hashlib.sha256(xml).hexdigest()[:16]}.xcent"
     path.write_bytes(xml)
@@ -378,10 +406,11 @@ def sign_bundle(bundle, bundle_id, ent_path, groups, profile_var, ent_file, simu
     identity = os.environ.get("STIPPLE_IOS_SIGN_IDENTITY")
     profile_path = os.environ.get(profile_var)
     if not identity:
-        # Ad hoc: runs on the simulator; a device needs a real identity. The
-        # entitlements still go in, for the simulator (app groups).
+        # Ad hoc: runs on the simulator; a device needs a real identity. Of
+        # the entitlements, a simulator build's signature gets the app
+        # groups alone (signature_entitlements).
         cmd = ["codesign", "--force", "--sign", "-", "--timestamp=none"]
-        ent = bundle_entitlements(bundle_id, None, ent_path, groups, extra)
+        ent = signature_entitlements(bundle_id, None, ent_path, groups, extra, simulator)
         if ent:
             with open(ent_file, "wb") as f:
                 plistlib.dump(ent, f)
@@ -402,7 +431,7 @@ def sign_bundle(bundle, bundle_id, ent_path, groups, profile_var, ent_file, simu
             warn(w)
     elif not simulator:
         warn(f"no {profile_var}: a device won't install {who}")
-    ent = bundle_entitlements(bundle_id, profile, ent_path, groups, extra)
+    ent = signature_entitlements(bundle_id, profile, ent_path, groups, extra, simulator)
     with open(ent_file, "wb") as f:
         plistlib.dump(ent, f)
     cmd = ["codesign", "--force", "--sign", identity, "--timestamp=none", "--generate-entitlement-der"]

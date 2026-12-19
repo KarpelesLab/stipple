@@ -208,19 +208,33 @@ NSEXTENSIONMAIN_LINK_ARGS = [
 ]
 
 
-def cargo_command(args, target, triple, ext):
+def cargo_command(args, target, triple, ext, link_args=()):
     """`cargo build` for an extension whose Rust `main` calls
     `platform::extension_main()`; `cargo rustc` with the linker arguments
-    for one linked to start in NSExtensionMain."""
-    sub = "build" if ext.entry == "main" else "rustc"
+    for one linked to start in NSExtensionMain, and with `link_args` (a
+    simulator build's entitlements: ios.simulator_link_args)."""
+    rustc_args = list(NSEXTENSIONMAIN_LINK_ARGS) if ext.entry == "NSExtensionMain" else []
+    rustc_args += link_args
+    sub = "rustc" if rustc_args else "build"
     cmd = ["cargo", sub, "--manifest-path", args.manifest_path, "--target", triple]
     cmd += ["--release"] if args.profile == "release" else ["--profile", args.profile]
     cmd += target.cargo_args()
     if args.features:
         cmd += ["--features", args.features]
-    if ext.entry == "NSExtensionMain":
-        cmd += ["--"] + NSEXTENSIONMAIN_LINK_ARGS
+    if rustc_args:
+        cmd += ["--"] + rustc_args
     return cmd
+
+
+def simulator_link_args(ext, work):
+    """The rustc arguments linking a simulator build of `ext` with its
+    entitlements (its own application identifier and keychain access group,
+    its app groups, its entitlements file), as the app is: its signature
+    carries the app groups alone."""
+    import ios
+
+    ent = ios.simulator_bundle_entitlements(ext.bundle_id, ext.entitlements, ext.app_groups)
+    return ios.simulator_link_args(ent, work)
 
 
 def package_all(m, args, package, triple, target_dir, app, out_dir, work, simulator, env):
@@ -246,7 +260,8 @@ def package_all(m, args, package, triple, target_dir, app, out_dir, work, simula
         ext_env = {**os.environ, **env}
         if not os.environ.get("IPHONEOS_DEPLOYMENT_TARGET"):
             ext_env["IPHONEOS_DEPLOYMENT_TARGET"] = ext.minimum_os
-        run(cargo_command(args, target, triple, ext), env=ext_env)
+        link_args = simulator_link_args(ext, work) if simulator else ()
+        run(cargo_command(args, target, triple, ext, link_args), env=ext_env)
         exe = target.artifact(target_dir, triple, args.profile, cdylib=False)
         if not exe.exists():
             raise PackageError(f"no {exe}: is the {target.kind} a binary?")

@@ -228,8 +228,14 @@ in `__TEXT,__ents_der`), where the simulator reads them: an application
 identifier and a keychain access group (`<team>.<id>`, the team from
 `STIPPLE_IOS_TEAM_ID` or `SIMULATOR`), so the Keychain
 ([secure-storage.md](secure-storage.md)) works, then the manifest's
-entitlements. (An ad hoc signature carrying an application identifier
-doesn't launch.)
+entitlements, the `ios.entitlements` file's included. Each extension's
+executable is linked with its own the same way. The signatures carry the
+app groups and nothing else: a simulator process is a macOS process, and
+macOS doesn't start one whose ad hoc signature claims a restricted
+entitlement (an application identifier, anything under
+`com.apple.developer.`), so what an entitlements file holds for a device
+(a Network Extension's, push, iCloud) stays out of them, and the same
+manifest builds for both.
 
 ```sh
 xcrun simctl install booted "target/stipple-package/ios-sim/QR Master.app"
@@ -342,7 +348,9 @@ the privacy manifest; and, signing for a device, its profile as
 `embedded.mobileprovision` (and a `<Name>.appex.dSYM` next to the app's).
 Each extension is signed before the app, with entitlements made as the
 app's are, for its own id: the profile's, the app groups it opts into, then
-its `entitlements` file. The manifest is checked first: names, ids and
+its `entitlements` file (for the simulator they are linked into its
+executable, and its signature has the app groups alone, as the app's;
+see "The simulator" above). The manifest is checked first: names, ids and
 profile variables are unique, every id is the app's followed by a dot and
 more, and an extension's groups are the app's. A warning says when a
 profile doesn't grant a group the bundle asks for.
@@ -384,7 +392,8 @@ capabilities, and has its own provisioning profile: set
 app's `STIPPLE_IOS_PROVISIONING_PROFILE`. A Network Extension also needs
 `com.apple.developer.networking.networkextension` (`["packet-tunnel-provider"]`)
 in an `entitlements` file for both the app and the extension, and runs only
-on a device, not in the simulator.
+on a device, not in the simulator (where the app and the extension's
+executable still launch: the entitlement isn't in their signatures).
 
 **Uploading.** Use Apple's Transporter app (drag the `.ipa` in), or from a
 terminal with an [App Store Connect API key](https://developer.apple.com/documentation/appstoreconnectapi/creating-api-keys-for-app-store-connect-api):
@@ -630,9 +639,11 @@ The `package-ios` and `package-android` jobs in
 installed and launched (it reports the name, version and build the tool
 wrote), the device `.ipa` is checked (signature, icon catalog, plists, the
 `Payload/` layout), `extensiondemo` is packaged with its extension (the
-`.appex`'s plist, both signatures and their app-group entitlements; in the
-simulator the extension's executable, run in its bundle, reads what the app
-wrote in the shared container; required), and the bundle is validated and split by bundletool and
+`.appex`'s plist, both signatures and their app-group entitlements, and a
+restricted entitlement from their entitlements files: in the device build's
+signatures, and for the simulator in the executables only; in the
+simulator the app launches and the extension's executable, run in its
+bundle, reads what the app wrote in the shared container; required), and the bundle is validated and split by bundletool and
 the APK read back by `aapt2`, `apksigner` and `zipalign`. The
 `os-integration-linux` job packages `instancedemo` for Linux, validates its
 `.desktop` file, installs it, and lets a private session bus start it
