@@ -603,7 +603,15 @@ impl<S: 'static> Pane<S> {
                     self.gpu.force = true;
                     None
                 }
-                _ => self.leave_gpu(window, scene),
+                _ => {
+                    // The backend made its layer (`gpu_layer`) and nothing
+                    // was shown in it: it paints the `Surface`'s frames
+                    // again.
+                    if !self.gpu.layer {
+                        window.drop_gpu_layer();
+                    }
+                    self.leave_gpu(window, scene)
+                }
             }
         }
         #[cfg(not(feature = "gpu"))]
