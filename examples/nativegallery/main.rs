@@ -357,8 +357,9 @@ stipple::web_app!(main);
 #[cfg(not(target_arch = "wasm32"))]
 mod selftest {
     use super::Gallery;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use stipple::platform::native::{
         LiveControl, TextPoke, live_controls, poke_control, poke_text, text_trace, trace_text,
     };
@@ -460,8 +461,57 @@ mod selftest {
     const SWITCH: &[&str] = &["switch"];
     const FIELD: &[&str] = &["textfield", "edit"];
 
-    fn at(handle: &AppHandle<Gallery>, ms: u64, f: impl FnOnce(&mut Gallery) + Send + 'static) {
-        handle.after(Duration::from_millis(ms), f);
+    type Step = Box<dyn FnOnce(&mut Gallery) + Send>;
+    /// The steps still to run, in order, each with its time in the script
+    /// (milliseconds).
+    static STEPS: Mutex<VecDeque<(u64, Step)>> = Mutex::new(VecDeque::new());
+
+    /// Add a step at `ms` in the script. A step acts on the controls and
+    /// the next one checks what the app made of it, so the times are
+    /// between steps, not on the clock: see [`run_steps`].
+    fn at(_handle: &AppHandle<Gallery>, ms: u64, f: impl FnOnce(&mut Gallery) + Send + 'static) {
+        STEPS.lock().unwrap().push_back((ms, Box::new(f)));
+    }
+
+    /// Run the steps, each as long after the one before it ran as their
+    /// times are apart, the first counted from the app's first turn of its
+    /// loop. Timers set on the clock from the start of the process would
+    /// all be due at once where the app took seconds to come up (a cold
+    /// simulator): they then run in one go, a step's checks before the
+    /// events of the step before it, which the backend delivers once the
+    /// handler they were raised in returns.
+    fn run_steps(handle: &AppHandle<Gallery>) {
+        let launched = Instant::now();
+        let h = handle.clone();
+        handle.after(Duration::ZERO, move |_| {
+            let late = launched.elapsed().as_millis();
+            if late > 1000 {
+                log(&format!(
+                    "nativegallery: note: the app's loop first ran {late} ms after launch"
+                ));
+            }
+            next_step(h, 0);
+        });
+    }
+
+    /// Set the timer of the next step, the last one having run at `last`
+    /// in the script.
+    fn next_step(handle: AppHandle<Gallery>, last: u64) {
+        let Some((ms, step)) = STEPS.lock().unwrap().pop_front() else {
+            return;
+        };
+        let h = handle.clone();
+        let due = Instant::now() + Duration::from_millis(ms.saturating_sub(last));
+        handle.after(Duration::from_millis(ms.saturating_sub(last)), move |s| {
+            let late = due.elapsed().as_millis();
+            if late > 500 {
+                log(&format!(
+                    "nativegallery: note: the step at {ms} ms ran {late} ms late"
+                ));
+            }
+            step(s);
+            next_step(h, ms);
+        });
     }
 
     pub(super) fn schedule(handle: &AppHandle<Gallery>) {
@@ -786,6 +836,7 @@ mod selftest {
             }
         });
         extras(handle, hosts);
+        run_steps(handle);
     }
 
     /// The second list's slider and select, live (the one lower down).
