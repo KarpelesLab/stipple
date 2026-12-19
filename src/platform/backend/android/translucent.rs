@@ -5,7 +5,7 @@
 //! (`FLAG_SHOW_WALLPAPER`; under an activity whose theme is translucent,
 //! `android:windowIsTranslucent`, the app below shows instead). Its buffers
 //! are `RGBA_8888`, holding the frames premultiplied, as the system takes
-//! them; a GPU renderer's swapchain or EGL surface keeps the alpha too.
+//! them (the CPU's straight pixels are premultiplied as they are copied in); a GPU renderer's swapchain or EGL surface keeps the alpha too.
 //! With blur, on Android 12 and later, what shows through is blurred
 //! (`Window.setBackgroundBlurRadius`, where the device has cross-window
 //! blur).
@@ -47,8 +47,8 @@ pub(super) fn make_translucent(jni: &Jni, activity: JObject, blur: bool, sdk: i3
 }
 
 /// The color to fill a window's margins (around the content, behind the
-/// system bars) with, from a frame's corner pixel (premultiplied RGBA):
-/// opaque in an opaque window, as it is in a translucent one.
+/// system bars) with, from a frame's corner pixel (straight RGBA): opaque in
+/// an opaque window, with its alpha in a translucent one.
 pub(super) fn margin_color([r, g, b, a]: [u8; 4], translucent: bool) -> [u8; 4] {
     if translucent {
         [r, g, b, a]
@@ -57,14 +57,28 @@ pub(super) fn margin_color([r, g, b, a]: [u8; 4], translucent: bool) -> [u8; 4] 
     }
 }
 
-/// A premultiplied color's straight (unpremultiplied) value; a fully
-/// transparent one stays as it is (black).
-pub(super) fn straight([r, g, b, a]: [u8; 4]) -> [u8; 4] {
-    if a == 0 || a == 255 {
+/// A straight RGBA color premultiplied, as a translucent window's buffers
+/// hold it.
+#[inline]
+pub(super) fn premultiplied([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    if a == 255 {
         return [r, g, b, a];
     }
-    let un = |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
-    [un(r), un(g), un(b), a]
+    let m = |c: u8| ((u32::from(c) * u32::from(a) + 127) / 255) as u8;
+    [m(r), m(g), m(b), a]
+}
+
+/// Copy a row of straight RGBA pixels into a translucent window's buffer,
+/// premultiplied.
+pub(super) fn premultiply_row(src: &[u8], dst: &mut [u8]) {
+    let pairs = src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut());
+    for (s, d) in pairs {
+        *d = premultiplied(*s);
+    }
 }
 
 #[cfg(test)]
@@ -78,10 +92,12 @@ mod tests {
     }
 
     #[test]
-    fn straight_colors_undo_the_premultiplication() {
-        assert_eq!(straight([100, 50, 0, 128]), [199, 100, 0, 128]);
-        assert_eq!(straight([10, 20, 30, 255]), [10, 20, 30, 255]);
-        assert_eq!(straight([0, 0, 0, 0]), [0, 0, 0, 0]);
-        assert_eq!(straight([200, 0, 0, 100]), [255, 0, 0, 100]);
+    fn a_translucent_windows_pixels_are_premultiplied() {
+        assert_eq!(premultiplied([200, 100, 0, 128]), [100, 50, 0, 128]);
+        assert_eq!(premultiplied([10, 20, 30, 255]), [10, 20, 30, 255]);
+        assert_eq!(premultiplied([10, 20, 30, 0]), [0, 0, 0, 0]);
+        let mut row = [0u8; 8];
+        premultiply_row(&[255, 255, 255, 179, 9, 8, 7, 255], &mut row);
+        assert_eq!(row, [179, 179, 179, 179, 9, 8, 7, 255]);
     }
 }

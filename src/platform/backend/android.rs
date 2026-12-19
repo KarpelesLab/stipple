@@ -1490,7 +1490,14 @@ impl View {
         let (cx0, cx1) = (left.min(bw as usize), (left + pw).min(bw as usize));
         let src = pixmap.as_bytes();
         let src_stride = pixmap.stride();
-        let background = self.background.get();
+        // A translucent window's buffers hold premultiplied pixels (the
+        // pixmap's are straight).
+        let transparent = self.transparent;
+        let background = if transparent {
+            translucent::premultiplied(self.background.get())
+        } else {
+            self.background.get()
+        };
         let fill = |row: &mut [u8], from: usize, to: usize| {
             if from < to {
                 for px in row[from * 4..to * 4].as_chunks_mut::<4>().0 {
@@ -1508,7 +1515,12 @@ impl View {
             let (x0, x1) = (ax0.max(cx0), ax1.min(cx1));
             if x0 < x1 {
                 let s = (y - top) * src_stride + (x0 - left) * 4;
-                row[x0 * 4..x1 * 4].copy_from_slice(&src[s..s + (x1 - x0) * 4]);
+                let (to, from) = (&mut row[x0 * 4..x1 * 4], &src[s..s + (x1 - x0) * 4]);
+                if transparent {
+                    translucent::premultiply_row(from, to);
+                } else {
+                    to.copy_from_slice(from);
+                }
             }
             fill(row, ax0.max(cx1), ax1);
         }
@@ -1551,9 +1563,8 @@ impl View {
             // The bars are see-through (see `present`).
             return true;
         }
-        // (A translucent window's color is premultiplied; the bars are
-        // opaque, in its straight color.)
-        let [r, g, b, _] = translucent::straight(rgba).map(u32::from);
+        // (The bars are opaque, in the color without its alpha.)
+        let [r, g, b, _] = rgba.map(u32::from);
         let argb = 0xff00_0000 | (r << 16) | (g << 8) | b;
         let light = 299 * r + 587 * g + 114 * b > 128_000;
         self.instance
