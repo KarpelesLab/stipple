@@ -529,6 +529,92 @@ fn output_stops_while_the_app_is_in_the_background() {
     assert!(wait_for_frames(), "and runs again in the foreground");
 }
 
+#[test]
+fn an_interruption_stops_the_output_and_ducking_turns_it_down() {
+    use session::{Interruption, Signal};
+    let _lock = crate::platform::frame::SUSPEND_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let s = seen.clone();
+    session::on_interruption(move |e| s.lock().unwrap().push(e));
+    let audio = Audio::with_null_output();
+    let moving = |audio: &Audio| {
+        let start = audio.stats().frames;
+        let t = std::time::Instant::now();
+        while audio.stats().frames == start && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        audio.stats().frames > start
+    };
+    assert!(moving(&audio));
+    session::simulate(Signal::Began);
+    assert!(session::is_interrupted());
+    // A pull under way may still finish, then nothing more comes.
+    let stopped = std::time::Instant::now();
+    loop {
+        let held = audio.stats().frames;
+        std::thread::sleep(Duration::from_millis(80));
+        if audio.stats().frames == held {
+            break;
+        }
+        assert!(
+            stopped.elapsed() < Duration::from_secs(10),
+            "still pulling while interrupted"
+        );
+    }
+    // The app pausing and resuming its mixer meanwhile doesn't start the
+    // output, and its pause outlives the interruption.
+    audio.pause_all();
+    audio.resume_all();
+    audio.pause_group(Group::MUSIC);
+    std::thread::sleep(Duration::from_millis(50));
+    let held = audio.stats().frames;
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(audio.stats().frames, held);
+    session::simulate(Signal::Ended {
+        should_resume: true,
+    });
+    assert!(!session::is_interrupted());
+    assert!(moving(&audio), "and runs again once it ends");
+    assert!(audio.is_group_paused(Group::MUSIC));
+
+    session::simulate(Signal::Duck(true));
+    assert!(session::is_ducked());
+    session::simulate(Signal::Duck(false));
+    assert!(!session::is_ducked());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            Interruption::Began,
+            Interruption::Ended {
+                should_resume: true
+            },
+            Interruption::Ducked,
+            Interruption::Unducked,
+        ]
+    );
+}
+
+#[test]
+fn a_ducked_mixer_scales_the_master_and_keeps_the_apps_volume() {
+    let audio = Audio::offline(RATE);
+    let s = Sound::from_samples(RATE, 2, vec![0.5; 4000]);
+    audio.set_volume(Group::MASTER, 0.5);
+    audio.inner.shared.set_duck(0.25);
+    render(&audio, 256); // the gains settle over a block
+    audio.play(&s, PlayParams::default());
+    let out = render(&audio, 1000);
+    assert!(out.iter().all(|&x| (x - 0.0625).abs() < 1e-6));
+    assert_eq!(audio.volume(Group::MASTER), 0.5);
+    // Back up: over one block's ramp, without a jump.
+    audio.inner.shared.set_duck(1.0);
+    let out = render(&audio, 600);
+    assert!(out[0] < 0.07, "starts where it was");
+    assert!(out.windows(2).all(|w| w[1] >= w[0] - 1e-6), "rises");
+    assert!((out[out.len() - 1] - 0.25).abs() < 1e-6);
+}
+
 /// The compressed formats, through oxideav: a 440 Hz sine (at -9 dB; the FLAC
 /// one at -6 dB), encoded by the reference tools (oggenc, lame (which picked
 /// 24 kHz), flac, opusenc).

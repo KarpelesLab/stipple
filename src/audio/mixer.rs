@@ -320,6 +320,9 @@ pub(crate) struct Shared {
     group_paused: [AtomicBool; MAX_GROUPS],
     group_names: Mutex<Vec<String>>,
     paused: AtomicBool,
+    /// A gain over the master volume while the system asks for quieter
+    /// sound (see [`session`](super::session)); 1 otherwise.
+    duck: AtomicU32,
     next_id: AtomicU64,
     frames: AtomicU64,
     callbacks: AtomicU64,
@@ -346,6 +349,7 @@ impl Shared {
             group_paused: std::array::from_fn(|_| AtomicBool::new(false)),
             group_names: Mutex::new(vec!["master".into(), "music".into(), "effects".into()]),
             paused: AtomicBool::new(false),
+            duck: AtomicU32::new(1.0f32.to_bits()),
             next_id: AtomicU64::new(1),
             frames: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
@@ -468,6 +472,18 @@ impl Shared {
 
     pub(crate) fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// Scale everything by `gain` (voices follow smoothly), apart from the
+    /// master volume the app set.
+    pub(crate) fn set_duck(&self, gain: f32) {
+        self.duck
+            .store(sanitize_volume(gain).to_bits(), Ordering::Relaxed);
+    }
+
+    /// The master volume as it plays: the app's, times the duck.
+    fn master_gain(&self) -> f32 {
+        self.volume(Group::MASTER) * f32::from_bits(self.duck.load(Ordering::Relaxed))
     }
 
     pub(crate) fn paused(&self) -> bool {
@@ -711,7 +727,7 @@ impl fmt::Debug for Renderer {
 impl Renderer {
     pub(crate) fn new(shared: Arc<Shared>) -> Self {
         let group_gain = std::array::from_fn(|g| {
-            let master = shared.volume(Group::MASTER);
+            let master = shared.master_gain();
             if g == 0 {
                 master
             } else {
@@ -838,7 +854,7 @@ impl Renderer {
     fn mix(&mut self, block: &mut [f32]) {
         let n = block.len() / 2;
         let shared = &*self.shared;
-        let master = shared.volume(Group::MASTER);
+        let master = shared.master_gain();
         let mut target = [0.0f32; MAX_GROUPS];
         for (g, t) in target.iter_mut().enumerate() {
             *t = if g == 0 {

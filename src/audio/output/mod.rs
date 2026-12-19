@@ -22,8 +22,12 @@ pub(crate) type Render = Box<dyn FnMut(&mut [f32]) + Send>;
 pub(crate) trait Device: Send {
     /// Which backend this is ("coreaudio", "wasapi", ...).
     fn name(&self) -> &'static str;
-    /// Stop pulling audio (the app went to the background), or start again.
+    /// Stop pulling audio (the app went to the background, or the system
+    /// interrupted it), or start again.
     fn set_paused(&mut self, paused: bool);
+    /// Make the OS's objects again, after the system's audio server
+    /// restarted and took them with it (iOS's media services reset).
+    fn rebuild(&mut self) {}
 }
 
 #[cfg(target_os = "android")]
@@ -73,7 +77,7 @@ pub(crate) fn open(make: &mut dyn FnMut(u32) -> Render, null: bool) -> Arc<Mutex
     let mut list = lock(registry());
     list.retain(|w| w.strong_count() > 0);
     list.push(Arc::downgrade(&device));
-    if background() {
+    if super::session::output_paused() {
         lock(&device).set_paused(true);
     }
     device
@@ -87,20 +91,30 @@ fn registry() -> &'static Registry {
     DEVICES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-static BACKGROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn background() -> bool {
-    BACKGROUND.load(std::sync::atomic::Ordering::Relaxed)
+fn devices() -> Vec<Arc<Mutex<Box<dyn Device>>>> {
+    lock(registry()).iter().filter_map(Weak::upgrade).collect()
 }
 
-/// The app went to the background (`true`) or came back: stop or restart
-/// every output.
-pub(crate) fn set_background(bg: bool) {
-    BACKGROUND.store(bg, std::sync::atomic::Ordering::Relaxed);
-    let devices: Vec<_> = lock(registry()).iter().filter_map(Weak::upgrade).collect();
-    for d in devices {
-        lock(&d).set_paused(bg);
+/// Stop (`true`) or restart every output: the app went to the background or
+/// came back, or the session was interrupted (see
+/// [`session`](super::session), which decides).
+pub(crate) fn set_paused_all(paused: bool) {
+    for d in devices() {
+        lock(&d).set_paused(paused);
     }
+}
+
+/// Make every output's OS objects again.
+pub(crate) fn rebuild_all() {
+    for d in devices() {
+        lock(&d).rebuild();
+    }
+}
+
+/// Apply the session's kind to the app's `AVAudioSession`.
+#[cfg(target_os = "ios")]
+pub(crate) fn configure_session(kind: super::session::SessionKind) {
+    coreaudio::configure_session(kind);
 }
 
 /// The null output, alone.

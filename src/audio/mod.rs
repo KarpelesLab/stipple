@@ -33,13 +33,15 @@
 //!
 //! Formats: PCM and float WAV always; Ogg Vorbis, MP3, FLAC and Opus with
 //! the `audio` feature, which brings oxideav's decoders. Output stops while a
-//! phone app is in the background, and starts again when it comes back. See
+//! phone app is in the background or interrupted (a call, another app's
+//! playback), and starts again afterwards: see [`session`]. See
 //! `docs/audio.md`.
 
 mod decode;
 mod mixer;
 mod output;
 mod resample;
+pub mod session;
 mod sound;
 mod stream;
 mod synth;
@@ -160,6 +162,14 @@ struct Inner {
     offline: Option<Mutex<Renderer>>,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if self._device.is_some() {
+            session::output_closed();
+        }
+    }
+}
+
 impl fmt::Debug for Audio {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Audio")
@@ -202,6 +212,7 @@ impl Audio {
         );
         let backend = output::lock(&device).name();
         let shared = shared.expect("the output asked for a renderer");
+        session::output_opened(&shared);
         Audio {
             inner: Arc::new(Inner {
                 shared,
@@ -380,7 +391,8 @@ impl Audio {
 }
 
 /// The app went to the background or came back (from the lifecycle events):
-/// stop or restart every output.
+/// stop or restart every output (through the [`session`], which also knows
+/// of interruptions).
 pub(crate) fn set_app_background(background: bool) {
-    output::set_background(background);
+    session::feed(session::Input::Background(background));
 }
