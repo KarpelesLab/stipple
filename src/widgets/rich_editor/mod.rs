@@ -676,22 +676,33 @@ impl RichEditor {
                 self.nav.set_preedit(text, *cursor);
                 self.history.open = None;
             }
-            // As asked, widened to whole code points but not to clusters:
-            // see `EditBuffer::delete_surrounding`.
+            // Around the selection, which stays; as asked, widened to whole
+            // code points but not to clusters: see
+            // `EditBuffer::delete_surrounding`.
             KeyInput::DeleteSurrounding { before, after } => {
-                let c = self.nav.caret;
+                let (caret, anchor) = (self.nav.caret, self.nav.anchor);
+                let sel = self.target();
                 let t = &self.doc.text;
-                let mut s = c.saturating_sub(*before);
+                let mut s = sel.start.saturating_sub(*before);
                 while !t.is_char_boundary(s) {
                     s -= 1;
                 }
-                let mut e = (c + after).min(t.len());
+                let mut e = sel.end.saturating_add(*after).min(t.len());
                 while !t.is_char_boundary(e) {
                     e += 1;
                 }
-                if s < e {
+                if s < sel.start || sel.end < e {
+                    // One step: what is after the selection first, so the
+                    // offsets before it still hold.
                     self.begin(Step::Other);
-                    self.splice(s..e, &RichDocument::default());
+                    if sel.end < e {
+                        self.splice(sel.end..e, &RichDocument::default());
+                    }
+                    if s < sel.start {
+                        self.splice(s..sel.start, &RichDocument::default());
+                    }
+                    let shift = sel.start - s;
+                    self.set_caret(caret - shift, anchor.map(|a| a - shift));
                 }
             }
             KeyInput::SetSelection { anchor, caret } => {

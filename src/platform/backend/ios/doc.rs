@@ -3,7 +3,7 @@
 //! [`Window::set_ime`](crate::platform::Window::set_ime) with the composition
 //! spliced in at the caret, in the UTF-16 offsets UIKit counts in.
 
-use crate::platform::ImeState;
+use crate::platform::{Ime, ImeState};
 
 /// The document as the keyboard sees it: the text, the selection and the
 /// marked range, in UTF-16 offsets.
@@ -79,6 +79,46 @@ pub(crate) fn spliced(ime: &ImeState, lo: usize, hi: usize, text: &str) -> ImeSt
     }
 }
 
+/// The events for `replaceRange:withText:` outside a composition: the bytes
+/// `range` of the field's text replaced by `text` while `sel` is selected
+/// (equal ends for a caret). `None` for a range that can't be said as an edit
+/// around the selection (one that doesn't touch the caret, or covers only
+/// part of the selection).
+///
+/// [`Ime::DeleteSurrounding`] deletes around the selection and keeps it, and
+/// the commit then replaces it, as typing does. With nothing to commit the
+/// selection has to go too, so it is put down first and the whole range
+/// deleted around the caret.
+pub(crate) fn replace_events(
+    sel: (usize, usize),
+    range: (usize, usize),
+    text: &str,
+) -> Option<Vec<Ime>> {
+    let ((lo, hi), (a, b)) = (sel, range);
+    if a > lo || b < hi {
+        return None;
+    }
+    let mut out = Vec::new();
+    let delete = |out: &mut Vec<Ime>, before: usize, after: usize| {
+        if before > 0 || after > 0 {
+            out.push(Ime::DeleteSurrounding { before, after });
+        }
+    };
+    if text.is_empty() && lo != hi {
+        out.push(Ime::SetSelection {
+            anchor: lo,
+            caret: lo,
+        });
+        delete(&mut out, lo - a, b - lo);
+    } else {
+        delete(&mut out, lo - a, b - hi);
+        if !text.is_empty() {
+            out.push(Ime::Commit(text.to_string()));
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +167,73 @@ mod tests {
         );
         // Offsets inside a character snap back to its start.
         assert_eq!(spliced(&typed, 3, 3, "x").surrounding, "Hix日本");
+    }
+
+    /// `replaceRange:withText:` as the field applies it: around the
+    /// selection, which the commit replaces, or which is put down first
+    /// when there is nothing to commit.
+    #[test]
+    fn a_replaced_range_is_an_edit_around_the_selection() {
+        use crate::core::KeyInput;
+        use crate::widgets::EditBuffer;
+        let run = |text: &str, sel: (usize, usize), range: (usize, usize), with: &str| {
+            let mut b = EditBuffer::from_text(text);
+            b.set_selection(sel.0, sel.1);
+            for e in replace_events(sel, range, with)? {
+                b.apply(&match e {
+                    Ime::SetSelection { anchor, caret } => KeyInput::SetSelection { anchor, caret },
+                    Ime::DeleteSurrounding { before, after } => {
+                        KeyInput::DeleteSurrounding { before, after }
+                    }
+                    Ime::Commit(t) => KeyInput::Text(t),
+                    Ime::Preedit { text, cursor } => KeyInput::Preedit { text, cursor },
+                });
+            }
+            Some((b.text().to_string(), b.caret(), b.selection()))
+        };
+        // Autocorrect: the word before the caret.
+        assert_eq!(
+            replace_events((7, 7), (3, 7), "the"),
+            Some(vec![
+                Ime::DeleteSurrounding {
+                    before: 4,
+                    after: 0
+                },
+                Ime::Commit("the".into())
+            ])
+        );
+        assert_eq!(
+            run("at teh end", (6, 6), (3, 6), "the"),
+            Some(("at the end".into(), 6, None))
+        );
+        // A range around the caret, deleted.
+        assert_eq!(
+            run("abcdef", (3, 3), (1, 5), ""),
+            Some(("af".into(), 1, None))
+        );
+        // A selection and more around it, replaced: the commit takes the
+        // selection.
+        assert_eq!(
+            run("ab[SEL]cd", (3, 6), (1, 7), "x"),
+            Some(("axcd".into(), 2, None))
+        );
+        // The selection alone: only the commit.
+        assert_eq!(
+            replace_events((3, 6), (3, 6), "x"),
+            Some(vec![Ime::Commit("x".into())])
+        );
+        // Deleted, with nothing to commit: the selection goes too.
+        assert_eq!(
+            run("ab[SEL]cd", (3, 6), (1, 7), ""),
+            Some(("acd".into(), 1, None))
+        );
+        assert_eq!(
+            run("ab[SEL]cd", (3, 6), (3, 6), ""),
+            Some(("ab[]cd".into(), 3, None))
+        );
+        // Ranges away from the caret, or over part of the selection.
+        assert_eq!(replace_events((5, 5), (0, 3), "x"), None);
+        assert_eq!(replace_events((5, 5), (6, 8), "x"), None);
+        assert_eq!(replace_events((3, 6), (4, 8), "x"), None);
     }
 }

@@ -448,7 +448,19 @@ impl TextStore {
         let mut committed = false;
         if desired != self.app.text {
             let (edit, caret) = diff(&self.app, &desired, want_caret);
-            if edit.before > 0 || edit.after > 0 || self.app.caret != self.app.anchor {
+            // The edit is around the caret, and what is inserted goes there:
+            // a field with a selection has it put down first, the caret
+            // where it is (deleting around a selection keeps it, and a
+            // commit would replace it).
+            if self.app.caret != self.app.anchor {
+                let c = self.app.caret.min(self.app.text.len());
+                let at = String::from_utf16_lossy(&self.app.text[..c]).len();
+                events.push(Ime::SetSelection {
+                    anchor: at,
+                    caret: at,
+                });
+            }
+            if edit.before > 0 || edit.after > 0 {
                 events.push(Ime::DeleteSurrounding {
                     before: edit.before,
                     after: edit.after,
@@ -683,7 +695,11 @@ mod tests {
                 Ime::Preedit { text, .. } => {
                     app.2 = (!text.is_empty()).then(|| text.clone());
                 }
-                Ime::SetSelection { .. } => {}
+                // Only ever a caret (the selection put down).
+                Ime::SetSelection { anchor, caret } => {
+                    assert_eq!(anchor, caret);
+                    app.1 = *caret;
+                }
             }
         }
     }
@@ -939,10 +955,16 @@ mod tests {
             );
             s.insert_at_selection(&u("ipp"), false).unwrap();
         });
+        // The selection is put down first (deleting around one keeps it),
+        // then the edit is made around the caret.
         let ev = s.flush();
         assert_eq!(
             ev,
             vec![
+                Ime::SetSelection {
+                    anchor: 4,
+                    caret: 4
+                },
                 Ime::DeleteSurrounding {
                     before: 3,
                     after: 0
@@ -950,6 +972,22 @@ mod tests {
                 Ime::Commit("ipp".into())
             ]
         );
+        // As the field applies them.
+        let mut b = crate::widgets::EditBuffer::from_text("hello");
+        b.set_selection(1, 4);
+        for e in ev {
+            b.apply(&match e {
+                Ime::SetSelection { anchor, caret } => {
+                    crate::core::KeyInput::SetSelection { anchor, caret }
+                }
+                Ime::DeleteSurrounding { before, after } => {
+                    crate::core::KeyInput::DeleteSurrounding { before, after }
+                }
+                Ime::Commit(t) => crate::core::KeyInput::Text(t),
+                Ime::Preedit { text, cursor } => crate::core::KeyInput::Preedit { text, cursor },
+            });
+        }
+        assert_eq!((b.text(), b.caret(), b.selection()), ("hippo", 4, None));
     }
 
     #[test]

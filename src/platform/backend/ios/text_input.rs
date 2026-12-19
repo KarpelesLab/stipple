@@ -33,7 +33,7 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use super::doc::{Doc, document, floor_boundary, spliced, utf16_len};
+use super::doc::{Doc, document, floor_boundary, replace_events, spliced, utf16_len};
 use super::{
     CgPoint, CgRect, CgSize, Class, Id, Sel, call_handler, class, class_addMethod,
     class_addProtocol, current_window, key_tap, msg_bool, msg_id, nsstring, objc_allocateClassPair,
@@ -404,8 +404,9 @@ extern "C" fn text_in_range(_this: Id, _cmd: Sel, r: Id) -> Id {
 }
 
 /// `replaceRange:withText:`: autocorrect, QuickType and dictation replacing
-/// a word. Expressed as deleting around the caret and committing, which only
-/// works for a range that touches the caret; others are ignored.
+/// a word. Expressed as deleting around the selection and committing (see
+/// [`replace_events`]), which only works for a range that touches the caret
+/// or covers the selection; others are ignored.
 ///
 /// The range is UIKit's, in UTF-16, made from the positions this document
 /// gave it, and it is replaced as given (not widened to grapheme clusters:
@@ -427,33 +428,11 @@ extern "C" fn replace_range(_this: Id, _cmd: Sel, r: Id, text: Id) {
     }
     let (lo, hi) = doc.sel;
     let (a_byte, b_byte) = byte_range(&doc, a, b);
-    let (lo_byte, hi_byte) = byte_range(&doc, lo, hi);
-    if lo != hi {
-        // A selection is replaced by typing over it; a range that covers it
-        // also deletes around it.
-        if a > lo || b < hi {
-            return;
-        }
-        STATE.with(|s| {
-            if let Some(ime) = &mut s.borrow_mut().ime {
-                ime.cursor = lo_byte.min(ime.surrounding.len());
-                ime.anchor = ime.cursor;
-            }
-        });
-        if (a, b) != (lo, hi) {
-            send(Event::Ime(Ime::DeleteSurrounding {
-                before: lo_byte - a_byte,
-                after: b_byte - hi_byte,
-            }));
-        }
-    } else {
-        if a > lo || b < lo {
-            return;
-        }
-        send(Event::Ime(Ime::DeleteSurrounding {
-            before: lo_byte - a_byte,
-            after: b_byte - lo_byte,
-        }));
+    let Some(events) = replace_events(byte_range(&doc, lo, hi), (a_byte, b_byte), &text) else {
+        return;
+    };
+    for e in events {
+        send(Event::Ime(e));
     }
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -461,9 +440,6 @@ extern "C" fn replace_range(_this: Id, _cmd: Sel, r: Id, text: Id) {
             s.ime = Some(spliced(ime, a_byte, b_byte, &text));
         }
     });
-    if !text.is_empty() {
-        send(Event::Ime(Ime::Commit(text)));
-    }
 }
 
 extern "C" fn selected_text_range(_this: Id, _cmd: Sel) -> Id {

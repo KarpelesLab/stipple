@@ -431,6 +431,10 @@ fn text_and_editable_text() {
     assert_eq!(
         b.actions[0].1,
         vec![
+            Event::Ime(Ime::SetSelection {
+                anchor: 0,
+                caret: 0
+            }),
             Event::Ime(Ime::DeleteSurrounding {
                 before: 1 << 30,
                 after: 1 << 30

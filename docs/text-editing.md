@@ -420,21 +420,29 @@ composition isn't part of the text or the undo history until then. See
 [ime.md](ime.md).
 
 When an input method asks for text around the caret to be deleted
-(`Ime::DeleteSurrounding`, `KeyInput::DeleteSurrounding`), the field deletes
-what was asked, widened to whole code points but, unlike Backspace and
+(`Ime::DeleteSurrounding`, `KeyInput::DeleteSurrounding`,
+`EditBuffer::delete_surrounding`), the field deletes that much before the
+selection and that much after it, as one undo step. The selection itself
+stays, and stays selected; what the input method commits next replaces it, as
+typing does. With nothing selected that is the text around the caret. A
+caller that means the caret whatever is selected puts the selection down
+first (`Ime::SetSelection` with equal ends), which is what the paths that
+edit a range do when the range isn't laid around the selection.
+
+What was asked is deleted, widened to whole code points but, unlike Backspace and
 Delete, not to grapheme clusters. That is what each platform's own fields
 do, and the input method counts on it: it asked for what it means to
 replace (a jamo, the last code point of a sequence) and goes on from the
 text it expects.
 
-| Protocol | The request | What is deleted |
-|---|---|---|
-| Wayland `text-input-v3` `delete_surrounding_text` | bytes before and after the cursor | those bytes (GTK and Qt count them as code points and delete those); a count ending inside a code point takes all of it |
-| Android `deleteSurroundingText` | UTF-16 units around the selection | those units, as `TextView` does, except that a surrogate pair the count reaches only half of stays whole (`TextView` would leave half; UTF-8 can't) |
-| Android `deleteSurroundingTextInCodePoints` | code points | those code points |
-| Windows TSF (`ITextStoreACP::SetText`, `InsertTextAtSelection`) | a UTF-16 range | the range; an edit that would begin or end inside a surrogate pair takes the pair |
-| iOS `replaceRange:withText:` | a UTF-16 range made from the document's own positions | the range; an end inside a surrogate pair moves to the pair's end |
-| Assistive technologies setting a field's text | the whole text | all of it |
+| Protocol | The request | What is deleted | A selection |
+|---|---|---|---|
+| Wayland `text-input-v3` `delete_surrounding_text` | bytes "before and after the current cursor index (excluding the selection)" | those bytes (GTK and Qt count them as code points and delete those); a count ending inside a code point takes all of it | stays, counted around: the protocol's words. `commit_string` in the same `done` then replaces it. (GTK's own entry counts from the cursor, into the selection when the cursor is at its end.) |
+| Android `deleteSurroundingText` | UTF-16 units before and after the selection, "excluding the selection" | those units, as `TextView` does, except that a surrogate pair the count reaches only half of stays whole (`TextView` would leave half; UTF-8 can't) | stays, moved back by what went before it, as `InputConnection` says |
+| Android `deleteSurroundingTextInCodePoints` | code points, the same way | those code points | stays |
+| Windows TSF (`ITextStoreACP::SetText`, `InsertTextAtSelection`) | a UTF-16 range | the range; an edit that would begin or end inside a surrogate pair takes the pair | the store works out its edit around the field's caret, so it puts the selection down first and the edit covers what of it changed |
+| iOS `replaceRange:withText:` | a UTF-16 range made from the document's own positions | the range; an end inside a surrogate pair moves to the pair's end | the range has to cover it: the text around it is deleted and the new text replaces it; with no new text it is put down first and the whole range deleted |
+| Assistive technologies setting a field's text | the whole text | all of it | put down first (focusing a field may select all of it) |
 
 A password field shows a bullet per grapheme cluster, so its bullets are
 the caret's stops and a click between two bullets is a caret position.

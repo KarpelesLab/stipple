@@ -19,7 +19,8 @@ An empty preedit ends the composition without committing anything.
 At the platform layer these are `Event::Ime(Ime::Preedit { text, cursor })`,
 `Event::Ime(Ime::Commit(text))` and `Event::Ime(Ime::DeleteSurrounding { .. })`
 (some Wayland IMEs delete text around the caret: what they ask is deleted as
-counted, whole code points but not whole grapheme clusters; see
+counted, whole code points but not whole grapheme clusters, around the
+selection, which stays; see
 [text-editing.md](text-editing.md#input-methods) for each protocol's rule).
 The App delivers them to the
 focused element as `KeyInput::Preedit`, `KeyInput::Text` and
@@ -165,7 +166,8 @@ of it is hand-written COM, like the UI Automation bridge
   changed outside it (a commit, the end of a composition, a voice-typing
   insertion, a correction of the word before the caret, reconversion taking a
   word back into a composition) becomes `Ime::DeleteSurrounding` and
-  `Ime::Commit` around the caret. The App's next report is checked against the
+  `Ime::Commit` around the caret (after an `Ime::SetSelection` that puts down
+  a selection the field has). The App's next report is checked against the
   text it should then have: a report from before it handled the events is
   ignored, and anything else is a change the App made itself, which replaces
   the document (ending any composition with
@@ -215,7 +217,7 @@ around the caret and the selection (`textInRange:`, `selectedTextRange`, from
 `insertText:` or `unmarkText`. Autocorrect, QuickType and dictation replace
 the word before the caret with `replaceRange:withText:`, which Stipple turns
 into `Ime::DeleteSurrounding` and a commit; a range that doesn't touch the
-caret is ignored. Moving the caret from the keyboard (dragging on the space
+caret, or covers only part of a selection, is ignored. Moving the caret from the keyboard (dragging on the space
 bar) sends arrow keys. `firstRectForRange:` and `caretRectForPosition:` answer
 with the caret rectangle, in the view's coordinates. The keyboard's own edits
 show in its document at once; other changes to the field (a click moving the

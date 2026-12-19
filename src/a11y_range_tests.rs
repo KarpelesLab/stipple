@@ -89,6 +89,9 @@ fn deliver(app: &mut App<Form>, events: Vec<Event>) {
             Event::Ime(Ime::DeleteSurrounding { before, after }) => {
                 app.press_key(KeyInput::DeleteSurrounding { before, after });
             }
+            Event::Ime(Ime::SetSelection { anchor, caret }) => {
+                app.press_key(KeyInput::SetSelection { anchor, caret });
+            }
             Event::Key {
                 code,
                 state: ButtonState::Pressed,

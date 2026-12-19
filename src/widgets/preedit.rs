@@ -6,7 +6,7 @@
 //! ends the composition arrives as [`KeyInput::Text`](crate::core::KeyInput::Text)
 //! and is inserted like typing.
 
-use super::{EditBuffer, EditKind};
+use super::{Edit, EditBuffer, EditKind, UNDO_LIMIT, UndoStep};
 
 /// The composition in progress.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,9 +81,20 @@ impl EditBuffer {
         self.insert(text);
     }
 
-    /// Delete `before` bytes before the caret and `after` bytes after it,
-    /// as one undo step. An input method asks for this, for example to
-    /// replace text it is re-converting.
+    /// Delete `before` bytes before the selection and `after` bytes after it,
+    /// as one undo step; with nothing selected, that is around the caret. An
+    /// input method asks for this, for example to replace text it is
+    /// re-converting.
+    ///
+    /// The selection itself stays (and stays selected, moved back by what
+    /// went before it): the counts are of the text around it. That is what
+    /// the protocols define: Android's `deleteSurroundingText` deletes
+    /// "excluding the selection", and Wayland's `delete_surrounding_text`
+    /// counts its bytes from the cursor "excluding the selection". What the
+    /// input method commits next then replaces the selection, as typing
+    /// does. A caller that means the text around the caret whatever is
+    /// selected places the caret first ([`place_caret`](Self::place_caret),
+    /// [`KeyInput::SetSelection`](crate::core::KeyInput::SetSelection)).
     ///
     /// The count is honoured as given, widened only to whole code points
     /// (UTF-8 can't hold part of one, and so never half a surrogate pair):
@@ -95,14 +106,46 @@ impl EditBuffer {
     /// it: it asked for what it means to replace, a jamo or the last code
     /// point of a sequence at times, and goes on from the text it expects.
     pub fn delete_surrounding(&mut self, before: usize, after: usize) {
-        self.anchor = None;
-        let start = floor_boundary(&self.text, self.caret.saturating_sub(before));
-        let mut end = (self.caret + after).min(self.text.len());
+        let (s, e) = self.selection().unwrap_or((self.caret, self.caret));
+        let start = floor_boundary(&self.text, s.saturating_sub(before));
+        let mut end = e.saturating_add(after).min(self.text.len());
         while !self.text.is_char_boundary(end) {
             end += 1;
         }
-        self.replace(start..end, "", EditKind::Other);
         self.seal();
+        if start == s && end == e {
+            return;
+        }
+        // The text after the selection goes first, so the offsets of what
+        // is before it still hold (undo puts them back in reverse).
+        let state = (self.caret, self.anchor);
+        let mut edits = Vec::new();
+        for range in [e..end, start..s] {
+            if range.is_empty() {
+                continue;
+            }
+            edits.push(Edit {
+                at: range.start,
+                removed: self.text[range.clone()].to_string(),
+                inserted: String::new(),
+            });
+            self.text.replace_range(range, "");
+        }
+        self.revision += 1;
+        let shift = s - start;
+        self.caret -= shift;
+        self.anchor = self.anchor.map(|a| a - shift);
+        let h = &mut self.history;
+        h.redo.clear();
+        h.undo.push(UndoStep {
+            kind: EditKind::Other,
+            edits,
+            before: state,
+            after: (self.caret, self.anchor),
+        });
+        if h.undo.len() > UNDO_LIMIT {
+            h.undo.remove(0);
+        }
     }
 
     /// What a text field shows: the text with the composition spliced in at
@@ -228,6 +271,52 @@ mod tests {
         assert_eq!(b.caret(), 1);
         assert!(b.undo());
         assert_eq!(b.text(), "héllo");
+    }
+
+    /// The counts are of the text around the selection, which stays, and
+    /// stays selected: what Android's `deleteSurroundingText` and Wayland's
+    /// `delete_surrounding_text` define. The commit that follows replaces it.
+    #[test]
+    fn delete_surrounding_is_around_the_selection_which_stays() {
+        for (anchor, caret) in [(3, 6), (6, 3)] {
+            let mut b = EditBuffer::from_text("ab[SEL]cd");
+            b.set_selection(anchor, caret);
+            b.apply(&KeyInput::DeleteSurrounding {
+                before: 2,
+                after: 1,
+            });
+            assert_eq!(b.text(), "aSELcd");
+            assert_eq!(b.selection(), Some((1, 4)));
+            // The caret is still the end it was.
+            assert_eq!(b.caret(), caret - 2);
+            // One undo step, which brings the selection back too.
+            assert!(b.undo());
+            assert_eq!(b.text(), "ab[SEL]cd");
+            assert_eq!(b.selection(), Some((3, 6)));
+            assert_eq!(b.caret(), caret);
+            assert!(!b.can_undo());
+            assert!(b.redo());
+            assert_eq!(b.text(), "aSELcd");
+            assert_eq!(b.selection(), Some((1, 4)));
+            // What is committed next replaces the selection, as typing does.
+            b.apply(&KeyInput::Text("x".into()));
+            assert_eq!(b.text(), "axcd");
+        }
+        // Counts past either end stop there; nothing to delete is no step.
+        let mut b = EditBuffer::from_text("ab");
+        b.select_all();
+        b.apply(&KeyInput::DeleteSurrounding {
+            before: usize::MAX,
+            after: usize::MAX,
+        });
+        assert_eq!((b.text(), b.selection()), ("ab", Some((0, 2))));
+        assert!(!b.can_undo());
+        b.set_selection(1, 2);
+        b.apply(&KeyInput::DeleteSurrounding {
+            before: 1 << 30,
+            after: 1 << 30,
+        });
+        assert_eq!((b.text(), b.selection()), ("b", Some((0, 1))));
     }
 
     /// An input method's count isn't widened to the cluster (it knows what

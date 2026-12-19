@@ -815,8 +815,13 @@ pub enum Ime {
     },
     /// Final text: clears the preedit and inserts `text` at the caret.
     Commit(String),
-    /// Delete `before` bytes before the caret and `after` bytes after it (the
-    /// preedit not counted), as Wayland's `text-input-v3` asks some IMEs to.
+    /// Delete `before` bytes before the selection and `after` bytes after it
+    /// (around the caret when nothing is selected; the preedit not counted),
+    /// as Wayland's `text-input-v3` and Android's `deleteSurroundingText`
+    /// have input methods ask. The selection stays, and stays selected: a
+    /// [`Commit`](Self::Commit) that follows replaces it. To delete around
+    /// the caret whatever is selected, place it first with
+    /// [`SetSelection`](Self::SetSelection).
     /// The field deletes what is asked, widened to whole code points only:
     /// not to grapheme clusters, which the input method may mean to take
     /// part of (the platforms' own fields don't widen either).

@@ -200,7 +200,12 @@ pub(super) fn handle(
                 conn.text_input.commit = Some(text);
             }
         }
-        // In bytes around the cursor, passed on as counted: GTK and Qt turn
+        // In bytes "before and after the current cursor index (excluding
+        // the selection)", as the protocol has it: the text around the
+        // selection, which is what `Ime::DeleteSurrounding` deletes, the
+        // selection staying for the commit string to replace. (The preedit,
+        // "replaced with the cursor" first, isn't part of the field's text
+        // here to begin with.) Passed on as counted: GTK and Qt turn
         // the bytes into code points and delete those, without widening to
         // a grapheme cluster, and the input method (a Hangul one taking
         // back a syllable, one re-converting a word) goes on from the text

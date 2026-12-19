@@ -447,8 +447,11 @@ pub enum KeyInput {
         text: String,
         cursor: Option<(usize, usize)>,
     },
-    /// Delete `before` bytes before the caret and `after` bytes after it, as an
-    /// input method asks (Wayland's `delete_surrounding_text`). What is asked
+    /// Delete `before` bytes before the selection and `after` bytes after it
+    /// (around the caret when nothing is selected), as an input method asks
+    /// (Wayland's `delete_surrounding_text`, Android's
+    /// `deleteSurroundingText`). The selection stays, and stays selected: the
+    /// text that follows replaces it. What is asked
     /// is deleted, widened to whole code points but not to grapheme clusters
     /// (unlike [`Backspace`](Self::Backspace) and [`Delete`](Self::Delete)):
     /// the input method counted what it means to replace.

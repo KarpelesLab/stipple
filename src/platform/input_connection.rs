@@ -484,6 +484,47 @@ mod tests {
         assert_eq!(e.delete_surrounding(3, 3), [], "nothing to delete");
     }
 
+    /// `deleteSurroundingText` is around the selection, which stays
+    /// selected; the field's buffer does the same with the event, so the
+    /// two stay in step whichever end the caret is at.
+    #[test]
+    fn deleting_around_a_selection_keeps_it_here_and_in_the_field() {
+        use crate::core::KeyInput;
+        for (cursor, anchor) in [(6, 3), (3, 6)] {
+            let mut e = Editor::default();
+            e.sync(Some(&ImeState {
+                anchor,
+                ..state("ab[SEL]cd", cursor)
+            }));
+            let mut field = crate::widgets::EditBuffer::from_text("ab[SEL]cd");
+            field.set_selection(anchor, cursor);
+            let events = e.delete_surrounding(2, 1);
+            assert_eq!(
+                events,
+                [Ime::DeleteSurrounding {
+                    before: 2,
+                    after: 1
+                }]
+            );
+            for ev in events {
+                let Ime::DeleteSurrounding { before, after } = ev else {
+                    unreachable!()
+                };
+                field.apply(&KeyInput::DeleteSurrounding { before, after });
+            }
+            assert_eq!(e.editable(), "aSELcd");
+            assert_eq!(e.selection16(), (1, 4));
+            assert_eq!(field.text(), e.editable());
+            assert_eq!(field.selection(), Some((1, 4)));
+            assert_eq!(field.caret(), e.cursor);
+            // The commit that follows replaces the selection in both.
+            e.commit("x");
+            field.apply(&KeyInput::Text("x".into()));
+            assert_eq!((field.text(), field.caret()), ("axcd", e.cursor));
+            assert_eq!(e.editable(), "axcd");
+        }
+    }
+
     /// What the keyboard counts is what goes: clusters aren't widened to
     /// (Android's own fields don't), and a surrogate pair is never cut.
     #[test]

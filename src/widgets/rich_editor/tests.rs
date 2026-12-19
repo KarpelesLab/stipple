@@ -1267,3 +1267,44 @@ fn dragging_a_free_image_moves_it_in_percent() {
             .starts_with("Before the image, a line of text.\n\u{FFFC} After it")
     );
 }
+
+/// An input method's delete-surrounding counts the text around the
+/// selection, which stays and stays selected (Android's
+/// `deleteSurroundingText`, Wayland's `delete_surrounding_text`): one undo
+/// step, and the commit that follows replaces the selection.
+#[test]
+fn delete_surrounding_is_around_the_selection_which_stays() {
+    for (anchor, caret) in [(3, 6), (6, 3)] {
+        let mut ed = RichEditor::new();
+        typed(&mut ed, "ab[SEL]cd");
+        ed.select(anchor, caret);
+        assert!(ed.apply(&KeyInput::DeleteSurrounding {
+            before: 2,
+            after: 1,
+        }));
+        assert_eq!(ed.document().text, "aSELcd");
+        assert_eq!(ed.selection(), Some((1, 4)));
+        assert_eq!(ed.caret(), caret - 2);
+        assert!(ed.undo());
+        assert_eq!(ed.document().text, "ab[SEL]cd");
+        assert_eq!(ed.selection(), Some((3, 6)));
+        assert!(ed.redo());
+        ed.apply(&KeyInput::Text("x".into()));
+        assert_eq!(ed.document().text, "axcd");
+    }
+    // With nothing selected, around the caret; nothing to delete is no edit.
+    let mut ed = RichEditor::new();
+    typed(&mut ed, "héllo");
+    ed.select(3, 3);
+    assert!(ed.apply(&KeyInput::DeleteSurrounding {
+        before: 1,
+        after: 1,
+    }));
+    assert_eq!(ed.document().text, "hlo");
+    assert_eq!((ed.caret(), ed.selection()), (1, None));
+    ed.select(0, 3);
+    assert!(!ed.apply(&KeyInput::DeleteSurrounding {
+        before: 5,
+        after: 5,
+    }));
+}

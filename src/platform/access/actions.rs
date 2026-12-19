@@ -239,9 +239,15 @@ impl A11yNode {
     }
 
     /// Replace a field's text: focus it unless it has the focus, then delete
-    /// all of its text and type the new one.
+    /// all of its text and type the new one. The caret is placed first:
+    /// deleting around a selection keeps it (focus may have selected the
+    /// whole text), and nothing typed in its place would leave it.
     pub(crate) fn set_text_events(&self, s: &str) -> Vec<Event> {
         let mut out = self.focus_events();
+        out.push(Event::Ime(Ime::SetSelection {
+            anchor: 0,
+            caret: 0,
+        }));
         out.push(Event::Ime(Ime::DeleteSurrounding {
             before: 1 << 30,
             after: 1 << 30,
@@ -427,6 +433,10 @@ mod tests {
         assert_eq!(
             focused.set_text_events("x"),
             vec![
+                Event::Ime(Ime::SetSelection {
+                    anchor: 0,
+                    caret: 0
+                }),
                 Event::Ime(Ime::DeleteSurrounding {
                     before: 1 << 30,
                     after: 1 << 30
