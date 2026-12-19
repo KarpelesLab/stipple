@@ -1949,8 +1949,14 @@ Most input only works on X11 today.
   notifications, photos, location; `AVCaptureDevice`, `UNUserNotificationCenter`,
   `PHPhotoLibrary`, `CLLocationManager` on iOS; `requestPermissions` through
   the results fragment on Android; the Permissions API on the web. macOS
-  answers the camera's prompt for real (run locally); iOS and Android prompts
-  are build-checked._
+  answers the camera's prompt for real (run locally); the iOS prompts are
+  build-checked. On Android 13 and later notifications are `NotDetermined`
+  until asked (#103; the system reports them off until `POST_NOTIFICATIONS`
+  is granted, which read as `Denied`, so `request` never asked):
+  `androiddemo`'s *Notify* asks through `permission::request`, and
+  `test-on-device.sh` requires `NotDetermined`, the prompt, and the callback's
+  `Denied` after "Don't allow" (passed on a local API 34 emulator, "Allow"
+  too)._
 - ✅ Camera capture (#34, `stipple::camera`): _live preview element, every
   frame (YUV planes, borrowed) on a capture thread, torch, zoom, tap to
   focus, lens switching, paused in the background. AVFoundation on iOS and
@@ -1975,7 +1981,13 @@ Most input only works on X11 today.
   answer when the activity was recreated meanwhile.
   `examples/intentresult` starts `VpnService.prepare`'s consent dialog:
   cancelled, then agreed to after the activity was recreated under it,
-  passed on local API 34 and 30 emulators; CI runs it, not blocking yet._
+  passed on local API 34 and 30 emulators; CI runs it, not blocking yet.
+  `set_java_vm` (#104) takes the `JavaVM` from the app's `JNI_OnLoad`, for a
+  process started for a service or a receiver alone, where Stipple can't
+  find it before Android 12: `examples/androidservice` hands it over and its
+  service uses the secure store and `run_on_ui_thread` with no activity
+  (passed on a local API 30 emulator, where the VM was unknown before the
+  call; CI runs it on API 34, not blocking)._
 - ✅ Network status (`platform::network`, `App::on_network`, `Event::Network`,
   #71): _online, the transport, metered, constrained (Low Data Mode, Data
   Saver) and a generation that changes with the default network (Wi-Fi to

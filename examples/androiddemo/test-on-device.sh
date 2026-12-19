@@ -152,6 +152,8 @@ adb shell am force-stop "$pkg" || true
 adb shell pm revoke "$pkg" android.permission.POST_NOTIFICATIONS 2>/dev/null || true
 adb shell pm clear-permission-flags "$pkg" android.permission.POST_NOTIFICATIONS \
   user-set user-fixed 2>/dev/null || true
+# ... nor Stipple's note of the prompts answered (an earlier run's).
+adb shell run-as "$pkg" rm -f files/stipple-permissions-asked 2>/dev/null || true
 adb logcat -c
 adb shell am start -W -n "$pkg/android.app.NativeActivity"
 sdk="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
@@ -697,17 +699,24 @@ fi
 # permission was revoked before launch), through the results fragment. "Don't
 # allow" drops it and makes the next one fail; once granted, one is posted.
 tap_when 'text="Notify"'
+# Never asked is NotDetermined (not Denied, though the system reports
+# notifications off until the permission is granted), so
+# permission::request asks...
+wait_for "androiddemo: notifications NotDetermined" 20
 wait_for "stipple: asking for .*android.permission.POST_NOTIFICATIONS" 20
 wait_top "GrantPermissionsActivity" 20
 adb exec-out screencap -p > "$shots/android-permission.png"
 tap_when 'permission_deny_button'
 wait_for "stipple: notification permission Some\(false\)" 20
+# ... and its callback hears the answer.
+wait_for "androiddemo: notifications answered Denied" 20
 wait_for 'notification "Stipple test" not shown' 10
 wait_top "$pkg" 20
 tap_when 'text="Notify"'
 wait_for "androiddemo: notify Err\(Os\(\"notifications aren't allowed\"\)\)" 20
 adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS
 tap_when 'text="Notify"'
+wait_for "androiddemo: notifications Granted" 20
 wait_for "stipple: notification [0-9]+ posted" 20
 sleep 1
 # (Not just after "pkg=$pkg": with several notifications up, Android

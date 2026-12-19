@@ -54,6 +54,10 @@
 //!   Ok(())` (test-services.sh);
 //! - `androiddemo: notify Ok(())` (or the error) when *Notify* posts a
 //!   notification, which asks for `POST_NOTIFICATIONS` first on Android 13;
+//!   before it, `androiddemo: notifications STATUS` (`platform::permission`'s
+//!   status: `NotDetermined` on a fresh install), and, when it was that,
+//!   `androiddemo: notifications answered STATUS` once
+//!   `permission::request`'s callback hears the prompt's answer;
 //! - `androiddemo: opened "name" (N bytes): "text"` / `open cancelled` once
 //!   *Open*'s document picker answers, and `androiddemo: saved true|false`
 //!   once *Save*'s has written `stipple-saved.txt` (or was cancelled);
@@ -415,6 +419,17 @@ mod app {
     /// picker to open a text file or save one.
     fn platform_row(cx: &mut Cx<State>, theme: &Theme) -> Element {
         let notify = button(cx, "Notify").on_tap(cx, |_| {
+            use stipple::platform::permission::{self, Permission, PermissionStatus};
+            // Where the permission stands, and the prompt's answer through
+            // permission::request when it wasn't asked yet (the notification
+            // below waits for the same prompt).
+            let status = permission::status(Permission::Notifications);
+            println!("androiddemo: notifications {status:?}");
+            if status == PermissionStatus::NotDetermined {
+                permission::request(Permission::Notifications, |status| {
+                    println!("androiddemo: notifications answered {status:?}");
+                });
+            }
             let sent = stipple::platform::notify(
                 &Notification::new("Stipple test").body("A notification from androiddemo"),
             );

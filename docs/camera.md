@@ -83,7 +83,9 @@ the file pickers use), and the answer comes back through it. Android doesn't
 say whether a refused permission was ever asked for, so Stipple remembers what
 it asked (a small file in the app's data directory): not asked is
 `NotDetermined`, asked and refused is `Denied`. Android stops showing the
-prompt after the second refusal.
+prompt after the second refusal. Notifications on Android 13 and later are
+`NotDetermined` on a fresh install like the others, although the system
+reports them off until `POST_NOTIFICATIONS` is granted.
 
 **The web** answers `status` from what the Permissions API last said (it asks
 once at start and follows changes), so just after the page loads it can still
