@@ -491,15 +491,39 @@ if log | grep -q "androiddemo: row [0-9]* tapped"; then
   exit 1
 fi
 log | grep "androiddemo: scrolled to" | tail -3
-# ...while a tap on the list still taps a row.
-adb shell input tap $((width / 2)) $((height * 78 / 100))
+# Fling distance varies. Aim both gestures at the centre of a visible
+# row, since a fixed screen coordinate can land in the gap between rows.
+adb shell uiautomator dump /sdcard/stipple-rows.xml >/dev/null
+adb shell cat /sdcard/stipple-rows.xml > "$shots/android-rows.xml"
+row="$(python3 - "$shots/android-rows.xml" <<'PY'
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+def bounds(node):
+    return tuple(map(int, re.findall(r"-?\d+", node.get("bounds"))))
+
+for container in ET.parse(sys.argv[1]).iterfind(".//node[@class='android.widget.ListView']"):
+    left, top, right, bottom = bounds(container)
+    for child in container.iter("node"):
+        if not re.fullmatch(r"Row \d+", child.get("text", "")):
+            continue
+        x0, y0, x1, y1 = bounds(child)
+        if left <= x0 < x1 <= right and top <= y0 < y1 <= bottom:
+            print((x0 + x1) // 2, (y0 + y1) // 2)
+            sys.exit()
+sys.exit("no visible row in the scrolled list")
+PY
+)"
+read -r row_x row_y <<< "$row"
+adb shell input tap "$row_x" "$row_y"
 wait_for "androiddemo: row [0-9]+ tapped" 20
 
 # A long press on a row (a swipe that stays put) opens its context menu and
 # doesn't tap the row; the menu's item, found in the accessibility tree,
 # picks it.
 taps="$(log | grep -c "androiddemo: row [0-9]* tapped" || true)"
-adb shell input swipe $((width / 2)) $((height * 78 / 100)) $((width / 2)) $((height * 78 / 100)) 800
+adb shell input swipe "$row_x" "$row_y" "$row_x" "$row_y" 800
 sleep 2
 adb exec-out screencap -p > "$shots/android-context-menu.png"
 adb shell uiautomator dump /sdcard/stipple-menu.xml >/dev/null
