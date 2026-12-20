@@ -172,7 +172,7 @@ compose sequence with `xdotool` (X11) and `wtype` (sway).
 mnemonics underlined while the keyboard drives it. CI opens it from the
 keyboard and with a click, checks Alt underlines the mnemonics, uses a
 shortcut, and picks from a context menu on X11.
-¹⁹ CI runs `androiddemo` on an API 34 emulator (at its 2.625x density) and
+¹⁹ CI runs `androiddemo` on an API 34 emulator (320×640 at 160 dpi) and
 checks that a frame is presented, its timer ticks while the spinner turns, a tap
 lands on the button, `adb shell input swipe` scrolls a list without tapping
 its rows (a tap there still taps one), and Tab plus `adb shell input text`

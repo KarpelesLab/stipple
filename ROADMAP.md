@@ -2062,9 +2062,9 @@ Most input only works on X11 today.
   `HWND` disabled while modal on Windows, child windows and
   `beginSheet:` on macOS; the app drops a blocked parent's input and closes a
   parent's windows with it. A drawn message box goes in its window. Run on
-  macOS (the sheet) and through a pretend backend in unit tests; X11, Wayland
-  and Windows compile-checked only; the xdg-dialog-v1 encoding is
-  unit-tested, and CI opens a modal window under headless Mutter and KWin
+  macOS (the sheet) and through a pretend backend in unit tests. X11 and
+  Windows are compile-checked only. The xdg-dialog-v1 encoding is
+  unit-tested. CI opens a modal window under headless Mutter and KWin
   and reads the compositor's protocol log (`WAYLAND_DEBUG=server`) for
   `set_parent`, `get_xdg_dialog` and `set_modal` with no protocol error, and
   a KWin script reads back the window as `modal` and `transient`
@@ -2404,8 +2404,8 @@ Most input only works on X11 today.
   orientation and the keep-screen-on flag. Android reported 24/0/24/0,
   portrait and `KEEP_SCREEN_ON`. Desktop keep-awake is compile-checked
   only. The keyboard inset is separate from the safe area.*
-- ✅ Android: high-DPI (the density over 160 dpi; CI's emulator runs at
-  2.625x), and the native theme's system colors: night mode, followed live on
+- ✅ Android: high-DPI (the density divided by 160 dpi, tested locally at
+  2.75x and in CI at 1x), and the native theme's system colors: night mode, followed live on
   configuration changes, and the Android 12 wallpaper accent, read from
   `Resources` over JNI. The system bars take the app's background. Dark mode
   and the accent were tried by hand on an emulator, not in CI.
