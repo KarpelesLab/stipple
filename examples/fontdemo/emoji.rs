@@ -7,8 +7,9 @@
 //! on Windows, Noto Color Emoji's `CBDT` on Linux). A sequence passes when
 //! it is one emoji wide (one glyph, not its parts side by side), drawn in
 //! color, and one character to the caret (a click lands before or after it,
-//! never inside). Windows' Segoe UI Emoji has no country flags, so they may
-//! draw as their letters there.
+//! never inside). With Segoe UI Emoji the country flag may draw as letters
+//! and the family may be wider. Both must still draw and have the same
+//! caret stops as on other systems.
 //!
 //! A heart with the text selector (U+FE0E) is reported, not checked: it is
 //! drawn in the text's color where a text font has it. `--emoji-sweep FILE`
@@ -20,52 +21,65 @@ use stipple::render::{Scene, SoftwareRenderer, TextDirection, TextPaint};
 
 const SIZE: f64 = 40.0;
 
-/// Name, text, whether the system's emoji font may lack it.
-const SEQUENCES: &[(&str, &str, bool)] = &[
-    ("grinning face", "\u{1F600}", false),
-    ("skin tone", "\u{1F44D}\u{1F3FD}", false),
-    ("flag", "\u{1F1EF}\u{1F1F5}", cfg!(windows)),
-    ("keycap", "1\u{FE0F}\u{20E3}", false),
-    ("technologist", "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}", false),
+#[derive(Clone, Copy)]
+enum Appearance {
+    Colored,
+    // The pirate flag is black and some fonts draw families in gray.
+    Joined,
+    // Segoe UI Emoji lacks country flags, and the family on Windows CI
+    // measures wider than the other sequences. Report their appearance.
+    Report,
+}
+
+use Appearance::{Colored, Joined, Report};
+
+const SEQUENCES: &[(&str, &str, Appearance)] = &[
+    ("grinning face", "\u{1F600}", Colored),
+    ("skin tone", "\u{1F44D}\u{1F3FD}", Colored),
+    (
+        "flag",
+        "\u{1F1EF}\u{1F1F5}",
+        if cfg!(windows) { Report } else { Colored },
+    ),
+    ("keycap", "1\u{FE0F}\u{20E3}", Colored),
+    (
+        "technologist",
+        "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
+        Colored,
+    ),
     (
         "couple with heart",
         "\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F468}",
-        false,
+        Colored,
     ),
-    ("rainbow flag", "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}", false),
+    (
+        "rainbow flag",
+        "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+        Colored,
+    ),
     (
         "England",
         "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
-        false,
+        Colored,
     ),
-    ("heart", "\u{2764}\u{FE0F}", false),
+    ("heart", "\u{2764}\u{FE0F}", Colored),
     (
         "people holding hands",
         "\u{1F9D1}\u{1F3FB}\u{200D}\u{1F91D}\u{200D}\u{1F9D1}\u{1F3FF}",
-        UNVERIFIED,
+        Colored,
     ),
     (
         "firefighter",
         "\u{1F9D1}\u{1F3FD}\u{200D}\u{1F692}",
-        UNVERIFIED,
+        Colored,
     ),
-    ("keycap #", "#\u{FE0F}\u{20E3}", UNVERIFIED),
-];
-
-/// The newer sequences and the caret's stops are required with Noto Color
-/// Emoji and Apple Color Emoji, where they pass. With Segoe UI Emoji they are
-/// reported only: CI's Windows image draws the family as its members, and the
-/// font has no flags.
-const UNVERIFIED: bool = cfg!(target_os = "windows");
-
-/// Joined but not always in color (recent fonts draw families as gray
-/// silhouettes, the pirate flag is black): one emoji wide is the check.
-const GRAY: &[(&str, &str)] = &[
+    ("keycap #", "#\u{FE0F}\u{20E3}", Colored),
     (
         "family",
         "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
+        if cfg!(windows) { Report } else { Joined },
     ),
-    ("pirate flag", "\u{1F3F4}\u{200D}\u{2620}\u{FE0F}"),
+    ("pirate flag", "\u{1F3F4}\u{200D}\u{2620}\u{FE0F}", Joined),
 ];
 
 /// The caret positions a click anywhere along `a{seq}b` can give: those
@@ -80,18 +94,19 @@ fn caret_stops(font: &Font, seq: &str) -> (Vec<usize>, Vec<usize>) {
     (stops, vec![0, 1, 1 + seq.len(), text.len()])
 }
 
-/// Saturated pixels in `pm`: drawn in color, not gray.
-fn colored(pm: &Pixmap) -> usize {
+/// Ink on the white background, and how much of it is saturated.
+fn ink(pm: &Pixmap) -> (usize, usize) {
     let size = pm.size();
-    (0..size.height)
-        .flat_map(|y| (0..size.width).map(move |x| (x, y)))
-        .filter(|&(x, y)| {
-            pm.pixel(x, y).is_some_and(|p| {
-                let (hi, lo) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
-                hi as i32 - lo as i32 > 24
-            })
-        })
-        .count()
+    let (mut marked, mut colored) = (0, 0);
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let [r, g, b, _] = pm.pixel(x, y).unwrap();
+            let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+            marked += usize::from(lo < 250);
+            colored += usize::from(hi - lo > 24);
+        }
+    }
+    (marked, colored)
 }
 
 fn draw(font: &Font, text: &str, width: f64) -> Pixmap {
@@ -113,40 +128,27 @@ pub fn check(out: Option<&str>) -> Result<(), String> {
     let one = font.measure("\u{1F600}", SIZE).width;
     let letter = font.measure("a", SIZE).width;
     let mut failed = Vec::new();
-    for &(name, seq, may_split) in SEQUENCES {
+    for &(name, seq, appearance) in SEQUENCES {
         let width = font.measure(&format!("a{seq}"), SIZE).width - letter;
-        let pm = draw(&font, seq, SIZE * 3.0);
-        let color = colored(&pm);
+        let (marked, color) = ink(&draw(&font, seq, SIZE * 3.0));
         let single = (width - one).abs() < one * 0.25;
-        let ok = single && color > 100;
-        println!(
-            "fontdemo: emoji {name}: {width:.1} wide (one emoji {one:.1}), {color} colored pixels{}",
-            if ok { "" } else { " -- SPLIT OR NOT IN COLOR" }
-        );
-        if !ok && !may_split {
-            failed.push(name);
-        }
-        // One character to the caret, joined by the font or not.
-        let (stops, want) = caret_stops(&font, seq);
-        if stops != want {
-            println!("fontdemo: emoji {name}: caret stops {stops:?}, not {want:?}");
-            if !UNVERIFIED {
-                failed.push(name);
-            }
-        }
-    }
-    for &(name, seq) in GRAY {
-        let width = font.measure(&format!("a{seq}"), SIZE).width - letter;
-        let single = (width - one).abs() < one * 0.25;
+        let expected = match appearance {
+            Colored => single && color > 100,
+            Joined => single,
+            Report => true,
+        };
+        let note = if matches!(appearance, Report) {
+            " (width and color reported only)"
+        } else {
+            ""
+        };
         let (stops, want) = caret_stops(&font, seq);
         println!(
-            "fontdemo: emoji {name}: {width:.1} wide (one emoji {one:.1}){}",
-            if single { "" } else { " -- SPLIT" }
+            "fontdemo: emoji {name}: {width:.1} wide (one emoji {one:.1}), {color} colored pixels ({marked} inked){note}, caret stops {stops:?}"
         );
-        if stops != want {
-            println!("fontdemo: emoji {name}: caret stops {stops:?}, not {want:?}");
-        }
-        if (!single || stops != want) && !UNVERIFIED {
+        // Even a sequence drawn as its parts must be visible and have
+        // just one caret step.
+        if width <= 0.0 || marked == 0 || !expected || stops != want {
             failed.push(name);
         }
     }
@@ -156,18 +158,19 @@ pub fn check(out: Option<&str>) -> Result<(), String> {
     println!(
         "fontdemo: emoji text heart (U+FE0E): {:.1} wide, {} colored pixels",
         font.measure(&format!("a{text_heart}"), SIZE).width - letter,
-        colored(&draw(&font, text_heart, SIZE * 3.0))
+        ink(&draw(&font, text_heart, SIZE * 3.0)).1
     );
     if let Some(path) = out {
         let strip: String = SEQUENCES.iter().map(|s| s.1).collect::<Vec<_>>().join(" ");
-        let pm = draw(&font, &format!("a{strip}"), SIZE * 20.0);
+        let text = format!("a{strip}");
+        let pm = draw(&font, &text, font.measure(&text, SIZE).width.ceil() + 8.0);
         pm.save_png(path).map_err(|e| e.to_string())?;
     }
     if one < SIZE * 0.5 {
         return Err(format!("the plain emoji is only {one:.1} wide"));
     }
     if !failed.is_empty() {
-        return Err(format!("split or not in color: {failed:?}"));
+        return Err(format!("appearance or caret check failed: {failed:?}"));
     }
     Ok(())
 }

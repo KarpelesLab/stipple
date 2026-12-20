@@ -262,10 +262,10 @@ pub(crate) const SEQUENCES: &[(&str, &str, bool)] = &[
     (
         "people holding hands",
         "\u{1F9D1}\u{1F3FB}\u{200D}\u{1F91D}\u{200D}\u{1F9D1}\u{1F3FF}",
-        false,
+        true,
     ),
-    ("firefighter", "\u{1F9D1}\u{1F3FD}\u{200D}\u{1F692}", false),
-    ("keycap #", "#\u{FE0F}\u{20E3}", false),
+    ("firefighter", "\u{1F9D1}\u{1F3FD}\u{200D}\u{1F692}", true),
+    ("keycap #", "#\u{FE0F}\u{20E3}", true),
     (
         "Scotland",
         "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
@@ -273,21 +273,10 @@ pub(crate) const SEQUENCES: &[(&str, &str, bool)] = &[
     ),
 ];
 
-/// The sequences of [`SEQUENCES`] not yet run against Apple Color Emoji.
-const NOT_YET_RUN: &[&str] = &[
-    "people holding hands",
-    "firefighter",
-    "keycap #",
-    "Scotland",
-];
-
 /// Checks an installed emoji font joins [`SEQUENCES`], alone and as the
 /// fallback of a text font, and draws them in color. Returns the names of
 /// the sequences that didn't join, or `None` when the font isn't there.
-///
-/// `strict` also asserts each is one character to the caret; without it
-/// (the fonts this hasn't run on yet) a failure there is only printed.
-fn joins_sequences(paths: &[&str], strict: bool) -> Option<Vec<&'static str>> {
+fn joins_sequences(paths: &[&str]) -> Option<Vec<&'static str>> {
     let bytes = paths.iter().find_map(|p| std::fs::read(p).ok())?;
     let emoji = Font::from_bytes(bytes).ok()?;
     let text = super::cff_tests::ttf_with("Emoji Host", ['a', 'b'], vec![]);
@@ -306,6 +295,24 @@ fn joins_sequences(paths: &[&str], strict: bool) -> Option<Vec<&'static str>> {
                 .map(|g| (g.face_idx, g.glyph_id))
                 .collect::<Vec<_>>()
         );
+        // Even when a sequence draws as separate glyphs, it must have
+        // only one caret step and selection must cover its full width.
+        let w = host.measure(seq, 40.0).width;
+        let text = format!("a{seq}b");
+        let layout = host.layout(&text, 40.0, TextDirection::Ltr, None);
+        let (before, after) = (1, 1 + seq.len());
+        let mut stops: Vec<usize> = (0..=(layout.size().width as usize + 4) * 2)
+            .map(|x| layout.index_at(Point::new(x as f64 / 2.0, 5.0)))
+            .collect();
+        stops.dedup();
+        let span = layout.caret_position(after).x - layout.caret_position(before).x;
+        let rects = layout.selection_rects(before, after);
+        let caret_ok = stops == [0, before, after, text.len()]
+            && (span - w).abs() < 0.01
+            && rects.len() == 1
+            && (rects[0].width() - w).abs() < 0.01;
+        eprintln!("{name}: caret stops {stops:?}, {span} apart, selection {rects:?}");
+        assert!(caret_ok, "{name}: expected one caret step {w} wide");
         // One glyph that takes room (Apple Color Emoji leaves an empty one
         // after some of its ligatures).
         let drawn = |glyphs: &[oxideav_scribe::PositionedGlyph]| {
@@ -323,30 +330,9 @@ fn joins_sequences(paths: &[&str], strict: bool) -> Option<Vec<&'static str>> {
         assert_eq!(hosted[1].face_idx, 1, "{name} from the emoji face");
         // One emoji wide.
         let one = emoji.measure("\u{1F600}", 40.0).width;
-        let w = host.measure(seq, 40.0).width;
         assert!(
             (w - one).abs() < one * 0.25,
             "{name}: {w} wide, one emoji {one}"
-        );
-        // One character to the caret and the pointer: stops around the
-        // sequence and none inside it, an emoji apart.
-        let text = format!("a{seq}b");
-        let layout = host.layout(&text, 40.0, TextDirection::Ltr, None);
-        let (before, after) = (1, 1 + seq.len());
-        let mut stops: Vec<usize> = (0..=(layout.size().width as usize + 4) * 2)
-            .map(|x| layout.index_at(Point::new(x as f64 / 2.0, 5.0)))
-            .collect();
-        stops.dedup();
-        let span = layout.caret_position(after).x - layout.caret_position(before).x;
-        let rects = layout.selection_rects(before, after);
-        let caret_ok = stops == [0, before, after, text.len()]
-            && (span - one).abs() < one * 0.25
-            && rects.len() == 1
-            && (rects[0].width() - one).abs() < one * 0.25;
-        eprintln!("{name}: caret stops {stops:?}, {span} apart, selection {rects:?}");
-        assert!(
-            caret_ok || !strict,
-            "{name}: not one character to the caret"
         );
         // Drawn in color: plenty of saturated pixels.
         let mut scene = Scene::new(Size::new(80.0, 80.0));
@@ -415,15 +401,12 @@ fn assert_joined(font: &str, split: Option<Vec<&'static str>>) {
 /// (Linux): every sequence joins.
 #[test]
 fn noto_color_emoji_joins_sequences() {
-    let split = joins_sequences(
-        &[
-            "/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf",
-            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
-            "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
-            "/system/fonts/NotoColorEmoji.ttf",
-        ],
-        true,
-    );
+    let split = joins_sequences(&[
+        "/usr/share/fonts/noto-emoji/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+        "/system/fonts/NotoColorEmoji.ttf",
+    ]);
     if let Some(split) = &split {
         assert!(split.is_empty(), "Noto Color Emoji split {split:?}");
     }
@@ -433,7 +416,7 @@ fn noto_color_emoji_joins_sequences() {
 /// Segoe UI Emoji (`COLR`, `GSUB`), on Windows.
 #[test]
 fn segoe_ui_emoji_joins_sequences() {
-    let split = joins_sequences(&["C:\\Windows\\Fonts\\seguiemj.ttf"], false);
+    let split = joins_sequences(&["C:\\Windows\\Fonts\\seguiemj.ttf"]);
     assert_joined("Segoe UI Emoji", split);
 }
 
@@ -441,12 +424,13 @@ fn segoe_ui_emoji_joins_sequences() {
 /// sequence joins.
 #[test]
 fn apple_color_emoji_joins_sequences() {
-    let split = joins_sequences(&["/System/Library/Fonts/Apple Color Emoji.ttc"], false);
+    let split = joins_sequences(&["/System/Library/Fonts/Apple Color Emoji.ttc"]);
     if let Some(split) = &split {
-        // The sequences added since this last ran on macOS are reported
-        // only, until it has.
-        let old: Vec<_> = split.iter().filter(|n| !NOT_YET_RUN.contains(n)).collect();
-        assert!(old.is_empty(), "Apple Color Emoji split {old:?}");
+        // Scotland hasn't run on macOS yet.
+        assert!(
+            split.iter().all(|&n| n == "Scotland"),
+            "Apple Color Emoji split {split:?}"
+        );
     }
     assert_joined("Apple Color Emoji", split);
 }
