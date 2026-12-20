@@ -84,7 +84,8 @@
 //!   (`App::on_open_url`): its manifest claims the `stipple-demo` scheme on
 //!   Stipple's `Link` activity, so `am start -a android.intent.action.VIEW -d
 //!   stipple-demo://callback?code=1` reaches it, at launch and while it runs
-//!   (`test-open-url.sh`).
+//!   (`test-open-url.sh`). `stipple-demo://sheet` opens a half-height sheet
+//!   with a text field for testing the on-screen keyboard (`test-sheet.py`).
 //! - `androiddemo: store products N` or `androiddemo: store error ...` at
 //!   start: `platform::store` asking Google Play about two products. Without
 //!   the Play Billing Library in the APK the error says so; with it
@@ -112,6 +113,8 @@ mod app {
         ticks: u32,
         name: TextInput,
         code: TextInput,
+        sheet: BottomSheet,
+        note: TextInput,
         /// The "Volume" slider (accessibility checks: its RangeInfo and
         /// ACTION_SET_PROGRESS).
         volume: f64,
@@ -224,6 +227,16 @@ mod app {
         drop(last);
         if FRAMES.load(Ordering::Relaxed) == SELF_TEST_AT.load(Ordering::Relaxed) {
             android::input_connection_self_test();
+        }
+        // Open with stipple-demo://sheet. The field starts down where the
+        // keyboard will be, so its screen bounds show whether it lifts.
+        if state.sheet.is_open() {
+            let note = text_field(cx, &state.note, |s| &mut s.note).width(240.0);
+            bottom_sheet(cx, &state.sheet, |s| &mut s.sheet)
+                .title("Edit note")
+                .detents(vec![SheetDetent::Half])
+                .child(note)
+                .open(cx);
         }
         // A long press on the heading lifts a file out of the app (a system
         // drag, the file through the app's FileProvider), which other apps
@@ -694,6 +707,8 @@ mod app {
             ticks: 0,
             name: TextInput::new(),
             code: TextInput::new(),
+            sheet: BottomSheet::new(),
+            note: TextInput::from_text("Cafe\u{301}👩‍🚒"),
             volume: 0.5,
         };
         let app = App::new(state, view)
@@ -751,7 +766,12 @@ mod app {
             .on_notification_tapped(|_: &mut State, id| {
                 println!("androiddemo: notification tapped {id:?}");
             })
-            .on_open_url(|_: &mut State, url| println!("androiddemo: opened url {url:?}"))
+            .on_open_url(|s: &mut State, url| {
+                println!("androiddemo: opened url {url:?}");
+                if url == "stipple-demo://sheet" {
+                    s.sheet.open();
+                }
+            })
             .on_transaction(|_: &mut State, t| {
                 println!(
                     "androiddemo: transaction {} {:?} {:?} id={} token={} kind={:?}",
