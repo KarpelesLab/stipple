@@ -92,6 +92,11 @@ pub(super) fn key_typed() -> Vec<crate::platform::event::Ime> {
     edits
 }
 
+/// The key has reached the field, including one that moved no caret.
+pub(super) fn key_handled() {
+    editor().key_handled();
+}
+
 /// An edit is about to reach the field.
 pub(super) fn handled() {
     editor().handled();

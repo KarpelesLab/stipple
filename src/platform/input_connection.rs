@@ -131,11 +131,16 @@ impl Editor {
         format!("{before}{selected}{after}")
     }
 
-    /// The selection in the editable, in UTF-16 units: `(start, end)`.
+    /// The selection in the editable, in UTF-16 units. Android keeps the
+    /// anchor first even for a selection extended towards the start.
     pub(crate) fn selection16(&self) -> (i32, i32) {
-        let (before, selected, _) = self.parts();
-        let start = len16(&before) as i32;
-        (start, start + len16(selected) as i32)
+        let anchor = len16(&self.text[..self.anchor]) as i32;
+        if self.is_composing() {
+            let end = anchor + len16(&self.composing) as i32;
+            (end, end)
+        } else {
+            (anchor, len16(&self.text[..self.cursor]) as i32)
+        }
     }
 
     /// The composing region in the editable, in UTF-16 units, or `(-1, -1)`.
@@ -218,6 +223,12 @@ impl Editor {
         edits
     }
 
+    /// The app handles a key synchronously. When the key changed nothing
+    /// (Shift, or an arrow at the end), it won't send another ImeState.
+    pub(crate) fn key_handled(&mut self) {
+        self.stale = false;
+    }
+
     /// Replace the selection (or the composition) with `text`, the caret
     /// after it.
     fn replace(&mut self, text: &str) {
@@ -240,6 +251,24 @@ impl Editor {
 
     /// `commitText`: `text` replaces the composition, or the selection.
     pub(crate) fn commit(&mut self, text: &str) -> Vec<Ime> {
+        if text.is_empty() && (self.region.is_some() || self.anchor != self.cursor) {
+            // An empty insert can be ignored by a rich editor. Delete the
+            // marked word explicitly instead.
+            let (lo, hi) = self.region.take().unwrap_or_else(|| self.selection());
+            self.anchor = lo;
+            self.cursor = hi;
+            self.replace("");
+            return self.send(vec![
+                Ime::SetSelection {
+                    anchor: lo,
+                    caret: lo,
+                },
+                Ime::DeleteSurrounding {
+                    before: 0,
+                    after: hi - lo,
+                },
+            ]);
+        }
         let mut edits = Vec::new();
         self.select_region(&mut edits);
         self.replace(text);
@@ -249,8 +278,15 @@ impl Editor {
 
     /// `setComposingText`: `text` is the composition now (empty ends it).
     pub(crate) fn set_composing(&mut self, text: &str) -> Vec<Ime> {
-        if text.is_empty() && self.region.is_some() {
+        if text.is_empty() && (self.region.is_some() || self.anchor != self.cursor) {
             return self.commit("");
+        }
+        if let Some((a, b)) = self.region
+            && &self.text[a..b] == text
+        {
+            // Re-marking a word unchanged must not take it out of the
+            // committed text. It would be lost if focus left now.
+            return self.move_selection(b, b);
         }
         if text == self.composing {
             return Vec::new();
@@ -362,7 +398,16 @@ impl Editor {
         if !self.focused || self.stale {
             return (edits, false);
         }
-        let (a, b) = super::input::selection_from_utf16(&self.text, start, end);
+        let a = super::input::utf16_to_byte(&self.text, start);
+        let b = super::input::utf16_to_byte(&self.text, end);
+        // A replacement must never target a different substring. The
+        // field can only select whole clusters for the next preedit.
+        if a != b
+            && (!crate::render::grapheme::is_boundary(&self.text, a)
+                || !crate::render::grapheme::is_boundary(&self.text, b))
+        {
+            return (edits, false);
+        }
         self.region = (a != b).then_some((a.min(b), a.max(b)));
         (edits, true)
     }
@@ -375,12 +420,16 @@ impl Editor {
             return None;
         }
         let (anchor, caret) = super::input::selection_from_utf16(&self.text, start, end);
+        Some(self.move_selection(anchor, caret))
+    }
+
+    fn move_selection(&mut self, anchor: usize, caret: usize) -> Vec<Ime> {
         if (self.anchor, self.cursor) == (anchor, caret) {
-            return Some(Vec::new());
+            return Vec::new();
         }
         self.anchor = anchor;
         self.cursor = caret;
-        Some(self.send(vec![Ime::SetSelection { anchor, caret }]))
+        self.send(vec![Ime::SetSelection { anchor, caret }])
     }
 
     /// The field told the backend what it holds now (`None`: no text field
@@ -554,7 +603,7 @@ mod tests {
                 field.apply(&KeyInput::DeleteSurrounding { before, after });
             }
             assert_eq!(e.editable(), "aSELcd");
-            assert_eq!(e.selection16(), (1, 4));
+            assert_eq!(e.selection16(), (anchor as i32 - 2, cursor as i32 - 2));
             assert_eq!(field.text(), e.editable());
             assert_eq!(field.selection(), Some((1, 4)));
             assert_eq!(field.caret(), e.cursor);
@@ -694,8 +743,50 @@ mod tests {
         e.sync(Some(&state("new", 3)));
         assert_eq!(e.composing16(), (-1, -1));
         e.set_composing_region(0, 3);
-        e.set_composing("");
+        assert_eq!(
+            e.set_composing(""),
+            [
+                Ime::SetSelection {
+                    anchor: 0,
+                    caret: 0
+                },
+                Ime::DeleteSurrounding {
+                    before: 0,
+                    after: 3
+                },
+            ]
+        );
         assert_eq!(e.editable(), "");
+    }
+
+    #[test]
+    fn unchanged_and_partial_regions_leave_the_field_intact() {
+        let text = "Cafe\u{301}";
+        let mut e = editor(text, text.len());
+        e.key_typed();
+        e.key_handled();
+        assert_eq!(e.set_composing_region(0, 4), (vec![], false));
+        assert_eq!(e.set_composing_region(0, 5), (vec![], true));
+        assert!(e.set_composing(text).is_empty());
+        assert_eq!(e.text, text);
+        assert_eq!(e.composing16(), (0, 5));
+        e.finish_composing();
+        e.set_selection(5, 3).unwrap();
+        assert_eq!(e.selection16(), (5, 3));
+        assert_eq!(
+            e.set_composing(""),
+            [
+                Ime::SetSelection {
+                    anchor: 3,
+                    caret: 3
+                },
+                Ime::DeleteSurrounding {
+                    before: 0,
+                    after: 3
+                },
+            ]
+        );
+        assert_eq!(e.editable(), "Caf");
     }
 
     #[test]

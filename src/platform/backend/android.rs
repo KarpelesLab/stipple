@@ -1993,7 +1993,11 @@ impl Loop<'_> {
             let handled = match unsafe { AInputEvent_getType(event) } {
                 AINPUT_EVENT_TYPE_KEY if self.gamepad_key(event) => true,
                 AINPUT_EVENT_TYPE_MOTION if self.gamepad_motion(event) => true,
-                AINPUT_EVENT_TYPE_KEY => self.key(event),
+                AINPUT_EVENT_TYPE_KEY => {
+                    let handled = self.key(event);
+                    ime::key_handled();
+                    handled
+                }
                 AINPUT_EVENT_TYPE_MOTION => self.motion(event),
                 _ => false,
             };
