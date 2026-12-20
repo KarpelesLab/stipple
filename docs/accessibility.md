@@ -137,15 +137,15 @@ each row's among its parent's children (the rows not built counted too).
 App tests (`src/a11y_relations_tests.rs`, `src/widgets/virtual_list_tests.rs`)
 check a tree's items, a radio group, a tab bar and a virtualized list's row
 5000 of 10000; unit tests cover the counting and the AT-SPI, UIA and ARIA
-encodings. CI (non-blocking until they have passed on master): *Positions
-in a set through AT-SPI (X11)* reads widgetsdemo's "Format" chips and the
-media browser's "Music" folder from outside (passing locally under Xvfb),
-`uiademo --positions` reads `PositionInSet` / `SizeOfSet` through the
-providers' COM interfaces (the managed UIA client can't name them), the web
-selftest notes an open menu's item's `aria-posinset`, and the Android probe
-notes `androiddemo`'s list (three "Note" items after its rows) as a 3x1
-collection. Each passed in a CI scratch run (the web's open menu reads
-"Add ten" 1 of 1; the Android list 3x1 with "Note 2" at row 1).
+encodings. The [Visual run on master](https://github.com/KarpelesLab/stipple/actions/runs/50516228066)
+passed all four position checks. They remain non-blocking.
+
+- The X11 AT-SPI client found "PNG" first of three format chips and
+  "Music" second of three folders in the media browser.
+- `uiademo --positions` read `PositionInSet` and `SizeOfSet` through the
+  providers' COM interfaces. The managed UIA client can't name them.
+- The web self-test read "Add ten" as 1 of 1 in the open menu.
+- The Android probe saw a 3×1 collection with "Note 2" at row index 1.
 
 ### Scroll bars
 
@@ -170,8 +170,12 @@ actions.
 
 Unit-tested: the AT-SPI role, states and `Value` (set too), the ARIA
 overlay's data, and App tests (`src/scroll_bar_more_tests.rs`) of the tree's
-bars and of setting one through the platform mirror. UIA's, macOS's and
-Android's are build-checked only.
+bars and of setting one through the platform mirror. In CI the X11 probe
+set the bar to its maximum and saw the list reach the end. On macOS
+`axprobe` set the vertical bar's `AXValue` to 0.5 and read it back.
+The Windows UIA walk found both `ScrollBar` controls in `touchdemo`.
+It checks the roles, leaving the bars' range actions untested. Android's
+scroll bar is build-checked only.
 
 ## Toasts
 
@@ -335,8 +339,8 @@ bonjour", and these out-of-process checks read its attributes:
 - `axprobe --ranges`.
 
 `androiddemo`'s caption "Type your name:" and `webdemo`'s "Notes" caption
-are rich, for the Android probe and the web selftest. All of these are
-non-blocking CI steps for now.
+are rich, for the Android probe and the web selftest. The text run checks
+passed on all five platforms in CI. They remain non-blocking.
 
 App tests (`src/a11y_range_tests.rs`) set a slider (both directions,
 exactly to its end, a step down) and a number input through those events,
@@ -369,6 +373,17 @@ A caret or selection an assistive technology sets (`SetCaretOffset`,
 `SetSelection`, a UIA range's `Select`, `AXSelectedTextRange`) lands on
 cluster edges: an offset inside a cluster is the cluster's start, which is
 what the next report then says.
+
+The probes use `a👩‍🚒éz`, with a joiner in the firefighter and a combining
+acute accent after the `e`. In the [Windows UIA run](https://github.com/KarpelesLab/stipple/actions/runs/50691120329/job/156418394941),
+two `Character` moves from the initial `a` returned the whole firefighter
+and then the accented letter. On Linux the AT-SPI client got those same
+clusters by asking at the joiner and the accent. A selection from offsets
+2 to 5 came back as 1 to 4, covering just the firefighter.
+
+In a local X11 run with Orca 48.1, moving left through the field in
+`touchdemo` logged `é` and `👩‍🚒` as separate, complete utterances in
+Orca's `SPEECH OUTPUT`. This checks the text Orca sends to the synthesizer.
 
 ## Keyboard focus
 
@@ -534,6 +549,10 @@ with `--patterns` drives every pattern through the interface
 Grid, Table, GridItem and TableItem on a table, `LabeledBy`, and the text
 attributes too).
 
+`.github/scripts/uia-roles.ps1` also found the panes and scroll bars in
+`touchdemo` and checked the media browser's folder tree, "Music" item,
+"Files" grid, "Name" header, "Play" button and position slider in CI.
+
 A further step, *UI Automation patterns and events*,
 runs `uiademo --patterns`, then `.github/scripts/uia-patterns.ps1` against
 `touchdemo`: the field's Value is read and set (the app logs the text) and
@@ -558,7 +577,8 @@ speech done, which stops say all). NVDA logs everything it says as
 `Speaking [...]`, so the script reads its log while it types NVDA's
 commands (`keybd_event`, which NVDA's keyboard hook takes as typed keys):
 
-- the window brought to the front: NVDA names it "Stipple Touch";
+- the script brings "Stipple Touch" to the front and records whether
+  NVDA names the window before focus moves inside it.
 - Tab: the app focuses its field, raises the focus event, and NVDA says
   "edit"; NVDA+Tab (report the focus) says it again;
 - NVDA+B (read the foreground window): NVDA reads the controls through UIA,
@@ -571,18 +591,14 @@ commands (`keybd_event`, which NVDA's keyboard hook takes as typed keys):
   button and raises the focus event), which it must call a button; Space and
   then Enter press it (the app logs both taps); Shift+Tab goes back to the
   field ("edit");
-- the mouse moved over "Row 1": NVDA's mouse tracking hit-tests through UIA
-  and says what is there (reported, not required);
-- "Row 2" invoked through UIA: its toast is announced with UIA's
-  notification event, and whether NVDA speaks "Row 2 tapped" is reported,
-  not required (not yet run).
+- the script also records whether NVDA announces "Row 1" under the mouse
+  and whether it speaks the "Row 2 tapped" toast after a UIA invocation.
+  In the master run it spoke the toast and stayed silent over "Row 1".
 
-The job uploads NVDA's whole log. It passes in CI (the window's name isn't
-spoken on the foreground change alone, only with the first focus inside
-it, so that is reported, not required); the job is required.
-
-The keyboard steps (Tab to the button, Space, Enter, Shift+Tab) were added
-after the rest passed and haven't been seen in CI yet.
+The required job passed in CI, including Tab to the button, Space, Enter
+and Shift+Tab back to the field. NVDA named the window when focus first
+moved inside. The window name, mouse and toast checks are optional.
+The job uploads NVDA's whole log.
 
 A further step, *UI Automation range values, tables and text attributes*
 (`.github/scripts/uia-ranges.ps1`, on `touchdemo` with `TOUCHDEMO_RANGES`),
@@ -700,9 +716,9 @@ last phrase`), until it reaches "Row 0": the phrase must say it is a button.
 `perform action` (VO-Space) must then press it: the app logs the tap. Then
 the keyboard alone, typed through System Events: Tab twice focuses "Row 0"
 (what VoiceOver says then is logged, not required), and Space and Return
-must each press it (the app logs the taps); these were added later and
-haven't run in CI yet. The step passes in CI and is required (it exits 3,
-with a warning, when the runner doesn't let AppleScript control VoiceOver).
+must each press it. In CI VoiceOver said "Row 0 button" after Tab and
+the app logged both presses. This step is required when the runner lets
+AppleScript control VoiceOver. Otherwise the script exits 3 and CI warns.
 
 A further step, *Accessibility depth from outside the app (AX API, values
 and scrolling)*, runs `axprobe --depth` on a fresh `touchdemo`: the field's
@@ -714,10 +730,11 @@ notifications it hears. It passes on the runner and is required. Another,
 *Title elements, static text values and a press out of view*, runs
 `axprobe --links`: the field's `AXTitleUIElement` must be the static text
 "Note", "Rows tapped: N" must have its text as its `AXValue`, and `AXPress`
-on "Row 20", below the list, must reach the app. It failed on the runner
-because `touchdemo` gave its field the "Note" caption only on Linux; it now
-has it on macOS too, which passed in a CI scratch run; the step stays
-non-blocking until it has passed on master. Another, *Range values and a table from outside the app*, runs
+on "Row 20", below the list, must reach the app. This non-blocking step
+passed on master. The probe read "Note" and "Rows tapped: 0", and the
+press brought "Row 20" into view and activated it.
+
+*Range values and a table from outside the app* runs
 `axprobe --ranges` on `touchdemo` with `TOUCHDEMO_RANGES`: the slider's
 value and bounds, `AXIncrement` and setting its value (the app logs both),
 the progress bar's value, the table's row and column counts and `AXRows`,
@@ -780,21 +797,21 @@ its label (a captioned number input reads "Level", its value "3").
 An activation (`accessibilityActivate`) of an element scrolled out of view
 scrolls it into view first and taps it where it then is; VoiceOver's cursor
 landing on one (`accessibilityElementDidBecomeFocused`) scrolls it into
-view. Unit-tested (the table's items, cell lookup, captions); CI
-(non-blocking until they have passed on master): *A data table and a
-caption (XCUITest)* finds the table ("Items") with its cells inside it and
-the "Level" text field from the runner's process (XCUITest types a data
-table container as an "other" element: its `tables` are `UITableView`s),
-and `touchdemo` logs the data table as VoiceOver reads it through objc
-dispatch (`TOUCHDEMO_RANGES`: 21 rows, 2 columns, "Item 0" at row 1,
-column 0, inside the table, the "Item" header); *Activating a row out of
-view* has the self-test activate a row below the list's view and checks
-that row is the one tapped. In a CI scratch run the activation out of view
-("Row 20" tapped), the objc read of the data table and the caption
-passed; the first XCUITest looked for a `.table` element, which XCUITest
-doesn't report, and now looks for the table by its label. Items have no place in their set on
-iOS (UIAccessibility has no such property; see
-[Positions in a set](#positions-in-a-set)).
+view. Unit tests cover the table's items, cell lookup and captions.
+
+Two additional, non-blocking iOS checks passed on master.
+
+- *A data table and a caption (XCUITest)* found the "Items" container
+  by label, "Item 0" inside it and the "Level" field with value 3. XCUITest
+  reported the container as an "other" element. In the app, `touchdemo`
+  read the table through Objective-C dispatch and found 21 rows, two
+  columns, "Item 0" at row 1, column 0 and the header "Item".
+- *Activating a row out of view* called `accessibilityActivate` on "Row 16"
+  below the visible list. The list scrolled and the app logged a tap on
+  that same row.
+
+Items have no place in their set on iOS (UIAccessibility has no such
+property, see [Positions in a set](#positions-in-a-set)).
 
 Not covered: VoiceOver's own gestures and speech aren't exercised.
 
@@ -837,7 +854,8 @@ system's accessibility framework. It:
   the tap, and `TYPE_VIEW_CLICKED` comes;
 - sets the field's text with `ACTION_SET_TEXT`: the app logs it, and the
   field's node reads it back;
-- tries `ACTION_SCROLL_FORWARD` on a scrollable node, if there is one;
+- sends `ACTION_SCROLL_FORWARD` to the vertical list and checks the app
+  logged a positive scroll offset. This passed on the API 34 emulator.
 - reads `androiddemo`'s "Volume" slider (a `SeekBar` with a `RangeInfo` of
   0..1 at 0.5), sets it to a quarter with `ACTION_SET_PROGRESS` and steps it
   with a scroll forward: the app logs each (passing on the API 34 emulator;
@@ -876,9 +894,7 @@ focus. On a failure the script logs the windows, the resumed activity and
 isn't read (the emulator may have no voice). The check passes in CI and is
 required.
 
-Not covered: TalkBack's speech, explore by touch; the probe's
-`ACTION_SCROLL_FORWARD` now reaches plain scroll containers too
-(`androiddemo`'s list), not yet seen in CI.
+TalkBack's speech and explore-by-touch gestures remain untested.
 
 ## Web
 
@@ -1047,10 +1063,9 @@ on), from its own process:
   (or starts it), and finds `touchdemo` among the new registry's
   applications again, with its frame and tree.
 
-This is a required check; it passes locally under Xvfb (at-spi2-core 2.58,
-pyatspi 2.58), and passed in CI before the caret, selection, relation and
-registry-restart checks and the button's keyboard checks were added (those
-pass locally; not yet seen in CI).
+This required check passed locally under Xvfb (at-spi2-core 2.58,
+pyatspi 2.58) and in CI on X11 and headless sway, including caret and
+selection events, caption relations, keyboard activation and re-registration.
 Without the re-registration the last check fails, as it should. A further
 step, *Survive the accessibility bus restarting*
 (`.github/scripts/atspi-bus-restart.sh`), kills `at-spi-bus-launcher`
@@ -1067,22 +1082,20 @@ pane of its own that scrolls; the "Remember" check box's action checks it
 "Row 2" scrolled out of view above the list by then, presses it (the app
 logs that row's tap, and it is in view again after) and raises a toast that
 arrives as `object:announcement` "Row 2 tapped", with a polite
-notification in the tree. It passes locally under Xvfb (at-spi2-core 2.58)
-and doesn't fail the job yet (not run under sway). The Orca script then
-also presses "Row 2" and reports whether Orca speaks the toast. The same
-walk under headless sway (`wtype` for the keys, with a keyboard held in the
-seat for the whole walk by a `wtype` that only sleeps: each `wtype` run
-makes a virtual keyboard and destroys it on exit, and in a seat with no
-other keyboard that takes the keyboard capability away and back every time,
-so the app binds a new `wl_keyboard` per run and `wtype`'s press, sent as
-soon as the compositor has its keymap, could reach the seat before it did,
-leaving only the release; every key now arrives on the first send) and **Orca** itself
-(`.github/scripts/orca-linux.sh`: Orca runs headless with its debug log,
-which records every utterance as `SPEECH OUTPUT`, and must speak the entry
-after Tab; then, added later and not yet run in CI, "Row 0" after another
-Tab, and Space must press it) run in the same job, pass in CI and are required too. The sway
-walk runs the new checks as well; they haven't been run under a Wayland
-compositor outside CI.
+notification in the tree. This non-blocking check passed locally under
+Xvfb (at-spi2-core 2.58) and in X11 CI. It doesn't run under sway.
+
+The required sway walk uses `wtype` for the keys. A separate sleeping
+`wtype` keeps a keyboard on the seat throughout the walk. Otherwise each
+keypress creates and destroys the seat's only keyboard, and the press
+can arrive before the app binds its new `wl_keyboard`.
+
+**Orca** (`.github/scripts/orca-linux.sh`) runs headless and records each
+utterance as `SPEECH OUTPUT`. In CI Orca 50.3 announced the entry after
+Tab and "Row 0" after another Tab. Space pressed the button and the app
+logged the tap. The optional toast check also passed, with Orca saying
+"Row 2 tapped". The script now checks individual
+[characters](#characters) as well.
 
 *Relations through AT-SPI* (`.github/scripts/atspi-relations.sh` and
 `atspi-relations.py`) opens `widgetsdemo`'s "Size" select by its action and

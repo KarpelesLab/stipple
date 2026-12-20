@@ -177,7 +177,10 @@ shows, so a hardware keyboard's Cmd+C still arrives as a key), and its
 implementations of them reach the App as `Event::EditAction`. Before iOS 16
 the App draws its own menu. `simulate::edit_menu_status()` and
 `simulate::edit_menu_action(..)` read and drive it in `touchdemo`'s
-self-test (added, not yet run in CI: reported as a warning).
+self-test. Copy, Cut and Paste passed in the simulator on
+[master](https://github.com/KarpelesLab/stipple/actions/runs/50516228066).
+This part of the self-test reports failures as warnings. XCUITest also
+tapped Paste in the system menu and read the text back from the field.
 
 **Composing.** The Japanese, Chinese and Korean keyboards compose through
 `UITextInput`: `setMarkedText:selectedRange:` is the composition, shown
@@ -186,8 +189,11 @@ underlined at the caret (`Event::Ime(Ime::Preedit)`), and `insertText:` or
 (`textInRange:`, `selectedTextRange`), from what the app reports with
 `Window::set_ime`, so autocorrect, QuickType and dictation have a document;
 their `replaceRange:withText:` becomes a delete around the caret
-(`Ime::DeleteSurrounding`) and a commit, and moving the caret from the
-keyboard (dragging on the space bar) becomes arrow keys. `firstRectForRange:`
+(`Ime::DeleteSurrounding`) and a commit. Outside a composition, a caret
+move or selection from the keyboard (`setSelectedTextRange:`) reaches the
+field as `Ime::SetSelection`. The backend converts the UTF-16 offsets to
+byte indices and snaps both ends to grapheme boundaries. UIKit can read
+the new selection back immediately. `firstRectForRange:`
 and `caretRectForPosition:` give the caret's rectangle for the candidate bar.
 Positions are UTF-16 offsets held by `UITextPosition` and `UITextRange`
 subclasses the backend builds at run time. See [ime.md](../ime.md).
@@ -317,11 +323,12 @@ hears its notifications:
 Coming back to the foreground ends an interruption no "ended" came for, as
 Apple's documentation says may happen.
 
-**None of this has been run**: no simulator or device was at hand when it
-was written. It is compile-checked (`cargo clippy --target
-aarch64-apple-ios-sim`), and the policy behind it is unit-tested on the
-host and run on Android. The simulator can't raise an interruption by
-itself; a device with a call or an alarm is the test.
+The [simulator test](../audio.md#ios-interruptions) posts synthetic
+notifications through `NSNotificationCenter` to the session observer.
+It checks the app callbacks and pause and resume decisions with a silent
+output. An incoming call and audible RemoteIO recovery still need an
+iPhone. The linked instructions cover signing and running `audiodemo`
+for that check.
 
 ## Keeping the state across process death
 
@@ -562,17 +569,17 @@ clipping container and cut by it (and still once the list scrolls), the text
 field is a `UITextField` that takes typing (`insertText:`) and composition
 (`setMarkedText:selectedRange:`) into the app's state, follows the state the
 app sets and submits on Return, and VoiceOver's elements name each control
-once, as the UIKit control (the field by its hint). After that
-(`nativegallery extra checks`, non-blocking apart) a second list's slider
-and select say their touches are the app's view's, and fingers through the
-backend's touch path drag up from each (the list scrolls, the slider stays,
-no menu opens) and sideways on the slider (it moves, the list doesn't); a
-tap on the select must show a `UIMenu` (a context-menu view in the window
-scene) and not Stipple's list; and the app view's Tab and Shift-Tab key
-commands, performed as UIKit performs one (`sendAction:to:from:forEvent:`
-from the first responder), move the focus out of the field. Real hardware
-keys and real fingers on those aren't driven (the simulator's XCUITest
-types no Tab into the app).
+once, as the UIKit control (the field by its hint).
+
+The non-blocking `nativegallery extra checks` exercise a second list.
+Dragging up from the slider or select scrolls the list. A sideways drag
+moves the slider and a tap on the select opens a UIKit menu. These passed
+on master. The focus check failed when the test asked the field to take
+focus in the same turn as menu dismissal. The test now checks Tab and
+Shift-Tab before opening the menu. It sends the key commands from the
+first responder through `sendAction:to:from:forEvent:` and checks the
+field has focus before each command and loses it afterwards. This
+exercises the responder chain without a hardware keyboard.
 
 ## Fonts
 
@@ -587,9 +594,9 @@ applies.
 
 - `UITextInput` knows the caret's rectangle only: `firstRectForRange:` answers
   it for any range, `selectionRectsForRange:` is empty and a touch on the text
-  doesn't place the caret through the text system (the app does it). A
-  selection made from the keyboard (Shift with the space-bar trackpad) isn't
-  passed on.
+  doesn't place the caret through the text system (the app does it).
+  The simulator self-test sets a selection through `UITextInput`. The
+  keyboard's space-bar trackpad gesture still needs testing on a device.
 - Hardware keyboard keys only reach the app while a text input has focus (the
   view is first responder only then); they're build-checked, not run in CI.
   The self-test sends the view what UIKit sends for a dead key, not a real
@@ -606,15 +613,15 @@ applies.
 - File pickers answer with contents only (`open_file` and friends return
   `None`); the folder picker answers with a `Folder`, whose access isn't
   kept across launches (no security-scoped bookmark yet). The simulator
-  self-test hands the folder picker's delegate a directory and logs what the
-  app read and wrote there (not blocking yet); a folder outside the sandbox,
-  with real scoped access, hasn't been picked. Choosing a file in the picker can't
-  be scripted on the simulator (its contents run in another process), so CI
-  checks the pickers come up, that cancelling reaches the app, and hands the
-  delegate a picked file's URL itself (`documentPicker:didPickDocumentsAtURLs:`,
-  as UIKit does once the user picks one): the open callback gets the bytes and
-  the export says it succeeded. The picker's own copy (`asCopy`) and its
-  export of the file aren't exercised.
+  self-test handed the folder picker's delegate a directory in the app's
+  sandbox. Listing, reading and writing passed in CI. A failure here
+  warns, and picking a folder outside the sandbox remains untested.
+  The simulator can't script a file choice because the picker runs in
+  another process. CI checks that the pickers appear and cancelling
+  reaches the app. It passes the delegate a file URL through
+  `documentPicker:didPickDocumentsAtURLs:` and checks that the open
+  callback gets the bytes and the export reports success. The picker's
+  own copy (`asCopy`) and export of the file remain untested.
 - The clipboard (`UIPasteboard`) is checked both ways in CI on the simulator
   (see [Real touches from XCUITest](#real-touches-from-xcuitest)); Cmd+C/V
   from a hardware keyboard reach it, untested.
@@ -631,10 +638,17 @@ from outside: see [below](#real-touches-from-xcuitest)):
 SIMCTL_CHILD_TOUCHDEMO_SELFTEST=1 xcrun simctl launch booted com.example.your-app
 ```
 
-It uses `stipple::platform::backend::ios::simulate`, which sends `insertText:`
-and `deleteBackward` to the view through objc dispatch, composes through its
-`UITextInput` methods (`setMarkedText:selectedRange:`, `replaceRange:withText:`)
-and reads the document back as the keyboard does, feeds synthetic touches to
+It uses `stipple::platform::backend::ios::simulate` to send `insertText:`
+and `deleteBackward` through Objective-C dispatch, compose through
+`setMarkedText:selectedRange:`, replace text through `replaceRange:withText:`
+and read the document back as the keyboard does. The selection check
+inserts `HiJP👩‍🚒é` and requests UTF-16 offsets 6 to 9, starting inside the
+joined emoji. UIKit and the field must agree on the whole emoji at offsets
+4 to 9. Backspace deletes the selection. With the caret moved to the end,
+the next two Backspaces remove the combining acute accent and then the
+`e`. The test checks the field and keyboard document after each edit.
+
+The self-test also feeds synthetic touches to
 the backend's touch path (a drag, a long press that opens a row's context
 menu, a sideways drag of a strip, a two-finger pinch and swipes from the left
 edge, with and without something to go back from), reads the
@@ -716,15 +730,18 @@ through the app's accessibility tree:
   paste prompt answered.)
 - **Clipboard out**: *Set clip* writes the pasteboard; after the test, CI
   reads it with `xcrun simctl pbpaste`.
-- **Opening a URL**: *Open URL* (`AppHandle::open_url`) brings Safari to the
-  foreground (`XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")`),
-  and the app comes back on `activate()` with `open_url`'s `Ok`.
+- **Drag and drop** uses a long press to lift the "Rows tapped" text onto
+  the pinch box. The test reads the new drop count from the app.
+- **Opening a URL** with *Open URL* (`AppHandle::open_url`) brings Safari to
+  the foreground (`XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")`).
+  The app comes back on `activate()` with `open_url`'s `Ok`.
 
-All of these passed in the one CI run that reached them (an iPhone simulator
-on `macos-latest`), with the edit menu's *Paste* taking the text and Safari
-coming up. The `pbpaste` after the test timed out in that run (the test saw
-the pasteboard's change count move and `hasStrings` true), so the step now
-retries it and only warns when simctl can't read. The step is required.
+All of these passed on master in the iPhone simulator, including the
+pasteboard round trip. The system menu pasted "Pasted from simctl" and
+`simctl pbpaste` read "Copied by touchdemo". The step is required.
+The lift and drop check and a timeout after three `pbpaste` attempts
+report warnings.
+
 By hand, with `touchdemo` installed as `com.karpeleslab.stipple`:
 
 ```sh
