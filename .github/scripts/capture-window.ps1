@@ -2,14 +2,16 @@
 # -Arguments are passed to the example; -Title is its window title; -Log, if
 # given, is where its standard error goes. -Topmost raises the window over
 # every other one (its console's too) without needing the foreground.
-param([string]$Exe, [string]$Out, [string]$Title = "Stipple", [string]$Arguments = "", [string]$Log = "", [switch]$Topmost)
+# -MagentaBackdrop puts a solid window just under the example for glass.
+param(
+  [string]$Exe, [string]$Out, [string]$Title = "Stipple", [string]$Arguments = "",
+  [string]$Log = "", [switch]$Topmost, [switch]$MagentaBackdrop
+)
 
 New-Item -ItemType Directory -Force -Path (Split-Path $Out) | Out-Null
 $start = @{ FilePath = $Exe; PassThru = $true }
 if ($Arguments) { $start.ArgumentList = $Arguments }
 if ($Log) { $start.RedirectStandardError = $Log }
-$proc = Start-Process @start
-Start-Sleep -Seconds 5
 Add-Type -AssemblyName System.Drawing
 Add-Type @"
 using System;
@@ -20,25 +22,63 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
   // The extended frame bounds exclude the invisible resize borders.
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
 }
 "@
 [Win]::SetProcessDPIAware() | Out-Null
-# PowerShell turns $null into "" for a string parameter; this stays a real null.
-$hwnd = [Win]::FindWindowW([NullString]::Value, $Title)
-if ($hwnd -eq [IntPtr]::Zero) { throw "no window titled '$Title'" }
-[Win]::SetForegroundWindow($hwnd) | Out-Null
-# HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE.
-if ($Topmost) { [Win]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x13) | Out-Null }
-Start-Sleep -Seconds 1
-$r = New-Object RECT
-[Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$r, 16) | Out-Null
-$w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
-$bmp = New-Object System.Drawing.Bitmap($w, $h)
-$gfx = [System.Drawing.Graphics]::FromImage($bmp)
-$gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
-$bmp.Save((Join-Path $PWD $Out))
-Write-Host "Saved $Out (${w}x${h})"
-Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 1
+$proc = Start-Process @start
+$backdrop = $bmp = $gfx = $null
+try {
+  Start-Sleep -Seconds 5
+  # PowerShell turns $null into "" for a string parameter; this stays a real null.
+  $hwnd = [Win]::FindWindowW([NullString]::Value, $Title)
+  if ($hwnd -eq [IntPtr]::Zero) { throw "no window titled '$Title'" }
+  [Win]::SetForegroundWindow($hwnd) | Out-Null
+  $r = New-Object RECT
+  if ([Win]::DwmGetWindowAttribute($hwnd, 9, [ref]$r, 16) -ne 0) { throw "no frame bounds for '$Title'" }
+  $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
+  $bmp = New-Object System.Drawing.Bitmap($w, $h)
+  $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+  if ($MagentaBackdrop) {
+    # Show the backdrop *after* the example and its console. First check
+    # the exact point we'll sample, then raise just the example over it.
+    Add-Type -AssemblyName System.Windows.Forms
+    $backdrop = New-Object System.Windows.Forms.Form
+    $backdrop.FormBorderStyle = 'None'
+    $backdrop.StartPosition = 'Manual'
+    $backdrop.Bounds = [System.Drawing.Rectangle]::new($r.Left, $r.Top, $w, $h)
+    $backdrop.BackColor = [System.Drawing.Color]::Magenta
+    $backdrop.TopMost = $true
+    $backdrop.Show()
+    $backdrop.Refresh()
+    for ($i = 0; $i -lt 40; $i++) {
+      [System.Windows.Forms.Application]::DoEvents()
+      Start-Sleep -Milliseconds 50
+      $gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+      $sample = $bmp.GetPixel(30, 120)
+      if ($sample.ToArgb() -eq $backdrop.BackColor.ToArgb()) { break }
+    }
+    if ($i -eq 40) { throw "backdrop at $($r.Left),$($r.Top) never became magenta: $sample" }
+  }
+  # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE.
+  if ($Topmost -or $MagentaBackdrop) {
+    if (-not [Win]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x13)) { throw "couldn't raise '$Title'" }
+  }
+  Start-Sleep -Seconds 1
+  $gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+  $bmp.Save((Join-Path $PWD $Out))
+  Write-Host "Saved $Out (${w}x${h})"
+  if ($MagentaBackdrop) {
+    $next = [Win]::GetWindow($hwnd, 2) # GW_HWNDNEXT
+    Write-Host "Behind '$Title': $next, backdrop $($backdrop.Handle) ($sample), through window $($bmp.GetPixel(30, 120))"
+    if ($next -ne $backdrop.Handle) { throw "backdrop isn't directly behind '$Title'" }
+  }
+} finally {
+  if ($gfx) { $gfx.Dispose() }
+  if ($bmp) { $bmp.Dispose() }
+  if ($backdrop) { $backdrop.Dispose() }
+  Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+  Start-Sleep -Seconds 1
+}

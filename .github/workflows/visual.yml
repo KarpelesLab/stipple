@@ -3632,26 +3632,15 @@ jobs:
         shell: powershell
         run: |
           cargo build --release --features d3d --example glass
-          # The magenta window, in a PowerShell of its own (the command
-          # encoded, so its quotes survive the command line).
-          $form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; ' +
-            '$f.Text = "Backdrop"; $f.BackColor = [System.Drawing.Color]::FromArgb(255, 0, 255); ' +
-            '$f.FormBorderStyle = "None"; $f.StartPosition = "Manual"; ' +
-            '$f.Bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; ' +
-            '[System.Windows.Forms.Application]::Run($f)'
-          $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($form))
-          $backdrop = Start-Process powershell -PassThru -ArgumentList '-NoProfile', '-STA', '-EncodedCommand', $encoded
-          Start-Sleep -Seconds 5
           foreach ($r in 'd3d11', 'software') {
             foreach ($o in 0, 70, 100) {
               $env:STIPPLE_RENDERER = $r
               .github\scripts\capture-window.ps1 -Exe target\release\examples\glass.exe `
                 -Out "visual_output\glass-$r-$o.png" -Title "Glass" -Arguments "--opacity $o" `
-                -Log "visual_output\glass-$r-$o.log" -Topmost
+                -Log "visual_output\glass-$r-$o.log" -MagentaBackdrop
             }
           }
           Remove-Item Env:\STIPPLE_RENDERER
-          Stop-Process -Id $backdrop.Id -Force -ErrorAction SilentlyContinue
           Get-Content visual_output\glass-d3d11-70.log
           if (-not (Select-String -Path visual_output\glass-d3d11-70.log -Pattern 'stipple: presenting with Direct3D 11 straight to the window' -Quiet)) { throw 'not presented with Direct3D 11' }
           if (Select-String -Path visual_output\glass-d3d11-70.log -Pattern 'drawing on the CPU' -Quiet) { throw 'fell back to the CPU' }
@@ -3669,12 +3658,16 @@ jobs:
             Write-Host "background at ${o}%: Direct3D 11 $g, CPU $c"
             if ([Math]::Abs($g.R - $c.R) -gt 4 -or [Math]::Abs($g.G - $c.G) -gt 4 -or [Math]::Abs($g.B - $c.B) -gt 4) { throw "Direct3D 11 and the CPU differ at ${o}%" }
           }
-          # (On the runner what shows through has been white for the CPU's
-          # frame and Direct3D 11's alike, whether or not the magenta window
-          # is behind: said, not failed on, until that is understood.)
+          # Don't let two renderers blending over the same wrong color pass.
           $clear = $px["d3d11-0"]
-          if (-not ($clear.R -gt 200 -and $clear.G -lt 60 -and $clear.B -gt 200)) { Write-Host "::warning::the magenta window doesn't show through at 0%: $clear" }
-          if ($px["d3d11-0"].ToArgb() -eq $px["d3d11-100"].ToArgb()) { throw "the transparent window looked the same at 0% and 100%" }
+          $solid = $px["d3d11-100"]
+          if ($clear.ToArgb() -eq $solid.ToArgb()) { throw "the transparent window looked the same at 0% and 100%" }
+          foreach ($channel in 'R', 'G', 'B') {
+            $bg = [System.Drawing.Color]::Magenta.$channel
+            if ([Math]::Abs($clear.$channel - $bg) -gt 4) { throw "magenta backdrop didn't show through at 0%: $clear" }
+            $expected = 0.7 * $solid.$channel + 0.3 * $bg
+            if ([Math]::Abs($px["d3d11-70"].$channel - $expected) -gt 4) { throw "expected $channel near $expected at 70%" }
+          }
 
       # The reference app (examples/mediabrowser): its selftest off screen
       # (PNG of each step) and in a real Win32 window; then its window
