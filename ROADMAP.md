@@ -912,7 +912,7 @@ abstraction is frozen at the end of Phase 2.
   visible ink and caret stops on Linux, macOS and Windows. The Windows
   runner's Segoe UI Emoji splits the family and lacks flags. A fallback
   can now supply the whole sequence, and a second Windows run with pinned
-  Noto checks the Japanese and English flags. Out-of-process AT-SPI and
+  Noto checks the family and the flags of Japan and England. AT-SPI and
   UIA tests walk a joined firefighter and a combining accent. Orca also
   read each as a single character under Xvfb.
   Per-text OpenType features are still to come.*

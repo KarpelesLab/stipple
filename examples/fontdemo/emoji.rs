@@ -9,9 +9,10 @@
 //! color, and one character to the caret (a click lands before or after it,
 //! never inside). With Segoe UI Emoji the country flag may draw as letters
 //! and the family may be wider. Both must still draw and have the same
-//! caret stops as on other systems. With `--require-flags` (Windows CI
+//! caret stops as on other systems. With `--emoji-strict` (Windows CI
 //! with Noto Color Emoji available as a fallback), the country flag must
-//! be in color and the tag flag must differ from a plain black flag.
+//! be in color, the tag flag must differ from a plain black flag, and
+//! the family must be one emoji wide.
 //!
 //! A heart with the text selector (U+FE0E) is reported, not checked: it is
 //! drawn in the text's color where a text font has it. `--emoji-sweep FILE`
@@ -35,6 +36,7 @@ enum Appearance {
 
 use Appearance::{Colored, Joined, Report};
 
+const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
 const JAPAN: &str = "\u{1F1EF}\u{1F1F5}";
 const ENGLAND: &str = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
 
@@ -71,11 +73,7 @@ const SEQUENCES: &[(&str, &str, Appearance)] = &[
         Colored,
     ),
     ("keycap #", "#\u{FE0F}\u{20E3}", Colored),
-    (
-        "family",
-        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
-        if cfg!(windows) { Report } else { Joined },
-    ),
+    ("family", FAMILY, Joined),
     ("pirate flag", "\u{1F3F4}\u{200D}\u{2620}\u{FE0F}", Joined),
 ];
 
@@ -120,14 +118,14 @@ fn draw(font: &Font, text: &str, width: f64) -> Pixmap {
 
 /// Run the checks, printing a line per sequence; `out` saves the strip of
 /// every sequence there.
-pub fn check(out: Option<&str>, require_flags: bool) -> Result<(), String> {
+pub fn check(out: Option<&str>, strict: bool) -> Result<(), String> {
     let font = Font::system_default().ok_or("no system font")?;
     let one = font.measure("\u{1F600}", SIZE).width;
     let letter = font.measure("a", SIZE).width;
     let mut failed = Vec::new();
     for &(name, seq, appearance) in SEQUENCES {
         let width = font.measure(&format!("a{seq}"), SIZE).width - letter;
-        let appearance = if cfg!(windows) && !require_flags && seq == JAPAN {
+        let appearance = if cfg!(windows) && !strict && matches!(seq, JAPAN | FAMILY) {
             Report
         } else {
             appearance
@@ -141,7 +139,7 @@ pub fn check(out: Option<&str>, require_flags: bool) -> Result<(), String> {
         }
         let single = (width - one).abs() < one * 0.25;
         let expected = match appearance {
-            Colored => single && color > 100 && !(require_flags && plain_flag),
+            Colored => single && color > 100 && !(strict && plain_flag),
             Joined => single,
             Report => true,
         };

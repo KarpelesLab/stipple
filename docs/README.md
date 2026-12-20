@@ -853,8 +853,8 @@ See [os-integration.md](os-integration.md#one-instance-reopening-and-the-dock).
 `GSUB` or Apple Color Emoji's `morx`. Linux, macOS and Windows require
 one caret step per sequence in `fontdemo --emoji`. The Windows runner's
 Segoe UI Emoji splits the family and lacks country flags, so those two
-appearance checks are advisory with Segoe alone. A new Windows check
-requires flags with Noto Color Emoji as a fallback. Rendering on iOS,
+appearance checks are advisory with Segoe alone. A second Windows run
+requires both with Noto Color Emoji as a fallback. Rendering on iOS,
 Android and the web uses the same code and remains untested there.
 See [fonts.md](fonts.md#emoji-sequences).
 

@@ -376,8 +376,10 @@ lands before or after the entire sequence. It checks width and color for
 supported glyphs, allowing gray family silhouettes and a black pirate flag.
 On Windows with Segoe UI Emoji alone, the country flag and wider family
 still have to draw and pass the caret checks. A second Windows run adds
-Noto Color Emoji and uses `--require-flags` to check that 🇯🇵 appears in
-color and England’s flag differs from the plain black flag.
+Noto Color Emoji and uses `--emoji-strict` to check that the family fits
+in one emoji width, 🇯🇵 appears in color and England’s flag differs from
+the plain black flag. With Noto available, the family measured 49.8 px
+at 40 px font size, down from 79.7 px with Segoe alone.
 
 The unit tests build small color fonts to check fallback order and run
 against installed emoji fonts. `fontdemo --emoji --emoji-sweep emoji-test.txt`
