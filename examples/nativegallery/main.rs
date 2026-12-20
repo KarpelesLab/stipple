@@ -44,7 +44,7 @@
 //! opens) and sideways on the slider (it moves, the list doesn't), and a
 //! tap on the select opens its `UIMenu`; on macOS a mouse wheel posted
 //! through the window server over the slider scrolls the list (and one
-//! sideways moves the slider); then Tab and Shift-Tab, a hardware
+//! sideways moves the slider). Tab and Shift-Tab, a hardware
 //! keyboard's (iOS: the app view's key commands, macOS: the field
 //! editor's `insertTab:`), move the focus out of the live text field.
 //! That part ends with `nativegallery extra checks: passed` (or `FAILED`);
@@ -1017,28 +1017,9 @@ mod selftest {
             }
             to_base();
         });
-        // A tap on the select: its own menu opens (iOS 17.4 and later).
+        // Check Tab before presenting the UIMenu. A focus request in the
+        // same turn as dismissMenu can race UIKit's responder changes.
         at(handle, 29000, move |_| {
-            #[cfg(target_os = "ios")]
-            if let Some(mid) = *SELECT2.lock().unwrap() {
-                use stipple::platform::TouchPhase;
-                use stipple::platform::backend::ios::simulate::touch;
-                touch(8, TouchPhase::Started, mid);
-                touch(8, TouchPhase::Ended, mid);
-            }
-        });
-        at(handle, 30500, move |s| {
-            if cfg!(target_os = "ios") {
-                let shown = stipple::platform::native::os_menu_shown(true);
-                log(&format!(
-                    "nativegallery: after a tap on the select: menu shown {shown}, Stipple's list open {}",
-                    s.size2.is_open()
-                ));
-                soft(shown, "a tap on the select opens its UIMenu");
-                soft(!s.size2.is_open(), "and not Stipple's list");
-                s.size2.close();
-            }
-            // A hardware keyboard's Tab in the live field moves focus on.
             let live = live_controls();
             if let Some(f) = of_kind(&live, FIELD) {
                 soft(
@@ -1047,7 +1028,7 @@ mod selftest {
                 );
             }
         });
-        at(handle, 31500, move |_| {
+        at(handle, 30000, move |_| {
             let live = live_controls();
             let field = of_kind(&live, FIELD);
             soft(field.is_some_and(|f| f.focused), "the field is focused");
@@ -1058,7 +1039,7 @@ mod selftest {
                 );
             }
         });
-        at(handle, 32500, move |_| {
+        at(handle, 31000, move |_| {
             let live = live_controls();
             soft(
                 of_kind(&live, FIELD).is_some_and(|f| !f.focused),
@@ -1071,21 +1052,49 @@ mod selftest {
                 );
             }
         });
-        at(handle, 33500, move |_| {
+        at(handle, 32000, move |_| {
             let live = live_controls();
-            if let Some(f) = of_kind(&live, FIELD) {
+            let field = of_kind(&live, FIELD);
+            soft(
+                field.is_some_and(|f| f.focused),
+                "the field is focused before Shift-Tab",
+            );
+            if let Some(f) = field {
                 soft(
                     poke_text(f.id, TextPoke::Tab { back: true }),
                     "the field offers Shift-Tab",
                 );
             }
         });
-        at(handle, 34500, move |_| {
+        at(handle, 33000, move |_| {
             let live = live_controls();
             soft(
                 of_kind(&live, FIELD).is_some_and(|f| !f.focused),
                 "Shift-Tab moved the focus out of the field",
             );
+            // A tap on the select opens its menu (iOS 17.4 and later).
+            #[cfg(target_os = "ios")]
+            if let Some(select) = list_select(&live) {
+                use stipple::platform::TouchPhase;
+                use stipple::platform::backend::ios::simulate::touch;
+                let mid = select.visible.center();
+                touch(8, TouchPhase::Started, mid);
+                touch(8, TouchPhase::Ended, mid);
+            } else {
+                soft(false, "the list's select is live after Shift-Tab");
+            }
+        });
+        at(handle, 34500, move |s| {
+            if cfg!(target_os = "ios") {
+                let shown = stipple::platform::native::os_menu_shown(true);
+                log(&format!(
+                    "nativegallery: after a tap on the select: menu shown {shown}, Stipple's list open {}",
+                    s.size2.is_open()
+                ));
+                soft(shown, "a tap on the select opens its UIMenu");
+                soft(!s.size2.is_open(), "and not Stipple's list");
+                s.size2.close();
+            }
             let failed = std::mem::take(&mut *FAILED.lock().unwrap());
             if !failed.is_empty() {
                 for line in text_trace() {
