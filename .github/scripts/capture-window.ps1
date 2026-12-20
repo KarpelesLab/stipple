@@ -22,7 +22,6 @@ public static class Win {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
-  [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
   // The extended frame bounds exclude the invisible resize borders.
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
 }
@@ -42,8 +41,7 @@ try {
   $bmp = New-Object System.Drawing.Bitmap($w, $h)
   $gfx = [System.Drawing.Graphics]::FromImage($bmp)
   if ($MagentaBackdrop) {
-    # Show the backdrop *after* the example and its console. First check
-    # the exact point we'll sample, then raise just the example over it.
+    # Show the backdrop after the example and its console.
     Add-Type -AssemblyName System.Windows.Forms
     $backdrop = New-Object System.Windows.Forms.Form
     $backdrop.FormBorderStyle = 'None'
@@ -53,27 +51,34 @@ try {
     $backdrop.TopMost = $true
     $backdrop.Show()
     $backdrop.Refresh()
-    for ($i = 0; $i -lt 40; $i++) {
-      [System.Windows.Forms.Application]::DoEvents()
-      Start-Sleep -Milliseconds 50
-      $gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
-      $sample = $bmp.GetPixel(30, 120)
-      if ($sample.ToArgb() -eq $backdrop.BackColor.ToArgb()) { break }
-    }
-    if ($i -eq 40) { throw "backdrop at $($r.Left),$($r.Top) never became magenta: $sample" }
+    [System.Windows.Forms.Application]::DoEvents()
   }
   # HWND_TOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE.
   if ($Topmost -or $MagentaBackdrop) {
     if (-not [Win]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 0x13)) { throw "couldn't raise '$Title'" }
+  }
+  if ($MagentaBackdrop) {
+    if (-not [Win]::SetWindowPos($backdrop.Handle, $hwnd, 0, 0, 0, 0, 0x13)) { throw "couldn't position backdrop" }
   }
   Start-Sleep -Seconds 1
   $gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
   $bmp.Save((Join-Path $PWD $Out))
   Write-Host "Saved $Out (${w}x${h})"
   if ($MagentaBackdrop) {
-    $next = [Win]::GetWindow($hwnd, 2) # GW_HWNDNEXT
-    Write-Host "Behind '$Title': $next, backdrop $($backdrop.Handle) ($sample), through window $($bmp.GetPixel(30, 120))"
-    if ($next -ne $backdrop.Handle) { throw "backdrop isn't directly behind '$Title'" }
+    # GW_HWNDNEXT includes invisible windows. Move Glass off the sample
+    # without changing z-order (NOSIZE | NOZORDER | NOACTIVATE) and read
+    # what was behind the same pixel.
+    $sample = $bmp.GetPixel(30, 120)
+    if (-not [Win]::SetWindowPos($hwnd, [IntPtr]::Zero, $r.Right, $r.Top, 0, 0, 0x15)) { throw "couldn't move '$Title'" }
+    for ($i = 0; $i -lt 40; $i++) {
+      [System.Windows.Forms.Application]::DoEvents()
+      Start-Sleep -Milliseconds 50
+      $gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+      $behind = $bmp.GetPixel(30, 120)
+      if ($behind.ToArgb() -eq $backdrop.BackColor.ToArgb()) { break }
+    }
+    Write-Host "Through '$Title': $sample, behind it: $behind"
+    if ($i -eq 40) { throw "backdrop didn't appear behind '$Title'" }
   }
 } finally {
   if ($gfx) { $gfx.Dispose() }
