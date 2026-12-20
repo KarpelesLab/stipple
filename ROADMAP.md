@@ -603,7 +603,7 @@ the buffer onto the screen, and the declarative UI toolkit itself.
 - ✅ **Translucent windows** (#77): _`App::transparent` / `blur`: macOS (run
   by hand, Metal too), X11's ARGB visual and KDE blur, Wayland's ARGB
   buffers and `ext-background-effect` / KWin blur (CI, non-blocking), Windows'
-  DWM frame and acrylic, Android's translucent window over the wallpaper.
+  DWM client alpha and acrylic, Android's translucent window over the wallpaper.
   The GPU renderers keep the alpha too: Direct3D 11 through a premultiplied
   composition swap chain and DirectComposition, Vulkan swapchains with a
   premultiplied `compositeAlpha`, EGL configs with alpha, `dma-buf`s with
@@ -612,13 +612,11 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   magenta window: OpenGL ES (Mesa's llvmpipe) presents straight and gives
   the CPU's pixels at 0%, 70% and 100%; NVIDIA's Vulkan there offers only an
   opaque `compositeAlpha` and falls back to the bitmap, the same pixels.
-  Android's emulator (API 34): the CPU, Vulkan and OpenGL ES give the same
-  background over the wallpaper. Not yet run with this code: Direct3D 11
-  with DirectComposition (build-checked only), Wayland's `dma-buf`s with
-  alpha and a Vulkan swapchain with a premultiplied `compositeAlpha` on X11
-  (unit-tested choices only); CI has non-blocking checks for each (xcompmgr,
-  sway, WARP over a window behind, the emulator), awaiting their first
-  run on master._
+  CI matched the CPU's pixels at all three opacities with OpenGL ES and
+  Vulkan under xcompmgr on X11, with alpha-bearing `dma-buf`s under sway,
+  and over the wallpaper on Android API 34. On Windows, Direct3D 11 (WARP)
+  and the CPU matched over white. The test now checks the magenta backdrop
+  independently so matching opaque windows cannot pass as transparent._
 - ✅ **iOS** runs full-screen in the safe area, with touch input (or edge to
   edge, with the safe area reported; it follows rotations).
 - ✅ **Title bars** match the content's light or dark on Windows and macOS.
@@ -909,10 +907,14 @@ abstraction is frozen at the end of Phase 2.
   AT-SPI (`TEXT_BOUNDARY_CHAR`, `GetStringAtOffset`) and UIA
   (`TextUnit_Character`) serve; an input method's delete-surrounding is
   honoured as counted (whole code points and surrogate pairs, not widened
-  to clusters, as the platforms' own fields do). Checked
-  with Noto Color Emoji only so far (every sequence of Emoji 17.0 is one
-  glyph and one caret stop there); on Segoe UI Emoji and Apple Color Emoji
-  the caret checks are reported, not yet required, until seen in CI.
+  to clusters, as the platforms' own fields do). Noto Color Emoji joins
+  every Emoji 17.0 sequence into one glyph with one caret stop. CI checks
+  visible ink and caret stops on Linux, macOS and Windows. The Windows
+  runner's Segoe UI Emoji splits the family and lacks flags. A fallback
+  can now supply the whole sequence, and a second Windows run with pinned
+  Noto checks the Japanese and English flags. Out-of-process AT-SPI and
+  UIA tests walk a joined firefighter and a combining accent. Orca also
+  read each as a single character under Xvfb.
   Per-text OpenType features are still to come.*
 - ✅ **Text flowing around shapes**: an engine laying plain and rich text
   (runs, inline images, bidi) into a region around exclusions, line band by
@@ -1138,7 +1140,8 @@ CPU elsewhere, and the CPU is always the fallback.
   display's scale, in sRGB.
   *`src/gpu/metal_scene.rs`, feature `mtl`. Only the damage is redrawn
   (6f). Run on macOS (2560×1600 widget frame: 38 ms on the CPU,
-  1.1 ms on Metal); iOS compile-checked only.*
+  1.1 ms on Metal). The iOS simulator passed 23 off-screen comparisons
+  on Metal in CI. Presentation on a physical iPhone remains unverified.*
 - ✅ Pixel comparison with the software renderer in CI on the macOS runner's
   Metal device (the `src/gpu/compare.rs` corpus), and the macOS visual jobs
   run once with each renderer.
@@ -1581,15 +1584,16 @@ Most input only works on X11 today.
   offsets carried by `UITextPosition` / `UITextRange` subclasses built at run
   time (an instance variable per offset); `setMarkedText:selectedRange:` is
   `Ime::Preedit`, `insertText:` / `unmarkText` commit, `replaceRange:withText:`
-  becomes `Ime::DeleteSurrounding` plus a commit, a collapsed
-  `setSelectedTextRange:` arrow keys, and `firstRectForRange:` /
-  `caretRectForPosition:` the caret rectangle; changes the keyboard didn't
-  make are announced through its `inputDelegate`. The document model is
-  unit-tested on every host; `touchdemo`'s simulator self-test drives the
-  methods through objc dispatch (marked text reaching the field as a preedit,
-  the document and `firstRectForRange:` read back, a commit, a replacement).
-  The first `visual-ios` run passed these: the preedit `にほん` reached the field, the document, selection and `firstRectForRange:` read back right, and the commit and replacement gave `"HiJP"`. No real keyboard composes in CI. Not done: selection rectangles,
-  point-to-position hit-testing, keyboard-made selections, hardware dead keys.
+  becomes `Ime::DeleteSurrounding` plus a commit. Outside marked text,
+  `setSelectedTextRange:` sends `Ime::SetSelection` with both endpoints
+  on grapheme boundaries. `firstRectForRange:` and `caretRectForPosition:`
+  return the caret rectangle. The input delegate hears about app edits.
+  The document model has host tests. On the simulator, `touchdemo` calls
+  UIKit methods through Objective-C dispatch. CI read back the document,
+  selection and caret rectangle, saw the `にほん` preedit and got `"HiJP"`
+  after committing and replacing. The test now also selects a joined emoji.
+  A real CJK keyboard, selection rectangles and point-to-position hit
+  testing remain open.
   See [docs/ime.md](docs/ime.md).
 - ✅ Android composition: an `InputConnection`, from a host `View` the backend
   adds to the `NativeActivity`. With no Java toolchain, its classes are
@@ -1598,27 +1602,23 @@ Most input only works on X11 today.
   instructions) and loaded with `InMemoryDexClassLoader` (`DexClassLoader`
   from a file before Android 8). `setComposingText` / `commitText` /
   `finishComposingText` / `deleteSurroundingText[InCodePoints]` /
-  `setSelection` feed `Event::Ime` (and arrow keys); `setComposingRegion`
-  (composing an existing word again) is declined, as Stipple only composes
-  new text at the caret,
+  `setSelection` feed `Event::Ime`. `setComposingRegion` marks an existing
+  word without deleting it until an edit replaces it. Ranges cutting a
+  grapheme are declined. `Ime::SetSelection` preserves selection direction.
   `getTextBefore/AfterCursor` / `getSelectedText` / `getCursorCapsMode` answer
   in UTF-16 from the field's `ImeState`, the editor action maps to Enter (Done,
   Go, Send…), Tab (Next) and Shift+Tab (Previous), the context menu actions to
   Ctrl+A/X/C/V; `updateSelection` and `restartInput` keep the keyboard in
   step; password fields get a password `inputType`. The editable model is
-  unit-tested on the host. **Verified on an API 34 emulator** (locally, and in
-  the `visual-android` CI steps, which pass since the typing fix): Gboard connects (`inputType 0x4001`, action Done), keys
-  typed with `adb shell input text` reach the field with or without an input
-  method connected (CI's first run never saw "Stipple" arrive; the likely
-  cause, not reproduced locally, is that Gboard re-composed each word
-  through `setComposingRegion` and kept the typed text as a preedit, so that
-  call is now declined), and the
-  app-side self-test drives the real Java `InputConnection` (compose にほ,
-  commit 日本🎉, delete the emoji's two UTF-16 units, compose and finish), the
-  field ending as `Stipple日本!`. Not tried with a person typing on a real
-  composing keyboard (Japanese, Chinese, Korean); no `getExtractedText`, no
-  cursor-anchor info for the candidate bar; selection moves from a non-empty
-  selection or mid-composition are refused. See
+  unit-tested on the host. **Verified on an API 34 emulator** with Gboard
+  (`inputType 0xc001`, action Done). After `adb shell input text Stipple`,
+  the demo drives its Java `InputConnection` through composition, commit,
+  deletion, selection of a joined emoji and replacement, ending with
+  `Stipple日本!`. Tapping Gboard's own Backspace twice deletes a joined
+  emoji and then an accented letter, exercising recomposition of an
+  existing word. Japanese, Chinese and Korean input on a physical phone
+  remains untested. There is no `getExtractedText` or cursor-anchor info
+  for the candidate bar. Selection moves during preedit are refused. See
   [docs/platforms/android.md](docs/platforms/android.md).
 - ✅ Keyboard hints and keyboard avoidance (#39): `input_kind`,
   `autocapitalize`, `autocorrect`, `enter_action` and `autofill` on fields
@@ -1629,9 +1629,9 @@ Most input only works on X11 today.
   laid out above the keyboard and the focused field scrolled into view. *CI:
   `androiddemo`'s barcode field restarts the connection as `inputType 0x2` /
   `IME_ACTION_DONE` and its action submits; `touchdemo`'s iOS self-test
-  reads the number pad / Done traits after Next. The keyboard avoidance runs
-  in unit tests only (the simulator and emulator CI show no measured
-  keyboard).*
+  reads the number pad / Done traits after Next. The iOS simulator
+  reported keyboard insets of 301, 274 and 0. The Android sheet test
+  below compares the layout with the system keyboard frame.*
 - 🚧 Dead keys and compose on mobile hardware keyboards (iOS and Android).
   **Android**: the backend composes as Android's text fields do: a
   `KeyCharacterMap` value with `COMBINING_ACCENT` shows its accent as the
@@ -2242,8 +2242,11 @@ Most input only works on X11 today.
   *The on-screen keyboard lifts it (it sits on the keyboard, keeping its
   height while that fits, its detents those of the whole window; a focused
   field in it is scrolled into view), its content is padded by the window's
-  bottom safe area and it stops below the top one; unit-tested with a
-  pretended keyboard and insets, not yet looked at on a phone.*
+  bottom safe area and it stops below the top one. On the API 34 emulator,
+  `examples/androiddemo/test-sheet.py` measured the sheet's lower edge
+  moving up 283 px at 320×640 and 822 px at 1080×2160. It met Gboard's
+  top edge, kept the field visible and returned when the keyboard hid.
+  A physical phone remains untested.*
 - ✅ Toasts on phones (#43): a snackbar placement (`ToastPlacement::Bottom`,
   automatic below 600 px; the newest alone, centered, up to 560 wide), a
   bottom offset to clear a navigation bar, an action button
@@ -2398,9 +2401,9 @@ Most input only works on X11 today.
   `Inhibit`. Unit-tested (the insets' geometry, rebuilds on a safe-area
   change, the bar and toasts); CI's iOS simulator turns `screendemo` sideways
   and back and the Android emulator reads the safe area, the requested
-  orientation and the keep-screen-on flag (the iOS one required, the
-  Android one non-blocking until it has passed); the desktops' keep-awake is compile-checked only. No soft
-  keyboard inset in the safe area yet, nor a status-bar style the app sets.*
+  orientation and the keep-screen-on flag. Android reported 24/0/24/0,
+  portrait and `KEEP_SCREEN_ON`. Desktop keep-awake is compile-checked
+  only. The keyboard inset is separate from the safe area.*
 - ✅ Android: high-DPI (the density over 160 dpi; CI's emulator runs at
   2.625x), and the native theme's system colors: night mode, followed live on
   configuration changes, and the Android 12 wallpaper accent, read from
@@ -2426,8 +2429,8 @@ Most input only works on X11 today.
   failed; the frames are now set directly in screen coordinates, and the
   next run passed every check (frames, activation, the label following).
   An XCUITest runner now also drives it from outside the app (see the
-  out-of-process checks below). Not yet tried with VoiceOver itself, on a
-  simulator or a device; no adjustable or scroll actions.
+  out-of-process checks below). The simulator also exercises adjustable
+  and scroll actions. VoiceOver itself remains untested on iOS.
 - ✅ Accessibility on Android: the host view's `AccessibilityNodeProvider`
   (same run-time dex) gives a virtual view per node (ids in tree order), with
   the closest widget class name per role (`Button`, `EditText`, `TextView`,
@@ -2442,8 +2445,8 @@ Most input only works on X11 today.
   the list's rows with their classes and bounds; CI checks it in the
   `visual-android` steps, which pass), and by an accessibility service
   standing in for TalkBack (see the out-of-process checks below). TalkBack
-  itself is now driven on the API 34 emulator in CI (see the screen-reader
-  item below; not yet run there); not yet tried on a device.
+  itself passed on the API 34 emulator in CI and locally. A physical
+  phone remains untested.
 - ✅ App lifecycle for apps, cross-platform API and iOS: `Event::Lifecycle`
   with `Lifecycle::{Background, Foreground, LowMemory}`, heard by
   `App::on_lifecycle(|state, change|)`. While in the background the App asks
@@ -2485,10 +2488,9 @@ Most input only works on X11 today.
   `sessionStorage` under a per-module, per-canvas key (`stateKey` option);
   the next load in the tab hands them over (`stipple_restore_state`) before
   `stipple_start`. The file handling is unit-tested on every host; headless
-  Chrome reloads `webdemo` (`index.html#restore`) and its count comes back
-  (run locally; CI step added); CI's simulator backgrounds `touchdemo`, ends
-  it with `simctl terminate` and relaunches it, checking the field's text came
-  back (passed in CI).
+  Chrome restored three clicks on reload of `webdemo` (`index.html#restore`)
+  in CI. The iOS simulator also restored `touchdemo`'s field after
+  `simctl terminate` and a relaunch.
 - ✅ iOS saved state follows the platform's rule: a system kill restores it,
   the user swiping the app away in the app switcher doesn't. The app adopts
   the scene lifecycle when its `Info.plist` has a `UIApplicationSceneManifest`
@@ -2508,20 +2510,13 @@ Most input only works on X11 today.
   CI runs it on an iPad simulator booted in the same job, from a copy of the
   bundle that adds the iPad to `UIDeviceFamily` and sets
   `UIApplicationSupportsMultipleScenes` (`touchdemo`'s `TOUCHDEMO_TYPE`
-  checks the kill restores there too, in the same session). Its first run
-  failed: UIKit took the request without error but reported no discard,
-  the next launch connected the same session identifier and restored the
-  state saved as the app went (and the launch before reported a discard
-  naming the session it had just connected). So the backend now drops the
-  state when the app asks to destroy its session and saves no more under
-  it (until UIKit refuses or the app returns to the foreground), and a
-  discard naming the connected session takes back the state restored on
-  connecting; unit-tested on every host. The step now checks the save was
-  declined, the file gone while the app ran, and nothing restored at the
-  next launch, logging (not requiring) whether the identifier changed and
-  whether UIKit discarded the session (rerun pending; it reports, doesn't
-  fail, until it passes). A real swipe in the app switcher isn't scripted (no
-  XCUITest-free way to drive the switcher). Seen in CI: with scenes, UIKit
+  checks the kill restores there too, in the same session). UIKit accepted
+  the destruction request but reported no discard and reused the session
+  identifier. The backend drops the state on request and blocks new saves
+  until UIKit refuses or the app returns to the foreground. A discard
+  naming the connected session also retracts restored state. CI confirmed
+  that the save was declined, the file disappeared and the next launch
+  restored nothing. A swipe in the app switcher remains untested. UIKit
   also posts `WillEnterForeground` at launch, which is no longer delivered
   as `Lifecycle::Foreground`.
 - ✅ Back navigation on Android: the Back key (and the back gesture, which
@@ -2658,17 +2653,17 @@ Most input only works on X11 today.
   again and hands its delegate a file URL itself
   (`documentPicker:didPickDocumentsAtURLs:`, `simulate::pick_document`): the
   open callback gets the written file's name and bytes (and the copy is
-  deleted), the export's callback `true` (added, not yet run in CI). Folders:
-  `dialog::pick_folder_then` hands the callback a `Folder` (list, read,
+  deleted). CI confirmed `touchdemo-picked.txt` and a successful export.
+  For folders, `dialog::pick_folder_then` hands the callback a `Folder` (list, read,
   write, open and make subfolders by name) on every platform but the web:
   `pick_folder`'s directory on the desktops, `UIDocumentPickerViewController`
   for `public.folder` with the URL's security-scoped access held while the
   `Folder` lives on iOS, and `ACTION_OPEN_DOCUMENT_TREE`'s document tree
   through `DocumentsContract` on Android. androiddemo's emulator run picks a
   folder in DocumentsUI and lists, reads, writes and makes a subfolder in it
-  (passed on a local API 34 emulator; not blocking in CI yet); the iOS
-  simulator self-test hands the picker a directory (logged, not blocking);
-  the desktop path is unit-tested. Not yet: keeping the access for the next
+  in CI. The iOS simulator self-test listed `a.txt` and `b.txt` in a
+  directory passed to the delegate and verified a read and a write.
+  The desktop path is unit-tested. Not yet: keeping the access for the next
   launch (persistable URI grants, security-scoped bookmarks).
 - ✅ Notifications on iOS: `platform::notify` through
   `UNUserNotificationCenter`; the first call asks permission
@@ -2813,8 +2808,8 @@ Most input only works on X11 today.
     taps the field, types "Hi" on the software keyboard's keys and reads the
     field's value. For it, a text field's element now adds the traits a
     `UITextField` reports (UIKit has no public text-entry trait), so XCUITest
-    sees a `textField` and VoiceOver says "text field". Added to the
-    `visual-ios` job; not yet run in CI.
+    sees a `textField`. In CI the row was hittable, the tap reached the
+    app and the field read back "Hi".
   - **Android**: a small accessibility service stands in for TalkBack (which
     turned out to ship on the API 33+ Google APIs images; it is now driven
     too, below)
@@ -2823,11 +2818,8 @@ Most input only works on X11 today.
     its own process it walks the window's nodes, moves accessibility focus
     through every node TalkBack would stop on (checking `findFocus` and the
     events after each), clicks "Tap me", sets the field's text, and tries a
-    scroll action. **Run on a local API 34 emulator**: 19 of 19 stops took
-    focus, the click and the text reached the app. It found two things, one
-    fixed: an empty text field read as " " (the space `text_editor` lays out
-    to keep its height; now empty), and a plain scroll container offers no
-    scroll actions (below). Added to `visual-android`.
+    scroll action. On API 34 all 24 stops took focus and the click,
+    text and scroll checks passed in CI and locally.
   - **Windows**: `.github/scripts/uia-walk.ps1` walks a running `touchdemo`
     from PowerShell's process with the .NET UI Automation client (the path
     Narrator and NVDA use): the control-view tree from the desktop root, the
@@ -2840,8 +2832,9 @@ Most input only works on X11 today.
     node, buttons have the Invoke pattern (a click at the node), keyboard
     focusability and focus are reported, the tree is rebuilt only when it
     changes, and a replaced tree is kept while a client holds its elements
-    (it was freed every frame under them). Added to `visual-windows`; not yet
-    run in CI.
+    (it was freed every frame under them). The walk and pattern tests
+    passed in CI, including character ranges for a joined emoji and an
+    accented letter.
   - **macOS**: `axprobe` (`.github/a11y/macos/axprobe.swift`) reads a running
     `touchdemo` through the AX API (`AXUIElementCreateApplication`) from its
     own process, as VoiceOver does: roles, labels, frames, the focused
@@ -2850,7 +2843,8 @@ Most input only works on X11 today.
     adding the probe to the system TCC database when refused (SIP is off on
     GitHub's runners), and warns rather than fails if it still can't read.
     Element frames are now in screen coordinates (they were the node's
-    logical bounds). Added to `visual-macos`; not yet run in CI.
+    logical bounds). In CI the probe was trusted and `AXPress` on "Row 0"
+    returned success and reached the app.
 - ✅ Real screen readers driven in CI (see
   [docs/accessibility.md](docs/accessibility.md)). NVDA, VoiceOver, Orca and
   TalkBack pass in CI (NVDA after fixing its own driving: say all left the object
@@ -3010,9 +3004,9 @@ Most input only works on X11 today.
   and Android as a field's does; macOS now marks the focused element
   `AXFocused`, answers `accessibilityFocusedUIElement` and posts
   `AXFocusedUIElementChanged`. App tests; CI on X11 (`visual-x11`: Tab, Space,
-  Return, Shift+Tab into `touchdemo`; the AT-SPI walk's button focus events),
-  passing locally under Xvfb; the NVDA, VoiceOver and Orca scripts tab to
-  "Row 0" and press it with Space and Enter (not yet run in CI).
+  Return, Shift+Tab into `touchdemo` and AT-SPI focus events). CI also
+  confirmed "Row 0" activation with Space under Orca, macOS VoiceOver
+  and NVDA, and with Enter under NVDA.
 - ✅ Range values, tables, captions and text attributes for screen readers:
   `AccessNode::range` (an `AccessRange`: value, min, max, step; declared by
   `slider`, `progress_bar`, now `Role::ProgressBar`, and `number_input`,
@@ -3543,8 +3537,10 @@ game needs on top:
   game's sound stops and starts again by default, `manual()` opts out) and
   `on_interruption` (`Began`, `Ended { should_resume }`, `Ducked`,
   `Unducked`, `OutputRemoved`), over a state machine unit-tested on the host.
-  iOS: interruption, route-change and media-services-reset notifications,
-  **compile-checked only, never run**. Android: audio focus
+  `on_interruption` returns a handler ID for `remove_handler`. The iOS
+  simulator test posts interruption, route-change and media-services-reset
+  notifications through Foundation to the installed observers. A real
+  incoming call and audible recovery still need an iPhone. Android: audio focus
   (`AudioFocusRequest`, the stream form below API 26) through a proxy
   listener, and `ACTION_AUDIO_BECOMING_NOISY`; run on an API 34 emulator
   (`examples/audiodemo/test-on-device.sh`: an incoming call pauses and

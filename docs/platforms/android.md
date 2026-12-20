@@ -298,9 +298,11 @@ suggestions and autocorrect work as in any Android app:
   which keyboards send to compose an existing word again, records a range
   without changing the field or moving its caret. The keyboard can finish
   without editing, or replace the range with its next preedit or commit.
-  Gboard does this after Backspace removes an emoji next to a word. `setSelection` sends one
-  `Ime::SetSelection` event. Its UTF-16 offsets become byte indices at
-  grapheme boundaries in both the field and the keyboard's copy.
+  The connection declines regions that would split a grapheme. Gboard
+  marks a word this way after Backspace removes an adjacent emoji.
+  `setSelection` sends one `Ime::SetSelection` event. Both the field and
+  the keyboard's copy keep the selection direction and use grapheme
+  boundaries for the two endpoints.
 - **Dead keys.** A hardware keyboard's dead key (a
   `KeyCharacterMap` value with `COMBINING_ACCENT`, as Alt+E is in the
   Generic layout) shows its accent as the preedit, and the next key commits
@@ -309,9 +311,8 @@ suggestions and autocorrect work as in any Android app:
   [ime.md](../ime.md#dead-keys-on-mobile-hardware-keyboards).
 - Keys typed on a hardware keyboard (or with `adb shell input`) arrive as keys
   whether or not an input method is connected. A key typed while the input
-  method composes commits the composition first, and until the field reports
-  its text again, caret positions the input method sends are ignored (they
-  were computed from text the key has changed).
+  method composes commits the composition first. Until the field handles
+  the key, the backend ignores caret positions computed from old text.
 - `getTextBeforeCursor`, `getTextAfterCursor`, `getSelectedText` and
   `getCursorCapsMode` read the field's text (`ImeState`, with the composition
   inserted at the caret), in UTF-16 units as Java counts them. The backend
@@ -933,6 +934,12 @@ reaches the app and `onBackPressed` sends the activity away. Then process
 death: two taps, Home (the state is saved), `am kill`, relaunch, and the
 count must come back.
 
+- **The keyboard and bottom sheet.** On the API 34 Google APIs emulator,
+  `python3 examples/androiddemo/test-sheet.py` opens a sheet and taps the
+  field. It checks the sheet against WindowManager's keyboard frame, taps
+  Gboard's Backspace twice and dismisses the keyboard. The text must go
+  from `Café👩‍🚒` to `Café` to `Caf` and the sheet must return to its
+  original bounds. The taps assume Gboard's default English portrait layout.
 - **The pinch.** `adb shell input` has one finger, so the script makes a
   virtual touch screen with the shell's `uinput` command (it reads the
   device and its events as JSON on stdin: a direct touch screen with
@@ -1036,9 +1043,9 @@ examples/androiddemo/test-on-device.sh stipple.apk shots
   a quick swipe's moves into its release; the list then scrolls the whole way
   at once, without a fling. Fling speed is measured when events arrive, not
   from their timestamps.
-- **Composing keyboards are checked by a self-test, not a person.** CI sees
-  Gboard connect, and drives the connection from the app; no one has typed
-  Japanese or Chinese on it yet. There's no extracted-text or cursor-anchor
+- **CJK input on a phone remains unverified.** The demo drives Japanese
+  composition through the Java connection. The Gboard test exercises English
+  word recomposition. There's no extracted-text or cursor-anchor
   support (fullscreen landscape editing, the candidate bar's position), and a
   selection move during composition is refused. Hardware
   keyboards' dead keys compose (see [ime.md](../ime.md#dead-keys-on-mobile-hardware-keyboards)), checked with a
