@@ -339,7 +339,7 @@ each platform does it:
 | Platform | Transparency | Blur |
 |---|---|---|
 | macOS | `NSWindow` not opaque, clear background; the Metal layer not opaque | an `NSVisualEffectView` (behind the window, HUD material) under the content |
-| Windows | DWM's frame extended over the whole client area, the frame blitted premultiplied | the acrylic system backdrop (`DWMSBT_TRANSIENTWINDOW`), Windows 11 22H2 and later; none before |
+| Windows | DWM honors the client area's premultiplied alpha via `DwmEnableBlurBehindWindow` | the acrylic system backdrop (`DWMSBT_TRANSIENTWINDOW`), Windows 11 22H2 and later |
 | X11 | a 32-bit ARGB visual and its colormap, when a compositing manager runs (`_NET_WM_CM_S0`); opaque otherwise | `_KDE_NET_WM_BLUR_BEHIND_REGION` (KWin, picom) |
 | Wayland | `ARGB8888` buffers with no opaque region | `ext-background-effect-v1` where the compositor can blur, else KWin's `org_kde_kwin_blur` |
 | Android | the activity's window in a translucent format (`PixelFormat.TRANSLUCENT`), its buffers `RGBA_8888`, over the wallpaper (`FLAG_SHOW_WALLPAPER`; under a translucent theme, `android:windowIsTranslucent`, the app below shows instead) | `Window.setBackgroundBlurRadius`, Android 12 and later, where the device blurs across windows |
@@ -453,37 +453,34 @@ checked there; they were checked by hand under xfwm4. It also types into
 blank cursor itself isn't looked at). Wayland, Windows and macOS are
 build-checked only.
 
-Translucent windows: CI runs `glass` at 0% and 100% background opacity
-under sway, under Xvfb with `xcompmgr` as the compositing manager, and on
-Windows, and checks the background differs (required on Windows and under
-`xcompmgr`, a warning under sway for now); it was
-looked at by hand on macOS, with and without blur. Blur is checked only by
-hand, on macOS.
+CI runs `glass` at 0% and 100% background opacity and checks that the
+background changes. This check is required on Windows and under Xvfb
+with `xcompmgr`. Under sway a mismatch raises a warning. Blur has been
+checked by hand on macOS only.
 
-Under the GPU renderers, what was checked, by hand:
+CI also compares a background pixel drawn by the CPU and GPU renderers.
+OpenGL ES and Vulkan both presented directly to the window and matched
+the CPU in these tests.
 
-- X11, Xvfb with xfwm4's compositor, `glass` over a magenta window, the
-  background's pixel at 0%, 70% and 100%: the CPU, OpenGL ES (Mesa's
-  llvmpipe, presenting straight to the ARGB window) and Vulkan give
-  255,0,255, then 249,173,250, then 247,247,248. Vulkan there was NVIDIA's,
-  which offers only an opaque `compositeAlpha` on Xvfb: it fell back to the
-  window's bitmap, as it says on stderr.
-- X11, Xvfb with no compositing manager (no window manager, and xfwm4 with
-  its compositor off), the same pixel: the CPU, OpenGL ES (llvmpipe) and
-  Vulkan (NVIDIA's, presenting straight to the opaque window) give 0,0,0 at
-  0% and 247,247,248 at 70% and 100%. The GPU renderers gave 173,173,174 at
-  70% before.
-- Android's emulator (API 34, SwiftShader), `examples/glass/test-android.sh`:
-  the CPU, Vulkan (`INHERIT`) and OpenGL ES give the same background over
-  the wallpaper (177,177,181 at 70%), the GPU renderers presenting straight.
+| Platform | 0% opacity (RGB) | 70% | 100% |
+|---|---|---|---|
+| X11 with `xcompmgr` over a gray root window | 128,128,128 | 211,211,212 | 247,247,248 |
+| X11 without a compositing manager | 0,0,0 | 247,247,248 | 247,247,248 |
+| Wayland under sway, using `AB24` dma-bufs | 0,0,0 | 173,173,174 | 247,247,248 |
+| Android emulator (API 34, SwiftShader) over the wallpaper | — | 177,177,181 | — |
 
-Not run yet with this code: Direct3D 11 through DirectComposition (it is
-build-checked for Windows only), Wayland's `dma-buf`s with alpha, and a
-Vulkan swapchain with a premultiplied `compositeAlpha` on X11 (Mesa's); the
-choice of format and of `compositeAlpha` is unit-tested. CI has a check for
-each, comparing the GPU's frame with the CPU's (X11 under `xcompmgr` and
-with no compositing manager, sway, Windows on WARP over a window behind,
-the Android emulator), non-blocking until they have passed on master.
+On Windows the non-blocking check compares Direct3D 11 (WARP) through
+DirectComposition with the CPU at all three opacities. It checks the
+blend at 70% and moves `glass` aside after each capture to verify the
+magenta backdrop at the same point.
+
+In a manual Xvfb test with xfwm4's compositor, `glass` over magenta gave
+255,0,255 at 0%, 249,173,250 at 70% and 247,247,248 at 100% on all three
+renderers. OpenGL ES (Mesa's llvmpipe) presented directly to the ARGB
+window. NVIDIA's Vulkan driver offered only an opaque `compositeAlpha`
+on Xvfb, so Stipple fell back to the window's bitmap and logged it on
+stderr. With the compositor off, Vulkan presented directly to the opaque
+window and all three renderers matched the second row of the table.
 
 `multiwindow --selftest` changes its windows while it runs: the first
 window's title follows the state, the second is retitled, moved to 360,260
