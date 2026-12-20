@@ -3874,9 +3874,8 @@ jobs:
           grep -q 'fontdemo: ok' fonts-check.log
 
       # Color emoji through the system's fonts: Segoe UI Emoji's COLR glyphs,
-      # its skin tones, keycaps and ZWJ sequences joined by its GSUB. Each
-      # sequence must be one emoji wide (one glyph, not its parts) and drawn
-      # in color; country flags may stay letters, as Segoe UI Emoji has none.
+      # its skin tones, keycaps and ZWJ sequences joined by its GSUB. Require
+      # every caret check. Segoe may split the family and lack country flags.
       - name: Color emoji and joined sequences (Segoe UI Emoji)
         shell: bash
         run: |
@@ -7380,6 +7379,17 @@ jobs:
         env:
           STIPPLE_GPU_DUMP: visual_output/ios-metal-compare
         run: tools/gpu-mobile.sh ios-sim corpus
+      # Reuse the booted simulator and library test binary. The simulator
+      # can't receive a phone call, so post through NSNotificationCenter.
+      - name: Exercise AVAudioSession interruption, route and reset observers
+        env:
+          CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER: xcrun simctl spawn booted
+        run: |
+          set -o pipefail
+          cargo test --lib --target aarch64-apple-ios-sim --features mtl -- \
+            audio::output::coreaudio::ios::tests::session_notifications --exact --nocapture \
+            | tee session.log
+          grep -q '^test result: ok\. 1 passed' session.log
       - name: Run the benchmark in the simulator (for the log; the simulator isn't a phone)
         run: tools/gpu-mobile.sh ios-sim bench --quick --json ios-sim-metal.json
       - name: Upload the comparison frames and the benchmark
