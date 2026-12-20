@@ -58,6 +58,10 @@ def snapshot(name, expected, raised):
             continue
         if raised and (not focused or abs(bottom - int(ime[1])) > 1):
             continue
+        # On a cold start the IME first reports just the navigation bar.
+        # Wait until there is room for the keyboard before tapping a key.
+        if raised and int(ime[3]) - bottom < (right - left) // 3:
+            continue
         if not (left <= x0 < x1 <= right and top <= y0 < y1 <= bottom):
             continue
         print(f"sheet {name}: {last}", flush=True)
