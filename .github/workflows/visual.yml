@@ -3883,6 +3883,17 @@ jobs:
           timeout 120 ./target/release/examples/fontdemo.exe --emoji --emoji-png visual_output/stipple-windows-emoji.png | tee emoji-check.log
           grep -q 'fontdemo: emoji ok' emoji-check.log
 
+      # Keep the system-only run above. Also give Segoe a fallback with
+      # both country flags and subdivision flags (England vs a black flag).
+      - name: Join missing flags with Noto Color Emoji after Segoe
+        shell: bash
+        run: |
+          mkdir -p emoji-fonts
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/googlefonts/noto-emoji/8998f5dd683424a73e2314a8c1f1e359c19e8742/fonts/NotoColorEmoji.ttf -o emoji-fonts/NotoColorEmoji.ttf
+          echo '72a635cb3d2f3524c51620cdde406b217204e8a6a06c6a096ff8ed4b5fd6e27b  emoji-fonts/NotoColorEmoji.ttf' | sha256sum -c -
+          STIPPLE_FONT_DIRS=emoji-fonts timeout 120 ./target/release/examples/fontdemo.exe \
+            --emoji --require-flags --emoji-png visual_output/stipple-windows-emoji-fallback.png
+
       - name: Screenshot the mirrored UI
         shell: powershell
         run: |
@@ -7387,7 +7398,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --lib --target aarch64-apple-ios-sim --features mtl -- \
-            audio::output::coreaudio::ios::tests::session_notifications --exact --nocapture \
+            audio::output::coreaudio::ios::tests::session_notifications --exact --nocapture 2>&1 \
             | tee session.log
           grep -q '^test result: ok\. 1 passed' session.log
       - name: Run the benchmark in the simulator (for the log; the simulator isn't a phone)
