@@ -135,15 +135,13 @@ pub fn check(out: Option<&str>, require_flags: bool) -> Result<(), String> {
         let pm = draw(&font, seq, SIZE * 3.0);
         let (marked, color) = ink(&pm);
         // An unsupported tag flag can still be a single, colored glyph.
-        if seq == ENGLAND && pm == draw(&font, "\u{1F3F4}", SIZE * 3.0) {
+        let plain_flag = seq == ENGLAND && pm == draw(&font, "\u{1F3F4}", SIZE * 3.0);
+        if plain_flag {
             println!("fontdemo: emoji England: same image as a plain black flag");
-            if require_flags {
-                failed.push(name);
-            }
         }
         let single = (width - one).abs() < one * 0.25;
         let expected = match appearance {
-            Colored => single && color > 100,
+            Colored => single && color > 100 && !(require_flags && plain_flag),
             Joined => single,
             Report => true,
         };

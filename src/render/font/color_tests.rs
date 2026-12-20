@@ -239,6 +239,24 @@ fn a_color_fallback_can_join_a_flag_the_first_face_draws_as_letters() {
     assert!(run.glyphs.iter().all(|g| g.face_idx == 1));
 }
 
+/// A family can need a fallback even when the primary face has each
+/// person. Only the joined family should switch fonts.
+#[test]
+fn a_family_uses_the_fallback_but_the_individual_people_keep_their_face() {
+    let chars = ['\u{1F468}', '\u{1F466}'];
+    let people = Font::from_bytes(ttf_with("People", chars, colr_v0())).unwrap();
+    let mut tables = colr_v0();
+    // Man and boy → glyph 1, then that and the other boy → glyph 1.
+    tables.extend(gsub_with(b"liga", [1, 2, 1], [1, 2, 1]));
+    let family = Font::from_bytes(ttf_with("Families", chars, tables)).unwrap();
+    let font = people.with_fallback(&family);
+    let together = "\u{1F468}\u{200D}\u{1F466}\u{200D}\u{1F466}";
+    let text = format!("{}{}{}", chars[0], together, chars[1]);
+    let glyphs = font.shaped(&text, 40.0);
+    let faces: Vec<_> = glyphs.iter().map(|g| g.face_idx).collect();
+    assert_eq!(faces, [0, 1, 0]);
+}
+
 #[test]
 fn a_plain_black_flag_does_not_cover_a_tag_sequence() {
     let font = Font::from_bytes(ttf_with("Black flag", ['\u{1F3F4}', 'a'], colr_v0())).unwrap();
