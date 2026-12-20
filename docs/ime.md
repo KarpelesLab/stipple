@@ -217,8 +217,10 @@ around the caret and the selection (`textInRange:`, `selectedTextRange`, from
 `insertText:` or `unmarkText`. Autocorrect, QuickType and dictation replace
 the word before the caret with `replaceRange:withText:`, which Stipple turns
 into `Ime::DeleteSurrounding` and a commit; a range that doesn't touch the
-caret, or covers only part of a selection, is ignored. Moving the caret from the keyboard (dragging on the space
-bar) sends arrow keys. `firstRectForRange:` and `caretRectForPosition:` answer
+caret, or covers only part of a selection, is ignored. Moving the caret from
+the keyboard (dragging on the space bar) or selecting a range outside a
+composition sends `Ime::SetSelection`. The field and the keyboard's document
+both snap the two ends to grapheme boundaries. `firstRectForRange:` and `caretRectForPosition:` answer
 with the caret rectangle, in the view's coordinates. The keyboard's own edits
 show in its document at once; other changes to the field (a click moving the
 caret, the app replacing the text) are announced to it through its
@@ -472,10 +474,9 @@ Wayland; Japanese on Windows and macOS (required).
 - Per-segment styling of the preedit (IMEs mark the segment being converted;
   Stipple shows the highlighted range as the selection and underlines all of
   it).
-- On Android: `getExtractedText` and cursor-anchor info, selection moves from
-  a selection or mid-composition, hardware dead keys; and a real composing
-  keyboard driven by a person (CI runs a self-test through the connection).
-- On iOS: selection rectangles, hit-testing a point to a position, selections
-  made from the keyboard, and dead keys on hardware keyboards.
+- On Android, `getExtractedText`, cursor-anchor info, selection moves during
+  composition and typing on a physical phone with a composing keyboard.
+- On iOS, selection rectangles, hit-testing a point to a position and moving
+  the selection outside the marked range during composition.
 - Autofill hints on Android (the host view isn't an autofill view; the
   keyboard still gets the `inputType`).

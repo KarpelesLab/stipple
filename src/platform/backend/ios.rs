@@ -886,6 +886,16 @@ pub mod simulate {
         });
     }
 
+    /// Select a range of UTF-16 offsets through UITextInput, as the keyboard does.
+    pub fn select_range(start: usize, end: usize) {
+        later(move || {
+            let view = view();
+            if !view.is_null() {
+                unsafe { text_input::select(view, start, end) };
+            }
+        });
+    }
+
     /// Replace UTF-16 offsets `start..end` of the document with `text`, as
     /// autocorrect does: `[view replaceRange:withText:]`, the range made
     /// through the view's own `UITextInput` position methods.

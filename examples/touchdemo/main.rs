@@ -1510,6 +1510,37 @@ mod selftest {
                 simulate::text_input_status().contains("keyboard_type=0 return_key=0"),
                 "a plain text field's traits",
             );
+            simulate::insert_text("👩‍🚒e\u{301}");
+        });
+        steps.until(document_is("HiJP👩‍🚒e\u{301}"));
+        // The start is inside the joined emoji. The field and UIKit must
+        // agree on the whole cluster before and after the next edit.
+        steps.run(0, |_| simulate::select_range(6, 9));
+        steps.until(|s| s.field.buffer().selection() == Some((4, "HiJP👩‍🚒".len())));
+        steps.run(0, |s| {
+            let status = simulate::text_input_status();
+            log(&format!("touchdemo: selected emoji {status}"));
+            check(
+                s.field.buffer().selection() == Some((4, "HiJP👩‍🚒".len()))
+                    && status.contains("selected=4..9"),
+                "UITextInput selected the joined emoji",
+            );
+            simulate::delete_backward();
+        });
+        steps.until(document_is("HiJPe\u{301}"));
+        steps.run(0, |s| {
+            check(
+                s.field.text() == "HiJPe\u{301}",
+                "Backspace removed the selection",
+            );
+            simulate::delete_backward();
+        });
+        steps.until(document_is("HiJP"));
+        steps.run(0, |s| {
+            check(
+                s.field.text() == "HiJP",
+                "Backspace removed the accented letter",
+            );
             // A barcode field appears beside it, and the field's Return key
             // becomes Next.
             s.code = Some(TextInput::new());

@@ -298,8 +298,9 @@ suggestions and autocorrect work as in any Android app:
   which keyboards send to compose an existing word again (when the caret
   comes back to it, or after keys typed on a hardware keyboard), is declined:
   Stipple only composes new text at the caret, and turning the word back into
-  a preedit would change the app's text under it. `setSelection` moves the
-  caret with arrow keys.
+  a preedit would change the app's text under it. `setSelection` sends one
+  `Ime::SetSelection` event. Its UTF-16 offsets become byte indices at
+  grapheme boundaries in both the field and the keyboard's copy.
 - **Dead keys.** A hardware keyboard's dead key (a
   `KeyCharacterMap` value with `COMBINING_ACCENT`, as Alt+E is in the
   Generic layout) shows its accent as the preedit, and the next key commits
@@ -1039,7 +1040,7 @@ examples/androiddemo/test-on-device.sh stipple.apk shots
   Gboard connect, and drives the connection from the app; no one has typed
   Japanese or Chinese on it yet. There's no extracted-text or cursor-anchor
   support (fullscreen landscape editing, the candidate bar's position), and a
-  selection move from a selection or mid-composition is refused. Hardware
+  selection move during composition is refused. Hardware
   keyboards' dead keys compose (see [ime.md](../ime.md#dead-keys-on-mobile-hardware-keyboards)), checked with a
   `uinput` keyboard, not a person's.
 - **Drags between apps run against a probe app.** The drag into another

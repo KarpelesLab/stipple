@@ -18,8 +18,7 @@
 //! - `replaceRange:withText:` (autocorrect, QuickType, dictation) deletes the
 //!   range around the caret ([`Ime::DeleteSurrounding`]) and commits the new
 //!   text;
-//! - `setSelectedTextRange:` with a collapsed range (the space bar's trackpad)
-//!   moves the caret with arrow keys;
+//! - `setSelectedTextRange:` moves the caret or selects a range;
 //! - `deleteBackward` is Backspace.
 //!
 //! `firstRectForRange:` (the candidate bar) and `caretRectForPosition:` come
@@ -33,7 +32,7 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_void};
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use super::doc::{Doc, document, floor_boundary, replace_events, spliced, utf16_len};
+use super::doc::{Doc, backspaced, document, replace_events, spliced, utf16_len};
 use super::{
     CgPoint, CgRect, CgSize, Class, Id, Sel, call_handler, class, class_addMethod,
     class_addProtocol, current_window, key_tap, msg_bool, msg_id, nsstring, objc_allocateClassPair,
@@ -293,7 +292,8 @@ extern "C" fn delete_backward(_this: Id, _cmd: Sel) {
         if s.marked.is_empty() {
             return None;
         }
-        s.marked.pop();
+        let start = crate::render::grapheme::prev_boundary(&s.marked, s.marked.len());
+        s.marked.truncate(start);
         let len = utf16_len(&s.marked);
         s.marked_sel = (len, len);
         Some(s.marked.clone())
@@ -307,16 +307,7 @@ extern "C" fn delete_backward(_this: Id, _cmd: Sel) {
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if let Some(ime) = &s.ime {
-            let (lo, hi) = (ime.cursor.min(ime.anchor), ime.cursor.max(ime.anchor));
-            let lo = if lo == hi {
-                ime.surrounding[..floor_boundary(&ime.surrounding, lo)]
-                    .char_indices()
-                    .next_back()
-                    .map_or(0, |(i, _)| i)
-            } else {
-                lo
-            };
-            s.ime = Some(spliced(ime, lo, hi, ""));
+            s.ime = Some(backspaced(ime));
         }
     });
     key_tap(KeyCode::Backspace, Modifiers::default(), &current_window());
@@ -354,6 +345,11 @@ extern "C" fn set_marked_text(_this: Id, _cmd: Sel, text: Id, selected: NsRange)
             send(Event::Ime(Ime::Preedit { text, cursor: None }));
         }
         return;
+    }
+    // The field drops a selection when a preedit begins. Keep UIKit's
+    // document in sync before its next query.
+    if was.is_empty() {
+        splice_selection("");
     }
     let start = input::utf16_to_byte(&text, sel_start);
     let end = input::utf16_to_byte(&text, sel_end);
@@ -447,34 +443,28 @@ extern "C" fn selected_text_range(_this: Id, _cmd: Sel) -> Id {
     range(a, b)
 }
 
-/// `setSelectedTextRange:`: the keyboard moving the caret (dragging on the
-/// space bar). A collapsed range moves the caret by arrow keys; selections
-/// and moves while composing are left to the app.
+/// A caret move (such as dragging the space bar) or a selection made by
+/// the keyboard. Marked text has its own selection, local to the preedit.
 extern "C" fn set_selected_text_range(_this: Id, _cmd: Sel, r: Id) {
     let Some((a, b)) = range_of(r) else {
         return;
     };
-    let doc = current_doc();
-    if a != b || doc.marked.is_some() || doc.sel.0 != doc.sel.1 || a == doc.sel.0 {
-        return;
-    }
-    let (from, to) = byte_range(&doc, doc.sel.0, a);
-    let steps = doc.text[from..to].chars().count();
-    let key = if a < doc.sel.0 {
-        KeyCode::ArrowLeft
-    } else {
-        KeyCode::ArrowRight
-    };
-    let at = input::utf16_to_byte(&doc.text, a);
-    STATE.with(|s| {
-        if let Some(ime) = &mut s.borrow_mut().ime {
-            ime.cursor = at.min(ime.surrounding.len());
-            ime.anchor = ime.cursor;
+    let edit = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if !s.marked.is_empty() {
+            return None;
         }
+        let ime = s.ime.as_mut()?;
+        let (anchor, caret) = input::selection_from_utf16(&ime.surrounding, a, b);
+        if (anchor, caret) == (ime.anchor, ime.cursor) {
+            return None;
+        }
+        ime.anchor = anchor;
+        ime.cursor = caret;
+        Some(Ime::SetSelection { anchor, caret })
     });
-    let win = current_window();
-    for _ in 0..steps {
-        key_tap(key, Modifiers::default(), &win);
+    if let Some(edit) = edit {
+        send(Event::Ime(edit));
     }
 }
 
@@ -1084,12 +1074,8 @@ pub(super) unsafe fn status(view: Id) -> String {
     }
 }
 
-/// For self-tests: `[view replaceRange:(start..end) withText:text]`, the
-/// range built through the view's own position methods.
-///
-/// # Safety
-/// `view` must be the live `StippleUIView`.
-pub(super) unsafe fn replace(view: Id, start: usize, end: usize, text: &str) {
+/// Build a range through the view's own position methods for self-tests.
+unsafe fn test_range(view: Id, start: usize, end: usize) -> Id {
     unsafe {
         let from: unsafe extern "C" fn(Id, Sel, Id, isize) -> Id =
             std::mem::transmute(objc_msgSend as *const c_void);
@@ -1108,9 +1094,28 @@ pub(super) unsafe fn replace(view: Id, start: usize, end: usize, text: &str) {
             begin,
             end as isize,
         );
-        let r = two(view, sel("textRangeFromPosition:toPosition:"), a, b);
+        two(view, sel("textRangeFromPosition:toPosition:"), a, b)
+    }
+}
+
+/// For self-tests. The view must be the live StippleUIView.
+pub(super) unsafe fn select(view: Id, start: usize, end: usize) {
+    unsafe {
+        let r = test_range(view, start, end);
         if !r.is_null() {
-            two(view, sel("replaceRange:withText:"), r, nsstring(text));
+            super::msg_void_id(view, sel("setSelectedTextRange:"), r);
+        }
+    }
+}
+
+/// For self-tests. The view must be the live StippleUIView.
+pub(super) unsafe fn replace(view: Id, start: usize, end: usize, text: &str) {
+    unsafe {
+        let r = test_range(view, start, end);
+        let replace: unsafe extern "C" fn(Id, Sel, Id, Id) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        if !r.is_null() {
+            replace(view, sel("replaceRange:withText:"), r, nsstring(text));
         }
     }
 }

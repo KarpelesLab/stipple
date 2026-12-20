@@ -204,6 +204,15 @@ pub(crate) fn utf16_to_byte(s: &str, units: usize) -> usize {
     s.len()
 }
 
+/// A mobile keyboard's selection in the field's byte indices. Both ends
+/// snap as the editor snaps them, so the keyboard's next read agrees even
+/// before the field reports back. Keep the direction of a reversed range.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(crate) fn selection_from_utf16(text: &str, start: usize, end: usize) -> (usize, usize) {
+    let snap = |at| crate::render::grapheme::floor_boundary(text, utf16_to_byte(text, at));
+    (snap(start), snap(end))
+}
+
 /// Joins the UTF-16 code units of `WM_CHAR`, which delivers a character
 /// outside the Basic Multilingual Plane (an emoji, a rare CJK ideograph) as two
 /// messages, one per surrogate.

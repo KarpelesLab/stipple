@@ -79,6 +79,17 @@ pub(crate) fn spliced(ime: &ImeState, lo: usize, hi: usize, text: &str) -> ImeSt
     }
 }
 
+/// Mirror the field's Backspace before UIKit asks for the document again.
+pub(crate) fn backspaced(ime: &ImeState) -> ImeState {
+    let (lo, hi) = (ime.cursor.min(ime.anchor), ime.cursor.max(ime.anchor));
+    let start = if lo == hi {
+        crate::render::grapheme::prev_boundary(&ime.surrounding, lo)
+    } else {
+        lo
+    };
+    spliced(ime, start, hi, "")
+}
+
 /// The events for `replaceRange:withText:` outside a composition: the bytes
 /// `range` of the field's text replaced by `text` while `sel` is selected
 /// (equal ends for a caret). `None` for a range that can't be said as an edit
@@ -167,6 +178,18 @@ mod tests {
         );
         // Offsets inside a character snap back to its start.
         assert_eq!(spliced(&typed, 3, 3, "x").surrounding, "Hix日本");
+    }
+
+    #[test]
+    fn backspace_removes_one_cluster_or_the_selection() {
+        let text = "a👩‍🚒e\u{301}z";
+        let mut ime = field(text, text.len() - 1, text.len() - 1);
+        ime = backspaced(&ime);
+        assert_eq!(ime.surrounding, "a👩‍🚒z");
+        assert_eq!(document(Some(&ime), "", (0, 0)).sel, (6, 6));
+        assert_eq!(backspaced(&ime).surrounding, "az");
+        ime.anchor = 0;
+        assert_eq!(backspaced(&ime).surrounding, "z");
     }
 
     /// `replaceRange:withText:` as the field applies it: around the

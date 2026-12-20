@@ -460,7 +460,7 @@ pub enum KeyInput {
         after: usize,
     },
     /// Select `anchor..caret` (byte indices into the text; equal for a plain
-    /// caret, which clears the selection), as an assistive technology asks.
+    /// caret, which clears the selection), as a keyboard or assistive technology asks.
     SetSelection {
         anchor: usize,
         caret: usize,

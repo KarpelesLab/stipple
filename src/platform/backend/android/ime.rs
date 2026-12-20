@@ -240,6 +240,43 @@ pub(super) fn self_test(jni: &Jni) {
             &[JValue { i: 2 }, JValue { i: 0 }],
         )?;
         let deleted = before(jni, ic)?;
+        // Select the joined emoji, then delete just the two UTF-16 units
+        // after the selection. The next composition replaces the emoji.
+        let start = deleted.encode_utf16().count() as i32;
+        jni.call_bool(
+            ic,
+            c"commitText",
+            seq,
+            &[
+                JValue {
+                    l: text("👩‍🚒e\u{301}")?,
+                },
+                JValue { i: 1 },
+            ],
+        )?;
+        if !jni.call_bool(
+            ic,
+            c"setSelection",
+            c"(II)Z",
+            &[JValue { i: start }, JValue { i: start + 5 }],
+        )? {
+            return None;
+        }
+        let selected = jni.call_object(
+            ic,
+            c"getSelectedText",
+            c"(I)Ljava/lang/CharSequence;",
+            &[JValue { i: 0 }],
+        )?;
+        if jni.char_sequence(selected)? != "👩‍🚒" {
+            return None;
+        }
+        jni.call_bool(
+            ic,
+            c"deleteSurroundingText",
+            c"(II)Z",
+            &[JValue { i: 0 }, JValue { i: 2 }],
+        )?;
         jni.call_bool(
             ic,
             c"setComposingText",
@@ -412,25 +449,10 @@ pub(super) unsafe extern "C" fn set_selection(
     start: i32,
     end: i32,
 ) -> u8 {
-    let Some((moved, select)) = editor().set_selection(start.max(0) as usize, end.max(0) as usize)
-    else {
+    let Some(edits) = editor().set_selection(start.max(0) as usize, end.max(0) as usize) else {
         return 0;
     };
-    let code = if moved < 0 {
-        KeyCode::ArrowLeft
-    } else {
-        KeyCode::ArrowRight
-    };
-    for _ in 0..moved.unsigned_abs() {
-        key(code, Modifiers::default());
-    }
-    let shift = Modifiers {
-        shift: true,
-        ..Modifiers::default()
-    };
-    for _ in 0..select {
-        key(KeyCode::ArrowRight, shift);
-    }
+    send(edits);
     1
 }
 

@@ -827,8 +827,8 @@ pub enum Ime {
     /// part of (the platforms' own fields don't widen either).
     DeleteSurrounding { before: usize, after: usize },
     /// Select `anchor..caret` (byte indices into the field's text, the caret
-    /// being the moving end; equal for a plain caret), as an assistive
-    /// technology asks (AT-SPI's `SetCaretOffset` / `SetSelection`).
+    /// being the moving end; equal for a plain caret), as a keyboard or
+    /// assistive technology asks (AT-SPI's `SetCaretOffset` / `SetSelection`).
     SetSelection { anchor: usize, caret: usize },
 }
 

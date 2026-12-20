@@ -543,7 +543,8 @@ wait_for 'androiddemo: text "Stipple"' 90
 # A plain text field: capitalized sentences, corrected (0xc001).
 wait_for "stipple: input connection created \(inputType 0xc001" 10
 # The app's self-test then composes "にほ", commits "日本🎉", deletes the
-# emoji (two UTF-16 units) and composes and finishes "!".
+# emoji (two UTF-16 units), selects a joined emoji, deletes an accented
+# letter after it and replaces the selection with a composed "!".
 wait_for "stipple: input connection self-test: inputType" 30
 wait_for 'androiddemo: text "Stipple日本!"' 60
 sleep 2

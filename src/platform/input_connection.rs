@@ -53,19 +53,6 @@ pub(crate) struct Editor {
     focused: bool,
 }
 
-/// The byte index `units` UTF-16 units into `s` (clamped to its end, and kept
-/// off the middle of a surrogate pair).
-fn byte_at(s: &str, units: usize) -> usize {
-    let mut n = 0;
-    for (i, c) in s.char_indices() {
-        if n >= units {
-            return i;
-        }
-        n += c.len_utf16();
-    }
-    s.len()
-}
-
 /// The UTF-16 length of `s`.
 fn len16(s: &str) -> usize {
     s.encode_utf16().count()
@@ -242,6 +229,12 @@ impl Editor {
         if text == self.composing {
             return Vec::new();
         }
+        // EditBuffer drops the selection when composition begins. Mirror
+        // that edit here too, or sync will see unexpected text and discard
+        // the composition before the next update.
+        if self.cursor != self.anchor {
+            self.replace("");
+        }
         self.composing = text.to_string();
         let cursor = (!text.is_empty()).then_some((text.len(), text.len()));
         self.send(vec![Ime::Preedit {
@@ -322,28 +315,20 @@ impl Editor {
         (self.finish_composing(), false)
     }
 
-    /// `setSelection`: how far (in characters, negative for left) the caret
-    /// must move from where it is to reach `start`, and how many characters
-    /// to select from there (Shift+Right), given the editable's text. The
-    /// backend sends those as arrow keys. `None` if the selection isn't a
-    /// plain caret or a composition is in progress, which arrows can't
-    /// reproduce faithfully.
-    pub(crate) fn set_selection(&mut self, start: usize, end: usize) -> Option<(i64, usize)> {
-        if self.cursor != self.anchor || self.is_composing() || self.stale {
+    /// Select the requested UTF-16 range in one edit. Synthesized arrow
+    /// keys would step by visual grapheme, which can skip several code
+    /// points or move the opposite way in right-to-left text.
+    pub(crate) fn set_selection(&mut self, start: usize, end: usize) -> Option<Vec<Ime>> {
+        if !self.focused || self.is_composing() || self.stale {
             return None;
         }
-        let (start, end) = (start.min(end), start.max(end));
-        let (s, e) = (byte_at(&self.text, start), byte_at(&self.text, end));
-        let chars = |a: usize, b: usize| self.text[a..b].chars().count() as i64;
-        let moved = if s >= self.cursor {
-            chars(self.cursor, s)
-        } else {
-            -chars(s, self.cursor)
-        };
-        let select = chars(s, e) as usize;
-        self.anchor = s;
-        self.cursor = e;
-        Some((moved, select))
+        let (anchor, caret) = super::input::selection_from_utf16(&self.text, start, end);
+        if (self.anchor, self.cursor) == (anchor, caret) {
+            return Some(Vec::new());
+        }
+        self.anchor = anchor;
+        self.cursor = caret;
+        Some(self.send(vec![Ime::SetSelection { anchor, caret }]))
     }
 
     /// The field told the backend what it holds now (`None`: no text field
@@ -406,12 +391,13 @@ mod tests {
 
     #[test]
     fn utf16_helpers_count_surrogate_pairs() {
+        use crate::platform::input::utf16_to_byte;
         let s = "a🎉b";
         assert_eq!(len16(s), 4);
-        assert_eq!(byte_at(s, 1), 1);
-        assert_eq!(byte_at(s, 2), 5, "never inside the pair");
-        assert_eq!(byte_at(s, 3), 5);
-        assert_eq!(byte_at(s, 9), s.len());
+        assert_eq!(utf16_to_byte(s, 1), 1);
+        assert_eq!(utf16_to_byte(s, 2), 5, "never inside the pair");
+        assert_eq!(utf16_to_byte(s, 3), 5);
+        assert_eq!(utf16_to_byte(s, 9), s.len());
         assert_eq!(tail16(s, 2), "b", "a pair that doesn't fit is left out");
         assert_eq!(tail16(s, 3), "🎉b");
         assert_eq!(head16(s, 2), "a");
@@ -594,7 +580,13 @@ mod tests {
         // computed from the old text isn't trusted.
         assert_eq!(e.set_selection(0, 0), None);
         assert_eq!(e.sync(Some(&state("abcd", 4))), Sync::Selection);
-        assert_eq!(e.set_selection(0, 0), Some((-4, 0)));
+        assert_eq!(
+            e.set_selection(0, 0).unwrap(),
+            [Ime::SetSelection {
+                anchor: 0,
+                caret: 0
+            }]
+        );
         // Without a field, keys don't make anything stale.
         let mut e = Editor::default();
         assert_eq!(e.key_typed(), []);
@@ -602,13 +594,54 @@ mod tests {
     }
 
     #[test]
-    fn selection_moves_become_arrow_counts() {
-        let mut e = editor("héllo", 6);
-        assert_eq!(e.set_selection(1, 1), Some((-4, 0)));
+    fn keyboard_selections_are_absolute_and_snap_to_cluster_edges() {
+        let text = "a👩‍🚒e\u{301}z";
+        let mut e = editor(text, text.len());
+        // Inside the join and inside the accented letter.
+        let end = "a👩‍🚒".len();
+        assert_eq!(
+            e.set_selection(3, 7).unwrap(),
+            [Ime::SetSelection {
+                anchor: 1,
+                caret: end
+            }]
+        );
+        assert_eq!(e.selection16(), (1, 6));
+        assert_eq!(e.selected().as_deref(), Some("👩‍🚒"));
+        // The next edit can arrive before the field echoes the first.
+        assert_eq!(
+            e.set_selection(8, 6).unwrap(),
+            [Ime::SetSelection {
+                anchor: end + 3,
+                caret: end
+            }]
+        );
+        e.handled();
+        assert_eq!(e.sync(Some(&state(text, 1))), Sync::Unchanged);
+        assert_eq!(e.selected().as_deref(), Some("e\u{301}"));
+        assert_eq!(
+            e.set_selection(1, 1).unwrap(),
+            [Ime::SetSelection {
+                anchor: 1,
+                caret: 1
+            }]
+        );
         assert_eq!(e.selection16(), (1, 1));
-        assert_eq!(e.set_selection(2, 4), Some((1, 2)));
-        assert_eq!(e.selected().as_deref(), Some("ll"));
-        assert_eq!(e.set_selection(0, 0), None, "from a selection, no");
+        assert_eq!(e.set_selection(1, 1), Some(vec![]));
+    }
+
+    #[test]
+    fn composing_over_a_selection_survives_the_fields_reply() {
+        let mut e = editor("a👩‍🚒z", 1);
+        e.set_selection(1, 6).unwrap();
+        e.handled();
+        e.set_composing("に");
+        e.handled();
+        assert_eq!(e.sync(Some(&state("az", 1))), Sync::Unchanged);
+        assert_eq!(e.editable(), "aにz");
+        assert_eq!(e.set_selection(0, 0), None);
+        e.commit("日");
+        assert_eq!(e.editable(), "a日z");
     }
 
     #[test]
