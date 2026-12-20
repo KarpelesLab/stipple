@@ -300,8 +300,10 @@ example): `dumpsys audio` showed the app's AAudio player change to
 `USAGE_MEDIA`, `USAGE_ASSISTANCE_SONIFICATION` and `USAGE_GAME`, started
 each time (or left unstarted while the output was stopped), and the focus
 stack's entry take the new kind's attributes and gain; `set_kind` returned
-3 to 6 ms later, the reopen included. Nobody listened to the gap. **On iOS none of it was run**: it
-is compile-checked only (`cargo clippy --target aarch64-apple-ios-sim`).
+3 to 6 ms later, the reopen included. Nobody listened to the gap.
+
+On iOS the [simulator test](#ios-interruptions) posts synthetic notifications.
+An incoming call and audible playback after it still need a device check.
 
 ## Latency
 
@@ -332,3 +334,35 @@ for half a second and checks the output pulled about as many frames as that
 takes (`--expect-backend alsa` also checks which output opened), then
 interrupts the session in the system's place (`session::simulate`, hidden
 from the docs) and checks the output stops, starts again and reports both.
+
+### iOS interruptions
+
+With an iPhone simulator booted, the library test sends interruption,
+route-change and media-services-reset notifications through Foundation to
+the same observers that listen to `AVAudioSession` on a phone. A silent
+output lets it check the pause and resume decisions, the mixer's separate
+pause and the app callbacks without a sound device.
+
+```sh
+CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUNNER="xcrun simctl spawn booted" \
+  cargo test --lib --target aarch64-apple-ios-sim -- \
+  audio::output::coreaudio::ios::tests::session_notifications --exact
+```
+
+To check system delivery and RemoteIO on an iPhone, set up
+[development signing](packaging.md#ios) for the bundle ID in
+[`package.toml`](../examples/audiodemo/package.toml). Set `DEVICE` to the
+phone's identifier from `xcrun devicectl list devices`.
+
+```sh
+tools/package/cargo-stipple ios --example audiodemo --config examples/audiodemo/package.toml
+xcrun devicectl device install app --device "$DEVICE" "target/stipple-package/ios/Stipple Audio.app"
+xcrun devicectl device process launch --device "$DEVICE" --console com.karpeleslab.stipple.audio
+```
+
+1. Turn off silent mode. Check the output line says `coreaudio` and the tune plays.
+2. Call the phone while the demo is in the foreground. Check the sound stops
+   and the console prints `audiodemo: session Began`.
+3. Decline the call and look for `audiodemo: session Ended`. With
+   `should_resume: true` the tune should continue from where it stopped.
+   With `false` it should stay silent until you tap **Resume music**.

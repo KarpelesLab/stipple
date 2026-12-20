@@ -1,0 +1,9 @@
+# Build for a phone with a development identity and provisioning profile.
+# See docs/audio.md for the incoming-call test.
+id = "com.karpeleslab.stipple.audio"
+name = "Stipple Audio"
+icon = "../../tools/package/stipple-icon.svg"
+icon-background = "#16181d"
+
+[ios]
+minimum-os = "15.0"

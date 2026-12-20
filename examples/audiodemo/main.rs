@@ -14,7 +14,8 @@
 //! call, another app playing) or turned it down, and every change is printed
 //! (`audiodemo: session Began`, in logcat on Android):
 //! `examples/audiodemo/test-on-device.sh` reads them back. `android.rs` is
-//! this example as an Android app.
+//! this example as an Android app. For a signed iPhone build and a call
+//! test see `docs/audio.md` and this example's `package.toml`.
 
 use std::time::{Duration, Instant};
 use stipple::audio::session::{self, Interruption, Signal};
@@ -143,9 +144,14 @@ impl Demo {
     }
 
     fn toggle_music(&mut self) {
-        // Pressing play asks for the output back, if another app took it
-        // for good (nothing to do when it didn't).
-        session::resume();
+        // While the output is held the voice is still playing, frozen in
+        // place. The first tap should let it continue at that position.
+        if session::is_interrupted() {
+            session::resume();
+            if self.music.as_ref().is_some_and(Voice::is_playing) {
+                return;
+            }
+        }
         match self.music.take() {
             Some(v) if v.is_playing() => v.fade_out(Duration::from_millis(600)),
             _ => {
@@ -189,7 +195,14 @@ fn view(state: &Demo, cx: &mut Cx<Demo>) -> Element {
     let effect = |cx: &mut Cx<Demo>, name: &str, pick: fn(&Effects) -> &Sound| {
         button(cx, name).on_tap(cx, move |s| s.play(pick(&s.fx)))
     };
-    let music_on = state.music.as_ref().is_some_and(Voice::is_playing);
+    let interrupted = session::is_interrupted();
+    let music_button = if !state.music.as_ref().is_some_and(Voice::is_playing) {
+        "Play music"
+    } else if interrupted {
+        "Resume music"
+    } else {
+        "Stop music"
+    };
     let stats = state.audio.stats();
     panel(cx).children(vec![
         heading(cx, "Audio"),
@@ -207,11 +220,7 @@ fn view(state: &Demo, cx: &mut Cx<Demo>) -> Element {
             format!(
                 "Session: {:?}{}{}",
                 session::kind(),
-                if session::is_interrupted() {
-                    " · interrupted"
-                } else {
-                    ""
-                },
+                if interrupted { " · interrupted" } else { "" },
                 if session::is_ducked() {
                     " · turned down"
                 } else {
@@ -228,8 +237,7 @@ fn view(state: &Demo, cx: &mut Cx<Demo>) -> Element {
         .gap(theme.spacing.sm),
         slider_row(cx, &theme, "Pan", state.pan, |s, v| s.pan = v),
         row(vec![
-            button(cx, if music_on { "Stop music" } else { "Play music" })
-                .on_tap(cx, |s| s.toggle_music()),
+            button(cx, music_button).on_tap(cx, |s| s.toggle_music()),
             button(
                 cx,
                 if state.paused {
@@ -372,7 +380,7 @@ pub fn main() {
     }
     // Every change in the session, for whoever reads the log (logcat on
     // Android). The default policy does the pausing and resuming.
-    session::on_interruption(|change| println!("audiodemo: session {change:?}"));
+    let log = session::on_interruption(|change| println!("audiodemo: session {change:?}"));
     #[allow(unused_mut)]
     let mut demo = Demo::new(Audio::shared());
     demo.apply_volumes();
@@ -383,7 +391,13 @@ pub fn main() {
     let app = App::new(demo, view)
         .title("Stipple Audio")
         .logical_size(Size::new(560.0, 420.0));
+    // Re-read the session line and music button on each change, even when
+    // nobody has touched the app since the interruption began.
+    let handle = app.handle();
+    let refresh = session::on_interruption(move |_| handle.update(|_| {}));
     app.run();
+    session::remove_handler(refresh);
+    session::remove_handler(log);
 }
 
 #[cfg(test)]
@@ -404,6 +418,28 @@ mod tests {
             App::new(Demo::new(Audio::offline(48_000)), view).logical_size(Size::new(560.0, 420.0));
         let frame = app.render_once();
         assert_eq!(frame.size().width, 560);
+    }
+
+    #[test]
+    fn a_tap_after_an_interruption_resumes_the_existing_voice() {
+        let audio = Audio::offline(48_000);
+        let mut demo = Demo::new(audio.clone());
+        demo.music = Some(audio.play(&demo.fx.explosion, PlayParams::default()));
+        let mut buf = vec![0.0; 2 * 4800];
+        audio.render(&mut buf);
+        let before = demo.music.as_ref().unwrap().position();
+        session::simulate(Signal::Began);
+        session::simulate(Signal::Ended {
+            should_resume: false,
+        });
+        assert!(session::is_interrupted());
+        demo.toggle_music();
+        assert!(!session::is_interrupted());
+        assert_eq!(demo.music.as_ref().unwrap().position(), before);
+        audio.render(&mut buf);
+        assert!(demo.music.as_ref().unwrap().position() > before);
+        demo.toggle_music();
+        assert!(demo.music.is_none());
     }
 
     #[test]
