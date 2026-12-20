@@ -571,6 +571,22 @@ if field is not None:
               text.caretOffset, text.getNSelections()))
     check(field.name == "hello", "the text is still 'hello' (got '{}')".format(field.name))
 
+    # AT-SPI offsets count code points. A reader asking for the character at
+    # an interior offset should get the entire cluster, with those offsets.
+    joined = "👩\u200d🚒"
+    accent = "e\u0301"
+    sample = "a" + joined + accent + "z"
+    check(field.queryEditableText().setTextContents(sample), "the entry accepts joined emoji and marks")
+    check(wait_for(lambda: text.getText(0, -1) == sample and text.characterCount == len(sample)),
+          "the entry reports the text and its code point count")
+    check(tuple(text.getTextAtOffset(2, pyatspi.TEXT_BOUNDARY_CHAR)) == (joined, 1, 4),
+          "the character at the joiner is the whole firefighter")
+    check(tuple(text.getStringAtOffset(5, pyatspi.TEXT_GRANULARITY_CHAR)) == (accent, 4, 6),
+          "the character at the accent includes its base letter")
+    check(text.setSelection(0, 2, 5), "the entry accepts selection ends inside clusters")
+    check(wait_for(lambda: text.getNSelections() == 1 and tuple(text.getSelection(0)) == (1, 4)),
+          "the selection ends landed on cluster boundaries, selecting just the firefighter")
+
     # The entry's caption, through its relations.
     labels = []
     for rel in field.getRelationSet():

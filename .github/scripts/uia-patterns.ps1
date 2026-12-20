@@ -134,6 +134,26 @@ try {
       Check ($doc -eq "uia") "its DocumentRange reads 'uia' (got '$doc')"
       $sel = $text.GetSelection()
       Check ($sel.Length -eq 1) "GetSelection gives one range (the caret)"
+
+      # Keep the script ASCII for Windows PowerShell 5.1. A reader should
+      # reach the joined firefighter and the accented letter in two steps.
+      $joined = [char]::ConvertFromUtf32(0x1f469) + [char]0x200d + [char]::ConvertFromUtf32(0x1f692)
+      $accent = "e" + [char]0x301
+      $sample = "a" + $joined + $accent + "z"
+      $value.SetValue($sample)
+      for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 250
+        $text = Pattern (Find $C::Edit) ([System.Windows.Automation.TextPattern]::Pattern)
+        if ($text -ne $null -and $text.DocumentRange.GetText(-1).Equals($sample)) { break }
+      }
+      Check ($i -lt 20) "the document contains the original emoji sequence and combining accent"
+      if ($i -lt 20) {
+        $unit = [System.Windows.Automation.Text.TextUnit]::Character
+        $r = $text.DocumentRange
+        $r.ExpandToEnclosingUnit($unit)
+        Check ($r.Move($unit, 1) -eq 1 -and $r.GetText(-1).Equals($joined)) "one Character reaches the whole firefighter"
+        Check ($r.Move($unit, 1) -eq 1 -and $r.GetText(-1).Equals($accent)) "the next Character includes the accent"
+      }
     }
   }
 
