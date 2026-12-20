@@ -1533,14 +1533,22 @@ mod selftest {
                 s.field.text() == "HiJPe\u{301}",
                 "Backspace removed the selection",
             );
+            // Deleting the selection left the caret before the e.
+            simulate::select_range(6, 6);
+        });
+        steps.until(|_| simulate::text_input_status().contains("selected=6..6"));
+        steps.run(0, |_| simulate::delete_backward());
+        steps.until(document_is("HiJPe"));
+        steps.run(0, |s| {
+            check(
+                s.field.text() == "HiJPe",
+                "Backspace removed just the accent",
+            );
             simulate::delete_backward();
         });
         steps.until(document_is("HiJP"));
         steps.run(0, |s| {
-            check(
-                s.field.text() == "HiJP",
-                "Backspace removed the accented letter",
-            );
+            check(s.field.text() == "HiJP", "Backspace removed the letter");
             // A barcode field appears beside it, and the field's Return key
             // becomes Next.
             s.code = Some(TextInput::new());

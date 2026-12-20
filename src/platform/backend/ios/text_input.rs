@@ -292,7 +292,7 @@ extern "C" fn delete_backward(_this: Id, _cmd: Sel) {
         if s.marked.is_empty() {
             return None;
         }
-        let start = crate::render::grapheme::prev_boundary(&s.marked, s.marked.len());
+        let start = crate::render::grapheme::backspace_start(&s.marked, s.marked.len());
         s.marked.truncate(start);
         let len = utf16_len(&s.marked);
         s.marked_sel = (len, len);

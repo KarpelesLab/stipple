@@ -83,7 +83,7 @@ pub(crate) fn spliced(ime: &ImeState, lo: usize, hi: usize, text: &str) -> ImeSt
 pub(crate) fn backspaced(ime: &ImeState) -> ImeState {
     let (lo, hi) = (ime.cursor.min(ime.anchor), ime.cursor.max(ime.anchor));
     let start = if lo == hi {
-        crate::render::grapheme::prev_boundary(&ime.surrounding, lo)
+        crate::render::grapheme::backspace_start(&ime.surrounding, lo)
     } else {
         lo
     };
@@ -181,15 +181,22 @@ mod tests {
     }
 
     #[test]
-    fn backspace_removes_one_cluster_or_the_selection() {
+    fn backspace_matches_the_field_for_marks_emoji_and_selections() {
         let text = "a👩‍🚒e\u{301}z";
-        let mut ime = field(text, text.len() - 1, text.len() - 1);
-        ime = backspaced(&ime);
-        assert_eq!(ime.surrounding, "a👩‍🚒z");
-        assert_eq!(document(Some(&ime), "", (0, 0)).sel, (6, 6));
-        assert_eq!(backspaced(&ime).surrounding, "az");
-        ime.anchor = 0;
-        assert_eq!(backspaced(&ime).surrounding, "z");
+        let mut buffer = crate::widgets::EditBuffer::from_text(text);
+        buffer.place_caret(text.len() - 1);
+        let mut ime = field(text, buffer.caret(), buffer.caret());
+        for expected in ["a👩‍🚒ez", "a👩‍🚒z", "az"] {
+            buffer.backspace();
+            ime = backspaced(&ime);
+            assert_eq!(ime.surrounding, expected);
+            assert_eq!(ime.surrounding, buffer.text());
+            assert_eq!(ime.cursor, buffer.caret());
+        }
+        assert_eq!(
+            backspaced(&field(text, 1, text.len() - 1)).surrounding,
+            "az"
+        );
     }
 
     /// `replaceRange:withText:` as the field applies it: around the
