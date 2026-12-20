@@ -929,6 +929,9 @@ mod tests {
     /// reported whatever state other tests leave the session in.
     #[test]
     fn on_interruption_gives_an_id_that_remove_handler_takes() {
+        // The process's interruption tests share both the policy and the
+        // handlers. An OutputRemoved here mustn't reach their listeners.
+        let _lock = lock(&crate::platform::frame::SUSPEND_TEST_LOCK);
         let heard = std::sync::Arc::new(Mutex::new(0));
         let h = heard.clone();
         let id = on_interruption(move |e| {

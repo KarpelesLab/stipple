@@ -537,7 +537,7 @@ fn an_interruption_stops_the_output_and_ducking_turns_it_down() {
         .unwrap_or_else(|e| e.into_inner());
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let s = seen.clone();
-    session::on_interruption(move |e| s.lock().unwrap().push(e));
+    let id = session::on_interruption(move |e| s.lock().unwrap().push(e));
     let audio = Audio::with_null_output();
     let moving = |audio: &Audio| {
         let start = audio.stats().frames;
@@ -583,6 +583,7 @@ fn an_interruption_stops_the_output_and_ducking_turns_it_down() {
     assert!(session::is_ducked());
     session::simulate(Signal::Duck(false));
     assert!(!session::is_ducked());
+    assert!(session::remove_handler(id));
     assert_eq!(
         *seen.lock().unwrap(),
         [
