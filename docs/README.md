@@ -177,7 +177,7 @@ checks that a frame is presented, its timer ticks while the spinner turns, a tap
 lands on the button, `adb shell input swipe` scrolls a list without tapping
 its rows (a tap there still taps one), and Tab plus `adb shell input text`
 type into the field.
-The soft keyboard shows for a focused text input and types through key events.
+The soft keyboard uses the field's `InputConnection` (⁵⁵).
 ²⁰ Implemented and tried by hand on an emulator (night mode switched with
 `adb shell cmd uimode night yes`), but not checked in CI. The accent color needs Android 12.
 ²¹ `prefers-color-scheme`, and its `change` event; the accent is the CSS
@@ -354,23 +354,18 @@ Microsoft Japanese IME. See
 ⁴⁹ The view is a `UIAccessibilityContainer` with one `UIAccessibilityElement`
 per node (label, value, traits, frame in screen coordinates; a double tap
 taps the node), and posts layout and screen-changed notifications on updates.
-CI's `touchdemo` self-test on the simulator reads the elements through objc
-dispatch as VoiceOver does, checks the text field's value and frame, the
-label's static-text trait and a row's button trait, activates the row and
-checks it was tapped and the label's element followed. From another process,
-an XCUITest runner (the AX channel VoiceOver uses) reads the tree, taps a
-button at its element's frame and types into the field on the software
-keyboard (added with this change, not yet run in CI). VoiceOver's
-three-finger swipe (`accessibilityScroll:`) scrolls the container around an
-element a page (unit-tested). Not yet tried with VoiceOver itself. See
-[accessibility.md](accessibility.md#ios).
-⁵⁰ `UITextInput` on the view: marked text as the preedit, commits, the field's
-text around the caret for autocorrect and dictation, `replaceRange:withText:`
-and the caret rectangle for the candidate bar. CI's `touchdemo` self-test on
-the simulator drives these methods through objc dispatch (marked text, a
-commit, a replacement) and reads the document back; no real keyboard composes
-in CI. A hardware keyboard's dead keys compose through the same marked text
-(⁷⁸). See [ime.md](ime.md).
+On the iPhone simulator, CI read the elements through Objective-C dispatch
+and activated a row below the viewport. XCUITest tapped "Row 0", checked
+the label changed, typed "Hi" on the software keyboard and read back the
+field, table and caption. VoiceOver's three-finger swipe
+(`accessibilityScroll:`) is unit-tested. VoiceOver itself still needs a
+device check. See [accessibility.md](accessibility.md#ios).
+⁵⁰ `UITextInput` supplies marked text, commits, surrounding text and the
+candidate bar's caret rectangle. The simulator self-test composed Japanese,
+replaced it through `replaceRange:withText:` and read the document back.
+A new check selects a joined emoji through `setSelectedTextRange:` and
+checks Backspace against both the field and UIKit. Real keyboard composition
+remains untested. See [iOS](platforms/ios.md#testing-on-the-simulator).
 ⁵¹ `traitCollectionDidChange:`, by the screen's `userInterfaceStyle`. CI
 switches the simulator to dark mode (`xcrun simctl ui ... appearance dark`)
 while `touchdemo` runs and checks its native theme turned dark.
@@ -399,18 +394,20 @@ modal's scrim fades in and out with its dialog (checked the same way with
 and iOS) cross-fade between the OS's pictures of their states; that is only
 unit-tested. See [widgets.md](widgets.md#motion).
 
-⁵⁵ An `InputConnection` from a host view whose Java classes the backend
-writes as a dex file at run time (no Java toolchain). On an API 34 emulator,
-Gboard connects to it, and an app-side self-test composes, commits an emoji
-and deletes around the caret through the real Java objects; not yet tried by
-a person on a composing keyboard. See [platforms/android.md](platforms/android.md#input-methods).
+⁵⁵ The backend generates the Java classes for its `InputConnection` at run
+time. The Android self-test composes, commits an emoji and deletes around
+the caret. On a local API 34 emulator the bottom sheet lifted to the top
+of Gboard and returned when it closed. Two taps on Gboard's Backspace
+changed `Café👩‍🚒` to `Café` and then `Caf`. The new CI check runs the
+same test. See [Android](platforms/android.md#input-methods).
 
 ⁵⁶ An `AccessibilityNodeProvider` with a virtual view per node (click, focus,
 set text, and scroll forward and back on every scroll container that can go
 that way, with `TYPE_VIEW_SCROLLED`); `uiautomator dump` on the CI emulator lists the nodes, and
 an accessibility service standing in for TalkBack (enabled the way TalkBack
 is) moves accessibility focus through every node, clicks a button and sets
-the field's text, from its own process. TalkBack itself, which the API 34
+the field's text from its own process. On API 34 it also scrolled the
+list and verified the offset changed. TalkBack, which the API 34
 Google APIs emulator image ships, is turned on in CI too: its focus must
 stop on the labels, reach the button and its click the app (passing in CI;
 required). See
@@ -462,8 +459,9 @@ file there can't be scripted, hands each picker's delegate a file
 or the export's success. `open_file` and friends still return `None`.
 `pick_folder_then` hands over a `Folder` read and written by name: a
 document tree (`ACTION_OPEN_DOCUMENT_TREE`) on Android, which the emulator
-picks in DocumentsUI and writes to (not blocking yet), a security-scoped
-directory on iOS (simulator self-test logged, not blocking). See
+picked in DocumentsUI and wrote to in API 34 CI, and a security-scoped
+directory on iOS. The iOS self-test listed, read and wrote files inside
+the app sandbox. Scoped access outside it remains untested. See
 [ios.md](platforms/ios.md#file-pickers) and [android.md](platforms/android.md#file-pickers).
 
 ⁶³ `NotificationManager` on a channel of the app's, asking for
@@ -476,96 +474,50 @@ the notification in `dumpsys notification`. See
 right under a right-to-left theme), recognized by the backend from the view's
 touches while `App::back_enabled` says yes, as `BackGesture` progress and then
 `on_back`; once recognized, the finger is cancelled in the app. While back is
-off the edge's touches are the app's. Unit-tested (the recognizer, and in
-front of an `App`); `touchdemo`'s simulator self-test swipes with synthetic
-touches through the backend's touch path (added with this change, not yet run
-in CI). Not tried on a device. See
+off the edge's touches are the app's. On the simulator, `touchdemo`'s
+synthetic swipes scrolled the strip with back disabled, then completed
+one back gesture and cancelled another with it enabled. A physical device
+remains untested. See
 [window-lifecycle.md](window-lifecycle.md#the-back-swipe-ios).
 
-⁶⁵ iOS: a file in the app's `Library/Caches`, written when the app goes to
-the background under its scene session, read (and deleted) at the next
-launch. As iOS (and Android) do, only a system kill brings it back: when the
-user swipes the app away, UIKit discards the session
-(`application:didDiscardSceneSessions:`) and the state goes, the next launch
-starting afresh in a new session. That needs the scene lifecycle (a
-`UIApplicationSceneManifest` in the `Info.plist`); without it the state comes
-back after a swipe-away too. CI backgrounds `touchdemo`, ends it with `simctl
-terminate` and relaunches it (restored: this ran in CI before scenes; the
-same-session check is new). The discard runs on an iPad simulator, booted in
-the same job (the iPhone refuses to destroy a session: "The current device
-does not support multiple scenes"), with `UIApplicationSupportsMultipleScenes`
-in a copy of the bundle: the kill there restores in the same session, then
-`touchdemo` destroys its own session (`requestSceneSessionDestruction:`,
-UIKit's discard path), and CI checks the state was dropped (the save declined,
-the file gone) and the next launch restores nothing (reported, not required;
-its first run failed: UIKit never reported the discard and the next launch
-reconnected the same session identifier, so the backend now drops the state
-on the request itself, and a discard naming the connected session takes back
-what was restored). A real swipe in the app switcher isn't
-scripted. Web: the tab's `sessionStorage`,
-written on `pagehide` and when the page is hidden, handed to the app before it
-starts; closing the tab drops it (a new tab starts without it); headless
-Chrome reloads `webdemo` and checks its count came back (run locally; CI step
-added). See
+⁶⁵ On iOS the app saves a file in `Library/Caches` on backgrounding.
+With a `UIApplicationSceneManifest`, the state belongs to the scene
+session. On both iPhone and iPad simulators, `touchdemo` restored the text
+in the same session after `simctl terminate`. In the optional iPad close
+test, requesting session destruction prevented a later save. Nothing
+was restored even when UIKit reused the identifier. A real swipe in the
+app switcher remains untested. On the web, the app saves to the tab's
+`sessionStorage` on `pagehide` and when hidden. In CI, headless Chrome
+restored all three clicks after a reload. See
 [window-lifecycle.md](window-lifecycle.md#keeping-the-state-across-process-death).
 
-⁶⁶ X11 and Wayland windows register with the AT-SPI registry and serve their
-tree from a helper thread (hand-written D-Bus): an object per node with
-`Accessible`, `Component` (extents, hit testing), `Action` (a click),
-`Text`, `EditableText` and `Value`, and events for name, text, state,
-children and focus changes and window activation. CI walks a running X11
-window from a pyatspi client (as Orca does), hit-tests it, runs a button's
-action, follows the focus after a Tab and edits the field (passing in CI);
-the same under sway, and Orca itself, pass in CI and are required. A
-field's caret and selection can be read and set (with caret-moved and
-selection-changed events), a control declared `labelled_by` its caption has
-labelled-by / label-for relations, and the app registers again when the
-registry or the accessibility bus restarts; the walk checks these too
-(passing locally, not yet seen in CI). A scroll container is a scroll pane
-with scroll actions, a `Value` (its offset, settable) and `ScrollTo` on what
-it holds, and a toast raises `object:announcement` from a polite live
-region; a further step checks these, with a check box (passing locally, not
-failing the job yet). Controller-for / controlled-by (a select and its
-list, a tab and its panel), member-of (radio groups) and node-child-of /
-node-parent-of (tree items) relations, the bus found from the X root
-window's `AT_SPI_BUS` too, and actions on what's scrolled out of view
-bringing it into view first (checked by steps passing locally, not failing
-the job yet). See [accessibility.md](accessibility.md#linux).
+⁶⁶ X11 and Wayland windows serve the AT-SPI tree over D-Bus. The required
+X11 and sway walks passed in CI, including hit testing, keyboard focus,
+activation, text edits, caret and selection events, caption relations and
+re-registration after the registry restarts. X11 also passed the scroll
+bar, offscreen activation and toast checks. Orca announced the focused
+entry, "Row 0" and the toast. Locally Orca read the joined emoji and the
+accented letter as whole characters. See
+[accessibility.md](accessibility.md#linux).
 
-⁶⁷ A hand-built provider per node, hosted by the window's provider: control
-type, name, bounds in screen pixels, keyboard focus, hit testing, and the
-Invoke pattern on buttons. CI walks a running window from PowerShell's
-process with the .NET UI Automation client (the path Narrator and NVDA use),
-hit-tests it, invokes a button and reads the focus after a Tab (passing in
-CI). A focus move raises UIA's focus-changed event, and a window's root is
-named by its title. NVDA itself is driven in CI: its log of what it says
-must name the window, the field Tab focuses and "Row 0" "button", and
-NVDA+Enter must press it (passing in CI; required); then Tab must reach
-"Row 0", NVDA announce it, and Space and Enter press it (added later, not
-yet run in CI). Value, Toggle, Selection / SelectionItem, ExpandCollapse,
-Scroll / ScrollItem and Text (ranges by character, word, line and document)
-patterns, property- and structure-changed events, and toasts announced
-with UIA's notification event, checked through their vtables and from the
-.NET client (required). `ControllerFor` and tree items' `Level`, and patterns that click
-bring a node scrolled out of view into view first. See
+⁶⁷ Each node has a UI Automation provider. CI walks the window from a
+.NET client and checks hit testing, focus, invocation, text ranges,
+scrolling, toggles and change events. CI also checked `ControllerFor`
+and tree items' `Level`. NVDA announced the field,
+then identified "Row 0" as a button. NVDA+Enter, Space and Enter
+all activated it. Shift+Tab returned to the field. NVDA spoke the toast
+but stayed silent on mouse hover. The UIA client also read a joined
+emoji and an accented letter as whole characters. See
 [accessibility.md](accessibility.md#windows).
 
-⁶⁸ An `NSAccessibilityElement` per node, with role, label and frame in screen
-coordinates. CI reads a running app's tree from another process through the
-AX API, as VoiceOver does (passing in CI). Buttons and the other controls a
-click activates answer `AXPress` (VoiceOver's VO-Space), checked by the same
-probe, and VoiceOver itself is driven through its AppleScript interface: it
-must speak "Row 0" as a button and press it (both passing in CI;
-required). The focused node is `AXFocused` and the application's
-`AXFocusedUIElement`, and a focus move posts `AXFocusedUIElementChanged`
-(added later, not yet seen in CI). Fields have a settable `AXValue` and
-selected text range, checkboxes a value, scroll containers an
-`AXScrollArea` with a settable scroll bar,
-and tree swaps post value, selection, expansion and layout notifications;
-`axprobe --depth` checks them (passing in CI; required). Title elements,
-linked elements, outline rows' disclosure and static text values
-(`axprobe --links`, not failing the job; not yet seen passing in CI).
-See [accessibility.md](accessibility.md#macos).
+⁶⁸ Each node has an `NSAccessibilityElement` with role, label and screen
+frame. The focused node is `AXFocused` and the application's
+`AXFocusedUIElement`. In CI, VoiceOver announced "Row 0" as a button and
+activated it. Tab, Space and Return passed too. The AX probe set a field's
+value and selection, toggled a checkbox, moved a scroll bar and observed
+change notifications. Its optional `--links` check read the field's title
+and the static text value and pressed "Row 20" out of view. See
+[accessibility.md](accessibility.md#macos).
 
 ⁶⁹ In the shared core, so the same everywhere: `Cx::memo` and `Cx::derive`,
 transition-only frames drawn from the tree on screen, and scenes culled to the
@@ -581,10 +533,8 @@ column headers; not menu items) join the Tab order, Shift+Tab goes back,
 Enter or Space presses the focused one, the ring goes round it, and a click
 doesn't focus it. App-tested; on X11, CI tabs from the field to a button in
 `touchdemo` with `xdotool` and presses it with Space and Enter, and the
-AT-SPI walk sees the button's focus events (both pass locally under Xvfb).
-The focus reaches each platform's accessibility layer as a field's does;
-the NVDA, VoiceOver and Orca steps that press a button from the keyboard
-were added with it and haven't run in CI yet. Other backends build-checked.
+AT-SPI walk sees the button's focus events. The NVDA, VoiceOver and
+Orca keyboard checks all passed in CI.
 See [accessibility.md](accessibility.md#keyboard-focus).
 
 ⁷¹ The mixer (voices, pan, groups, fades, streamed music, rate conversion)
@@ -592,8 +542,10 @@ is in the shared core and unit-tested off line. The macOS output was run
 (`audiodemo --selftest` sees the `AudioUnit`'s callback pull frames at the
 device's rate); CI runs the null output on Linux, and tries ALSA through the
 `snd-dummy` driver without failing the run. The web glue was run against a
-stand-in `AudioContext`. Windows, iOS and Android are build-checked only.
-Output stops while a phone app is in the background. See [audio.md](audio.md).
+stand-in `AudioContext`. Windows is build-checked. An emulated call
+paused and resumed Android's AAudio stream. The new iOS simulator test
+posts synthetic interruptions with silent output. A call and audible
+recovery still need an iPhone. See [audio.md](audio.md#ios-interruptions).
 
 ⁷² The macOS camera was run (`cameraview`'s self-test sees frames with a
 picture from a MacBook's camera, and the permission prompt answers). On the
@@ -663,8 +615,8 @@ back from the clipboard in another app (required). See
 letter `KeyCharacterMap.getDeadChar` composes (Space, or the same accent
 again, types the accent; the state machine and a fallback table are
 unit-tested); CI's emulator types Alt+E then E and Alt+U then U on a `uinput`
-keyboard (the Generic key map's dead acute and diaeresis), which must give
-`éü` (passed on a local API 34 emulator, not blocking in CI yet). iOS: UIKit's
+keyboard (the Generic key map's dead acute and diaeresis). Both API 34
+and 33 typed `éü` in CI. API 30 lacks the `uinput` command. On iOS UIKit's
 text system composes, handing the accent over as marked text and the letter
 through `insertText:` (or marked, then `unmarkText`), which the backend's
 `UITextInput` takes as a preedit and a commit; `touchdemo`'s simulator
@@ -678,10 +630,10 @@ freeform windows): `ClipData` text, `file:` URIs as paths, `content:` URIs
 (images, documents) copied through the `ContentResolver`. CI's Android
 emulator drops a text and a `MediaStore` `content:` URI the app drags
 itself with `View.startDragAndDrop` (`DRAG_FLAG_GLOBAL`), through the
-system's `DragEvent`s (passed on local API 34 and 30 emulators, not blocking in CI
-yet); `touchdemo`'s iOS self-test drives the drop delegate with a stand-in
-session over real item providers (required in CI). Drags between two apps
-aren't run in CI, and dragging out of the app isn't done on either. See
+system's `DragEvent`s. On API 34, 33 and 30, both in-app and cross-app
+drops passed. The iOS self-test drives the drop delegate with a stand-in
+session over real item providers. The simulator also tested a lift and
+drop within the app (⁸⁶). See
 [drag-and-drop.md](drag-and-drop.md#ios-and-android).
 ⁸⁰ iPadOS 13.4 and later: a `UIPanGestureRecognizer` taking only indirect
 scrolling (`allowedScrollTypesMask`: a trackpad's two fingers and a mouse's
@@ -701,16 +653,13 @@ with real touches (required): a repeating timer
 changes a label, a one-shot timer and a thread's `AppHandle::update` arrive
 after a tap, the system edit menu's Paste brings in what `xcrun simctl
 pbcopy` copied, the app writes the pasteboard (`simctl pbpaste` reads it
-back; that read timed out in the run), and `open_url` brings Safari to the
+back as "Copied by touchdemo"), and `open_url` brings Safari to the
 foreground. Not tried on a physical device. See
 [platforms/ios.md](platforms/ios.md#real-touches-from-xcuitest).
-⁸² `examples/androiddemo/test-services.sh` (not blocking yet; passed on local
-API 34, 33 and 30 emulators and in a CI trial run on each, three times in a
-row): the clipboard both ways with another app (a
-probe app that copies from a broadcast and reads once in front), and
-`open_url` starting the `ACTION_VIEW` intent from the app into Chrome (the
-activity manager's logged start; Chrome's first run switched off). Not
-tried on a physical device. See
+⁸² `examples/androiddemo/test-services.sh` passed on API 34, 33 and 30
+emulators locally and in CI. The script checks the clipboard both ways
+with another app and the `ACTION_VIEW` intent that opens a URL in Chrome.
+These checks are non-blocking. See
 [platforms/android.md](platforms/android.md#running-on-an-emulator).
 ⁸³ Where the GPU path has met Phase 6's exit criteria (presenting straight
 to the window, matching the CPU on the corpus in CI, the benchmarks' targets
@@ -756,9 +705,9 @@ app itself on local API 34 and 30 ones; in CI both on API 34, 33 and 30;
 not blocking.
 On iOS the simulator self-test asks the drag delegate for the items and
 drops them on the app, and an XCUITest lifts and drops with a real touch
-inside the app (both required in CI); a drag between two apps can't be
-scripted on the simulator. See
-[drag-and-drop.md](drag-and-drop.md#dragging-out-of-the-app).
+inside the app. Both passed in CI. The XCUITest lift reports a warning
+on failure. A drag between two apps can't be scripted on the simulator.
+See [drag-and-drop.md](drag-and-drop.md#dragging-out-of-the-app).
 ⁸⁷ The `JavaVM`, the current activity, the application context, work run on
 the Java main thread, and `start_activity_for_result`, whose callback survives
 the activity being recreated meanwhile. `examples/intentresult` asks for VPN
@@ -777,8 +726,8 @@ Android through Stipple's `Link` activity, a windowless trampoline in its APK
 dex, as `NativeActivity` doesn't pass `onNewIntent` on: passed on local API
 34 and 30 emulators cold, warm and from the background
 (`examples/androiddemo/test-open-url.sh`), non-blocking in CI. On the iOS
-simulator an XCUITest opens the URLs through the system, cold and warm
-(passed in a CI scratch run; non-blocking until it has passed on master). macOS is
+simulator, the non-blocking XCUITest opened both URLs through the system,
+cold and warm, and `touchdemo` logged each once. macOS uses
 `application:openURLs:` (build-checked); Windows and Linux take the URL a
 protocol handler starts the app with on its command line (checked on X11),
 and with `App::single_instance` the one a second launch hands the running
@@ -821,7 +770,8 @@ script, required); NetworkManager's metering and connection type
 read on the desktop. Android: Wi-Fi, mobile data and Data Saver turned
 off and on on local API 34 and 30 emulators, heard by androiddemo's hook
 (Wi-Fi to cellular a new generation, without an offline between; on API
-30 Data Saver shows a brief offline first); in CI not blocking yet. Windows
+30 Data Saver shows a brief offline first). The non-blocking network
+test passed on API 34, 33 and 30 in CI. Windows
 (IP Helper's route and connectivity hint notifications), macOS and iOS
 (`nw_path_monitor`) and the web: build-checked; Windows reads the runner's
 Ethernet as online in CI, and macOS reads its network in CI (both
@@ -835,12 +785,10 @@ access group shared with an app extension; on Android, files in
 when there is one); Windows Credential Manager; the Secret Service over
 D-Bus on Linux, unlocking through its prompt, and an error rather than a
 plain file without one. CI runs the Linux checks against GNOME Keyring in a
-private session (passing locally too), and the Android one on its
-emulators (passing on local API 34 and 30 emulators); the Linux and Windows
-steps are required. The macOS selftest passed through the login keychain
-fallback, but the cross-process read failed until a fix that passed in a CI
-scratch run (non-blocking until it has passed on master); the iOS
-simulator's round trip passes and is required, the app's entitlements
+private session. Linux and Windows are required. The non-blocking
+Android check passed on API 34, 33 and 30. The macOS login keychain
+self-test and cross-process read also passed in CI. The iOS simulator's
+round trip passes and is required, with the app's entitlements
 linked into its executable's `__TEXT,__entitlements` section as Xcode does
 for the simulator (`cargo stipple ios --simulator` does the same). See
 [secure-storage.md](secure-storage.md).
@@ -901,15 +849,13 @@ test`, and CI (required) packages and installs `instancedemo` and
 lets a private bus start it for `gdbus call` (passing locally under Xvfb).
 See [os-integration.md](os-integration.md#one-instance-reopening-and-the-dock).
 
-⁹⁷ Shared code (shaping and the CPU text path): each emoji sequence goes
-whole to the color font that has it and is joined by its `GSUB` (Noto Color
-Emoji, Segoe UI Emoji) or `morx` (Apple Color Emoji, read by hand). CI's
-`fontdemo --emoji` draws them through the system's fonts on Linux, Windows
-and macOS and checks each is one emoji wide and in color, and (required on
-Linux, reported elsewhere until seen in CI) one character to the caret
-(Segoe UI Emoji has
-no country flags: they stay letters on Windows); iOS (Apple Color Emoji), Android
-and the web (the fonts the app passes) use the same code, untested there.
+⁹⁷ The shared text path shapes each emoji sequence as a whole using
+`GSUB` or Apple Color Emoji's `morx`. Linux, macOS and Windows require
+one caret step per sequence in `fontdemo --emoji`. The Windows runner's
+Segoe UI Emoji splits the family and lacks country flags, so those two
+appearance checks are advisory with Segoe alone. A new Windows check
+requires flags with Noto Color Emoji as a fallback. Rendering on iOS,
+Android and the web uses the same code and remains untested there.
 See [fonts.md](fonts.md#emoji-sequences).
 
 ⁹⁸ Shared code: each build measures the view's root for the smallest size
@@ -965,7 +911,8 @@ label (non-blocking XCUITest check). Android: `RangeInfo`,
 the value's place (`platform::access`), a spin button by typing the number.
 App tests set them through those events; from outside, the AT-SPI walk and
 the UIA checks, the Android probe and the AX check (`axprobe --ranges`) pass
-in CI and are required (iOS is build-checked). See [accessibility.md](accessibility.md#range-values-tables-and-captions).
+in CI and are required. The optional iOS table and caption checks also
+passed. See [accessibility.md](accessibility.md#range-values-tables-and-captions).
 
 ¹⁰² `assets().open_fd(path)`: an open `File`, the asset's offset and length.
 On Android the APK and the asset's range in it, for an asset stored
@@ -984,8 +931,8 @@ its siblings. Linux: the `posinset` / `setsize` attributes; Windows: UIA's
 `PositionInSet` / `SizeOfSet`; Android: a list's `CollectionInfo` and its
 items' `CollectionItemInfo`; web: `aria-posinset` / `aria-setsize`. macOS
 and iOS have no such attribute (VoiceOver counts the rows itself; a macOS
-tree item's level is its `AXDisclosureLevel`). App- and unit-tested; the
-AT-SPI check passes locally under Xvfb; the CI checks are non-blocking. See
+tree item's level is its `AXDisclosureLevel`). All four non-blocking
+position checks passed in CI. See
 [accessibility.md](accessibility.md#positions-in-a-set).
 
 ¹⁰⁴ `AccessNode::text_runs()` returns a rich text's runs. Each run has a byte
@@ -1006,11 +953,10 @@ highlighted matches. They are built only when a bridge asks for them.
 - Web: `<strong>`, `<em>`, `<a href>`, `<mark>`, `<del>` and `lang` in the
   ARIA overlay.
 
-App-tested and unit-tested on every bridge. The AT-SPI walk passes locally
-under Xvfb. The CI checks (AT-SPI walk, UIA in-process and from outside,
-`axprobe`, the Android probe, the web selftest) are non-blocking for now;
-iOS is build-checked. Not covered: AT-SPI's `Hypertext`, UIA's `Link`, and
-spelling errors (there is no spell checker). See
+App-tested and unit-tested on every bridge. The non-blocking checks
+passed on Linux, Windows, macOS, Android and the web. On iOS the speech
+language is build-checked. AT-SPI's `Hypertext`, UIA's `Link` and spelling
+errors remain unsupported. See
 [accessibility.md](accessibility.md#range-values-tables-and-captions).
 
 ¹⁰⁵ System libraries are loaded at run time everywhere, through the `dlsym`
