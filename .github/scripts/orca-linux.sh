@@ -3,11 +3,12 @@
 # and check what it says: Orca logs every utterance ("SPEECH OUTPUT: '...'")
 # to its debug file whether or not a speech synthesizer can be heard. Tab
 # moves the focus into the app's text field and typing echoes into it; Orca
-# must speak the window and the focused entry. Tab again focuses the button
+# must speak the window, the focused entry and two characters reached with
+# Left (a combining accent and a joined emoji). Tab again focuses the button
 # "Row 0", which Orca must speak, and Space (TAB_COMMAND with "space" for
 # "Tab") presses it: the app logs the tap. Then two more Tabs and Space press
 # "Row 2", whose toast the app announces (object:announcement): whether Orca
-# speaks "Row 2 tapped" is reported, not required (not yet seen in CI). Runs
+# speaks "Row 2 tapped" is reported, not required. Runs
 # inside a private session bus (dbus-run-session); the display is the
 # caller's.
 #
@@ -33,6 +34,39 @@ $TAB
 sleep 4
 $TYPE
 sleep 4
+# With Orca 48 the very first Tab can be processed after the entry
+# already has focus. Approach it again from the button to hear its role.
+if ! grep -ai "SPEECH OUTPUT" "$OUT/orca-debug.out" | grep -iE "entry|text" >/dev/null; then
+  $TAB
+  sleep 2
+  ${TAB/Tab/shift+Tab}
+  sleep 2
+fi
+# Use the field's EditableText interface since X keymaps needn't have the
+# emoji. Only the real arrow presses that follow should yield utterances
+# containing a single cluster, as opposed to an echo of the entire entry.
+status=0
+python3 - <<'PY' || status=1
+import pyatspi
+import time
+
+field = pyatspi.findDescendant(
+    pyatspi.Registry.getDesktop(0),
+    lambda node: node.getRole() == pyatspi.ROLE_ENTRY and node.getState().contains(pyatspi.STATE_FOCUSED))
+sample = "a👩‍🚒e\u0301z"
+field.queryEditableText().setTextContents(sample)
+for _ in range(40):
+    if field.queryText().getText(0, -1) == sample and field.queryText().caretOffset == len(sample):
+        break
+    time.sleep(0.25)
+else:
+    raise RuntimeError("the focused field did not receive the sample text")
+PY
+for _ in 1 2 3; do
+  sleep 1
+  ${TAB/Tab/Left}
+done
+sleep 2
 $TAB
 sleep 4
 ${TAB/Tab/space}
@@ -61,8 +95,15 @@ grep -qiE "entry|text" "$OUT/orca-speech.txt" || {
   exit 1
 }
 echo "ok: Orca spoke the focused entry"
+for cluster in $'e\u0301' '👩‍🚒'; do
+  if grep -Fq "SPEECH OUTPUT: '$cluster'" "$OUT/orca-speech.txt"; then
+    echo "ok: Orca read '$cluster' as one character"
+  else
+    echo "FAILED: no whole character '$cluster' in Orca's speech"
+    status=1
+  fi
+done
 # Tab on to the button: Orca speaks it, and Space presses it.
-status=0
 if grep -q "Row 0" "$OUT/orca-speech.txt"; then
   echo "ok: Orca spoke the focused button 'Row 0'"
 else
