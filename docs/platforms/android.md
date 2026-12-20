@@ -295,10 +295,10 @@ suggestions and autocorrect work as in any Android app:
 - `setComposingText` is the preedit (`Ime::Preedit`), `commitText` and
   `finishComposingText` commit (`Ime::Commit`), `deleteSurroundingText` (and
   its code-point variant) is `Ime::DeleteSurrounding`. `setComposingRegion`,
-  which keyboards send to compose an existing word again (when the caret
-  comes back to it, or after keys typed on a hardware keyboard), is declined:
-  Stipple only composes new text at the caret, and turning the word back into
-  a preedit would change the app's text under it. `setSelection` sends one
+  which keyboards send to compose an existing word again, records a range
+  without changing the field or moving its caret. The keyboard can finish
+  without editing, or replace the range with its next preedit or commit.
+  Gboard does this after Backspace removes an emoji next to a word. `setSelection` sends one
   `Ime::SetSelection` event. Its UTF-16 offsets become byte indices at
   grapheme boundaries in both the field and the keyboard's copy.
 - **Dead keys.** A hardware keyboard's dead key (a

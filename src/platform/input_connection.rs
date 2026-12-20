@@ -43,6 +43,9 @@ pub(crate) struct Editor {
     anchor: usize,
     /// The composition in progress, at the selection.
     composing: String,
+    /// A keyboard can mark existing text for replacement without typing.
+    /// Leave it in the field until the keyboard actually replaces it.
+    region: Option<(usize, usize)>,
     /// Edits sent to the field and not yet handled by it.
     in_flight: u32,
     /// Keys went to the field since it last said what it holds, so the text
@@ -92,6 +95,7 @@ impl Editor {
         cursor: 0,
         anchor: 0,
         composing: String::new(),
+        region: None,
         in_flight: 0,
         stale: false,
         focused: false,
@@ -136,6 +140,12 @@ impl Editor {
 
     /// The composing region in the editable, in UTF-16 units, or `(-1, -1)`.
     pub(crate) fn composing16(&self) -> (i32, i32) {
+        if let Some((start, end)) = self.region {
+            return (
+                len16(&self.text[..start]) as i32,
+                len16(&self.text[..end]) as i32,
+            );
+        }
         if self.composing.is_empty() {
             return (-1, -1);
         }
@@ -143,7 +153,7 @@ impl Editor {
         (start, start + len16(&self.composing) as i32)
     }
 
-    /// Whether a composition is in progress.
+    /// Whether a new preedit is in progress.
     pub(crate) fn is_composing(&self) -> bool {
         !self.composing.is_empty()
     }
@@ -218,17 +228,35 @@ impl Editor {
         self.composing.clear();
     }
 
+    /// A replacement targets the composing region, even if the selection
+    /// is elsewhere. The field needs a selection only when the edit lands.
+    fn select_region(&mut self, edits: &mut Vec<Ime>) {
+        if let Some((anchor, caret)) = self.region.take() {
+            self.anchor = anchor;
+            self.cursor = caret;
+            edits.push(Ime::SetSelection { anchor, caret });
+        }
+    }
+
     /// `commitText`: `text` replaces the composition, or the selection.
     pub(crate) fn commit(&mut self, text: &str) -> Vec<Ime> {
+        let mut edits = Vec::new();
+        self.select_region(&mut edits);
         self.replace(text);
-        self.send(vec![Ime::Commit(text.to_string())])
+        edits.push(Ime::Commit(text.to_string()));
+        self.send(edits)
     }
 
     /// `setComposingText`: `text` is the composition now (empty ends it).
     pub(crate) fn set_composing(&mut self, text: &str) -> Vec<Ime> {
+        if text.is_empty() && self.region.is_some() {
+            return self.commit("");
+        }
         if text == self.composing {
             return Vec::new();
         }
+        let mut edits = Vec::new();
+        self.select_region(&mut edits);
         // EditBuffer drops the selection when composition begins. Mirror
         // that edit here too, or sync will see unexpected text and discard
         // the composition before the next update.
@@ -237,14 +265,16 @@ impl Editor {
         }
         self.composing = text.to_string();
         let cursor = (!text.is_empty()).then_some((text.len(), text.len()));
-        self.send(vec![Ime::Preedit {
+        edits.push(Ime::Preedit {
             text: text.to_string(),
             cursor,
-        }])
+        });
+        self.send(edits)
     }
 
     /// `finishComposingText`: the composition becomes part of the text.
     pub(crate) fn finish_composing(&mut self) -> Vec<Ime> {
+        self.region = None;
         if self.composing.is_empty() {
             return Vec::new();
         }
@@ -253,17 +283,39 @@ impl Editor {
         self.send(vec![Ime::Commit(text)])
     }
 
+    /// BaseInputConnection counts past both the selection and any
+    /// composing span, even when the two do not coincide.
+    fn protected_range(&self) -> (usize, usize) {
+        let (s, e) = self.selection();
+        self.region.map_or((s, e), |(a, b)| (a.min(s), b.max(e)))
+    }
+
     /// Delete `before` bytes before the selection and `after` bytes after it.
     fn delete_bytes(&mut self, before: usize, after: usize) -> Vec<Ime> {
         if before == 0 && after == 0 {
             return Vec::new();
         }
-        let (s, e) = self.selection();
+        let (s, e) = self.protected_range();
         self.text.replace_range(e..e + after, "");
         self.text.replace_range(s - before..s, "");
         self.cursor -= before;
         self.anchor -= before;
-        self.send(vec![Ime::DeleteSurrounding { before, after }])
+        let delete = Ime::DeleteSurrounding { before, after };
+        if let Some((a, b)) = self.region {
+            self.region = Some((a - before, b - before));
+            return self.send(vec![
+                Ime::SetSelection {
+                    anchor: s,
+                    caret: e,
+                },
+                delete,
+                Ime::SetSelection {
+                    anchor: self.anchor,
+                    caret: self.cursor,
+                },
+            ]);
+        }
+        self.send(vec![delete])
     }
 
     /// `deleteSurroundingText`: delete `before` UTF-16 units before the
@@ -279,7 +331,7 @@ impl Editor {
     /// warns keyboards) and UTF-8 text can't: a pair the count reaches only
     /// half of stays whole, and nothing past it is deleted.
     pub(crate) fn delete_surrounding(&mut self, before: usize, after: usize) -> Vec<Ime> {
-        let (s, e) = self.selection();
+        let (s, e) = self.protected_range();
         let head = &self.text[..s];
         let b = head.len() - tail16(head, before).len();
         let a = head16(&self.text[e..], after).len();
@@ -291,7 +343,7 @@ impl Editor {
     /// not clusters): two code points before a family emoji's end are its
     /// last person and the joiner, which is what the keyboard asked for.
     pub(crate) fn delete_surrounding_chars(&mut self, before: usize, after: usize) -> Vec<Ime> {
-        let (s, e) = self.selection();
+        let (s, e) = self.protected_range();
         let b: usize = self.text[..s]
             .chars()
             .rev()
@@ -302,17 +354,17 @@ impl Editor {
         self.delete_bytes(b, a)
     }
 
-    /// `setComposingRegion`, which an input method sends to compose an
-    /// existing word again (when the caret comes back to it, or after keys
-    /// typed on a hardware keyboard): declined. Stipple composes only new
-    /// text at the caret, so it could only do it by taking the word out of
-    /// the field's text and handing it back as a preedit, and the app would
-    /// see its text change under it (a greeting losing the name typed, a
-    /// keyboard extending the "composition" with every key so the text never
-    /// arrives). A composition in progress is committed. Returns the edits
-    /// and `false`, the answer the input method gets.
-    pub(crate) fn set_composing_region(&mut self, _start: usize, _end: usize) -> (Vec<Ime>, bool) {
-        (self.finish_composing(), false)
+    /// Mark an existing word for recomposition. Gboard does this even
+    /// after a hardware keystroke. Merely marking a word must not remove
+    /// it from the app or move the caret, and finishing it is a no-op.
+    pub(crate) fn set_composing_region(&mut self, start: usize, end: usize) -> (Vec<Ime>, bool) {
+        let edits = self.finish_composing();
+        if !self.focused || self.stale {
+            return (edits, false);
+        }
+        let (a, b) = super::input::selection_from_utf16(&self.text, start, end);
+        self.region = (a != b).then_some((a.min(b), a.max(b)));
+        (edits, true)
     }
 
     /// Select the requested UTF-16 range in one edit. Synthesized arrow
@@ -356,6 +408,9 @@ impl Editor {
         self.text = state.surrounding.clone();
         self.cursor = state.cursor.min(self.text.len());
         self.anchor = state.anchor.min(self.text.len());
+        if text_changed || selection_changed {
+            self.region = None;
+        }
         if text_changed {
             self.composing.clear();
         }
@@ -556,17 +611,91 @@ mod tests {
     }
 
     #[test]
-    fn a_composing_region_is_declined_and_the_text_stays() {
+    fn marking_existing_text_does_not_edit_the_field_until_replaced() {
         let mut e = editor("one two", 7);
-        assert_eq!(e.set_composing_region(4, 7), (vec![], false));
+        assert_eq!(e.set_composing_region(3, 0), (vec![], true));
+        assert_eq!(e.composing16(), (0, 3));
+        assert_eq!(e.selection16(), (7, 7));
         assert_eq!(e.editable(), "one two");
+        assert!(e.finish_composing().is_empty());
         assert_eq!(e.composing16(), (-1, -1));
         e.set_composing("x");
         assert_eq!(
             e.set_composing_region(0, 3),
-            (vec![Ime::Commit("x".into())], false),
-            "a composition in progress becomes text"
+            (vec![Ime::Commit("x".into())], true)
         );
+        assert_eq!(
+            e.commit("1"),
+            [
+                Ime::SetSelection {
+                    anchor: 0,
+                    caret: 3
+                },
+                Ime::Commit("1".into())
+            ]
+        );
+        assert_eq!(e.editable(), "1 twox");
+    }
+
+    #[test]
+    fn gboard_backspaces_a_joined_emoji_then_recomposes_the_previous_word() {
+        let text = "Cafe\u{301}👩‍🚒";
+        let mut e = editor(text, text.len());
+        e.delete_surrounding(5, 0);
+        assert_eq!(e.set_composing_region(0, 5), (vec![], true));
+        e.handled();
+        assert_eq!(e.sync(Some(&state("Cafe\u{301}", 6))), Sync::Unchanged);
+        assert_eq!(e.composing16(), (0, 5));
+        assert_eq!(
+            e.set_composing("Caf"),
+            [
+                Ime::SetSelection {
+                    anchor: 0,
+                    caret: 6
+                },
+                Ime::Preedit {
+                    text: "Caf".into(),
+                    cursor: Some((3, 3))
+                },
+            ]
+        );
+        assert_eq!(e.editable(), "Caf");
+        e.set_composing("Ca");
+        e.finish_composing();
+        assert_eq!(e.editable(), "Ca");
+    }
+
+    #[test]
+    fn a_region_moves_with_deletions_and_expires_on_an_outside_edit() {
+        let mut e = editor("x[abc]y", 3);
+        e.set_composing_region(2, 5);
+        assert_eq!(
+            e.delete_surrounding(1, 1),
+            [
+                Ime::SetSelection {
+                    anchor: 2,
+                    caret: 5
+                },
+                Ime::DeleteSurrounding {
+                    before: 1,
+                    after: 1
+                },
+                Ime::SetSelection {
+                    anchor: 2,
+                    caret: 2
+                },
+            ]
+        );
+        assert_eq!(e.editable(), "xabcy");
+        assert_eq!(e.composing16(), (1, 4));
+        for _ in 0..3 {
+            e.handled();
+        }
+        e.sync(Some(&state("new", 3)));
+        assert_eq!(e.composing16(), (-1, -1));
+        e.set_composing_region(0, 3);
+        e.set_composing("");
+        assert_eq!(e.editable(), "");
     }
 
     #[test]
