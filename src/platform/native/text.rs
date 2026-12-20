@@ -386,6 +386,43 @@ impl TextMirror {
         })
     }
 
+    /// UIKit may already report that the control resigned first responder
+    /// during the final selection change or when it tells us editing ended.
+    /// Keep the focus we told the app about until that end callback, then
+    /// send the blur after any final edit (an edit itself focuses the field).
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn observe_ios(
+        &mut self,
+        mut held: Held,
+        first: bool,
+        focused: &mut bool,
+        ended: bool,
+    ) -> Vec<super::NativeViewEvent> {
+        use super::NativeViewEvent::{Edited, Focus};
+        let mut events = Vec::new();
+        if first && !*focused && !ended {
+            *focused = true;
+            events.push(Focus(true));
+        }
+        // Not editing, it has no selection of its own: the app's stays.
+        if !first {
+            let sel = self.held().sel;
+            let fits = |i: usize| held.text.is_char_boundary(i);
+            held.sel = if fits(sel.0) && fits(sel.1) {
+                sel
+            } else {
+                (held.text.len(), held.text.len())
+            };
+        }
+        if let Some(edit) = self.observe(held) {
+            events.push(Edited(edit));
+        }
+        if ended && std::mem::take(focused) {
+            events.push(Focus(false));
+        }
+        events
+    }
+
     /// What the control holds, as far as the mirror knows.
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub(crate) fn held(&self) -> &Held {
@@ -458,6 +495,27 @@ mod tests {
             sel,
             marked,
         }
+    }
+
+    #[test]
+    fn ios_reports_blur_once_after_the_last_edit_even_if_first_responder_changed() {
+        use super::super::NativeViewEvent::{Edited, Focus};
+        let mut m = TextMirror::default();
+        m.wanted(&spec("a", 1, 1, 0));
+        let mut focused = false;
+        let mut observe = |text: &str, first, ended| {
+            m.observe_ios(held(text, (1, 1), None), first, &mut focused, ended)
+        };
+        assert_eq!(observe("a", true, false), [Focus(true)]);
+        // A last selection callback after the control resigned.
+        assert!(observe("a", false, false).is_empty());
+        assert!(matches!(
+            observe("ab", false, true).as_slice(),
+            [Edited(edit), Focus(false)] if edit.inserted == "b"
+        ));
+        assert!(observe("ab", false, true).is_empty());
+        assert_eq!(observe("ab", true, false), [Focus(true)]);
+        assert_eq!(observe("ab", false, true), [Focus(false)]);
     }
 
     #[test]

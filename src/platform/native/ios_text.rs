@@ -66,7 +66,7 @@ struct Field {
     /// Return moves focus on (the field's action is Next).
     next: bool,
     mirror: TextMirror,
-    /// It was first responder when last looked at.
+    /// A focus sent to the app or requested by it, until editing ends.
     focused: bool,
     /// What [`configure`] last set (it's set again only when that
     /// changes: a keyboard reloaded on every keystroke would lose its
@@ -162,17 +162,7 @@ extern "C" fn ended(_this: Id, _cmd: Sel, control: Id) {
     if SETTING.with(|s| s.get()) {
         return;
     }
-    poll(control);
-    let id = FIELDS.with(|f| {
-        let mut f = f.borrow_mut();
-        let field = f.get_mut(&(control as usize))?;
-        let was = std::mem::replace(&mut field.focused, false);
-        was.then_some(field.id)
-    });
-    crate::platform::native::text::trace(|| format!("ended: blur sent {}", id.is_some()));
-    if let Some(id) = id {
-        send(id, NativeViewEvent::Focus(false));
-    }
+    read_changes(control, true);
 }
 
 extern "C" fn should_return(_this: Id, _cmd: Sel, control: Id) -> bool {
@@ -366,33 +356,17 @@ unsafe fn read(control: Id) -> (Held, bool) {
 
 /// Read `control` back and tell the app what the user changed.
 fn poll(control: Id) {
+    read_changes(control, false);
+}
+
+fn read_changes(control: Id, ended: bool) {
     let found = FIELDS.with(|f| {
         let mut f = f.try_borrow_mut().ok()?;
         let field = f.get_mut(&(control as usize))?;
-        let (held, focused) = unsafe { read(control) };
-        let mut events = Vec::new();
-        if focused && !field.focused {
-            events.push(NativeViewEvent::Focus(true));
-        }
-        field.focused = focused;
-        // Not editing, it has no selection of its own: the app's stays.
-        let held = if focused {
-            held
-        } else {
-            let sel = field.mirror.held().sel;
-            let fits = |i: usize| i <= held.text.len() && held.text.is_char_boundary(i);
-            Held {
-                sel: if fits(sel.0) && fits(sel.1) {
-                    sel
-                } else {
-                    (held.text.len(), held.text.len())
-                },
-                ..held
-            }
-        };
-        if let Some(edit) = field.mirror.observe(held) {
-            events.push(NativeViewEvent::Edited(edit));
-        }
+        let (held, first) = unsafe { read(control) };
+        let events = field
+            .mirror
+            .observe_ios(held, first, &mut field.focused, ended);
         Some((field.id, events))
     });
     if let Some((id, events)) = found {
