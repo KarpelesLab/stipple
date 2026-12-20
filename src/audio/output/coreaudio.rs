@@ -379,6 +379,8 @@ mod ios {
 
     /// `AVAudioSessionCategoryOptionDuckOthers`.
     const DUCK_OTHERS: usize = 0x2;
+    /// `AVAudioSessionInterruptionTypeEnded`.
+    const INTERRUPTION_ENDED: usize = 0;
     /// `AVAudioSessionInterruptionTypeBegan`.
     const INTERRUPTION_BEGAN: usize = 1;
     /// `AVAudioSessionInterruptionOptionShouldResume`.
@@ -462,7 +464,7 @@ mod ios {
         };
         if kind == INTERRUPTION_BEGAN {
             session::system(Signal::Began);
-        } else {
+        } else if kind == INTERRUPTION_ENDED {
             let options = key(unsafe { AVAudioSessionInterruptionOptionKey }).unwrap_or(0);
             session::system(Signal::Ended {
                 should_resume: options & SHOULD_RESUME != 0,
@@ -534,5 +536,91 @@ mod ios {
                     (observer: Id, selector: Sel, notification: Id, s: Id) -> ());
             }
         });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::audio::{Audio, session::Interruption};
+        use crate::platform::native::objc::with_pool;
+
+        // Post through Foundation so a wrong selector, sender, name, key
+        // or NSNumber conversion fails the test. Delivery is synchronous.
+        fn post(name: Id, sender: Id, fields: &[(Id, usize)]) {
+            unsafe {
+                let center = msg!(class("NSNotificationCenter"), "defaultCenter", () -> Id);
+                let mut info = std::ptr::null_mut();
+                if !fields.is_empty() {
+                    info = msg!(class("NSMutableDictionary"), "dictionary", () -> Id);
+                    for &(key, value) in fields {
+                        let n = msg!(class("NSNumber"), "numberWithUnsignedInteger:",
+                            (value: usize) -> Id);
+                        msg!(info, "setObject:forKey:", (n: Id, key: Id) -> ());
+                    }
+                }
+                msg!(center, "postNotificationName:object:userInfo:",
+                    (name: Id, sender: Id, info: Id) -> ());
+            }
+        }
+
+        #[test]
+        fn session_notifications() {
+            use Interruption::{Began, Ended, OutputRemoved};
+            let _lock = crate::audio::output::lock(&crate::platform::frame::SUSPEND_TEST_LOCK);
+            with_pool(|| {
+                let sender = session();
+                assert!(!sender.is_null());
+                // A simulator without an audio device can still exercise
+                // the native observer. Use a silent mixer for this test.
+                observe(sender);
+                let audio = Audio::with_null_output();
+                let policy = session::policy();
+                session::set_policy(policy.pause_when_unplugged(true));
+                let (tx, rx) = std::sync::mpsc::channel();
+                let id = session::on_interruption(move |event| {
+                    let _ = tx.send((event, session::output_paused()));
+                });
+
+                let ended = |should_resume| Ended { should_resume };
+                let interrupt = unsafe { AVAudioSessionInterruptionNotification };
+                let kind = unsafe { AVAudioSessionInterruptionTypeKey };
+                let options = unsafe { AVAudioSessionInterruptionOptionKey };
+                let route = unsafe { AVAudioSessionRouteChangeNotification };
+                let reason = unsafe { AVAudioSessionRouteChangeReasonKey };
+                let reset = unsafe { AVAudioSessionMediaServicesWereResetNotification };
+
+                post(interrupt, sender, &[(kind, 1)]);
+                assert_eq!(rx.try_recv().unwrap(), (Began, true));
+                // Missing or unknown types mustn't release the hold.
+                post(interrupt, sender, &[]);
+                post(interrupt, sender, &[(kind, 99), (options, 1)]);
+                assert!(session::is_interrupted() && rx.try_recv().is_err());
+                post(interrupt, sender, &[(kind, 0), (options, 1)]);
+                assert_eq!(rx.try_recv().unwrap(), (ended(true), false));
+
+                // No ShouldResume bit: wait for the listener.
+                post(interrupt, sender, &[(kind, 1)]);
+                post(interrupt, sender, &[(kind, 0)]);
+                assert_eq!(rx.try_recv().unwrap(), (Began, true));
+                assert_eq!(rx.try_recv().unwrap(), (ended(false), true));
+                session::resume();
+                assert!(!session::output_paused());
+
+                post(route, sender, &[(reason, 1)]); // new device available
+                assert!(!audio.is_paused() && rx.try_recv().is_err());
+                post(route, sender, &[(reason, 2)]); // old device unavailable
+                assert_eq!(rx.try_recv().unwrap(), (OutputRemoved, false));
+                assert!(audio.is_paused());
+
+                // A reset ends the interruption but keeps the mixer's pause.
+                post(interrupt, sender, &[(kind, 1)]);
+                post(reset, sender, &[]);
+                assert_eq!(rx.try_recv().unwrap(), (Began, true));
+                assert_eq!(rx.try_recv().unwrap(), (ended(true), false));
+                assert!(audio.is_paused() && rx.try_recv().is_err());
+                assert!(session::remove_handler(id));
+                session::set_policy(policy);
+            });
+        }
     }
 }
