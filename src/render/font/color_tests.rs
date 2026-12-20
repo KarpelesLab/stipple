@@ -204,6 +204,51 @@ fn ligature_lookups_apply_in_turn() {
     assert_eq!(ids("XY"), [2]);
 }
 
+/// Like Segoe UI Emoji and Noto Color Emoji: both have the letters,
+/// but only the second face has the flag.
+#[test]
+fn a_color_fallback_can_join_a_flag_the_first_face_draws_as_letters() {
+    let chars = ['\u{1F1EF}', '\u{1F1F5}'];
+    let flag = "\u{1F1EF}\u{1F1F5}";
+    let letters = Font::from_bytes(ttf_with("Letters", chars, colr_v0())).unwrap();
+    let mut tables = colr_v0();
+    tables.extend(gsub_with(b"liga", [1, 2, 1], [2, 2, 2]));
+    let joined = Font::from_bytes(ttf_with("Flags", chars, tables)).unwrap();
+    let split = letters.shaped_run(flag, 40.0);
+    assert!(split.missing_emoji && !split.missing);
+    assert_eq!(split.glyphs.len(), 2);
+    for (font, face) in [
+        (letters.with_fallback(&joined), 1),
+        (joined.with_fallback(&letters), 0),
+    ] {
+        let run = font.with_system_fallbacks();
+        let flag = run.shaped_run(flag, 40.0);
+        assert!(!flag.missing_emoji);
+        assert_eq!(flag.glyphs.len(), 1);
+        assert_eq!(flag.glyphs[0].face_idx, face);
+        assert!(
+            run.chain().system.is_empty(),
+            "no need to load another font"
+        );
+    }
+
+    // With no flag, prefer both letters to a box for the second one.
+    let partial = Font::from_bytes(ttf_with("J", [chars[0], 'b'], colr_v0())).unwrap();
+    let run = partial.with_fallback(&letters).shaped_run(flag, 40.0);
+    assert!(run.missing_emoji && !run.missing);
+    assert!(run.glyphs.iter().all(|g| g.face_idx == 1));
+}
+
+#[test]
+fn a_plain_black_flag_does_not_cover_a_tag_sequence() {
+    let font = Font::from_bytes(ttf_with("Black flag", ['\u{1F3F4}', 'a'], colr_v0())).unwrap();
+    let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+    assert!(!font.shaped_run("\u{1F3F4}", 40.0).missing_emoji);
+    let run = font.shaped_run(england, 40.0);
+    assert_eq!(run.glyphs.len(), 1);
+    assert!(run.missing_emoji);
+}
+
 /// Apple Color Emoji (`sbix`) draws emoji in color, where the system has
 /// it.
 #[test]

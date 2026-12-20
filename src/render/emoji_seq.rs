@@ -5,7 +5,7 @@
 //! an emoji by default (U+1F600, not U+263A without its selector).
 //!
 //! Shaping finds them so a whole sequence goes to one face, the color font
-//! that has its first character, rather than each character to the first
+//! that can join its characters, rather than each character to the first
 //! face that has it (the ZWJ from the text font, the selector from a symbol
 //! font), which would keep the font's ligature from forming.
 
@@ -27,7 +27,7 @@ pub(crate) fn is_modifier(c: char) -> bool {
 }
 
 /// A tag character (subdivision flags: England, Scotland, Wales).
-fn is_tag(c: char) -> bool {
+pub(crate) fn is_tag(c: char) -> bool {
     ('\u{E0020}'..='\u{E007F}').contains(&c)
 }
 

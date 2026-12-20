@@ -58,8 +58,24 @@ fn common_tables(family: &str, chars: [char; 2]) -> Vec<(&'static [u8; 4], Vec<u
     ]
 }
 
-/// A format-4 `cmap` mapping each character to its glyph (BMP only).
+/// A format-4 `cmap` for BMP characters, format 12 for emoji above it.
 fn cmap(map: &[(char, u16)]) -> Vec<u8> {
+    if map.iter().any(|&(c, _)| c as u32 > 0xFFFF) {
+        // One Windows Unicode full repertoire subtable, one group per glyph.
+        let mut out = [be16(0), be16(1), be16(3), be16(10)].concat();
+        let n = map.len() as u32;
+        for v in [12, 12 << 16, 16 + 12 * n, 0, n] {
+            out.extend(v.to_be_bytes());
+        }
+        let mut groups = map.to_vec();
+        groups.sort();
+        for (c, gid) in groups {
+            for v in [c as u32, c as u32, u32::from(gid)] {
+                out.extend(v.to_be_bytes());
+            }
+        }
+        return out;
+    }
     let mut segs: Vec<(u16, u16)> = map.iter().map(|&(c, g)| (c as u16, g)).collect();
     segs.sort();
     let n = segs.len() + 1; // and the 0xFFFF terminator

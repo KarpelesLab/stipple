@@ -299,11 +299,9 @@ Many emoji are several characters drawn as one glyph: a skin tone after a
 hand (👍🏽), two regional indicators making a flag (🇯🇵), a keycap (1️⃣), people
 and objects joined by zero-width joiners (👩🏽‍💻, 🏳️‍🌈), tag characters
 (England's flag), a selector asking for the emoji form (❤️). Shaping finds
-these sequences in the text and gives each whole sequence to the first
-color font in the chain that has its first character, rather than each
-character to the first font that has it (the joiner from the text font, a
-digit from the text font, the selector from a symbol font), so the emoji
-font's ligature can form:
+each sequence and tries it as a whole in the color fonts, in fallback
+order. The first font that joins the sequence wins. This keeps the digit,
+selector and enclosing mark of a keycap together in one font.
 
 - Noto Color Emoji and Segoe UI Emoji list their sequences in `GSUB`
   (ligatures, and for Segoe UI Emoji's couples, chained substitutions into
@@ -320,14 +318,18 @@ Joiners and selectors left over when the font has no glyph for a sequence
 are dropped, so an unknown ZWJ sequence shows as its emoji side by side.
 A lone emoji drawn as an emoji by default (😀, not ☺ without its selector)
 is also drawn from the color font, even when the text font has a
-monochrome one. Text with a sequence loads the system's `emoji` family if
-the chain doesn't have it yet, even when the text font covers every
-character (the digit and the keycap mark of 1️⃣).
+monochrome one.
 
-Text without a pictograph, a regional indicator or a keycap mark (any
-ASCII text, most of a UI's) skips the search for sequences altogether, and
-the shaping cache remembers whether a run may have one, so a cached run
-costs nothing more for it.
+When system fallbacks are enabled, a sequence the app's fonts cannot join
+loads the system's `emoji` family. On Windows, Segoe UI Emoji has the letters
+of a country code but lacks national flags. If a sequence still needs a
+fallback, Stipple tries Noto Color Emoji when installed or available via
+`STIPPLE_FONT_DIRS`. Without a font that joins 🇯🇵, it displays as JP.
+The two letters still take a single caret step.
+
+Text without a pictograph, a regional indicator or a keycap mark skips
+the search for sequences. The shaping cache remembers which runs still
+need an emoji fallback.
 
 A selector asking for the text form (U+FE0E, ❤︎) keeps the character out of
 the color font where a text or symbol font has it, drawn in the text's
@@ -368,24 +370,20 @@ points but not whole clusters, as each platform's own fields do; see
 
 ### Checked on each system's font
 
-`fontdemo --emoji` draws each kind of sequence through the system's fonts
-and checks it is one emoji wide, in color, and one character to the caret
-(a click anywhere along it lands before or after it); CI runs it on Linux
-(Noto Color Emoji), Windows (Segoe UI Emoji, which has no country flags:
-they stay letters there) and macOS (Apple Color Emoji). The unit tests ask
-the same of whichever of the three fonts is installed, and build `morx`
-tables by hand for the rest. `fontdemo --emoji --emoji-sweep
-emoji-test.txt` reports how many sequences of Unicode's list draw as one
-emoji: with Noto Color Emoji, all 2760 of Emoji 17.0's.
+`fontdemo --emoji` draws each sequence through the system fonts on Linux,
+Windows and macOS. It checks for visible ink and verifies that every click
+lands before or after the entire sequence. It checks width and color for
+supported glyphs, allowing gray family silhouettes and a black pirate flag.
+On Windows with Segoe UI Emoji alone, the country flag and wider family
+still have to draw and pass the caret checks. A second Windows run adds
+Noto Color Emoji and uses `--require-flags` to check that 🇯🇵 appears in
+color and England’s flag differs from the plain black flag.
 
-What has run where: the joining and the color of a skin tone, a flag, a
-keycap, ZWJ sequences, a tag flag and a heart, on all three fonts in CI.
-The caret's stops and the sequences added with them (two people holding
-hands with two skin tones, a firefighter, the `#` keycap, a family, the
-pirate flag) only with Noto Color Emoji so far, on a Linux desktop: on
-Windows and macOS `fontdemo --emoji` and the unit tests print those
-results without failing on them, until they have been seen to pass on
-Segoe UI Emoji and Apple Color Emoji in CI.
+The unit tests build small color fonts to check fallback order and run
+against installed emoji fonts. `fontdemo --emoji --emoji-sweep emoji-test.txt`
+reports how many sequences of Unicode's list draw as one emoji and take
+one caret step. With Noto Color Emoji this covers all 2760 sequences of
+Emoji 17.0.
 
 ## Limits
 

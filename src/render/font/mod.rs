@@ -18,7 +18,7 @@ pub(crate) mod cff_tests;
 #[cfg(test)]
 mod color_tests;
 
-use crate::render::text::{Font, FontError, ShapeCache};
+use crate::render::text::{Font, FontError, ShapeCache, Shaped};
 use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
 use sfnt::{FaceInfo, RawMetrics};
 use std::collections::HashMap;
@@ -620,9 +620,10 @@ impl Font {
     }
 
     /// This font with `fallback` consulted, after its existing fallbacks, for
-    /// characters it has no glyph for (CJK, emoji, symbols). The fallback is
-    /// drawn in whatever style this font is drawn in, from its own faces for
-    /// that style.
+    /// characters it has no glyph for (CJK, emoji, symbols). An emoji
+    /// sequence can use a fallback even if this font has all its parts:
+    /// the first color font that joins them is used. The fallback is drawn
+    /// in the same style, from its own faces for that style.
     ///
     /// This makes a new font, loading its faces again: build it once (at
     /// startup, or in the app's state), not in a view function.
@@ -654,7 +655,9 @@ impl Font {
     /// it has no glyph for: whichever of [`from_family`](Self::from_family)'s
     /// generic families this system has. Each is loaded the first time text
     /// needs it, so a font that never draws Japanese never loads a CJK font
-    /// (they are large: 5 to 20 MB each).
+    /// (they are large: 5 to 20 MB each). On Windows an emoji sequence
+    /// Segoe UI Emoji cannot join, such as a country flag, also tries
+    /// Noto Color Emoji if installed.
     ///
     /// [`Font::system_default`] has them already.
     pub fn with_system_fallbacks(&self) -> Font {
@@ -673,14 +676,14 @@ impl Font {
 
     /// [`shape_cached`](Self::shape_cached)'s run as the cache shares it,
     /// with its width, for callers that only read it.
-    pub(crate) fn shaped_run(&self, text: &str, size_px: f64) -> Arc<crate::render::text::Shaped> {
+    pub(crate) fn shaped_run(&self, text: &str, size_px: f64) -> Arc<Shaped> {
         let shapes = &self.variant.shapes;
         let mut shaped = shapes.shape(|| self.chain(), text, size_px);
         // A few rounds: Hangul tries the CJK family, then a Korean one.
         for _ in 0..3 {
             if !self.family.system_fallbacks
-                || !(shaped.missing || (shaped.emoji && self.wants_color_emoji(text)))
-                || !self.load_system_fallbacks(text)
+                || !(shaped.missing || shaped.missing_emoji)
+                || !self.load_system_fallbacks(text, &shaped)
             {
                 break;
             }
@@ -689,45 +692,43 @@ impl Font {
         shaped
     }
 
-    /// Whether `text` has an emoji sequence (a keycap, a flag, an emoji
-    /// with its selector …) and the system's emoji family hasn't been
-    /// tried: its characters may all be in the text font (digits, a
-    /// monochrome heart), but the sequence asks for the color emoji.
-    fn wants_color_emoji(&self, text: &str) -> bool {
-        crate::render::emoji_seq::may_have_sequences(text)
-            && !self.chain().system.contains(&"emoji")
-            && !crate::render::emoji_seq::sequences(text).is_empty()
-    }
-
-    /// Add to the chain the system fallbacks `text`'s missing characters
-    /// need and that haven't been tried, and the emoji family for its
-    /// emoji sequences. Whether the chain grew.
-    fn load_system_fallbacks(&self, text: &str) -> bool {
+    /// Add the system fallbacks for missing characters and sequences to
+    /// the chain, skipping any already tried. Whether the chain grew.
+    fn load_system_fallbacks(&self, text: &str, shaped: &Shaped) -> bool {
         let chain = self.chain();
         let mut want: Vec<&'static str> = Vec::new();
-        let mut checked: Vec<char> = Vec::new();
-        for c in text.chars() {
-            let Some(generic) = system_fallback_for(c, &chain.system) else {
-                continue;
-            };
-            if want.contains(&generic) || checked.contains(&c) {
-                continue;
-            }
-            checked.push(c);
-            let covered = (0..chain.len()).any(|i| {
-                chain
-                    .face(i as u16)
-                    .with_font(|f| f.glyph_index(c))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|g| g != 0)
-            });
-            if !covered {
-                want.push(generic);
+        // All the characters may have glyphs already, such as the
+        // regional indicators in Segoe UI Emoji. Only try Noto if the
+        // system emoji family hasn't joined the whole sequence.
+        if shaped.missing_emoji {
+            if !chain.system.contains(&"emoji") {
+                want.push("emoji");
+            } else if cfg!(windows) && !chain.system.contains(&"Noto Color Emoji") {
+                want.push("Noto Color Emoji");
             }
         }
-        if !want.contains(&"emoji") && self.wants_color_emoji(text) {
-            want.push("emoji");
+        if shaped.missing {
+            let mut checked: Vec<char> = Vec::new();
+            for c in text.chars() {
+                let Some(generic) = system_fallback_for(c, &chain.system) else {
+                    continue;
+                };
+                if want.contains(&generic) || checked.contains(&c) {
+                    continue;
+                }
+                checked.push(c);
+                let covered = (0..chain.len()).any(|i| {
+                    chain
+                        .face(i as u16)
+                        .with_font(|f| f.glyph_index(c))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|g| g != 0)
+                });
+                if !covered {
+                    want.push(generic);
+                }
+            }
         }
         // While this thread takes text input, a fallback that isn't ready
         // loads in the background (see `warm`): the text goes without it

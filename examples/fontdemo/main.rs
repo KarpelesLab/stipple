@@ -16,7 +16,8 @@
 //! `--emoji` checks emoji sequences instead (see `emoji.rs`): skin tones,
 //! flags, keycaps and ZWJ sequences each drawn as one glyph, in color,
 //! through the system's fonts; it prints `fontdemo: emoji ok` and exits.
-//! `--emoji-png PATH` saves them in a strip.
+//! `--emoji-png PATH` saves them in a strip. `--require-flags` checks for
+//! national and subdivision flags, including on Windows with a fallback.
 //! `--emoji-sweep FILE` (with `--emoji`) first reports how many sequences
 //! of a Unicode `emoji-test.txt` draw as one emoji.
 //!
@@ -265,7 +266,8 @@ fn main() {
         {
             println!("fontdemo: emoji sweep: {e}");
         }
-        match emoji::check(out.map(String::as_str)) {
+        let require_flags = args.iter().any(|a| a == "--require-flags");
+        match emoji::check(out.map(String::as_str), require_flags) {
             Ok(()) => println!("fontdemo: emoji ok"),
             Err(e) => {
                 println!("fontdemo: emoji FAILED: {e}");

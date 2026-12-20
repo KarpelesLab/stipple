@@ -89,9 +89,8 @@ pub(crate) struct Shaped {
     /// Whether a glyph is missing from every face (a system fallback may
     /// have it).
     pub(crate) missing: bool,
-    /// Whether the text may hold an emoji sequence (the system's emoji
-    /// family may draw it).
-    pub(crate) emoji: bool,
+    /// Whether an emoji sequence failed to join in any color face.
+    pub(crate) missing_emoji: bool,
 }
 
 impl ShapeCache {
@@ -118,11 +117,11 @@ impl ShapeCache {
         {
             return hit.clone();
         }
-        let glyphs = super::shaping::shape(&chain(), text, size_px as f32);
+        let (glyphs, missing_emoji) = super::shaping::shape(&chain(), text, size_px as f32);
         let shaped = Arc::new(Shaped {
             width: glyphs.iter().map(|g| g.x_advance).sum::<f32>() as f64,
             missing: glyphs.iter().any(|g| g.glyph_id == 0),
-            emoji: super::emoji_seq::may_have_sequences(text),
+            missing_emoji,
             glyphs,
         });
         if let Ok(mut map) = self.0.lock() {

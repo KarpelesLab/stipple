@@ -168,34 +168,37 @@ fn face_shaping(face: &oxideav_scribe::Face) -> Arc<FaceShaping> {
 }
 
 /// `text` shaped through `chain` at `size_px`, with the default features
-/// only.
-pub(crate) fn shape(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyph> {
+/// only. Also reports whether any emoji sequence still needs a fallback.
+pub(crate) fn shape(chain: &FaceChain, text: &str, size_px: f32) -> (Vec<PositionedGlyph>, bool) {
     if text.is_empty() || size_px <= 0.0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let sequences = emoji_seq::sequences(text);
     if sequences.is_empty() {
-        return shape_text(chain, text, size_px);
+        return (shape_text(chain, text, size_px), false);
     }
     // Each emoji sequence on its own, in the color face that has it; the
     // text between them as usual.
     let mut out = Vec::new();
     let mut at = 0;
+    let mut missing_emoji = false;
     for seq in sequences {
         let piece = &text[seq.clone()];
-        let Some(mut glyphs) = shape_sequence(chain, piece, size_px) else {
+        let Some(mut run) = shape_sequence(chain, piece, size_px) else {
+            missing_emoji = true;
             continue; // no color face has it: shaped with the text around it
         };
+        missing_emoji |= !run.joined;
         if at < seq.start {
             out.append(&mut shape_text(chain, &text[at..seq.start], size_px));
         }
-        out.append(&mut glyphs);
+        out.append(&mut run.glyphs);
         at = seq.end;
     }
     if at < text.len() {
         out.append(&mut shape_text(chain, &text[at..], size_px));
     }
-    out
+    (out, missing_emoji)
 }
 
 /// `text` (no emoji sequence in it, or none a color face has) shaped
@@ -329,27 +332,50 @@ fn shape_run(
     position(font, &shaped, &components, scale, face_idx, info)
 }
 
-/// Emoji sequence `seq` shaped in the first color face of `chain` that has
-/// its first character, so the face's ligature (from `GSUB` or `morx`) can
-/// draw it as one glyph. `None` when no color face has it.
-///
+struct Sequence {
+    glyphs: Vec<PositionedGlyph>,
+    joined: bool,
+}
+
+/// The first color face that joins the whole sequence wins. Segoe UI Emoji
+/// has regional indicators but no country flags: keep its letters only if
+/// no later face joins them. Prefer parts to missing-glyph boxes.
+fn shape_sequence(chain: &FaceChain, seq: &str, size_px: f32) -> Option<Sequence> {
+    let mut parts = None;
+    let mut incomplete = None;
+    for face_idx in 0..chain.len() as u16 {
+        let Some(run) = sequence_in_face(chain, face_idx, seq, size_px) else {
+            continue;
+        };
+        if run.glyphs.iter().any(|g| g.glyph_id == 0) {
+            incomplete.get_or_insert(Sequence {
+                joined: false,
+                ..run
+            });
+        } else if run.joined {
+            return Some(run);
+        } else {
+            parts.get_or_insert(run);
+        }
+    }
+    parts.or(incomplete)
+}
+
 /// Selectors and joiners the face doesn't map are left out. The sequence
 /// is tried with the face's own selector glyphs and without them (fonts
 /// list their sequences either way; HarfBuzz skips them when matching),
 /// and the form with fewer glyphs wins. What joiners and selectors are
 /// left (a ZWJ sequence the font lacks draws as its parts) are dropped.
-fn shape_sequence(chain: &FaceChain, seq: &str, size_px: f32) -> Option<Vec<PositionedGlyph>> {
-    let first = seq.chars().next()?;
-    let face_idx = (0..chain.len() as u16).find(|&i| {
-        let face = chain.face(i);
-        face_shaping(face).color
-            && face
-                .with_font(|f| f.glyph_index(first).is_some_and(|g| g != 0))
-                .unwrap_or(false)
-    })?;
+fn sequence_in_face(chain: &FaceChain, face_idx: u16, seq: &str, size_px: f32) -> Option<Sequence> {
     let face = chain.face(face_idx);
     let info = face_shaping(face);
+    if !info.color {
+        return None;
+    }
     face.with_font(|font| {
+        let base = font
+            .glyph_index(seq.chars().next()?)
+            .filter(|&gid| gid != 0)?;
         let chars: Vec<char> = seq.chars().collect();
         // Each character with its glyph, and its glyph for the selector
         // after it (`cmap` format 14) where the font has one.
@@ -414,7 +440,16 @@ fn shape_sequence(chain: &FaceChain, seq: &str, size_px: f32) -> Option<Vec<Posi
         }
         let mut best = best.unwrap_or_default();
         best.retain(|g| !invisible.contains(&g.glyph_id));
-        best
+        // Segoe can draw one emoji in several overlaid layers. Only one
+        // advances. Ignoring a subdivision flag's tags also leaves one
+        // advance, but the unchanged black flag gives it away.
+        let joined = best.iter().filter(|g| g.x_advance > 0.0).count() == 1
+            && !(seq.chars().any(emoji_seq::is_tag) && best.iter().any(|g| g.glyph_id == base));
+        Some(Sequence {
+            glyphs: best,
+            joined,
+        })
     })
     .ok()
+    .flatten()
 }

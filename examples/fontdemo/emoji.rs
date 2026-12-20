@@ -9,7 +9,9 @@
 //! color, and one character to the caret (a click lands before or after it,
 //! never inside). With Segoe UI Emoji the country flag may draw as letters
 //! and the family may be wider. Both must still draw and have the same
-//! caret stops as on other systems.
+//! caret stops as on other systems. With `--require-flags` (Windows CI
+//! with Noto Color Emoji available as a fallback), the country flag must
+//! be in color and the tag flag must differ from a plain black flag.
 //!
 //! A heart with the text selector (U+FE0E) is reported, not checked: it is
 //! drawn in the text's color where a text font has it. `--emoji-sweep FILE`
@@ -33,14 +35,13 @@ enum Appearance {
 
 use Appearance::{Colored, Joined, Report};
 
+const JAPAN: &str = "\u{1F1EF}\u{1F1F5}";
+const ENGLAND: &str = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+
 const SEQUENCES: &[(&str, &str, Appearance)] = &[
     ("grinning face", "\u{1F600}", Colored),
     ("skin tone", "\u{1F44D}\u{1F3FD}", Colored),
-    (
-        "flag",
-        "\u{1F1EF}\u{1F1F5}",
-        if cfg!(windows) { Report } else { Colored },
-    ),
+    ("flag", JAPAN, Colored),
     ("keycap", "1\u{FE0F}\u{20E3}", Colored),
     (
         "technologist",
@@ -57,11 +58,7 @@ const SEQUENCES: &[(&str, &str, Appearance)] = &[
         "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
         Colored,
     ),
-    (
-        "England",
-        "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
-        Colored,
-    ),
+    ("England", ENGLAND, Colored),
     ("heart", "\u{2764}\u{FE0F}", Colored),
     (
         "people holding hands",
@@ -123,14 +120,27 @@ fn draw(font: &Font, text: &str, width: f64) -> Pixmap {
 
 /// Run the checks, printing a line per sequence; `out` saves the strip of
 /// every sequence there.
-pub fn check(out: Option<&str>) -> Result<(), String> {
+pub fn check(out: Option<&str>, require_flags: bool) -> Result<(), String> {
     let font = Font::system_default().ok_or("no system font")?;
     let one = font.measure("\u{1F600}", SIZE).width;
     let letter = font.measure("a", SIZE).width;
     let mut failed = Vec::new();
     for &(name, seq, appearance) in SEQUENCES {
         let width = font.measure(&format!("a{seq}"), SIZE).width - letter;
-        let (marked, color) = ink(&draw(&font, seq, SIZE * 3.0));
+        let appearance = if cfg!(windows) && !require_flags && seq == JAPAN {
+            Report
+        } else {
+            appearance
+        };
+        let pm = draw(&font, seq, SIZE * 3.0);
+        let (marked, color) = ink(&pm);
+        // An unsupported tag flag can still be a single, colored glyph.
+        if seq == ENGLAND && pm == draw(&font, "\u{1F3F4}", SIZE * 3.0) {
+            println!("fontdemo: emoji England: same image as a plain black flag");
+            if require_flags {
+                failed.push(name);
+            }
+        }
         let single = (width - one).abs() < one * 0.25;
         let expected = match appearance {
             Colored => single && color > 100,
