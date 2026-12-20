@@ -1,15 +1,11 @@
 //! Transparent windows (`WindowAttributes::transparent`) and the blur behind
 //! them (`WindowAttributes::blur`).
 //!
-//! The desktop window manager draws the window's frame material into the
-//! whole client area (`DwmExtendFrameIntoClientArea` with margins of -1, "a
-//! sheet of glass"), and then uses the alpha of what the window paints there:
-//! the frame is blitted as premultiplied `B, G, R, A`, and where its alpha is
-//! below 255 the desktop shows through. On Windows 11 (22H2 on) the window can
-//! ask DWM for a system backdrop under that: the acrylic one
-//! (`DWMSBT_TRANSIENTWINDOW`) blurs what is behind the window; without blur
-//! it asks for none, so what shows through is plain. Earlier Windows have no
-//! documented blur and show the desktop through unblurred.
+//! `DwmEnableBlurBehindWindow` tells the desktop window manager to honor
+//! the client's premultiplied BGRA pixels. Since Windows 8 that API has
+//! no blur effect. For blur on Windows 11 22H2 and later we ask for the
+//! acrylic system backdrop and extend it across the client area. Extending
+//! the plain frame would blend the pixels over the title bar's solid color.
 //!
 //! Under a GPU renderer the frames go to a premultiplied swap chain that
 //! DirectComposition shows over the window (`gpu::d3d`'s `dcomp`); the
@@ -20,10 +16,20 @@ use core::ffi::c_void;
 
 /// `DWMWA_SYSTEMBACKDROP_TYPE` (Windows 11 22H2 and later).
 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-/// `DWMSBT_NONE`: no backdrop material.
-const DWMSBT_NONE: i32 = 1;
 /// `DWMSBT_TRANSIENTWINDOW`: acrylic, a blur of what is behind the window.
 const DWMSBT_TRANSIENTWINDOW: i32 = 3;
+
+const DWM_BB_ENABLE: u32 = 1;
+const DWM_BB_BLURREGION: u32 = 2;
+
+/// `DWM_BLURBEHIND` (packed in dwmapi.h).
+#[repr(C, packed)]
+struct BlurBehind {
+    flags: u32,
+    enable: i32,
+    region: *mut c_void,
+    transition_on_maximized: i32,
+}
 
 /// `MARGINS`: how far the frame reaches into the client area, from each edge;
 /// -1 everywhere for all of it.
@@ -35,7 +41,7 @@ struct Margins {
     bottom: i32,
 }
 
-/// `BLACK_BRUSH`: black is fully transparent over DWM's frame.
+/// `BLACK_BRUSH`: zero the client's pixels, including the alpha channel.
 const BLACK_BRUSH: i32 = 4;
 
 #[link(name = "user32")]
@@ -46,10 +52,13 @@ unsafe extern "system" {
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn GetStockObject(which: i32) -> *mut c_void;
+    fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> *mut c_void;
+    fn DeleteObject(object: *mut c_void) -> i32;
 }
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
+    fn DwmEnableBlurBehindWindow(hwnd: *mut c_void, settings: *const BlurBehind) -> i32;
     fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, margins: *const Margins) -> i32;
     fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *const c_void, size: u32) -> i32;
 }
@@ -63,21 +72,37 @@ pub(super) fn make_transparent(hwnd: *mut c_void, blur: bool) {
         top: -1,
         bottom: -1,
     };
-    let backdrop = if blur {
-        DWMSBT_TRANSIENTWINDOW
-    } else {
-        DWMSBT_NONE
-    };
     unsafe {
+        if blur
+            && DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                std::ptr::from_ref(&DWMSBT_TRANSIENTWINDOW).cast(),
+                4,
+            ) >= 0
+        {
+            DwmExtendFrameIntoClientArea(hwnd, &all);
+            return;
+        }
+
+        // Enable alpha for the client, with the blur region outside it.
+        // DWM copies the region during the call.
+        let region = CreateRectRgn(-1, -1, 0, 0);
+        if !region.is_null() {
+            let settings = BlurBehind {
+                flags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                enable: 1,
+                region,
+                transition_on_maximized: 0,
+            };
+            let hr = DwmEnableBlurBehindWindow(hwnd, &settings);
+            DeleteObject(region);
+            if hr >= 0 {
+                return;
+            }
+        }
+        // Keep the frame material as a last resort when client alpha fails.
         DwmExtendFrameIntoClientArea(hwnd, &all);
-        // Fails before Windows 11 22H2, which has no backdrops: the desktop
-        // shows through unblurred.
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const i32 as *const c_void,
-            4,
-        );
     }
 }
 

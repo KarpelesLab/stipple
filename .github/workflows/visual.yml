@@ -3605,9 +3605,8 @@ jobs:
           timeout 30 ./target/release/examples/canvasdemo.exe --selftest | tee canvas.log
           grep -q 'canvasdemo: selftest ok' canvas.log
 
-      # A transparent window (DWM's frame over the client area, the bitmap
-      # premultiplied): at 0% background opacity what is behind shows, at
-      # 100% the theme's background.
+      # DWM composites the client's premultiplied bitmap. At 0% opacity
+      # what is behind shows, at 100% the theme's background.
       - name: A transparent window
         shell: pwsh
         run: |
