@@ -100,7 +100,7 @@ jobs:
       - name: audiodemo selftest (ALSA, snd-dummy)
         continue-on-error: true
         run: |
-          sudo apt-get update -qq
+          bash .github/scripts/apt-update.sh -qq
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
           sudo modprobe snd-dummy || {
             sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)" && sudo modprobe snd-dummy
@@ -159,7 +159,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Xvfb, sway, xdotool, libasound and a font
         run: |
-          sudo apt-get update -qq
+          bash .github/scripts/apt-update.sh -qq
           sudo apt-get install -y -qq xvfb x11-utils xdotool sway seatd fonts-dejavu-core
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
       - name: Build for fullrust (the library with every feature, and examples)

@@ -57,7 +57,7 @@ jobs:
         run: python3 tools/site/build.py wasm
 
       - name: Install a font
-        run: sudo apt-get update && sudo apt-get install -y fonts-dejavu-core
+        run: bash .github/scripts/apt-update.sh && sudo apt-get install -y fonts-dejavu-core
 
       # binaryen's wasm-opt, which `build.py site` runs over each module (a
       # tool, not a dependency; without it the modules are copied as built).
