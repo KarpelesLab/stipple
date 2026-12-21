@@ -13,6 +13,7 @@
 //!
 //! [`Window::set_ime`]: crate::platform::Window::set_ime
 
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -26,6 +27,11 @@ use crate::platform::input_hints::android;
 use crate::platform::window::ImeState;
 
 static EDITOR: Mutex<Editor> = Mutex::new(Editor::EMPTY);
+
+thread_local! {
+    // InputConnection callbacks and IMM notifications run on the main thread.
+    static BATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
 
 /// Whether a text input has focus, so the keyboard should show and the view
 /// is a text editor.
@@ -79,17 +85,21 @@ pub(super) fn set_text_input(active: bool) -> bool {
 pub(super) fn key_typed() -> Vec<crate::platform::event::Ime> {
     let edits = editor().key_typed();
     if !edits.is_empty() {
-        let current = super::CURRENT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(instance) = current {
-            instance.request(|r| {
-                r.ime.get_or_insert(Sync::Selection);
-            });
-        }
+        request_selection();
     }
     edits
+}
+
+fn request_selection() {
+    let current = super::CURRENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(instance) = current {
+        instance.request(|r| {
+            r.ime.get_or_insert(Sync::Selection);
+        });
+    }
 }
 
 /// The key has reached the field, including one that moved no caret.
@@ -126,6 +136,8 @@ pub(super) fn notify(jni: &Jni, what: Sync) -> bool {
         let imm = input_method_manager(jni, host.activity.get())?;
         match what {
             Sync::Unchanged => Some(()),
+            // endBatchEdit will report the final selection and marked span.
+            Sync::Selection if BATCH_DEPTH.get() > 0 => Some(()),
             Sync::Restart => jni.call_void(
                 imm,
                 c"restartInput",
@@ -216,6 +228,13 @@ pub(super) fn self_test(jni: &Jni) {
                 "inputType 0x{input_type:x}, imeOptions 0x{ime_options:x}, action {action}"
             ));
         }
+        // Keyboards bracket a sequence of edits, sometimes with nested
+        // batches. Only the outermost end should report no batch left.
+        let begin = || jni.call_bool(ic, c"beginBatchEdit", c"()Z", &[]);
+        let end = || jni.call_bool(ic, c"endBatchEdit", c"()Z", &[]);
+        if !begin()? || !begin()? {
+            return None;
+        }
         let text = |s: &str| jni.string16(s);
         let seq = c"(Ljava/lang/CharSequence;I)Z";
         jni.call_bool(
@@ -245,6 +264,9 @@ pub(super) fn self_test(jni: &Jni) {
             &[JValue { i: 2 }, JValue { i: 0 }],
         )?;
         let deleted = before(jni, ic)?;
+        if !end()? {
+            return None;
+        }
         // Select the joined emoji, then delete just the two UTF-16 units
         // after the selection. The next composition replaces the emoji.
         let start = deleted.encode_utf16().count() as i32;
@@ -289,6 +311,9 @@ pub(super) fn self_test(jni: &Jni) {
             &[JValue { l: text("!")? }, JValue { i: 1 }],
         )?;
         jni.call_bool(ic, c"finishComposingText", c"()Z", &[])?;
+        if end()? {
+            return None;
+        }
         let finished = before(jni, ic)?;
         Some(format!(
             "inputType 0x{input_type:x}, imeOptions 0x{ime_options:x}, composing {composing:?}, \
@@ -316,8 +341,17 @@ fn before(jni: &Jni, ic: JObject) -> Option<String> {
 
 /// Send the editor's edits to the field.
 fn send(events: Vec<crate::platform::event::Ime>) {
+    if events.is_empty() {
+        return;
+    }
     for ime in events {
         post_command(Command::Ime(ime));
+    }
+    // The editor already mirrors these changes. The field echoing them
+    // back won't trigger Sync::Selection, but Android still needs the
+    // new caret and composing range to interpret the next keystroke.
+    if BATCH_DEPTH.get() == 0 {
+        request_selection();
     }
 }
 
@@ -370,6 +404,7 @@ pub(super) unsafe extern "C" fn on_create_input_connection(
                 c"(Landroid/view/View;Z)V",
                 &[JValue { l: this }, JValue { z: 0 }],
             )?;
+            BATCH_DEPTH.set(0);
             log(&format!(
                 "stipple: input connection created (inputType 0x{input_type:x}, \
                  imeOptions 0x{ime_options:x}, selection {start}..{end})"
@@ -387,6 +422,23 @@ fn text_of(env: Env, cs: JObject) -> Option<String> {
 /// A Java string to return as a `CharSequence`.
 fn java_string(env: Env, s: Option<String>) -> JObject {
     unsafe { jni::in_native_object(env, |jni| jni.string16(&s?)) }
+}
+
+pub(super) unsafe extern "C" fn begin_batch_edit(_env: Env, _this: JObject) -> u8 {
+    BATCH_DEPTH.set(BATCH_DEPTH.get().saturating_add(1));
+    1
+}
+
+pub(super) unsafe extern "C" fn end_batch_edit(_env: Env, _this: JObject) -> u8 {
+    let Some(depth) = BATCH_DEPTH.get().checked_sub(1) else {
+        return 0;
+    };
+    BATCH_DEPTH.set(depth);
+    if depth == 0 {
+        request_selection();
+    }
+    // Android asks whether a surrounding batch is still open.
+    u8::from(depth != 0)
 }
 
 pub(super) unsafe extern "C" fn commit_text(
