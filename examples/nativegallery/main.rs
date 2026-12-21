@@ -247,6 +247,29 @@ fn gallery() -> Gallery {
     }
 }
 
+// The live test relies on the second select losing keyboard focus
+// before UIKit is asked to open its menu.
+#[cfg(all(test, not(target_os = "windows")))]
+#[test]
+fn tab_order_around_the_name_field() {
+    let mut app = App::new(
+        Gallery {
+            test: true,
+            extras: true,
+            ..gallery()
+        },
+        view,
+    )
+    .logical_size(Size::new(360.0, 680.0));
+    assert!(app.focus_next());
+    assert!(app.find(Role::TextField, "Name").unwrap().focused);
+    assert!(app.focus_prev());
+    assert!(app.find(Role::ComboBox, "Size 2").unwrap().focused);
+    assert!(app.focus_next());
+    assert!(app.focus_next());
+    assert!(app.find(Role::Button, "Save").unwrap().focused);
+}
+
 fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     {
