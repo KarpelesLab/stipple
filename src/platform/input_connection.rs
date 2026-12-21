@@ -125,8 +125,7 @@ impl Editor {
     }
 
     /// The whole editable, as the input method sees it.
-    #[cfg(test)]
-    pub(crate) fn editable(&self) -> String {
+    fn editable(&self) -> String {
         let (before, selected, after) = self.parts();
         format!("{before}{selected}{after}")
     }
@@ -394,20 +393,24 @@ impl Editor {
     /// after a hardware keystroke. Merely marking a word must not remove
     /// it from the app or move the caret, and finishing it is a no-op.
     pub(crate) fn set_composing_region(&mut self, start: usize, end: usize) -> (Vec<Ime>, bool) {
-        let edits = self.finish_composing();
         if !self.focused || self.stale {
-            return (edits, false);
+            return (vec![], false);
         }
-        let a = super::input::utf16_to_byte(&self.text, start);
-        let b = super::input::utf16_to_byte(&self.text, end);
-        // A replacement must never target a different substring. The
-        // field can only select whole clusters for the next preedit.
-        if a != b
-            && (!crate::render::grapheme::is_boundary(&self.text, a)
-                || !crate::render::grapheme::is_boundary(&self.text, b))
-        {
-            return (edits, false);
-        }
+        // After deleting an emoji, Gboard can mark the preceding word
+        // and then repeat the request with offsets from before deletion.
+        // Validate against the current editable before touching the mark.
+        // Clipping the stale range to the end would clear the valid one.
+        let composing = self.is_composing().then(|| self.editable());
+        let text = composing.as_deref().unwrap_or(&self.text);
+        let endpoint = |units| {
+            let at = super::input::utf16_to_byte(text, units);
+            (len16(&text[..at]) == units && crate::render::grapheme::is_boundary(text, at))
+                .then_some(at)
+        };
+        let (Some(a), Some(b)) = (endpoint(start), endpoint(end)) else {
+            return (vec![], false);
+        };
+        let edits = self.finish_composing();
         self.region = (a != b).then_some((a.min(b), a.max(b)));
         (edits, true)
     }
@@ -694,6 +697,11 @@ mod tests {
         assert_eq!(e.set_composing_region(0, 5), (vec![], true));
         e.handled();
         assert_eq!(e.sync(Some(&state("Cafe\u{301}", 6))), Sync::Unchanged);
+        // A second, stale request on the API 34 emulator used the old
+        // caret (10) twice. Keep the mark on the surviving word.
+        for _ in 0..2 {
+            assert_eq!(e.set_composing_region(5, 10), (vec![], false));
+        }
         assert_eq!(e.composing16(), (0, 5));
         assert_eq!(
             e.set_composing("Caf"),
@@ -709,9 +717,21 @@ mod tests {
             ]
         );
         assert_eq!(e.editable(), "Caf");
+        assert_eq!(e.set_composing_region(7, 10), (vec![], false));
+        assert_eq!(e.composing16(), (0, 3));
         e.set_composing("Ca");
         e.finish_composing();
         assert_eq!(e.editable(), "Ca");
+    }
+
+    #[test]
+    fn a_partial_surrogate_cannot_move_a_composing_mark() {
+        let mut e = editor("a🎉", 5);
+        assert_eq!(e.set_composing_region(1, 3), (vec![], true));
+        assert_eq!(e.set_composing_region(2, 3), (vec![], false));
+        assert_eq!(e.composing16(), (1, 3));
+        assert_eq!(e.set_composing_region(3, 3), (vec![], true));
+        assert_eq!(e.composing16(), (-1, -1));
     }
 
     #[test]
