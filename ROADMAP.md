@@ -276,12 +276,10 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   `dbus-send` navigates the real Stipple UI's tree from the root through
   `GetChildren` to a nested "OK" label two levels down, and reads each node's
   role/name/parent. **All three desktops now expose the full hierarchy** (AT-SPI,
-  NSAccessibility, UIA), each hand-written with no helper crate. (Remaining a11y
-  depth: raising change events to live clients — `UiaRaiseStructureChangedEvent`,
-  AT-SPI `children-changed` — on each tree swap. Bounds are now screen
-  coordinates on Windows and macOS. On Linux the AT-SPI server isn't connected
-  to app windows nor registered with the AT-SPI registry yet, so Orca can't
-  see Stipple apps; see the 7f items.)
+  NSAccessibility, UIA), each hand-written with no helper crate. Bounds are
+  in screen coordinates on Windows and macOS. On Linux, X11 and Wayland
+  windows now register their trees with AT-SPI and send change events.
+  CI runs Orca under Xvfb. See 7f for the live bridges and reader checks.
 - ✅ **GPU-native drawing**: a live stipple `Scene` renders entirely on the GPU.
   The `Scene` records structured `DrawCmd`s; `stipple::gpu::render_scene` turns box
   primitives (sharp/rounded fills + stroked borders) into geometry shaded by a
@@ -1501,8 +1499,7 @@ Most input only works on X11 today.
   with `adb shell input swipe` on the emulator (it scrolls, no row is tapped)
   and checks on X11 that a mouse drag still doesn't scroll. On iOS the
   `touchdemo` self-test drives a synthetic finger through the backend's touch
-  path (not real `UITouch`es). No pinch or two-finger gestures yet, and
-  scrolling is vertical only.
+  path. See 7f for pinch, horizontal scrolling and edge gestures.
 - ✅ iOS keyboard (`UIKeyInput`): the view becomes first responder while a text
   input has focus (`Window::set_text_input_active`), `insertText:` types and
   `deleteBackward` deletes; hardware keys the text system doesn't type (arrows,
@@ -1642,8 +1639,8 @@ Most input only works on X11 today.
   keys). The state machine and a stand-in Latin table are unit-tested on the
   host (`android/dead_keys.rs`). `examples/androiddemo/test-input.sh` types
   Alt+E, E, Alt+U, U on a `uinput` keyboard (Generic.kcm's dead acute and
-  diaeresis) into the field, which must end in `éü`: passed on a local API 34
-  emulator; in CI it isn't blocking until it has passed there. **iOS**:
+  diaeresis) into the field. The field ended in `éü` on API 33 and 34 in
+  CI. This check is advisory and skips API 30, which lacks `uinput`. **iOS**:
   UIKit's text system composes and hands the accent over as marked text and
   the letter through `insertText:` (or marked, then `unmarkText`); the
   existing `UITextInput` path takes them as preedit and commit, and
@@ -1760,7 +1757,8 @@ Most input only works on X11 today.
   in-process elsewhere. CI-verified with `xclip` (including the middle click)
   and `wl-paste --primary`.
 - ✅ System clipboard on Android: `ClipboardManager` over hand-written JNI
-  through the activity's `JavaVM`. Tried by hand on an emulator, not in CI.
+  through the activity's `JavaVM`. On API 34 in CI, a second app read the
+  word copied through the floating edit menu.
 - ✅ File dialogs on Windows (`IFileOpenDialog` / `IFileSaveDialog` over COM) and
   macOS (`NSOpenPanel` / `NSSavePanel`). Build-checked only: CI can't drive a
   modal dialog.
@@ -2473,9 +2471,9 @@ Most input only works on X11 today.
   `platform::save_state` for a raw handler), kept by `NativeActivity` in the
   saved `Bundle` as a byte array, and `App::restore_state(|state, bytes|)` from
   `ANativeActivity_onCreate`'s saved state before the first frame. No serde: the
-  format is the app's. Unit-tested in the App; **verified on an API 34
-  emulator** (Home, `am kill`, relaunch: `androiddemo`'s tap count comes back;
-  CI steps added). iOS and the web: see the next item.
+  format is the app's. Unit-tested in the App. On API 34 in CI,
+  `androiddemo` recovered its tap count after Home, `am kill` and a
+  relaunch. See the next item for iOS and the web.
 - ✅ Saved state on iOS and the web, through the same `App::save_state` /
   `restore_state`. iOS: each `didEnterBackground` (and `willTerminate`) asks
   the app and writes the bytes to a file in its `Library/Caches`; the next
@@ -2526,9 +2524,8 @@ Most input only works on X11 today.
   `platform::handle_back()`. Unhandled, the system's default runs
   (`Activity.onBackPressed`: the activity finishes, or on Android 12+ a root
   task moves to the back). A Back that first closes the soft keyboard stays
-  with the keyboard. Unit-tested in the App; **verified on an API 34
-  emulator** (`input keyevent BACK`, handled then not; CI steps added with
-  this change).
+  with the keyboard. Unit-tested in the App. CI verified both a handled
+  Back and one left to the system on the Android emulators.
 - ✅ Predictive back on Android 13+: `App::back_enabled(|state| bool)`
   says beforehand whether the app would go back (an open menu counts; without
   it, an `on_back` hook means yes), re-evaluated after each event; the backend
@@ -2539,8 +2536,8 @@ Most input only works on X11 today.
   `BackGesture::Started { edge }`, `Progressed { progress }` and `Cancelled`.
   Opt-in with `android:enableOnBackInvokedCallback` (the demo sets it); the
   Back key path stays for older releases and apps without the flag. Unit-tested
-  in the App; **verified on API 34, 33 and 30 emulators** (run locally, CI
-  matrix added): on 34 key Back through the callback, an edge swipe with
+  in the App. **CI verified API 34, 33 and 30 on emulators.** On 34
+  the checks covered key Back through the callback, an edge swipe with
   progress, a cancelled swipe, a declined Back going to the system; on 33
   the same through the callback without progress; on 30 the Back key path,
   the edge swipe as a Back key and `onBackPressed`. The edge swipe never
@@ -2562,9 +2559,10 @@ Most input only works on X11 today.
   until it calls `set_back_enabled(true)`. Unit-tested (the recognizer, and
   driving an `App` with a strip at the edge); `touchdemo`'s simulator
   self-test swipes over an edge-to-edge strip with back off (the strip
-  scrolls), on (back, the strip stays) and taken back (cancelled). The iOS
-  steps are added and haven't run yet. Edge measured from the view (the safe
-  area), so a landscape notch inset isn't covered.
+  scrolls), on (back, the strip stays) and taken back (cancelled). All
+  three passed in CI. The completed swipe reported ten progress steps.
+  The edge is measured from the view's safe area, so a landscape notch
+  inset isn't covered.
 - ✅ Mobile gestures, recognized in the shared core (`core::touch`) from the
   platform's touches, so iOS, Android and the web behave alike: pinch,
   two-finger pan and rotation through `Element::on_pinch` (a `PinchEvent`
@@ -2586,9 +2584,9 @@ Most input only works on X11 today.
   and the input pipeline; spread to 3x and closed to 0.33x, no tap; API 34
   and 33, Android 11 has no `uinput`); headless
   Chrome taps and long-presses with synthetic `TouchEvent`s. The Android
-  steps and the web selftest were run locally (API 34 emulator, headless
-  Chrome) and pass; the iOS steps are added with this change and haven't run
-  yet. Not yet tried on a real phone. See
+  emulator and iOS simulator passed in CI. The iOS log records the menu
+  pick, strip movement and a 2.5× pinch. The web self-test passed locally
+  in headless Chrome. A physical phone remains untested. See
   [docs/pointer-events.md](docs/pointer-events.md#touch-gestures).
 - ✅ Mobile text editing UI, in the shared core (`app_text_touch`) for text
   fields, text areas and the rich editor alike, from the platform's touches:
@@ -2612,8 +2610,8 @@ Most input only works on X11 today.
   and extend, handle drags, the drawn menu's items, a password field, a
   scrolling drag, the rich editor, scroll-into-view under a keyboard inset,
   and the system menu through a window's `show_edit_menu` and
-  `Event::EditAction`). `touchdemo`'s iOS self-test long-presses the field and
-  sends `copy:` / `cut:` / `paste:` (it warns rather than fails); the Android
+  `Event::EditAction`). On the iOS simulator in CI, `touchdemo` long-pressed
+  the field and copied, cut and pasted `HiJP` (advisory). The Android
   emulator script long-presses the name field, clicks the floating
   toolbar's Copy through an accessibility service reading every window (the
   toolbar's window is one `uiautomator dump` doesn't read), and another app
@@ -2945,16 +2943,13 @@ Most input only works on X11 today.
   tests for the shared actions and tree changes, the UIA and AX logic, the
   AT-SPI interfaces and events, and App tests scrolling through the bridges'
   events; `touchdemo` gets a "Remember" checkbox and a toast on desktops.
-  CI: new steps that don't fail their (required) jobs yet: the AT-SPI walk's
-  depth checks (scroll panes, ScrollTo, the check box, the announcement;
-  passing locally under Xvfb), `axprobe --depth` (macOS); `uia-patterns.ps1`
-  and `uiademo --patterns` (Windows) now pass and are required; NVDA and Orca report whether they
-  speak the toast. The Windows, macOS and iOS code is build- and
-  clippy-checked only. Left (UIA text attributes, text events, RangeValue,
-  Grid / Table and `LabeledBy` are done: see the range values item below):
-  the sway
-  walk doesn't run the depth checks. (macOS title elements, static text
-  values and activations out of view: see the next item.)
+  The AT-SPI depth checks passed under Xvfb in CI (scroll panes, ScrollTo,
+  the check box and the announcement). They are advisory and don't run
+  under sway. On macOS, `axprobe --depth` passed and is required when
+  macOS grants AX access. On Windows, `uia-patterns.ps1` and
+  `uiademo --patterns` passed and are required. NVDA and Orca report
+  whether they speak the toast. See the range values item below for UIA
+  text attributes, text events, RangeValue, Grid / Table and `LabeledBy`.
 - ✅ Relations, the accessibility bus from the X root window, and acting on
   what's scrolled out of view. **Model:** `Element::controls(id)` (the new
   `AccessNode::controls`: a `select` and a `combo_box` control their open
@@ -2988,9 +2983,9 @@ Most input only works on X11 today.
   view) pass locally under Xvfb and in CI; the relations and root window
   steps are required, the depth walk doesn't fail the job yet.
   `uiademo --relations` passes in CI and is required. `axprobe --links`
-  (non-blocking) failed on the runner because `touchdemo` gave its field the
-  "Note" caption only on Linux; it now has it on macOS too (passed in a CI
-  scratch run). Left: `AXScrollToVisible` still can't be added (see
+  (non-blocking) passed on macOS in CI. It read the "Note" caption and
+  the counter text, then pressed Row 20 outside the viewport and saw it
+  move into view. Left: `AXScrollToVisible` still can't be added (see
   above). (iOS's activation out of view: done, see the iOS item below.)
 - ✅ Keyboard focus for buttons and the other controls a tap activates
   (`core::tab_focus`): an `on_tap` element whose role is a button, checkbox,
