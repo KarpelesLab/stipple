@@ -298,8 +298,10 @@ suggestions and autocorrect work as in any Android app:
   which keyboards send to compose an existing word again, records a range
   without changing the field or moving its caret. The keyboard can finish
   without editing, or replace the range with its next preedit or commit.
-  The connection declines regions that would split a grapheme. Gboard
-  marks a word this way after Backspace removes an adjacent emoji.
+  The connection declines regions that split a grapheme or reach past
+  the document. Gboard can mark a word after Backspace removes an adjacent
+  emoji, then send a second range using the old caret. Rejecting that
+  range keeps the original word marked for the next edit.
   `setSelection` sends one `Ime::SetSelection` event. Both the field and
   the keyboard's copy keep the selection direction and use grapheme
   boundaries for the two endpoints.
@@ -317,7 +319,9 @@ suggestions and autocorrect work as in any Android app:
   `getCursorCapsMode` read the field's text (`ImeState`, with the composition
   inserted at the caret), in UTF-16 units as Java counts them. The backend
   updates its copy as soon as the keyboard edits it, before the field has
-  run, and takes the field's word for it once the edits are in.
+  run, and takes the field's word for it once the edits are in. Android
+  gets the updated selection and composing span after a keyboard edit.
+  Nested `beginBatchEdit` calls defer this until the last `endBatchEdit`.
 - `EditorInfo.inputType` and `imeOptions` come from the focused field's
   [keyboard hints](../text-editing.md#keyboard-hints) (`InputKind::Number`
   is `TYPE_CLASS_NUMBER`, `EnterAction::Go` is `IME_ACTION_GO`, ...); a

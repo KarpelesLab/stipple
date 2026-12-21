@@ -307,7 +307,10 @@ methods: `setMarkedText:selectedRange:` must reach the field as a preedit, the
 document read back through `textInRange:` / `selectedTextRange` /
 `markedTextRange` must match, `firstRectForRange:` must lie in the field, and
 a committing `insertText:` and a `replaceRange:withText:` must edit the
-field's text. The document model is unit-tested on every host
+field's text. Selecting from inside a joined emoji must select the whole
+emoji. Backspace then removes the selection, and at the end of a letter
+with a combining accent it removes just the accent. The document model is
+unit-tested on every host
 (`src/platform/backend/ios/doc.rs`). The self-test then shows a barcode
 field (`InputKind::Number`, `EnterAction::Done`) next to the field, whose
 action is Next: a Return typed through `insertText:` must move focus there,
@@ -316,7 +319,10 @@ capitals or corrections, and a Return after the digits must submit it.
 On the Android emulator, `androiddemo`'s barcode field must restart the
 input connection as `inputType 0x2` and `imeOptions 0x12000006`
 (`IME_ACTION_DONE`, no fullscreen editor), and the editor action pressed
-through the connection must submit it. The hint tables themselves are
+through the connection must submit it. On API 34, the sheet test taps
+Gboard's Backspace twice. The first tap removes a joined emoji and the
+second recomposes the preceding word without duplicating it.
+The hint tables themselves are
 unit-tested on every host (`src/platform/input_hints.rs`).
 
 Mobile hardware keyboards' dead keys: Android's state machine and its
