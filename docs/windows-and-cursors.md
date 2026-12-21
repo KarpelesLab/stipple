@@ -459,8 +459,8 @@ with `xcompmgr`. Under sway a mismatch raises a warning. Blur has been
 checked by hand on macOS only.
 
 CI also compares a background pixel drawn by the CPU and GPU renderers.
-OpenGL ES and Vulkan both presented directly to the window and matched
-the CPU in these tests.
+OpenGL ES and Vulkan matched the CPU on Linux and Android. Direct3D 11
+through DirectComposition matched the CPU on Windows.
 
 | Platform | 0% opacity (RGB) | 70% | 100% |
 |---|---|---|---|
@@ -468,11 +468,10 @@ the CPU in these tests.
 | X11 without a compositing manager | 0,0,0 | 247,247,248 | 247,247,248 |
 | Wayland under sway, using `AB24` dma-bufs | 0,0,0 | 173,173,174 | 247,247,248 |
 | Android emulator (API 34, SwiftShader) over the wallpaper | — | 177,177,181 | — |
+| Windows (WARP) over a magenta window | 255,0,255 | 249,173,250 | 247,247,248 |
 
-On Windows the non-blocking check compares Direct3D 11 (WARP) through
-DirectComposition with the CPU at all three opacities. It checks the
-blend at 70% and moves `glass` aside after each capture to verify the
-magenta backdrop at the same point.
+The required Windows check verifies the blend at 70% and moves `glass`
+aside after each capture to verify the magenta backdrop at the same point.
 
 In a manual Xvfb test with xfwm4's compositor, `glass` over magenta gave
 255,0,255 at 0%, 249,173,250 at 70% and 247,247,248 at 100% on all three

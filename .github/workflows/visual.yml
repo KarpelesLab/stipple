@@ -3625,9 +3625,8 @@ jobs:
       # composition swap chain shown over the window through
       # DirectComposition. Over a magenta window: at 0% the magenta shows
       # through, at 70% it is blended as through the CPU's frame, at 100% it
-      # doesn't show. Not blocking yet.
-      - name: A transparent window presented with Direct3D 11 (non-blocking)
-        continue-on-error: true
+      # doesn't show. Check the backdrop after each capture too.
+      - name: A transparent window presented with Direct3D 11
         shell: powershell
         run: |
           cargo build --release --features d3d --example glass

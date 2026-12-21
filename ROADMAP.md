@@ -614,9 +614,9 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   opaque `compositeAlpha` and falls back to the bitmap, the same pixels.
   CI matched the CPU's pixels at all three opacities with OpenGL ES and
   Vulkan under xcompmgr on X11, with alpha-bearing `dma-buf`s under sway,
-  and over the wallpaper on Android API 34. On Windows, Direct3D 11 (WARP)
-  and the CPU matched over white. The test now checks the magenta backdrop
-  independently so matching opaque windows cannot pass as transparent._
+  and at 70% over the wallpaper on Android API 34. On Windows, Direct3D 11
+  (WARP) and the CPU matched at all three opacities over magenta. CI checks
+  the backdrop independently after each capture and requires the blend._
 - ✅ **iOS** runs full-screen in the safe area, with touch input (or edge to
   edge, with the safe area reported; it follows rotations).
 - ✅ **Title bars** match the content's light or dark on Windows and macOS.
@@ -3538,9 +3538,10 @@ game needs on top:
   `on_interruption` (`Began`, `Ended { should_resume }`, `Ducked`,
   `Unducked`, `OutputRemoved`), over a state machine unit-tested on the host.
   `on_interruption` returns a handler ID for `remove_handler`. The iOS
-  simulator test posts interruption, route-change and media-services-reset
-  notifications through Foundation to the installed observers. A real
-  incoming call and audible recovery still need an iPhone. Android: audio focus
+  simulator test passed in CI, posting interruption, route-change and
+  media-services-reset notifications through Foundation to the installed
+  observers. A real incoming call and audible recovery still need an
+  iPhone. Android: audio focus
   (`AudioFocusRequest`, the stream form below API 26) through a proxy
   listener, and `ACTION_AUDIO_BECOMING_NOISY`; run on an API 34 emulator
   (`examples/audiodemo/test-on-device.sh`: an incoming call pauses and
