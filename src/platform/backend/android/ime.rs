@@ -235,6 +235,24 @@ pub(super) fn self_test(jni: &Jni) {
         if !begin()? || !begin()? {
             return None;
         }
+        // The real keyboard can still be marking a word typed via key
+        // events. Reproduce Gboard's late mark on "Stippl" with the
+        // caret already after "Stipple", even on a fast emulator.
+        if before(jni, ic)? == "Stipple"
+            && !jni.call_bool(
+                ic,
+                c"setComposingRegion",
+                c"(II)Z",
+                &[JValue { i: 0 }, JValue { i: 6 }],
+            )?
+        {
+            return None;
+        }
+        // We are taking over from that keyboard. Finish its mark before
+        // starting an independent composition at the current caret.
+        if !jni.call_bool(ic, c"finishComposingText", c"()Z", &[])? {
+            return None;
+        }
         let text = |s: &str| jni.string16(s);
         let seq = c"(Ljava/lang/CharSequence;I)Z";
         jni.call_bool(

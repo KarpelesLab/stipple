@@ -566,10 +566,10 @@ wait_for 'androiddemo: text "Stipple"' 90
 # The keyboard connected through the host view's InputConnection.
 # A plain text field: capitalized sentences, corrected (0xc001).
 wait_for "stipple: input connection created \(inputType 0xc001" 10
-# The app's self-test then composes "にほ", commits "日本🎉", deletes the
-# emoji (two UTF-16 units), selects a joined emoji, deletes an accented
-# letter after it and replaces the selection with a composed "!".
-wait_for "stipple: input connection self-test: inputType" 30
+# Finish Gboard's mark on the typed word before starting an independent
+# composition. Check the connection reads back the prefix at every step,
+# including after replacing a joined emoji and deleting an accented letter.
+wait_for 'stipple: input connection self-test: inputType .*composing "Stippleにほ", committed "Stipple日本🎉", deleted "Stipple日本", finished "Stipple日本!"' 30
 wait_for 'androiddemo: text "Stipple日本!"' 60
 sleep 2
 adb exec-out screencap -p > "$shots/android-typed.png"
