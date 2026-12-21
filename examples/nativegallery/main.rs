@@ -919,6 +919,7 @@ mod selftest {
 
     /// The part after the self-test (see the top of this file).
     fn extras(handle: &AppHandle<Gallery>, hosts: bool) {
+        #[cfg(target_os = "ios")]
         use stipple::prelude::Point;
         static FAILED: Mutex<Vec<String>> = Mutex::new(Vec::new());
         fn soft(ok: bool, what: impl Into<String>) {
@@ -937,18 +938,21 @@ mod selftest {
             return;
         }
         at(handle, 21500, |_| to_base());
-        static SLIDER2: Mutex<Option<(Point, f64)>> = Mutex::new(None);
-        static SELECT2: Mutex<Option<Point>> = Mutex::new(None);
         // Up from the slider: the list scrolls, the slider stays.
         at(handle, 22500, move |s| {
+            // Touch samples run on separate turns of the simulator's
+            // main queue. A quick release can start a fling that undoes
+            // to_base() and catches the next finger. Test the drags alone.
+            #[cfg(target_os = "ios")]
+            stipple::anim::set_reduced_motion(Some(true));
             let live = live_controls();
             let slider = list_slider(&live);
             let select = list_select(&live);
             soft(slider.is_some(), "the list's slider is live");
             if let Some(c) = slider {
                 describe(c);
+                #[cfg(any(target_os = "ios", target_os = "macos"))]
                 let mid = c.visible.center();
-                *SLIDER2.lock().unwrap() = Some((mid, c.frame.width()));
                 if cfg!(target_os = "ios") {
                     soft(c.app_touches, "a finger on the slider is the app's");
                 }
@@ -964,7 +968,6 @@ mod selftest {
                 soft(select.is_some(), "the list's select is live");
                 if let Some(c) = select {
                     describe(c);
-                    *SELECT2.lock().unwrap() = Some(c.visible.center());
                     soft(c.app_touches, "a finger on the select is the app's");
                 }
             }
@@ -985,16 +988,26 @@ mod selftest {
             to_base();
         });
         // Sideways on the slider: it moves, the list stays.
+        #[cfg(any(target_os = "ios", target_os = "macos"))]
         at(handle, 25000, move |_| {
-            let Some((mid, w)) = *SLIDER2.lock().unwrap() else {
+            soft(
+                list_moved() < 1.0,
+                format!("the list reset before the sideways drag ({:.1})", list_at()),
+            );
+            let live = live_controls();
+            let Some(c) = list_slider(&live) else {
+                soft(false, "the slider is live again after scrolling");
                 return;
             };
-            let _ = (mid, w);
+            let mid = c.visible.center();
             #[cfg(target_os = "ios")]
-            drag(
-                Point::new(mid.x - w * 0.3, mid.y),
-                Point::new(mid.x + w * 0.3, mid.y + 2.0),
-            );
+            {
+                let w = c.frame.width();
+                drag(
+                    Point::new(mid.x - w * 0.3, mid.y),
+                    Point::new(mid.x + w * 0.3, mid.y + 2.0),
+                );
+            }
             #[cfg(target_os = "macos")]
             stipple::platform::native::post_scroll(mid, -60.0, 0.0);
         });
@@ -1019,11 +1032,16 @@ mod selftest {
             to_base();
             // Up from the select: the list scrolls, no menu opens.
             #[cfg(target_os = "ios")]
-            if let Some(mid) = *SELECT2.lock().unwrap() {
+            if let Some(select) = list_select(&live_controls()) {
+                let mid = select.visible.center();
                 drag(mid, Point::new(mid.x + 2.0, mid.y - 60.0));
+            } else {
+                soft(false, "the select is live for the upward drag");
             }
         });
         at(handle, 28000, move |s| {
+            #[cfg(target_os = "ios")]
+            stipple::anim::set_reduced_motion(None);
             if cfg!(target_os = "ios") {
                 soft(
                     list_moved() > 10.0,

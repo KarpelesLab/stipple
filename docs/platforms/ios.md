@@ -573,12 +573,16 @@ once, as the UIKit control (the field by its hint).
 
 The non-blocking `nativegallery extra checks` exercise a second list.
 Dragging up from the slider or select scrolls the list. A sideways drag
-moves the slider and a tap on the select opens a UIKit menu. These passed
-on master. The focus check failed when the test asked the field to take
-focus in the same turn as menu dismissal. The test now checks Tab and
-Shift-Tab before opening the menu. It sends the key commands from the
-first responder through `sendAction:to:from:forEvent:` and checks the
-field has focus before each command and loses it afterwards. This
+moves the slider and a tap on the select opens a UIKit menu. The test
+uses reduced motion during the drags so a fling from one gesture can't
+move the next gesture's target. It reads the controls' positions again
+after scrolling.
+
+Shift-Tab and Tab both moved focus out of the field on the simulator.
+The test sends the key commands from the first responder through
+`sendAction:to:from:forEvent:` and checks the field has focus before
+each command and loses it afterwards. It does this before opening the
+menu to avoid racing UIKit's focus changes during dismissal. This
 exercises the responder chain without a hardware keyboard.
 
 ## Fonts
