@@ -1,15 +1,16 @@
 # Launch a Stipple example, screenshot just its window, and stop it.
 # -Arguments are passed to the example; -Title is its window title; -Log, if
-# given, is where its standard error goes. -Topmost raises the window over
-# every other one (its console's too) without needing the foreground.
+# given, is where its standard error goes. Raise the window for capture
+# even when Windows refuses the request for foreground focus.
 # -MagentaBackdrop puts a solid window just under the example for glass.
 param(
   [string]$Exe, [string]$Out, [string]$Title = "Stipple", [string]$Arguments = "",
-  [string]$Log = "", [switch]$Topmost, [switch]$MagentaBackdrop
+  [string]$Log = "", [switch]$Topmost = $true, [switch]$MagentaBackdrop
 )
 
 New-Item -ItemType Directory -Force -Path (Split-Path $Out) | Out-Null
-$start = @{ FilePath = $Exe; PassThru = $true }
+# Don't launch a separate terminal that can cover the example.
+$start = @{ FilePath = $Exe; PassThru = $true; NoNewWindow = $true }
 if ($Arguments) { $start.ArgumentList = $Arguments }
 if ($Log) { $start.RedirectStandardError = $Log }
 Add-Type -AssemblyName System.Drawing
@@ -18,6 +19,14 @@ using System;
 using System.Runtime.InteropServices;
 public struct RECT { public int Left, Top, Right, Bottom; }
 public static class Win {
+  struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  public static IntPtr WindowAtCenter(RECT r) {
+    var p = new POINT { X = (r.Left + r.Right) / 2, Y = (r.Top + r.Bottom) / 2 };
+    // GA_ROOT, since the point can land on a native child control.
+    return GetAncestor(WindowFromPoint(p), 2);
+  }
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -61,6 +70,7 @@ try {
     if (-not [Win]::SetWindowPos($backdrop.Handle, $hwnd, 0, 0, 0, 0, 0x13)) { throw "couldn't position backdrop" }
   }
   Start-Sleep -Seconds 1
+  if ([Win]::WindowAtCenter($r) -ne $hwnd) { throw "another window covers '$Title' at capture time" }
   $gfx.CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
   $bmp.Save((Join-Path $PWD $Out))
   Write-Host "Saved $Out (${w}x${h})"
