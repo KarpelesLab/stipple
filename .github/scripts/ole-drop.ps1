@@ -118,11 +118,17 @@ public class OleDrop : IOleDropSource {
         var form = new Form {
             FormBorderStyle = FormBorderStyle.None, ShowInTaskbar = false, TopMost = true,
             StartPosition = FormStartPosition.Manual, BackColor = System.Drawing.Color.SteelBlue,
-            Bounds = new System.Drawing.Rectangle(Math.Max(0, p.X - 160), Math.Max(0, p.Y - 30), 60, 60),
+            Size = new System.Drawing.Size(60, 60),
         };
         form.Show();
+        // WinForms can give the source a wider minimum size than requested.
+        // With the target near the left edge it covered the drop point
+        // itself. Use its actual size and the side with more space.
+        form.Left = p.X < GetSystemMetrics(0) / 2 ? p.X + 100 : p.X - form.Width - 100;
+        form.Top = Math.Max(0, p.Y - form.Height / 2);
         Application.DoEvents();
-        var start = new POINT { X = form.Left + 30, Y = form.Top + 30 };
+        var start = new POINT { X = form.Left + form.Width / 2, Y = form.Top + form.Height / 2 };
+        Console.WriteLine("ole-drop: source " + form.Bounds + ", " + Under(p, hwnd));
         SetForegroundWindow(form.Handle);
         SetCursorPos(start.X, start.Y);
         MoveTo(start.X, start.Y);
