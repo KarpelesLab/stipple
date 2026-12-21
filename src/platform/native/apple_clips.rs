@@ -318,7 +318,19 @@ pub(super) unsafe fn bring_to_front(view: Id) {
         if cfg!(target_os = "ios") {
             msg!(parent, "bringSubviewToFront:", (view: Id) -> ());
         } else {
-            reparent(view, parent);
+            // Detaching an NSTextField (or a container around it) ends
+            // editing, even if it goes straight back into the same parent.
+            // AppKit's setSubviews: keeps views common to both arrays in
+            // the window. Only change the order in a copy of the array.
+            let siblings: Id = msg!(parent, "subviews", () -> Id);
+            let last: Id = msg!(siblings, "lastObject", () -> Id);
+            if last != view {
+                let order: Id = msg!(siblings, "mutableCopy", () -> Id);
+                msg!(order, "removeObjectIdenticalTo:", (view: Id) -> ());
+                msg!(order, "addObject:", (view: Id) -> ());
+                msg!(parent, "setSubviews:", (order: Id) -> ());
+                msg!(order, "release", () -> ());
+            }
         }
     }
 }
