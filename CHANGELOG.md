@@ -7,6 +7,145 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.11](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.10...stipple-v0.0.11) - 2026-12-21
+
+### Added
+
+- *(audio)* a kind set while the output is open reopens the Android stream as its usage
+- *(audio)* session::on_interruption returns an id that remove_handler takes
+- *(audio)* follow iOS interruptions and Android audio focus
+- *(audio)* a session that follows interruptions, as a host-tested state machine
+- *(gpu)* translucent windows under the GPU renderers on Windows, Linux and Android ([#77](https://github.com/KarpelesLab/stipple/pull/77))
+- *(text)* grapheme clusters: emoji sequences and marks are one character to the caret, selection, Delete and ellipsis ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(android)* platform::android::set_java_vm, for a process started without the activity ([#104](https://github.com/KarpelesLab/stipple/pull/104))
+- *(widgets)* word edges (\b, \B) in text_view's regex find, a Regex toggle in logview ([#90](https://github.com/KarpelesLab/stipple/pull/90))
+- *(widgets)* the on-screen keyboard lifts a bottom sheet, safe-area padding ([#42](https://github.com/KarpelesLab/stipple/pull/42))
+- *(linux)* static, libc-free builds (fullrust), and static musl
+- *(a11y)* text attribute runs in rich text, on every bridge
+- *(ios)* data tables, captions, and acting on what's scrolled out of view
+- *(a11y)* items' positions in their set on every bridge that has them
+- *(table)* scroll wide tables sideways, header following, frozen columns
+- *(package)* Android libraries (AARs, jars) and the app's own resources, no Gradle
+- *(dialog)* folder picker on iOS and Android, a Folder read and written by name
+- *(assets)* Assets::open_fd hands an asset out as a file range
+- *(a11y)* range values, tables, captions and text attributes on every bridge
+- *(a11y)* relations, the X root window's AT_SPI_BUS, and acting on what's scrolled out of view
+- *(scroll-bar)* hold-to-page, arrow buttons, two-way areas, accessibility roles, skins
+- *(window)* windows reopen where they were left (App::remember_window)
+- *(window)* app badge and progress on the Windows taskbar and the Linux launcher
+- *(window)* window size limits follow the content's layout
+- *(text)* emoji sequences as one glyph: morx for Apple Color Emoji, GSUB fixes for Segoe and Noto ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(video)* H.264 and HEVC through Media Foundation (Windows) and MediaCodec (Android)
+- *(widgets)* long lines scroll sideways in text_view ([#90](https://github.com/KarpelesLab/stipple/pull/90))
+- *(widgets)* regex find in text_view ([#90](https://github.com/KarpelesLab/stipple/pull/90))
+- *(widgets)* inline completion in the combo box ([#85](https://github.com/KarpelesLab/stipple/pull/85))
+- *(platform)* D-Bus activation of a single instance, and cargo stipple linux ([#88](https://github.com/KarpelesLab/stipple/pull/88))
+- *(wayland)* owned windows are xdg-dialog-v1 dialogs, modal ones set_modal ([#81](https://github.com/KarpelesLab/stipple/pull/81))
+
+### Fixed
+
+- *(android)* notify the input method after edits and respect nested batches
+- *(android)* preserve Gboard's composing span when stale offsets follow a deletion
+- *(macos)* keep the field editor attached when restacking native views
+- *(android)* preserve reversed selections and handle empty and unchanged composing regions
+- *(ios)* mirror the field's Backspace rule for emoji and combining accents
+- *(windows)* enable client alpha for translucent windows without acrylic
+- *(ios)* report native text focus loss after the final UIKit edit
+- *(android)* replace words Gboard marks for recomposition without duplicating them
+- *(text)* let a fallback join emoji sequences the first color font splits
+- *(ime)* apply mobile selections at cluster boundaries and keep keyboard documents in sync
+- *(audiodemo)* resume the held tune on one tap and document incoming calls on iPhone
+- *(ios)* ignore unknown interruption types and exercise AVAudioSession observers through Foundation
+- *(text)* delete-surrounding is around the selection, which stays, as each IME protocol defines it
+- *(text)* length limits, word motion, inline completion, typewriter text, badges and the Wayland title go by grapheme cluster ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(a11y)* a character is a grapheme cluster to AT-SPI, UIA and an assistive selection ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(ime)* delete-surrounding keeps surrogate pairs whole; each protocol's rule is written down ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(platform)* secure input is counted per window's focused password field ([#91](https://github.com/KarpelesLab/stipple/pull/91))
+- *(widgets)* a password field shows one bullet per grapheme cluster ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(text)* text_view selects, lands and finds by grapheme cluster ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(gpu)* a transparent window nothing composites shows its background's color, as on the CPU
+- *(gpu)* a layer nothing was shown in gives the window back to its bitmap
+- *(android)* premultiply the CPU's frames in a translucent window
+- *(package)* a simulator build's signature carries the app groups alone; extensions link their entitlements too ([#105](https://github.com/KarpelesLab/stipple/pull/105))
+- *(ios)* the picker self-test helpers see a picker that waits for the one before it to leave
+- *(examples)* nativegallery's self-test steps run one after the other, from the app's first turn
+- *(android)* Notifications is NotDetermined until asked on Android 13+, so request prompts ([#103](https://github.com/KarpelesLab/stipple/pull/103))
+- *(platform)* an app's set_secure_input isn't undone by a password field's focus ([#91](https://github.com/KarpelesLab/stipple/pull/91))
+- *(ios)* link a simulator build's entitlements into its executable, so the Keychain works; require the round trip
+- *(touchdemo)* the field's "Note" caption on macOS too
+- *(secure-store)* an unsigned macOS process reads the login keychain from its first call
+- *(api)* WindowPlacement is #[non_exhaustive] with a builder; AccessRange::between(min, max).value(v) replaces new(value, min, max)
+- *(camera)* Android's reader is deleted only once no frame callback runs
+- *(gpu)* NVIDIA samples its own tiled dma-bufs and udmabufs on Vulkan and GLES (6g)
+
+### Other
+
+- *(windows)* keep the console out of screenshots and verify the visible window
+- update screenshots from CI
+- refresh Ubuntu package indexes without reaching unrelated runner feeds
+- *(android)* finish Gboard's pending word before taking over the input connection
+- reconcile mobile gestures, clipboard and accessibility checks with CI logs
+- *(ios)* isolate native gallery drags from the previous gesture's fling
+- *(windows)* keep the OLE drag source clear of the drop target near screen edges
+- describe mobile input checks and stale Gboard offsets
+- *(nativegallery)* cover the focus order that makes the second select live
+- *(windows)* require the verified Direct3D and CPU translucency comparison
+- *(nativegallery)* exercise both Tab directions on the existing first responder
+- *(windows)* require Noto to join the family as well as the flags
+- *(android)* target a visible row after flinging the list
+- correct emulator density and Wayland modal coverage
+- refresh platform coverage notes against the Visual run and local Gboard checks
+- refresh roadmap from Visual logs and document Gboard sheet verification
+- *(android)* wait for Gboard to finish opening on a cold start
+- *(a11y)* verify Orca reads a joined emoji and a combining accent as single characters
+- record accessibility and iOS coverage from the Visual runs
+- *(android)* measure the sheet against the IME frame and tap Gboard Backspace
+- record measured translucent window results from the visual tests
+- *(windows)* sample what was behind Glass without changing window order
+- *(nativegallery)* check Tab in both directions before opening the select menu
+- *(text)* exercise family fallback between individually drawn emoji
+- check Windows flag fallback with a pinned Noto Color Emoji font
+- run the iOS audio observer test inside the booted simulator
+- *(text)* require emoji caret stops on Windows even when Segoe draws parts
+- *(a11y)* read joined emoji and combining marks via AT-SPI and UI Automation
+- *(windows)* verify the backdrop behind each glass capture
+- *(audio)* isolate process-wide interruption listeners and policy across tests
+- update screenshots from CI
+- *(ios)* touchdemo gives the notification center thirty seconds to answer
+- UIA's SetValue check expects the caret put down first; touchdemo waits for the fling to end before activating a row
+- *(text)* the emoji caret checks are required on macOS, where they passed
+- update screenshots from CI
+- *(audio)* the audio session, and what was run of it where
+- *(text)* clusters in text_view, password bullets, a11y characters; what delete-surrounding honours per protocol ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- nativegallery's notes of a late start or step go to the job summary (iOS, macOS, Windows)
+- *(android)* androidservice's service-only process on the API 30 emulator, where set_java_vm alone gives the JavaVM
+- what was checked of translucent windows under the GPU renderers
+- *(windows)* a transparent window's swap chain isn't opaque any more
+- *(windows)* raise the transparent window before capturing it
+- *(text)* emoji sequences as one character to the caret; what ran on which font ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(text)* the cluster scan back from the caret stops at the line's start ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(text)* fontdemo --emoji checks caret stops, more sequences and an emoji-test.txt sweep; rich editor edits sequences whole ([#76](https://github.com/KarpelesLab/stipple/pull/76))
+- *(ios)* extensiondemo carries a restricted entitlement, and its simulator build must still launch ([#105](https://github.com/KarpelesLab/stipple/pull/105))
+- *(android)* androiddemo asks for notifications through permission::request ([#103](https://github.com/KarpelesLab/stipple/pull/103))
+- *(android)* hand the JavaVM over from JNI_OnLoad; androidservice uses the secure store from its service ([#104](https://github.com/KarpelesLab/stipple/pull/104))
+- *(touch)* a touch scroll's fling is an anim::Decay
+- load system libraries through dlsym
+- update screenshots from CI
+- drop a committed __pycache__ file and ignore them
+- update screenshots from CI
+- *(android)* click the floating edit menu's Copy through an accessibility service, and require it
+- the CI checks that became required, and the fixed macOS/iOS ones
+- make the non-blocking checks that passed in every recent run required
+- *(ios)* open the URLs through XCUITest; print nativegallery's text trace
+- update screenshots from CI
+- *(text, window)* plain text skips the emoji-sequence scan; cheap shape-cache hits; size limits kept while the view measures alike
+- update screenshots from CI
+- update screenshots from CI
+- *(a11y)* hold a keyboard in sway's seat for the AT-SPI walk; the depth walk scrolls to the end before "Row 20"
+- quote the macOS Dock progress step's run line (invalid YAML broke every Visual run)
+- update screenshots from CI
+- update screenshots from CI
+
 ## [0.0.10](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.9...stipple-v0.0.10) - 2026-11-20
 
 ### Added
