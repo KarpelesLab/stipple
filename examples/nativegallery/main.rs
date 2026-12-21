@@ -1019,6 +1019,9 @@ mod selftest {
         });
         // Check Tab before presenting the UIMenu. A focus request in the
         // same turn as dismissMenu can race UIKit's responder changes.
+        // Shift-Tab wraps to Size 2, which Stipple draws as a picture
+        // while its focus ring is up. Finish on Save so Size 2 is live
+        // again when the menu test taps it.
         at(handle, 29000, move |_| {
             let live = live_controls();
             if let Some(f) = of_kind(&live, FIELD) {
@@ -1029,30 +1032,6 @@ mod selftest {
             }
         });
         at(handle, 30000, move |_| {
-            let live = live_controls();
-            let field = of_kind(&live, FIELD);
-            soft(field.is_some_and(|f| f.focused), "the field is focused");
-            if let Some(f) = field {
-                soft(
-                    poke_text(f.id, TextPoke::Tab { back: false }),
-                    "the field offers Tab (a key command with priority, on iOS)",
-                );
-            }
-        });
-        at(handle, 31000, move |_| {
-            let live = live_controls();
-            soft(
-                of_kind(&live, FIELD).is_some_and(|f| !f.focused),
-                "Tab moved the focus out of the field",
-            );
-            if let Some(f) = of_kind(&live, FIELD) {
-                soft(
-                    poke_text(f.id, TextPoke::Focus),
-                    "the field takes focus once more",
-                );
-            }
-        });
-        at(handle, 32000, move |_| {
             let live = live_controls();
             let field = of_kind(&live, FIELD);
             soft(
@@ -1066,11 +1045,38 @@ mod selftest {
                 );
             }
         });
-        at(handle, 33000, move |_| {
+        at(handle, 31000, move |_| {
             let live = live_controls();
             soft(
                 of_kind(&live, FIELD).is_some_and(|f| !f.focused),
                 "Shift-Tab moved the focus out of the field",
+            );
+            if let Some(f) = of_kind(&live, FIELD) {
+                soft(
+                    poke_text(f.id, TextPoke::Focus),
+                    "the field takes focus once more",
+                );
+            }
+        });
+        at(handle, 32000, move |_| {
+            let live = live_controls();
+            let field = of_kind(&live, FIELD);
+            soft(
+                field.is_some_and(|f| f.focused),
+                "the field is focused before Tab",
+            );
+            if let Some(f) = field {
+                soft(
+                    poke_text(f.id, TextPoke::Tab { back: false }),
+                    "the field offers Tab (a key command with priority, on iOS)",
+                );
+            }
+        });
+        at(handle, 33000, move |_| {
+            let live = live_controls();
+            soft(
+                of_kind(&live, FIELD).is_some_and(|f| !f.focused),
+                "Tab moved the focus out of the field",
             );
             // A tap on the select opens its menu (iOS 17.4 and later).
             #[cfg(target_os = "ios")]
@@ -1081,7 +1087,7 @@ mod selftest {
                 touch(8, TouchPhase::Started, mid);
                 touch(8, TouchPhase::Ended, mid);
             } else {
-                soft(false, "the list's select is live after Shift-Tab");
+                soft(false, "the list's select is live after Tab");
             }
         });
         at(handle, 34500, move |s| {

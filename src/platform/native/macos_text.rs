@@ -603,7 +603,9 @@ pub(super) fn poke(control: Id, poke: TextPoke) -> bool {
                     .unwrap_or((std::ptr::null_mut(), false))
             })
         };
-        if !editor().1 && !window.is_null() {
+        // A Tab test must exercise the existing first responder. Refocusing
+        // here would hide a field that lost its editor during a restack.
+        if !editor().1 && !window.is_null() && !matches!(poke, TextPoke::Tab { .. }) {
             msg!(window, "makeFirstResponder:", (target: Id) -> bool);
         }
         let (ed, focused) = editor();

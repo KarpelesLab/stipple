@@ -614,7 +614,8 @@ pub(super) fn poke(control: Id, poke: TextPoke) -> bool {
     }
     unsafe {
         let first: bool = msg!(control, "isFirstResponder", () -> bool);
-        if !first {
+        // Tab must start at the existing first responder.
+        if !first && !matches!(poke, TextPoke::Tab { .. }) {
             msg!(control, "becomeFirstResponder", () -> bool);
         }
         let first: bool = msg!(control, "isFirstResponder", () -> bool);
