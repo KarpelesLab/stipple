@@ -149,7 +149,9 @@ video runs and its file is closed. The wait is what the thread was doing:
 a frame being decoded, a seek's frames, a frame callback (`on_frame`) in
 progress. So a callback must not wait for a lock that is held where the
 video is dropped. A callback that drops the last handle itself is on the
-player's thread, which isn't waited for: it stops as it returns.
+player's thread, which isn't waited for: it stops as it returns. The wait
+gives up after 5 s (a decoder hung in its driver, such a callback), says so
+on stderr and leaves the thread to end by itself.
 
 This matters at exit. A driver's library may free its state in the
 process's exit handlers (libnvcuvid, behind `nvidia-vaapi-driver`, does),

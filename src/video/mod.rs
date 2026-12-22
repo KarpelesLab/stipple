@@ -269,6 +269,9 @@ pub(crate) struct State {
     pub(crate) seek: Option<Duration>,
     /// The last handle went: the player stops.
     pub(crate) quit: bool,
+    /// The player's thread is over: the decoder and the sound are closed.
+    #[cfg_attr(any(not(feature = "video"), target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) exited: bool,
     /// Changes each time the handles change something (the player waits
     /// for that).
     pub(crate) generation: u64,
@@ -299,6 +302,7 @@ impl Shared {
                 looping: options.looping,
                 seek: None,
                 quit: false,
+                exited: false,
                 generation: 0,
                 frame: None,
                 duration: None,
@@ -405,10 +409,35 @@ impl Drop for Inner {
             && let Some(thread) = thread.take()
             && thread.thread().id() != std::thread::current().id()
         {
-            let _ = thread.join();
+            // Not for ever: a decoder stuck in its driver, or a frame
+            // callback waiting for a lock held here, mustn't hang whoever
+            // drops the video (the UI's thread, usually). The thread is
+            // then left to end by itself.
+            let st = self.shared.lock();
+            let (st, _) = self
+                .shared
+                .changed
+                .wait_timeout_while(st, CLOSE_WAIT, |st| !st.exited)
+                .unwrap_or_else(|e| e.into_inner());
+            let exited = st.exited;
+            drop(st);
+            if exited {
+                let _ = thread.join();
+            } else {
+                eprintln!(
+                    "stipple: video: the player didn't stop within {} s; left running",
+                    CLOSE_WAIT.as_secs()
+                );
+            }
         }
     }
 }
+
+/// How long the last handle's drop waits for the player's thread: far
+/// longer than closing a decoder takes (a frame's decoding, a seek's), and
+/// short enough to get out of a hang.
+#[cfg(not(target_arch = "wasm32"))]
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The next video's number (its views' canvas ids).
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -416,7 +445,8 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 /// An open video. Clones share it; it stops when the last one is dropped,
 /// and that drop waits for the player's thread to close the decoder and the
 /// sound (a moment: as long as the frame being decoded takes), so nothing of
-/// it is left running when the drop returns.
+/// it is left running when the drop returns. (It gives up after 5 s, if a
+/// decoder hangs in its driver, and says so on stderr.)
 /// Its methods can be called from any thread.
 #[derive(Clone)]
 pub struct Video {

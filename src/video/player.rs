@@ -351,8 +351,23 @@ pub(super) fn start(
     }
     std::thread::Builder::new()
         .name("stipple-video".into())
-        .spawn(move || run(stream, shared, sound))
+        .spawn(move || {
+            // Said once `run` has returned (or panicked) and dropped the
+            // decoder and the sound: what the last handle's drop waits for.
+            let _exited = Exited(shared.clone());
+            run(stream, shared, sound);
+        })
         .map_err(|e| VideoError::Decode(format!("no thread for the player: {e}")))
+}
+
+/// Tells the handles the player's thread is over, when dropped.
+struct Exited(Arc<Shared>);
+
+impl Drop for Exited {
+    fn drop(&mut self) {
+        self.0.lock().exited = true;
+        self.0.changed.notify_all();
+    }
 }
 
 /// Frames this late are dropped (decoded, not shown), unless nothing has
