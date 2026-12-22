@@ -11,7 +11,7 @@ use crate::game::SpriteSheet;
 use crate::geometry::{Point, Rect, Size, Vec2};
 use crate::render::{BlendMode, Color, ImageOptions, Pixmap, Scene};
 use std::f64::consts::{FRAC_PI_2, TAU};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Where an emitter's particles are born, about the system's
 /// [`position`](ParticleSystem::position).
@@ -32,7 +32,9 @@ pub enum EmitShape {
 #[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub enum ParticleLook {
-    /// A filled square, upright (the cheapest: a solid rect).
+    /// A filled square, turned by the particle's rotation. Upright (no
+    /// rotation or spin, or [`pixel_art`](ParticleEmitter::pixel_art)) it
+    /// is the cheapest: a solid rect.
     #[default]
     Square,
     /// A filled disc.
@@ -119,7 +121,8 @@ pub struct ParticleEmitter {
     /// to death (one: a constant color; none: white). A sprite is tinted by
     /// it; its alpha fades the particle.
     pub colors: Vec<Color>,
-    /// The angle a particle is born turned by (sprites only).
+    /// The angle a particle is born turned by (squares and sprites; a disc
+    /// looks the same turned).
     pub rotation: (f64, f64),
     /// How fast it turns, per second.
     pub spin: (f64, f64),
@@ -130,7 +133,8 @@ pub struct ParticleEmitter {
     /// Sample sprites nearest-neighbor (hard pixels).
     pub nearest: bool,
     /// Draw upright particles on whole units, at least one across: pixel
-    /// art that doesn't shimmer, and the renderers' fastest paths.
+    /// art that doesn't shimmer, and the renderers' fastest paths. Squares
+    /// are kept upright, whatever their rotation.
     pub snap: bool,
     /// How the particles are combined with what is under them
     /// ([`BlendMode::Normal`]: drawn over it; [`BlendMode::Add`] for fire,
@@ -277,8 +281,8 @@ impl ParticleEmitter {
         self.look(ParticleLook::sprite(sheet, frames))
     }
 
-    /// For pixel art: sprites sampled nearest-neighbor, and upright
-    /// particles kept on whole units.
+    /// For pixel art: sprites sampled nearest-neighbor, upright particles
+    /// kept on whole units, and squares kept upright.
     pub fn pixel_art(mut self) -> Self {
         self.nearest = true;
         self.snap = true;
@@ -388,6 +392,17 @@ impl ParticleEmitter {
             }
         }
     }
+}
+
+/// A 1×1 white image, shared by every turned square (one texture on a GPU).
+fn white_texel() -> &'static Arc<Pixmap> {
+    static TEXEL: OnceLock<Arc<Pixmap>> = OnceLock::new();
+    TEXEL.get_or_init(|| {
+        Arc::new(Pixmap::from_rgba8(
+            crate::geometry::PhysicalSize::new(1, 1),
+            vec![255; 4],
+        ))
+    })
 }
 
 /// One live particle of a [`ParticleSystem`].
@@ -672,9 +687,10 @@ impl ParticleSystem {
     /// Draw the particles into `scene`, oldest first, returning how many
     /// were drawn (those with no size or no alpha left aren't).
     ///
-    /// Each is one primitive: a solid rect, a round rect, or an image
-    /// region of the look's image, so on a GPU renderer the particles of a
-    /// system batch as sprites from one sheet do. With a
+    /// Each is one primitive: a solid rect (a turned square: a region of a
+    /// shared white texel), a round rect, or an image region of the look's
+    /// image, so on a GPU renderer the particles of a system batch as
+    /// sprites from one sheet do. With a
     /// [blend mode](ParticleEmitter::blend) other than `Normal`, they are
     /// all in one [blend scope](Scene::push_blend): on a GPU, one change of
     /// state before the system's draw call and one after, whatever the
@@ -710,6 +726,18 @@ impl ParticleSystem {
                 continue;
             }
             match &e.look {
+                ParticleLook::Square if p.rotation != 0.0 && !e.snap => {
+                    // A turned square: the white texel stretched over it,
+                    // tinted. A region like a sprite's, so the software
+                    // renderer draws it with its turned blit and a GPU
+                    // batches it with the system's others (a turned path
+                    // would be a draw of its own for each).
+                    let rect =
+                        Rect::from_xywh(p.position.x - w / 2.0, p.position.y - w / 2.0, w, w);
+                    let opts = base.tint(color).rotate(p.rotation);
+                    let texel = Rect::from_xywh(0.0, 0.0, 1.0, 1.0);
+                    scene.draw_image_region(texel, rect, white_texel(), &opts);
+                }
                 ParticleLook::Square | ParticleLook::Circle => {
                     if e.snap {
                         w = w.round().max(1.0);
@@ -1210,6 +1238,85 @@ mod tests {
         assert_eq!(s.draw(&mut scene), 0);
         assert_eq!(scene.primitive_count(), 0);
         assert!(!scene.has_effects());
+    }
+
+    #[test]
+    fn squares_turn_with_their_rotation() {
+        // A square 10 across at (10, 10), turned an eighth of a turn: a
+        // diamond, its points 7.07 from the center, its sides 5 from it.
+        let e = ParticleEmitter::new()
+            .lifetime(1.0, 1.0)
+            .size(10.0, 10.0)
+            .color(Color::rgb(255, 128, 0))
+            .rotation(TAU / 8.0, TAU / 8.0);
+        let frame = |e: ParticleEmitter, name: &str| {
+            let mut s = ParticleSystem::new(e, 2).at(Point::new(10.0, 10.0));
+            s.burst(1);
+            let mut scene = Scene::new(Size::new(20.0, 20.0));
+            assert_eq!(s.draw(&mut scene), 1);
+            assert_eq!(scene.primitive_count(), 1);
+            let rect = matches!(scene.commands(), [crate::render::DrawCmd::Rect { .. }]);
+            (render(name, scene), rect)
+        };
+        let orange = [255, 128, 0, 255];
+        let black = [0, 0, 0, 255];
+        let (out, rect) = frame(e.clone(), "square_turned");
+        assert!(!rect, "not an upright rect");
+        assert_eq!(px(&out, 10, 10), orange);
+        // Along the axes it reaches past the upright square's sides…
+        for (x, y) in [(4, 10), (15, 10), (10, 4), (10, 15)] {
+            assert_eq!(px(&out, x, y), orange, "{x},{y}");
+        }
+        // …and its corners are cut.
+        for (x, y) in [(5, 5), (14, 5), (5, 14), (14, 14), (1, 10), (10, 18)] {
+            assert_eq!(px(&out, x, y), black, "{x},{y}");
+        }
+        // The same area as upright, near enough (antialiased edges).
+        let light = |out: &Pixmap| -> u32 {
+            (0..20)
+                .flat_map(|y| (0..20).map(move |x| (x, y)))
+                .map(|(x, y)| px(out, x, y)[0] as u32)
+                .sum()
+        };
+        let area = light(&out) as f64 / 255.0;
+        assert!((area - 100.0).abs() < 4.0, "{area}");
+        // No rotation: the solid rect it always was.
+        let (up, rect) = frame(e.clone().rotation(0.0, 0.0), "square_upright");
+        assert!(rect);
+        assert_eq!(light(&up), 100 * 255);
+        assert_eq!(px(&up, 6, 6), orange);
+        // Pixel art keeps squares upright whatever their rotation.
+        let (art, rect) = frame(e.clone().pixel_art(), "square_pixel_art");
+        assert!(rect);
+        assert_eq!(art.as_bytes(), up.as_bytes());
+        // Spin turns it as it ages: a quarter turn on from an eighth is a
+        // diamond again, and an eighth on from none is one too.
+        let spun = ParticleEmitter::new()
+            .lifetime(2.0, 2.0)
+            .size(10.0, 10.0)
+            .color(Color::rgb(255, 128, 0))
+            .spin(TAU / 8.0, TAU / 8.0);
+        let mut s = ParticleSystem::new(spun, 2).at(Point::new(10.0, 10.0));
+        s.burst(1);
+        s.prewarm(1.0, 1.0 / 64.0);
+        let mut scene = Scene::new(Size::new(20.0, 20.0));
+        s.draw(&mut scene);
+        let turned = render("square_spun", scene);
+        assert_eq!(px(&turned, 15, 10), orange);
+        assert_eq!(px(&turned, 5, 5), black);
+        // Every turned square draws from the one image.
+        let mut scene = Scene::new(Size::new(20.0, 20.0));
+        let mut s = ParticleSystem::new(e, 4).at(Point::new(10.0, 10.0));
+        s.burst(3);
+        s.draw(&mut scene);
+        for cmd in scene.commands() {
+            match cmd {
+                crate::render::DrawCmd::ImageRegion { image, .. } => {
+                    assert!(Arc::ptr_eq(image, white_texel()));
+                }
+                other => panic!("not a region: {other:?}"),
+            }
+        }
     }
 
     /// A frame's GPU draw calls and state changes, in order, as the GPU
