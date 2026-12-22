@@ -1613,15 +1613,25 @@ mod tests {
         let hard = sprites.clone().pixel_art();
         assert_eq!(frame(&[&sprites, &hard]), ["200 quads", "200 quads"]);
         // A blend mode is the system's own call between two state changes;
-        // two systems in a row in one mode still change it in between.
+        // two systems in a row in one mode share them, and the call.
         let glow = discs.clone().additive();
         assert_eq!(
             frame(&[&squares, &glow, &sprites]),
             ["200 quads", "Add", "200 quads", "Normal", "200 quads"]
         );
+        assert_eq!(frame(&[&glow, &glow]), ["Add", "400 quads", "Normal"]);
+        // With something drawn between them, each has its own.
         assert_eq!(
-            frame(&[&glow, &glow]),
-            ["Add", "200 quads", "Normal", "Add", "200 quads", "Normal"]
+            frame(&[&glow, &squares, &glow]),
+            [
+                "Add",
+                "200 quads",
+                "Normal",
+                "200 quads",
+                "Add",
+                "200 quads",
+                "Normal"
+            ]
         );
     }
 }

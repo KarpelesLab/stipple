@@ -253,6 +253,10 @@ fn blend_modes_match_the_software_renderer() {
     let s = blend_nesting();
     agree("blend-nesting", &s, 1.0, 0.8, 0.01);
     agree("blend-nesting@2", &s, 2.0, 0.8, 0.01);
+    // Scopes that follow each other, lowered as one where they can be.
+    let s = blend_adjacent();
+    agree("blend-adjacent", &s, 1.0, 0.8, 0.01);
+    agree("blend-adjacent@2", &s, 2.0, 0.8, 0.01);
 }
 
 /// The corpus tells the modes apart: a blend scope drawn source-over (what

@@ -597,10 +597,11 @@ The system:
 - **Blending.** With a `blend` other than `Normal`, `draw` puts all the
   system's particles in one [blend scope](#blend-modes): on a GPU the mode
   is set once before the system's draw call and once after, however many
-  particles there are. Each system has its own scope, so two additive
-  systems drawn one after the other are two draw calls with the mode set
-  and reset around each; to draw several systems in one scope, leave their
-  emitters at `Normal` and wrap the draws in `scene.push_blend(mode)` …
+  particles there are. Each system has its own scope, but scopes of one mode
+  drawn one after the other, with nothing drawn between them, are one
+  change of state on a GPU: two additive systems in a row set the mode
+  once and share a draw call where they can (the same sheet, or boxes),
+  as if their draws were wrapped in one `scene.push_blend(mode)` …
   `scene.pop_blend()`. Additive particles of a color fading to black fade
   out, as those fading to no alpha do.
 

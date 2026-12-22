@@ -59,6 +59,7 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
         add(name, blends(mode, font), &[1.0, 2.0, 1.5], 0.8, 0.01);
     }
     add("blend-nesting", blend_nesting(), &[1.0, 2.0], 0.8, 0.01);
+    add("blend-adjacent", blend_adjacent(), &[1.0, 2.0], 0.8, 0.01);
     if let Some(font) = font {
         add("text", text(font), &[1.0, 2.0], 1.0, 0.01);
         add("text-effects", text_effects(font), &[1.0, 2.0], 1.5, 0.02);
@@ -786,6 +787,83 @@ pub(crate) fn blends(mode: BlendMode, font: Option<&Font>) -> Scene {
             &crate::render::TextPaint::new(font, 30.0, Color::rgb(140, 200, 255)),
         );
     }
+    s.pop_blend();
+    s
+}
+
+/// Blend scopes that follow each other, which the lowering draws as one
+/// where nothing is drawn between them (`ops`' `set_blend`): scopes of one
+/// mode in a row, then another mode, an empty scope among them, nested
+/// scopes ending together, and scopes on either side of a translucent
+/// layer and first and last inside it. Every scope is over both halves of
+/// the background and overlaps its neighbors, so a scope drawn in the
+/// mode of the one before or after it is far outside the tolerance.
+pub(crate) fn blend_adjacent() -> Scene {
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.fill_rect(
+        Rect::from_xywh(0.0, 0.0, 160.0, 60.0),
+        Color::rgb(40, 70, 110),
+    );
+    s.fill_rect(
+        Rect::from_xywh(0.0, 60.0, 160.0, 60.0),
+        Color::rgb(190, 180, 150),
+    );
+    let scope = |s: &mut Scene, mode: BlendMode, x: f64, color: Color| {
+        s.push_blend(mode);
+        s.fill_rect(Rect::from_xywh(x, 20.0, 22.0, 80.0), color);
+        s.fill_round_rect(Rect::from_xywh(x + 6.0, 40.0, 22.0, 40.0), 6.0, color);
+        s.pop_blend();
+    };
+    // Two additive scopes in a row, a multiply one, an empty one, and
+    // multiply again.
+    scope(&mut s, BlendMode::Add, 4.0, Color::rgb(90, 40, 20));
+    scope(&mut s, BlendMode::Add, 20.0, Color::rgba(20, 90, 40, 200));
+    scope(&mut s, BlendMode::Multiply, 36.0, Color::rgb(200, 120, 90));
+    s.push_blend(BlendMode::Screen);
+    s.pop_blend();
+    scope(
+        &mut s,
+        BlendMode::Multiply,
+        52.0,
+        Color::rgba(90, 160, 220, 180),
+    );
+    // Nested: the inner scopes follow each other and end with the outer.
+    s.push_blend(BlendMode::Screen);
+    scope(&mut s, BlendMode::Add, 68.0, Color::rgb(60, 60, 20));
+    scope(&mut s, BlendMode::Add, 84.0, Color::rgb(20, 60, 90));
+    s.fill_rect(
+        Rect::from_xywh(70.0, 8.0, 40.0, 30.0),
+        Color::rgb(120, 60, 120),
+    );
+    scope(
+        &mut s,
+        BlendMode::Normal,
+        76.0,
+        Color::rgba(250, 250, 250, 90),
+    );
+    s.pop_blend();
+    // Source-over right after it.
+    s.fill_rect(
+        Rect::from_xywh(100.0, 90.0, 30.0, 24.0),
+        Color::rgba(10, 10, 10, 128),
+    );
+    // A translucent layer between two additive scopes, with additive
+    // scopes first and last in it: composited source-over.
+    scope(&mut s, BlendMode::Add, 106.0, Color::rgb(70, 30, 30));
+    s.push_layer(Affine::IDENTITY, 0.6);
+    scope(&mut s, BlendMode::Add, 116.0, Color::rgb(30, 70, 30));
+    scope(&mut s, BlendMode::Add, 124.0, Color::rgb(30, 30, 70));
+    s.pop_layer();
+    scope(&mut s, BlendMode::Add, 132.0, Color::rgb(70, 70, 30));
+    // And a layer first in a scope, a scope first in the layer.
+    s.push_blend(BlendMode::Multiply);
+    s.push_layer(Affine::IDENTITY, 0.8);
+    scope(&mut s, BlendMode::Multiply, 4.0, Color::rgb(220, 200, 120));
+    s.fill_rect(
+        Rect::from_xywh(0.0, 104.0, 60.0, 12.0),
+        Color::rgb(200, 140, 140),
+    );
+    s.pop_layer();
     s.pop_blend();
     s
 }

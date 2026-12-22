@@ -477,6 +477,36 @@ mod tests {
                 Ok(2)
             ]
         );
+        // Two scopes of one mode in a row: their boxes are one draw, as
+        // one scope's (the lowering leaves out the change between them).
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        boxes(&mut s, 3);
+        for n in [4, 5] {
+            s.push_blend(BlendMode::Add);
+            boxes(&mut s, n);
+            s.pop_blend();
+        }
+        let plan = ops::plan(
+            &s,
+            Color::BLACK,
+            PhysicalSize::new(100, 100),
+            &mut RasterCache::default(),
+        );
+        let counts: Vec<_> = plan
+            .cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::Quads(q) => Ok(q.count as usize / QUAD_VERTICES),
+                Cmd::Op(i) => Err(match plan.ops[*i] {
+                    Op::Blend(m) => m,
+                    ref other => panic!("{other:?}"),
+                }),
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            vec![Ok(3), Err(BlendMode::Add), Ok(9), Err(BlendMode::Normal)]
+        );
         // Without the scope: one draw.
         let mut s = Scene::new(Size::new(100.0, 100.0));
         boxes(&mut s, 9);

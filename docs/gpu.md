@@ -222,7 +222,13 @@ renderer does, and turns it into device-space draw operations:
   time a frame draws with the mode; Direct3D 11 has a blend state per mode.
   The frame and every layer start at source-over, and a layer is composited
   with the mode of the target it is drawn into. A change of mode ends a
-  batch. A window canvas holding a blend scope is drawn straight into the
+  batch, so the lowering leaves out a change nothing is drawn after: a
+  scope nothing shows of is no op, and scopes of one mode that follow each
+  other (two additive particle systems) are one change and back, their
+  quads batched together; in a nest, an inner scope's end and the outer
+  one's are one change. A layer's changes are its own (it starts at
+  source-over and is an op itself), so nothing is merged across one. The
+  web's op buffer is encoded from the same commands. A window canvas holding a blend scope is drawn straight into the
   frame instead of through its cached texture (its content has to blend
   with what is under the canvas). An Android hardware buffer that Vulkan
   converts with the driver's own conversion is drawn source-over even in a

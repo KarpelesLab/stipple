@@ -31,7 +31,8 @@
 //!   clip a stencil polygon ([`Op::PushClip`]).
 //! - **Blend scopes** ([`Scene::push_blend`]) are a state change
 //!   ([`Op::Blend`]) before and after what they hold: the executors' fixed
-//!   blend state, no shader of its own.
+//!   blend state, no shader of its own. A change nothing is drawn after is
+//!   left out, so scopes of one mode that follow each other are one.
 //! - **Canvases** of a window's frame are kept as textures, updated where the
 //!   frame is damaged (`gpu::canvas`); others run their paint callback into a
 //!   scene that is walked in turn.
@@ -549,6 +550,7 @@ pub(crate) fn plan_with(
             canvases: frame.as_mut().map(|(f, _)| f),
             target,
             blend: BlendMode::Normal,
+            blend_before: BlendMode::Normal,
         };
         scene.with_root(|nodes, deferred| walker.nodes(deferred, nodes, &root));
         if let Some((f, c)) = frame {
@@ -580,6 +582,10 @@ struct Walker<'a> {
     /// The blend mode of the target being drawn into, as the ops so far
     /// leave it.
     blend: BlendMode,
+    /// The mode the target was in before its last [`Op::Blend`]: what it is
+    /// in again if that op is taken back ([`Walker::set_blend`]). Only
+    /// read while that op is the last one.
+    blend_before: BlendMode,
 }
 
 /// What [`Walker::clip`] did with a group's clip.
@@ -836,21 +842,9 @@ impl Walker<'_> {
                         Some(Deferred::Glyphs(g)) => self.glyph_run(deferred, g, &local),
                         Some(Deferred::Blend { mode, nodes }) => {
                             let outer = self.blend;
-                            if *mode != outer {
-                                self.ops.push(Op::Blend(*mode));
-                            }
-                            self.blend = *mode;
-                            let before = self.ops.len();
+                            self.set_blend(*mode);
                             self.nodes(deferred, nodes, t);
-                            self.blend = outer;
-                            if *mode != outer {
-                                if self.ops.len() == before {
-                                    // Nothing of it shows.
-                                    self.ops.pop();
-                                } else {
-                                    self.ops.push(Op::Blend(outer));
-                                }
-                            }
+                            self.set_blend(outer);
                         }
                         None => {}
                     }
@@ -858,6 +852,32 @@ impl Walker<'_> {
                 None => self.fallback(node, t),
             },
             _ => self.fallback(node, t),
+        }
+    }
+
+    /// Blend what follows in the target being drawn into with `to`: an
+    /// [`Op::Blend`], unless the target is in that mode already.
+    ///
+    /// A change of mode nothing was drawn after is taken back first, as
+    /// if it hadn't been made, so the ops never hold two changes in a row,
+    /// nor one that changes nothing: a scope nothing shows of leaves no
+    /// op, and a scope that follows another of its mode (two additive
+    /// particle systems drawn one after the other) goes on in it, in the
+    /// same batch, where there would have been a change back to the mode
+    /// around them and one to theirs again.
+    ///
+    /// The op taken back is always this target's: a layer begins and ends
+    /// with ops of its own ([`Op::PushLayer`] or [`Op::PushResampled`],
+    /// [`Op::PopLayer`]), and its content starts at `Normal` without an op.
+    fn set_blend(&mut self, to: BlendMode) {
+        let mut from = std::mem::replace(&mut self.blend, to);
+        if matches!(self.ops.last(), Some(Op::Blend(_))) {
+            self.ops.pop();
+            from = self.blend_before;
+        }
+        if from != to {
+            self.blend_before = from;
+            self.ops.push(Op::Blend(to));
         }
     }
 
@@ -1571,6 +1591,182 @@ mod tests {
             shape,
             [
                 "box", "Add", "box", "layer", "box", "Add", "box", "Normal", "pop", "box", "Normal"
+            ]
+        );
+    }
+
+    /// The ops of `s` as words: `box`, a mode for an [`Op::Blend`],
+    /// `layer`/`offscreen` and `pop`.
+    fn blend_shape(s: &Scene) -> Vec<String> {
+        lower(s, &mut RasterCache::default())
+            .iter()
+            .map(|op| match op {
+                Op::Box { .. } => "box".into(),
+                Op::Blend(m) => format!("{m:?}"),
+                Op::PushLayer { .. } => "layer".into(),
+                Op::PushResampled(_) => "offscreen".into(),
+                Op::PopLayer => "pop".into(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Scopes of one mode drawn one after the other are one change of
+    /// state and back, not one each: the change back to the mode around
+    /// them and the change to theirs again, with nothing drawn between,
+    /// are left out.
+    #[test]
+    fn adjacent_blend_scopes_of_one_mode_are_one() {
+        let r = Rect::from_xywh(10.0, 10.0, 20.0, 20.0);
+        let scope = |s: &mut Scene, mode: BlendMode, boxes: usize| {
+            s.push_blend(mode);
+            for _ in 0..boxes {
+                s.fill_rect(r, Color::WHITE);
+            }
+            s.pop_blend();
+        };
+        // Two, and a third: one scope's ops.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.fill_rect(r, Color::WHITE);
+        scope(&mut s, BlendMode::Add, 1);
+        scope(&mut s, BlendMode::Add, 2);
+        scope(&mut s, BlendMode::Add, 1);
+        s.fill_rect(r, Color::WHITE);
+        assert_eq!(
+            blend_shape(&s),
+            ["box", "Add", "box", "box", "box", "box", "Normal", "box"]
+        );
+        // Another mode next: one change, not a change back and one more.
+        // An empty scope, or one that is culled, between two doesn't part
+        // them.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        scope(&mut s, BlendMode::Add, 1);
+        scope(&mut s, BlendMode::Multiply, 1);
+        scope(&mut s, BlendMode::Screen, 0);
+        s.push_blend(BlendMode::Screen);
+        s.fill_rect(Rect::from_xywh(500.0, 0.0, 5.0, 5.0), Color::WHITE); // culled
+        s.pop_blend();
+        scope(&mut s, BlendMode::Multiply, 1);
+        assert_eq!(
+            blend_shape(&s),
+            ["Add", "box", "Multiply", "box", "box", "Normal"]
+        );
+        // Something drawn between them keeps them apart.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        scope(&mut s, BlendMode::Add, 1);
+        s.fill_rect(r, Color::WHITE);
+        scope(&mut s, BlendMode::Add, 1);
+        assert_eq!(
+            blend_shape(&s),
+            ["Add", "box", "Normal", "box", "Add", "box", "Normal"]
+        );
+    }
+
+    /// Nested scopes: the inner one's end and the outer one's are one
+    /// change when nothing is drawn between them, and inner scopes that
+    /// follow each other are one. A scope of the mode around it changes
+    /// nothing.
+    #[test]
+    fn nested_blend_scopes_change_mode_only_where_something_is_drawn() {
+        let r = Rect::from_xywh(10.0, 10.0, 20.0, 20.0);
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_blend(BlendMode::Add);
+        s.push_blend(BlendMode::Multiply); // nothing drawn in Add yet
+        s.fill_rect(r, Color::WHITE);
+        s.pop_blend();
+        s.push_blend(BlendMode::Multiply);
+        s.fill_rect(r, Color::WHITE);
+        s.pop_blend();
+        s.fill_rect(r, Color::WHITE); // in Add
+        s.push_blend(BlendMode::Add);
+        s.fill_rect(r, Color::WHITE);
+        s.pop_blend();
+        s.push_blend(BlendMode::Normal);
+        s.fill_rect(r, Color::WHITE);
+        s.pop_blend();
+        s.pop_blend(); // straight from the inner Normal to the outer one
+        s.push_blend(BlendMode::Normal);
+        s.fill_rect(r, Color::WHITE);
+        s.pop_blend();
+        assert_eq!(
+            blend_shape(&s),
+            [
+                "Multiply", "box", "box", "Add", "box", "box", "Normal", "box", "box"
+            ]
+        );
+    }
+
+    /// A layer is drawn on its own from `Normal` and composited with the
+    /// mode around it, and so is an offscreen frame: scopes on either
+    /// side of one, or inside and outside it, stay apart, each target's
+    /// changes its own.
+    #[test]
+    fn blend_scopes_dont_merge_across_a_layer() {
+        let r = Rect::from_xywh(10.0, 10.0, 20.0, 20.0);
+        let add = |s: &mut Scene| {
+            s.push_blend(BlendMode::Add);
+            s.fill_rect(r, Color::WHITE);
+            s.pop_blend();
+        };
+        // A layer between two scopes is composited source-over.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        add(&mut s);
+        s.push_layer(Affine::IDENTITY, 0.5);
+        add(&mut s);
+        add(&mut s);
+        s.pop_layer();
+        add(&mut s);
+        assert_eq!(
+            blend_shape(&s),
+            [
+                "Add", "box", "Normal", "layer", "Add", "box", "box", "Normal", "pop", "Add",
+                "box", "Normal"
+            ]
+        );
+        // A layer first and last in a scope, its own scopes first and last
+        // in it: the layer's content starts at Normal (its first change is
+        // its own, not the scope's taken back), and the scope's end isn't
+        // the layer's.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_blend(BlendMode::Add);
+        s.push_layer(Affine::IDENTITY, 0.5);
+        add(&mut s);
+        s.pop_layer();
+        s.pop_blend();
+        add(&mut s);
+        assert_eq!(
+            blend_shape(&s),
+            [
+                "Add", "layer", "Add", "box", "Normal", "pop", "box", "Normal"
+            ]
+        );
+        // The same with a frame drawn offscreen.
+        let mut low = Scene::new(Size::new(50.0, 50.0));
+        add(&mut low);
+        add(&mut low);
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_blend(BlendMode::Add);
+        let dst = Rect::from_xywh(0.0, 0.0, 100.0, 100.0);
+        s.draw_offscreen(
+            dst,
+            PhysicalSize::new(50, 50),
+            low,
+            crate::render::Filter::Nearest,
+        );
+        s.pop_blend();
+        add(&mut s);
+        assert_eq!(
+            blend_shape(&s),
+            [
+                "Add",
+                "offscreen",
+                "Add",
+                "box",
+                "box",
+                "Normal",
+                "pop",
+                "box",
+                "Normal"
             ]
         );
     }
