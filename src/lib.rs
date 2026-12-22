@@ -4031,6 +4031,11 @@ impl<S: 'static> App<S> {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
+                // A window whose presents were blocking tries a frame again.
+                let next = match (next, self.stall_deadline(now)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 crate::platform::wake::set_deadline(next);
                 if self.handle.exit_requested() {
                     return ControlFlow::Exit;
@@ -4435,7 +4440,9 @@ impl<S: 'static> App<S> {
                 // ran above, and the windows repaint when the app comes back.
                 Event::Wake if self.in_background() => ControlFlow::Wait,
                 // Nor is a hidden window: it's drawn when it shows again.
-                Event::Wake if self.window_hidden(idx) => ControlFlow::Wait,
+                Event::Wake if self.window_hidden_at_wake(idx, crate::platform::time::now()) => {
+                    ControlFlow::Wait
+                }
                 Event::Occluded(hidden) => {
                     if self.window_occluded(idx, hidden) {
                         present(&mut self, &mut surfaces, idx, window, true);

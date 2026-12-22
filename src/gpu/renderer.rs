@@ -13,7 +13,9 @@ use super::ops::{self, Plan, RasterCache};
 use crate::core::CanvasScroll;
 use crate::geometry::{Rect, ScaleFactor};
 use crate::platform::GpuLayer;
+use crate::platform::time::Instant;
 use crate::render::{Color, Pixmap, Scene};
+use std::time::Duration;
 
 /// Whether nothing blends `layer`'s frames over what is behind the window:
 /// it wasn't asked to be transparent, or was on a system that shows no
@@ -148,6 +150,21 @@ pub(crate) enum GpuError {
         allow(dead_code)
     )]
     Occluded,
+    /// The frame's present blocked far longer than a refresh, more than
+    /// once ([`PresentStall`]): nothing is scanning the window out (the
+    /// display is asleep). Stop drawing it, and try again this long from
+    /// now; the executor presents nothing sooner.
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                any(target_os = "linux", target_os = "android", target_os = "macos"),
+                feature = "vk"
+            )
+        )),
+        allow(dead_code)
+    )]
+    Stalled(std::time::Duration),
 }
 
 impl std::fmt::Display for GpuError {
@@ -158,6 +175,7 @@ impl std::fmt::Display for GpuError {
             GpuError::Skipped => f.write_str("no drawable this frame"),
             GpuError::Pending => f.write_str("still being set up"),
             GpuError::Occluded => f.write_str("the window can't be seen"),
+            GpuError::Stalled(_) => f.write_str("the display isn't taking frames"),
         }
     }
 }
@@ -319,6 +337,91 @@ impl DamageLog {
     /// Forget everything: the next frame is redrawn whole.
     pub(crate) fn clear(&mut self) {
         self.past.clear();
+    }
+}
+
+/// A present that blocks this long isn't waiting for a display's refresh
+/// (four a second would be the slowest display there is).
+const STALL_AFTER: Duration = Duration::from_millis(250);
+/// That many such presents in a row, and the window's frames stop (one may
+/// be anything: the window system busy, the process stopped in a debugger).
+const STALL_PRESENTS: u32 = 2;
+/// How long a stalled window's frames stop before one is tried again: this
+/// at first, twice as long after each try that blocked too, up to
+/// [`STALL_RETRY_MAX`].
+const STALL_RETRY: Duration = Duration::from_secs(1);
+const STALL_RETRY_MAX: Duration = Duration::from_secs(4);
+
+/// Whether a window's presents are going anywhere, from how long they
+/// block.
+///
+/// A swapchain that waits for the display's refresh blocks a present (or
+/// the next frame's acquire) for a refresh interval at most. With no
+/// display scanning out (asleep under DPMS), NVIDIA's driver holds each
+/// one for about a second, on the thread that also handles the window's
+/// events. So after [`STALL_PRESENTS`] presents that blocked
+/// [`STALL_AFTER`] or longer, the window's frames stop
+/// ([`GpuError::Stalled`]): one is tried after [`STALL_RETRY`], then less
+/// and less often while they keep blocking, and frames flow again with the
+/// first that doesn't. Between tries nothing is presented, whoever asks
+/// (an event for the window would block the same).
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            any(target_os = "linux", target_os = "android", target_os = "macos"),
+            feature = "vk"
+        )
+    )),
+    allow(dead_code)
+)]
+pub(crate) struct PresentStall {
+    /// Presents in a row that blocked too long.
+    slow: u32,
+    /// No present before this.
+    retry_at: Option<Instant>,
+    /// How long the last stop was.
+    backoff: Duration,
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        all(
+            any(target_os = "linux", target_os = "android", target_os = "macos"),
+            feature = "vk"
+        )
+    )),
+    allow(dead_code)
+)]
+impl PresentStall {
+    /// Before a present at `now`: how much longer the window's frames are
+    /// stopped, or `None` to go ahead.
+    pub(crate) fn hold(&self, now: Instant) -> Option<Duration> {
+        let left = self.retry_at?.saturating_duration_since(now);
+        (!left.is_zero()).then_some(left)
+    }
+
+    /// A present's blocking calls (acquiring the image, presenting it)
+    /// took `blocked` in all and ended at `now`. `Some` when the window's
+    /// frames stop: for how long.
+    pub(crate) fn presented(&mut self, blocked: Duration, now: Instant) -> Option<Duration> {
+        if blocked < STALL_AFTER {
+            *self = Self::default();
+            return None;
+        }
+        self.slow += 1;
+        if self.slow < STALL_PRESENTS {
+            return None;
+        }
+        self.backoff = if self.backoff.is_zero() {
+            STALL_RETRY
+        } else {
+            (self.backoff * 2).min(STALL_RETRY_MAX)
+        };
+        self.retry_at = Some(now + self.backoff);
+        Some(self.backoff)
     }
 }
 
@@ -653,6 +756,62 @@ mod tests {
     use crate::geometry::PhysicalSize;
 
     const SIZE: (u32, u32) = (100, 100);
+
+    /// A display's presents never stop a window's frames, nor does one
+    /// slow present.
+    #[test]
+    fn presents_paced_by_a_display_dont_stall() {
+        use crate::platform::time::{now, test_clock::advance};
+        let mut stall = PresentStall::default();
+        // 60 Hz, 24 Hz, and a hiccup among them.
+        for ms in [16, 17, 42, 16, 900, 16, 249, 400, 16] {
+            advance(Duration::from_millis(ms));
+            assert_eq!(
+                stall.presented(Duration::from_millis(ms), now()),
+                None,
+                "{ms} ms"
+            );
+            assert_eq!(stall.hold(now()), None);
+        }
+    }
+
+    /// Presents a second apart (no display on): the second stops the
+    /// window's frames, a try is let through after a second, then after
+    /// two and four, and the first quick present has them flowing again.
+    #[test]
+    fn presents_that_block_stop_the_frames_and_are_retried_less_often() {
+        use crate::platform::time::{now, test_clock::advance};
+        const SECOND: Duration = Duration::from_secs(1);
+        let mut stall = PresentStall::default();
+        let blocked = |stall: &mut PresentStall| {
+            advance(SECOND);
+            stall.presented(SECOND, now())
+        };
+        assert_eq!(blocked(&mut stall), None, "one slow present says nothing");
+        assert_eq!(stall.hold(now()), None);
+        assert_eq!(blocked(&mut stall), Some(SECOND), "the second stops them");
+        // Nothing is presented meanwhile, whoever asks.
+        assert_eq!(stall.hold(now()), Some(SECOND));
+        advance(Duration::from_millis(600));
+        assert_eq!(stall.hold(now()), Some(Duration::from_millis(400)));
+        advance(Duration::from_millis(400));
+        assert_eq!(stall.hold(now()), None, "time for a try");
+        // Still asleep: twice as long, then four seconds, and no longer.
+        assert_eq!(blocked(&mut stall), Some(2 * SECOND));
+        advance(SECOND);
+        assert_eq!(stall.hold(now()), Some(SECOND));
+        advance(SECOND);
+        assert_eq!(blocked(&mut stall), Some(4 * SECOND));
+        advance(4 * SECOND);
+        assert_eq!(blocked(&mut stall), Some(4 * SECOND));
+        advance(4 * SECOND);
+        assert_eq!(stall.hold(now()), None);
+        // The display is back: a present in a refresh, and all is as before.
+        advance(Duration::from_millis(16));
+        assert_eq!(stall.presented(Duration::from_millis(16), now()), None);
+        assert_eq!(stall.hold(now()), None);
+        assert_eq!(blocked(&mut stall), None, "counted from none again");
+    }
 
     #[test]
     fn a_back_buffer_catches_up_on_the_frames_it_missed() {

@@ -13,8 +13,14 @@
 //! but not the clock, and any event for the window but a wake (a repaint
 //! the system asks for, a resize, focus, input) ends it: no platform says
 //! when such a window shows again.
+//!
+//! Or its presents block as if no display took them (a Vulkan swapchain
+//! with the display asleep: `gpu::renderer::PresentStall`). That hides the
+//! window the same way, with a time to try a frame again: a wake then
+//! draws it, and the renderer says whether its presents still block.
 
 use crate::App;
+use crate::platform::time::Instant;
 
 /// What hides a window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,12 +29,25 @@ pub(crate) struct Occlusion {
     pub(crate) by_window: bool,
     /// The GPU's last present went nowhere.
     pub(crate) by_gpu: bool,
+    /// When to try a frame again, if it's the GPU's presents blocking that
+    /// hid it ([`stalled`](Self::stalled)).
+    pub(crate) retry: Option<Instant>,
 }
 
 impl Occlusion {
     /// Whether the window draws no frames.
     pub(crate) fn hidden(self) -> bool {
         self.by_window || self.by_gpu
+    }
+
+    /// The GPU's presents block as if no display took them: hidden by the
+    /// GPU, until `retry`. A wake is asked for then.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn stalled(&mut self, retry: Instant) {
+        self.by_gpu = true;
+        self.retry = Some(retry);
+        let due = crate::platform::wake::deadline().map_or(retry, |d| d.min(retry));
+        crate::platform::wake::set_deadline(Some(due));
     }
 }
 
@@ -53,6 +72,7 @@ impl<S: 'static> App<S> {
         pane.occlusion.by_window = hidden;
         if !hidden {
             pane.occlusion.by_gpu = false;
+            pane.occlusion.retry = None;
         }
         crate::app_dbg(format_args!("occluded {:?} {hidden}", pane.id));
         self.sync_frames();
@@ -68,9 +88,31 @@ impl<S: 'static> App<S> {
     /// (a repaint, a resize, focus, input): a GPU's "occluded" is over.
     pub(crate) fn window_seen(&mut self, idx: usize) {
         let pane = &mut self.panes[idx];
+        pane.occlusion.retry = None;
         if std::mem::take(&mut pane.occlusion.by_gpu) {
             pane.dirty = true;
         }
+    }
+
+    /// Window `idx` was woken: whether it still draws no frames. One whose
+    /// presents were blocking ([`Occlusion::stalled`]) is seen again once
+    /// it's time to try a frame.
+    pub(crate) fn window_hidden_at_wake(&mut self, idx: usize, now: Instant) -> bool {
+        if self.panes[idx].occlusion.retry.is_some_and(|at| at <= now) {
+            self.window_seen(idx);
+        }
+        self.window_hidden(idx)
+    }
+
+    /// The soonest a window whose presents were blocking tries a frame
+    /// again, for the loop's deadline (those due at `now` are tried by this
+    /// wake).
+    pub(crate) fn stall_deadline(&self, now: Instant) -> Option<Instant> {
+        self.panes
+            .iter()
+            .filter_map(|p| p.occlusion.retry)
+            .filter(|at| *at > now)
+            .min()
     }
 
     /// Whether window `idx` draws no frames now.

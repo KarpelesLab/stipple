@@ -1413,7 +1413,9 @@ CPU elsewhere, and the CPU is always the fallback.
   under DPMS the driver answers Present at once with MSC 0, which ran
   frames as fast as the server answered (fixed: the timer paces them, 58
   a second) and holds a Vulkan swapchain to one present a second (the
-  driver's); and `STIPPLE_RENDERER=gl` on an X11 window is Mesa's llvmpipe
+  driver's; those presents blocked event handling, so presents that block
+  now stop the window's frames, a try every few seconds, which is tested
+  on the decision and not yet watched with the display asleep); and `STIPPLE_RENDERER=gl` on an X11 window is Mesa's llvmpipe
   there, as NVIDIA's EGL gives no display for the XCB platform on its own
   X server (offscreen, GLES is the NVIDIA device). Left: iOS (Metal never
   run on an iPhone, nor presented to a window), Windows (Direct3D 11 never

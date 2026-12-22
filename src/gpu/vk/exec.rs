@@ -44,7 +44,7 @@ use crate::gpu::atlas::{AtlasPage, Upload};
 use crate::gpu::batch::QUAD_FLOATS;
 use crate::gpu::canvas::{TextureUpdate, rekey};
 use crate::gpu::ops::{Factor, Plan, blend_factors};
-use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame};
+use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame, PresentStall};
 use crate::platform::GpuLayer;
 use crate::render::{BlendMode, Pixmap};
 use std::collections::HashMap;
@@ -205,6 +205,8 @@ struct Swap {
     presents: u64,
     /// The window is transparent: its images keep their premultiplied alpha.
     alpha: bool,
+    /// Whether its presents go anywhere, from how long they block.
+    stall: PresentStall,
 }
 
 /// The Vulkan executor: instance, device, pipelines, targets and caches.
@@ -2839,6 +2841,7 @@ impl VkExecutor {
                         stale: true,
                         presents: 0,
                         alpha,
+                        stall: PresentStall::default(),
                     },
                 );
             }
@@ -2884,13 +2887,21 @@ impl VkExecutor {
                     swap.stale = true;
                 }
             }
+            // With no display on, each present blocks for a second
+            // (`PresentStall`): none until it's time to try one again.
+            let clock = crate::platform::time::now;
+            if let Some(wait) = swap.stall.hold(clock()) {
+                return Err(GpuError::Stalled(wait));
+            }
             let acquire = self.vk.vkAcquireNextImageKHR.unwrap();
             let mut index = 0u32;
             let mut tries = 0;
+            let mut acquired = std::time::Duration::ZERO;
             loop {
                 if swap.stale {
                     self.build_swapchain(swap, want)?;
                 }
+                let acquiring = clock();
                 let r = acquire(
                     self.device,
                     swap.swapchain,
@@ -2899,6 +2910,7 @@ impl VkExecutor {
                     NULL,
                     &mut index,
                 );
+                acquired += clock().saturating_duration_since(acquiring);
                 match r {
                     VK_SUCCESS => break,
                     VK_SUBOPTIMAL_KHR => {
@@ -2910,9 +2922,14 @@ impl VkExecutor {
                         swap.stale = true;
                         tries += 1;
                     }
-                    VK_TIMEOUT | VK_NOT_READY | VK_ERROR_OUT_OF_DATE_KHR => {
-                        return Err(GpuError::Skipped);
+                    VK_TIMEOUT | VK_NOT_READY => {
+                        // No image in a second: as a present that blocked.
+                        return Err(match swap.stall.presented(acquired, clock()) {
+                            Some(wait) => GpuError::Stalled(wait),
+                            None => GpuError::Skipped,
+                        });
                     }
+                    VK_ERROR_OUT_OF_DATE_KHR => return Err(GpuError::Skipped),
                     VK_ERROR_SURFACE_LOST_KHR => return Err(lost("the window surface", r)),
                     _ => return Err(lost("vkAcquireNextImageKHR", r)),
                 }
@@ -3072,16 +3089,22 @@ impl VkExecutor {
                 pImageIndices: &index,
                 pResults: std::ptr::null_mut(),
             };
+            let presenting = clock();
             let r = (self.vk.vkQueuePresentKHR.unwrap())(self.queue, &pi);
+            let now = clock();
+            let blocked = acquired + now.saturating_duration_since(presenting);
             // The frame target holds the window's frame, presented or not.
             self.kept
                 .presented(key, (plan.size.width, plan.size.height), dirty);
             swap.presents += 1;
             match r {
-                VK_SUCCESS => Ok(()),
-                VK_SUBOPTIMAL_KHR | VK_ERROR_OUT_OF_DATE_KHR => {
-                    swap.stale = true;
-                    Ok(())
+                VK_SUCCESS | VK_SUBOPTIMAL_KHR | VK_ERROR_OUT_OF_DATE_KHR => {
+                    swap.stale |= r != VK_SUCCESS;
+                    // Presented, but to no display if it took that long.
+                    match swap.stall.presented(blocked, now) {
+                        Some(wait) => Err(GpuError::Stalled(wait)),
+                        None => Ok(()),
+                    }
                 }
                 _ => Err(lost("vkQueuePresentKHR", r)),
             }

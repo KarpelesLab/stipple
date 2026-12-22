@@ -609,6 +609,15 @@ impl<S: 'static> Pane<S> {
                     self.occlusion.by_gpu = true;
                     None
                 }
+                // The presents block as if no display took them (asleep):
+                // the window's frames stop, and one is tried when the
+                // renderer will present again (see `app_occlusion`).
+                Some(Err(crate::gpu::renderer::GpuError::Stalled(wait))) => {
+                    self.gpu.layer = true;
+                    self.gpu.force = true;
+                    self.occlusion.stalled(crate::platform::time::now() + wait);
+                    None
+                }
                 // The platform asks for a redraw itself once the GPU is
                 // ready (on the web a redraw is delivered at once, so asking
                 // here would loop).

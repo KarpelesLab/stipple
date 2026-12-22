@@ -20,6 +20,8 @@ struct Seen {
     cpu: Cell<u32>,
     read: Cell<u32>,
     occlude: Cell<bool>,
+    /// Its presents block: frames stop for this long.
+    stall: Cell<Option<std::time::Duration>>,
     /// The GPU can't present to the window's layer (a compositor that
     /// takes none of its `dma-buf`s).
     refuse: Cell<bool>,
@@ -51,6 +53,9 @@ impl Executor for Gpu {
         self.seen.gpu.set(self.seen.gpu.get() + 1);
         if self.seen.occlude.get() {
             return Err(GpuError::Occluded);
+        }
+        if let Some(wait) = self.seen.stall.get() {
+            return Err(GpuError::Stalled(wait));
         }
         Ok(())
     }
@@ -321,6 +326,39 @@ fn a_window_the_gpu_finds_hidden_stops_drawing_until_seen() {
     seen.occlude.set(false);
     // A repaint the system asks for shows it again.
     assert_eq!(send(Event::RedrawRequested), (1, 0));
+    assert_eq!(send(Event::Wake), (1, 0), "animating again");
+    done();
+}
+
+/// Presents that block (the display asleep) stop the window's frames, and
+/// one is tried when the renderer said to, not before; the first that goes
+/// through has them flowing again.
+#[test]
+fn a_window_whose_presents_block_tries_a_frame_when_told() {
+    use crate::platform::time::test_clock::advance;
+    use std::time::Duration;
+    let _lock = crate::platform::frame::SUSPEND_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (seen, mut send) = rig(Renderer::Gpu, "Apple M5 Max", LAYER);
+    assert_eq!(send(Event::RedrawRequested), (1, 0));
+    seen.stall.set(Some(Duration::from_secs(2)));
+    assert_eq!(send(Event::Wake), (1, 0), "presented, and it blocked");
+    assert_eq!(send(Event::Wake), (0, 0), "no frames meanwhile");
+    advance(Duration::from_millis(1900));
+    assert_eq!(send(Event::Wake), (0, 0));
+    assert!(
+        !crate::platform::frame::suspended(),
+        "the clock isn't stopped"
+    );
+    // Time for a try, and it blocks again: stopped for as long anew.
+    advance(Duration::from_millis(100));
+    assert_eq!(send(Event::Wake), (1, 0), "a frame is tried");
+    assert_eq!(send(Event::Wake), (0, 0));
+    // The display is back by the next try.
+    seen.stall.set(None);
+    advance(Duration::from_secs(2));
+    assert_eq!(send(Event::Wake), (1, 0));
     assert_eq!(send(Event::Wake), (1, 0), "animating again");
     done();
 }

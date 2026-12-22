@@ -1102,6 +1102,36 @@ framepacing: hidden: 0 presents, 0 wakeups in 3.00 s; shown again: 60 presents i
 
 `STIPPLE_DEBUG_WINDOWS=1` logs each change (`occluded 0x… true`).
 
+**A display that takes no frames.** With the display asleep (DPMS) a
+window isn't hidden, as X11 sees it, but NVIDIA's driver holds each FIFO
+present of a Vulkan swapchain for about a second, on the thread that
+handles the window's events. The Vulkan executor times what blocks in a
+present (acquiring the image, `vkQueuePresentKHR`): a display paces those
+by its refresh, so after two in a row that took 250 ms or more
+(`gpu::renderer::PresentStall`) it answers that the window's presents are
+stalled and for how long. The window is then hidden as by
+`DXGI_STATUS_OCCLUDED` (its frames stop, the clock runs on), with one
+difference: a wake at that time tries a frame again, a second later at
+first, then two and four seconds apart while the tries keep blocking, and
+the first that doesn't block has frames flowing again. Between tries the
+executor presents nothing, whoever asks, so an event for the window can't
+block either. A swapchain image that doesn't come within a second counts
+as a present that blocked. This is checked on the decision
+(`presents_that_block_stop_the_frames_and_are_retried_less_often`, on the
+test clock) and on a stand-in GPU
+(`a_window_whose_presents_block_tries_a_frame_when_told`), and
+`framepacing` on Vulkan still presents 60 a second under Xvfb; it has not
+been watched with a display actually asleep.
+
+**Many Vulkan devices at once.** Setting up and tearing down a Vulkan
+executor take a process-wide lock (`vk::exec::Lifecycle`): NVIDIA's driver
+(595.99) hangs in its teardown, and now and then crashes, when several
+threads each create and destroy an instance and a device at the same
+time, which the `gpu::` tests do (a renderer per test thread) and an app,
+with one renderer for its windows, doesn't. Frames aren't serialized. The
+same driver gives a process 63 devices at most (`vkCreateDevice` fails
+with `VK_ERROR_INITIALIZATION_FAILED` for the next).
+
 On Wayland, a compositor that hides a window without `suspended` (sway 1.11
 on a workspace switch) only stops answering its frame callbacks, and the
 frame clock's fallback timer (meant for a compositor that skipped a
@@ -1317,7 +1347,10 @@ compositing manager, a 3840×2160 display at 60 Hz, an RTX 5080 on NVIDIA's
   pace the frames (58 a second on the CPU and llvmpipe; they ran as fast
   as the server answered before, some 15 000 a second). A Vulkan
   swapchain presents once a second then (the driver holds FIFO presents
-  back while no display is on).
+  back while no display is on), which blocked the thread that handles
+  events: presents that block now stop the window's frames, with a try
+  every few seconds ([Occlusion](#occlusion)); not yet watched with the
+  display asleep.
 
 The session's screen saver covered the screen during these runs (a window
 under it is `Event::Occluded` and presents nothing, as it should), so each
