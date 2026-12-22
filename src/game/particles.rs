@@ -515,6 +515,9 @@ pub struct ParticleSystem {
     rng: Rng,
     /// The fraction of a particle the rate has earned so far.
     pending: f64,
+    /// The length of the last step, for
+    /// [`draw_interpolated`](Self::draw_interpolated).
+    last_dt: f64,
 }
 
 impl ParticleSystem {
@@ -529,6 +532,7 @@ impl ParticleSystem {
             capacity,
             rng: Rng(0),
             pending: 0.0,
+            last_dt: 0.0,
         }
     }
 
@@ -606,6 +610,7 @@ impl ParticleSystem {
         if !dt.is_finite() || dt <= 0.0 {
             return;
         }
+        self.last_dt = dt;
         let e = &self.emitter;
         for p in &mut self.particles {
             p.advance(e, dt);
@@ -697,21 +702,69 @@ impl ParticleSystem {
     /// number of particles. Draw it inside a
     /// [`Camera2D`](crate::game::Camera2D) for particles in the world.
     pub fn draw(&self, scene: &mut Scene) -> usize {
+        self.draw_back(scene, 0.0)
+    }
+
+    /// [`draw`](Self::draw) the particles where they were between the last
+    /// two steps: `alpha` is [`FixedStep::alpha`](crate::game::FixedStep::alpha),
+    /// 0 for the state before the last [`step`](Self::step) and 1 for the
+    /// state after it (what `draw` draws), so particles stepped at a fixed
+    /// rate move smoothly on a display that refreshes faster or out of
+    /// phase with it.
+    ///
+    /// Nothing is stepped and nothing kept: the system is the same after
+    /// as before, and as one drawn with `draw`. Each particle is taken back
+    /// along its velocity by the part of the last step still to come (its
+    /// position was the last one plus its velocity times the step, so this
+    /// is exactly the line between the two), its age, and with it its
+    /// size, color and frame, and its rotation likewise. A particle born
+    /// during the step is taken back no further than its birth; one that
+    /// died in it is already gone, at most one step early.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use stipple::game::{FixedStep, ParticleEmitter, ParticleSystem};
+    /// use stipple::geometry::Size;
+    /// use stipple::render::Scene;
+    ///
+    /// let mut step = FixedStep::hz(60);
+    /// let mut snow = ParticleSystem::new(ParticleEmitter::snow(320.0), 512);
+    /// // Each frame: whole steps, then draw the fraction left over.
+    /// for _ in 0..step.advance(Duration::from_millis(40)) {
+    ///     snow.step(step.dt_secs());
+    /// }
+    /// let mut scene = Scene::new(Size::new(320.0, 180.0));
+    /// snow.draw_interpolated(&mut scene, step.alpha());
+    /// ```
+    pub fn draw_interpolated(&self, scene: &mut Scene, alpha: f64) -> usize {
+        // Not a number: as `draw`.
+        let ahead = if alpha.is_nan() {
+            1.0
+        } else {
+            alpha.clamp(0.0, 1.0)
+        };
+        self.draw_back(scene, self.last_dt * (1.0 - ahead))
+    }
+
+    /// Draw the particles as they were `back` seconds ago (no more than
+    /// the last step), in the emitter's blend mode.
+    fn draw_back(&self, scene: &mut Scene, back: f64) -> usize {
         let e = &self.emitter;
         // One scope for the whole system (a scope left empty draws nothing).
         let blended = e.blend != BlendMode::Normal;
         if blended {
             scene.push_blend(e.blend);
         }
-        let drawn = self.draw_particles(scene);
+        let drawn = self.draw_particles(scene, back);
         if blended {
             scene.pop_blend();
         }
         drawn
     }
 
-    /// The particles' primitives, in the blend mode `scene` is in.
-    fn draw_particles(&self, scene: &mut Scene) -> usize {
+    /// The particles' primitives as they were `back` seconds ago, in the
+    /// blend mode `scene` is in.
+    fn draw_particles(&self, scene: &mut Scene, back: f64) -> usize {
         let e = &self.emitter;
         let mut base = ImageOptions::new();
         if e.nearest {
@@ -719,6 +772,14 @@ impl ParticleSystem {
         }
         let mut drawn = 0;
         for p in &self.particles {
+            // The particle `back` ago, or at its birth if that is nearer.
+            let mut p = *p;
+            if back > 0.0 {
+                let b = back.min(p.age);
+                p.age -= b;
+                p.position = p.position - p.velocity * b;
+                p.rotation -= p.spin * b;
+            }
             let t = p.progress();
             let color = e.color_at(t);
             let mut w = (e.size.0 + (e.size.1 - e.size.0) * t) * p.scale;
@@ -1317,6 +1378,123 @@ mod tests {
                 other => panic!("not a region: {other:?}"),
             }
         }
+    }
+
+    /// The squares a scene holds, as (center x, center y, side).
+    fn squares(scene: &Scene) -> Vec<(f64, f64, f64)> {
+        scene
+            .commands()
+            .iter()
+            .map(|c| match c {
+                crate::render::DrawCmd::Rect { rect, .. } => (
+                    rect.min_x() + rect.width() / 2.0,
+                    rect.min_y() + rect.height() / 2.0,
+                    rect.width(),
+                ),
+                other => panic!("not a rect: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn interpolated_drawing_lies_between_the_last_two_steps() {
+        // One particle thrown right and falling, shrinking from 8 to 0 over
+        // a second, stepped four times a second.
+        let e = ParticleEmitter::new()
+            .lifetime(1.0, 1.0)
+            .speed(64.0, 64.0)
+            .gravity(32.0)
+            .drag(0.5)
+            .size(8.0, 0.0);
+        let mut s = ParticleSystem::new(e, 4).at(Point::new(10.0, 10.0));
+        s.burst(1);
+        let at = |s: &ParticleSystem, alpha: f64| {
+            let mut scene = Scene::new(Size::new(100.0, 100.0));
+            assert_eq!(s.draw_interpolated(&mut scene, alpha), 1);
+            squares(&scene)[0]
+        };
+        // Not stepped yet: where it was born, whatever the fraction.
+        assert_eq!(at(&s, 0.3), (10.0, 10.0, 8.0));
+        s.step(0.25);
+        let before = s.particles()[0];
+        s.step(0.25);
+        let after = s.particles()[0];
+        let held = s.particles().to_vec();
+        let close = |a: (f64, f64, f64), b: (f64, f64, f64)| {
+            let d = (a.0 - b.0).abs() + (a.1 - b.1).abs() + (a.2 - b.2).abs();
+            assert!(d < 1e-9, "{a:?} is not {b:?}");
+        };
+        // 0 is the state before the last step, 1 the state after it, and
+        // between them the line from one to the other.
+        let (p0, p1) = (before.position, after.position);
+        close(at(&s, 0.0), (p0.x, p0.y, 6.0));
+        close(at(&s, 1.0), (p1.x, p1.y, 4.0));
+        for alpha in [0.25, 0.5, 0.9] {
+            let x = p0.x + (p1.x - p0.x) * alpha;
+            let y = p0.y + (p1.y - p0.y) * alpha;
+            close(at(&s, alpha), (x, y, 6.0 - 2.0 * alpha));
+        }
+        // 1 is what `draw` draws; out of range is clamped, nonsense is 1.
+        let mut scene = Scene::new(Size::new(100.0, 100.0));
+        s.draw(&mut scene);
+        let drawn = squares(&scene)[0];
+        assert_eq!(at(&s, 1.0), drawn);
+        assert_eq!(at(&s, 7.0), drawn);
+        assert_eq!(at(&s, f64::NAN), drawn);
+        assert_eq!(at(&s, -3.0), at(&s, 0.0));
+        // Drawing changed nothing: the particles are what they were, and
+        // the system carries on as one never drawn.
+        assert_eq!(s.particles(), &held[..]);
+        let mut fresh = ParticleSystem::new(s.emitter.clone(), 4).at(Point::new(10.0, 10.0));
+        fresh.burst(1);
+        fresh.step(0.25);
+        fresh.step(0.25);
+        fresh.step(0.25);
+        s.step(0.25);
+        assert_eq!(s.particles(), fresh.particles());
+    }
+
+    #[test]
+    fn interpolation_takes_a_particle_back_no_further_than_its_birth() {
+        // 4 in one step of a second, moving right at 100 a second: born at
+        // 0.25, 0.5, 0.75 and 1.0 into it, so 75, 50, 25 and 0 along.
+        let e = ParticleEmitter::new()
+            .rate(4.0)
+            .lifetime(10.0, 10.0)
+            .speed(100.0, 100.0);
+        let mut s = ParticleSystem::new(e, 16);
+        s.step(1.0);
+        let xs = |alpha: f64| {
+            let mut scene = Scene::new(Size::new(100.0, 100.0));
+            s.draw_interpolated(&mut scene, alpha);
+            let xs: Vec<f64> = squares(&scene).iter().map(|q| q.0).collect();
+            xs
+        };
+        assert_eq!(xs(1.0), [75.0, 50.0, 25.0, 0.0]);
+        assert_eq!(xs(0.75), [50.0, 25.0, 0.0, 0.0]);
+        assert_eq!(xs(0.5), [25.0, 0.0, 0.0, 0.0]);
+        assert_eq!(xs(0.0), [0.0, 0.0, 0.0, 0.0]);
+        // Rotation is taken back with the rest: a sprite spinning a
+        // quarter turn a step is an eighth short half way through it.
+        let image = Arc::new(Pixmap::from_rgba8(PhysicalSize::new(2, 2), vec![255; 16]));
+        let sheet = SpriteSheet::grid(image, 2, 2);
+        let e = ParticleEmitter::new()
+            .lifetime(10.0, 10.0)
+            .spin(FRAC_PI_2, FRAC_PI_2)
+            .sprite(&sheet, [0]);
+        let mut s = ParticleSystem::new(e, 2).at(Point::new(8.0, 8.0));
+        s.burst(1);
+        s.step(1.0);
+        s.step(1.0);
+        let mut back = s.clone();
+        back.particles[0].rotation -= FRAC_PI_2 / 2.0;
+        let (mut a, mut b) = (
+            Scene::new(Size::new(16.0, 16.0)),
+            Scene::new(Size::new(16.0, 16.0)),
+        );
+        s.draw_interpolated(&mut a, 0.5);
+        back.draw(&mut b);
+        assert_eq!(format!("{:?}", a.commands()), format!("{:?}", b.commands()));
     }
 
     /// A frame's GPU draw calls and state changes, in order, as the GPU
