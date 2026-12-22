@@ -1,8 +1,10 @@
 //! A video player: a clip (or the file given) playing in a `video_view`,
-//! with play and pause, a seek bar, looping, and what decodes it.
+//! with play and pause, a seek bar, looping, mute and volume, and what
+//! decodes it.
 //!
 //! ```sh
-//! cargo run --example videoplayer --features video            # the bundled clip
+//! cargo run --example videoplayer --features video            # the bundled clip, silent
+//! cargo run --example videoplayer --features video,audio      # with its sound (Opus)
 //! cargo run --example videoplayer --features video -- FILE    # an MP4 or Matroska file
 //! cargo run --example videoplayer --features video,mtl        # drawn by Metal (macOS)
 //! cargo run --example videoplayer --features video -- --selftest [DIR]
@@ -15,15 +17,22 @@
 //! through oxideav's software decoder. In the browser, the MP4 plays in a
 //! `<video>` the GPU renderer draws from.
 //!
+//! Both clips have a sound track, in Opus (which needs the `audio` feature
+//! natively): a blip as each second starts, a step higher each time, so the
+//! counter in the picture and the sound can be checked against each other.
+//! In the browser the clip starts muted, as a page can't start sound by
+//! itself: untick Mute.
+//!
 //! **Self-test** (`--selftest`): off screen, each clip this platform plays
 //! (the MPEG-2 one everywhere) must show its first frame in the window (the
 //! picture's middle not black, and colorful), then play: its position has to
-//! move on. Prints `videoplayer: selftest ok (...)` with the decoders used;
+//! move on (by the sound's clock where its sound plays, muted here). Prints
+//! `videoplayer: selftest ok (...)` with the decoders and the sound used;
 //! with a directory, writes each clip's window there as a PNG.
 
 use std::time::Duration;
 use stipple::prelude::*;
-use stipple::video::{Video, VideoError, VideoOptions, VideoStatus, video_view};
+use stipple::video::{Video, VideoError, VideoOptions, VideoSound, VideoStatus, video_view};
 
 const CLIP_H264: &[u8] = include_bytes!("clip.mp4");
 #[cfg(not(target_arch = "wasm32"))]
@@ -81,13 +90,21 @@ fn view(state: &State, cx: &mut Cx<State>) -> Element {
     let toggle = video.clone();
     let seek = video.clone();
     let looping = video.clone();
+    let mute = video.clone();
+    let volume = video.clone();
     let size = video.size();
     let status = match video.status() {
         VideoStatus::Failed(e) => format!("failed: {e}"),
         other => format!("{other:?}").to_lowercase(),
     };
+    let sound = match video.sound() {
+        VideoSound::None => "no sound track".to_owned(),
+        VideoSound::Plays { codec } => format!("sound: {codec}"),
+        VideoSound::Silent { reason } => format!("silent ({reason})"),
+        _ => String::new(),
+    };
     let info = format!(
-        "{} / {} s · {}×{} · {} · {status}",
+        "{} / {} s · {}×{} · {} · {status} · {sound}",
         secs(state.position),
         secs(duration),
         size.width,
@@ -113,6 +130,18 @@ fn view(state: &State, cx: &mut Cx<State>) -> Element {
             checkbox(cx, "Loop", video.is_looping(), move |_| {
                 looping.set_looping(!looping.is_looping());
             }),
+        ])
+        .gap(theme.spacing.md)
+        .align(Align::Center, Align::Center),
+        row(vec![
+            checkbox(cx, "Mute", video.is_muted(), move |_| {
+                mute.set_muted(!mute.is_muted());
+            }),
+            slider(cx, f64::from(video.volume()), move |_, v| {
+                volume.set_volume(v.clamp(0.0, 1.0) as f32);
+            })
+            .a11y_label("Volume")
+            .grow(1.0),
         ])
         .gap(theme.spacing.md)
         .align(Align::Center, Align::Center),
@@ -168,7 +197,13 @@ pub fn main() {
         .iter()
         .find(|a| !a.starts_with("--"))
         .map(String::as_str);
-    let app = app(path, VideoOptions::new().autoplay(true).looping(true));
+    // A page can't start sound by itself: muted there until Mute is
+    // unticked (a tap, which lets it).
+    let options = VideoOptions::new()
+        .autoplay(true)
+        .looping(true)
+        .muted(cfg!(target_arch = "wasm32"));
+    let app = app(path, options);
     // Built with a GPU backend, drawn with it: VideoToolbox's buffers then
     // reach Metal as they are.
     #[cfg(any(feature = "mtl", feature = "vk", feature = "gl", feature = "d3d"))]
@@ -181,7 +216,7 @@ fn selftest(png_dir: Option<&str>) -> Result<String, String> {
     stipple::anim::set_reduced_motion(Some(true));
     let mut used = Vec::new();
     for (name, clip) in [("MPEG-2", CLIP_MPEG2), ("H.264", CLIP_H264)] {
-        let video = match Video::open(clip, VideoOptions::new()) {
+        let video = match Video::open(clip, VideoOptions::new().muted(true)) {
             Ok(v) => v,
             Err(VideoError::Unsupported(why)) if name == "H.264" => {
                 println!("videoplayer: H.264 skipped: {why}");
@@ -219,7 +254,12 @@ fn selftest(png_dir: Option<&str>) -> Result<String, String> {
                 .save_png(&path)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        used.push(format!("{name}: {}", video.decoder()));
+        let sound = match video.sound() {
+            VideoSound::Plays { codec } => format!("{codec} sound, muted"),
+            VideoSound::Silent { reason } => format!("silent: {reason}"),
+            _ => "no sound".to_owned(),
+        };
+        used.push(format!("{name}: {} ({sound})", video.decoder()));
     }
     Ok(used.join(", "))
 }
