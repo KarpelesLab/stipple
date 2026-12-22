@@ -717,6 +717,31 @@ fn bench() {
     // The same particles, adding to what is under them.
     let mut glowing = particles.clone();
     glowing.emitter.blend = BlendMode::Add;
+    // The looks that aren't sprites: squares (upright, and turned) and
+    // discs, 12 across, spread over the frame the same way.
+    let plain = |seed: u64, e: ParticleEmitter| {
+        let e = e
+            .lifetime(4.0, 8.0)
+            .direction(0.0, std::f64::consts::TAU)
+            .speed(0.0, 40.0)
+            .size(12.0, 12.0)
+            .fade(Color::rgb(255, 220, 120), Color::rgba(255, 120, 60, 120))
+            .shape(EmitShape::Rect(Size::new(W - 64.0, H - 64.0)));
+        let mut s = ParticleSystem::new(e, SPRITES)
+            .seed(seed)
+            .at(Point::new(W / 2.0, H / 2.0));
+        s.burst(SPRITES);
+        s.prewarm(1.0, 1.0 / 60.0);
+        s
+    };
+    let squares = plain(1, ParticleEmitter::new());
+    let turned = plain(
+        2,
+        ParticleEmitter::new()
+            .rotation(0.1, std::f64::consts::TAU)
+            .spin(-2.0, 2.0),
+    );
+    let discs = plain(3, ParticleEmitter::new().circles());
 
     let pixels = PixelViewport::new(640, 360).background(Color::rgb(40, 60, 90));
 
@@ -810,6 +835,52 @@ fn bench() {
             10,
             Box::new(|s: &mut Scene| {
                 s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                glowing.draw(s);
+            }),
+        ),
+        (
+            "particles: 2000 squares (upright)",
+            10,
+            Box::new(|s: &mut Scene| {
+                s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                squares.draw(s);
+            }),
+        ),
+        (
+            "particles: 2000 squares (turned)",
+            10,
+            Box::new(|s: &mut Scene| {
+                s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                turned.draw(s);
+            }),
+        ),
+        (
+            "particles: 2000 discs",
+            10,
+            Box::new(|s: &mut Scene| {
+                s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                discs.draw(s);
+            }),
+        ),
+        (
+            "particles: mixed, 2000 squares, 2000 discs, 2000 sprites",
+            10,
+            Box::new(|s: &mut Scene| {
+                s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                squares.draw(s);
+                discs.draw(s);
+                particles.draw(s);
+            }),
+        ),
+        (
+            "particles: mixed, with the turned squares and additive sprites too",
+            10,
+            Box::new(|s: &mut Scene| {
+                s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                squares.draw(s);
+                turned.draw(s);
+                discs.draw(s);
+                particles.draw(s);
                 glowing.draw(s);
             }),
         ),

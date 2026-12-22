@@ -1570,4 +1570,58 @@ mod tests {
             ["1 quads", "Add", "200 quads", "Normal"]
         );
     }
+
+    /// What the other looks cost on a GPU: upright squares and discs are
+    /// boxes, which join any run of quads; turned squares sample the white
+    /// texel, so they are one call but can't share one with a sheet's.
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn squares_and_discs_batch_and_join_a_sheet_s_draw_call() {
+        let sheet = white_sheet();
+        let squares = ParticleEmitter::new().color(Color::rgb(200, 120, 40));
+        let turned = squares.clone().rotation(0.1, TAU).spin(-2.0, 2.0);
+        let discs = squares.clone().circles();
+        let sprites = ParticleEmitter::new().sprite(&sheet, 0..16);
+        let frame = |emitters: &[&ParticleEmitter]| {
+            let mut scene = Scene::new(Size::new(400.0, 300.0));
+            for (i, e) in emitters.iter().enumerate() {
+                let s = spread((*e).clone()).seed(i as u64);
+                assert_eq!(s.draw(&mut scene), 200);
+            }
+            gpu_calls(&scene)
+        };
+        // Each look alone: one draw call for the 200.
+        for e in [&squares, &turned, &discs, &sprites] {
+            assert_eq!(frame(&[e]), ["200 quads"]);
+        }
+        // Squares, discs and sprites of one sheet, in any order: one call.
+        assert_eq!(frame(&[&squares, &discs, &sprites]), ["600 quads"]);
+        assert_eq!(frame(&[&sprites, &discs, &squares]), ["600 quads"]);
+        assert_eq!(
+            frame(&[&squares, &sprites, &discs, &sprites]),
+            ["800 quads"]
+        );
+        // Turned squares are textured (the white texel): they take boxes
+        // into their call, but a sheet's sprites are another texture.
+        assert_eq!(frame(&[&squares, &turned, &discs]), ["600 quads"]);
+        assert_eq!(frame(&[&turned, &sprites]), ["200 quads", "200 quads"]);
+        assert_eq!(
+            frame(&[&sprites, &turned, &sprites]),
+            ["200 quads", "200 quads", "200 quads"]
+        );
+        // Sprites sampled nearest and linear from one sheet don't share one.
+        let hard = sprites.clone().pixel_art();
+        assert_eq!(frame(&[&sprites, &hard]), ["200 quads", "200 quads"]);
+        // A blend mode is the system's own call between two state changes;
+        // two systems in a row in one mode still change it in between.
+        let glow = discs.clone().additive();
+        assert_eq!(
+            frame(&[&squares, &glow, &sprites]),
+            ["200 quads", "Add", "200 quads", "Normal", "200 quads"]
+        );
+        assert_eq!(
+            frame(&[&glow, &glow]),
+            ["Add", "200 quads", "Normal", "Add", "200 quads", "Normal"]
+        );
+    }
 }
