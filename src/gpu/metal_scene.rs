@@ -393,15 +393,33 @@ struct Level {
 
 /// A pipeline that draws colors into the frame or a layer: one state per
 /// blend mode (the same functions, another blend state), in
-/// [`BLEND_MODES`]' order.
+/// [`BLEND_MODES`]' order. Source-over's is made at start, the others the
+/// first time their mode is drawn with (null until then), so a program that
+/// never does pays nothing for them.
 type Blended = [Id; BLEND_MODES.len()];
 
-impl Level {
-    /// The state of `pipes` for what is drawn into this level.
-    fn pipe(&self, pipes: &Blended) -> Id {
-        pipes[blend_index(self.blend)]
-    }
+/// Which [`Blended`] pipeline.
+#[derive(Clone, Copy)]
+enum Pipe {
+    QuadBoxes,
+    Quads,
+    QuadsYuv,
+    Resolve,
+}
 
+/// The shader functions of the [`Blended`] pipelines, kept to make their
+/// other states from.
+struct Functions {
+    vs: Id,
+    quad_vs: Id,
+    quadbox_fs: Id,
+    quad_fs: Id,
+    resolve_fs: Id,
+    /// Null without the NV12 shader.
+    quad_yuv_fs: Id,
+}
+
+impl Level {
     fn on(&self) -> On {
         self.layer.map_or(On::Frame, On::Layer)
     }
@@ -468,6 +486,7 @@ pub(crate) struct MetalExecutor {
     /// External images bound as textures (`external`).
     externals: external::Imports,
     resolve: Blended,
+    fns: Functions,
     /// Stencil-only on the frame and layers (clip polygons).
     clip: Id,
     /// Stencil-only and cover on the scratch target (paths).
@@ -519,6 +538,12 @@ impl Drop for MetalExecutor {
                 }
             }
             for obj in [
+                self.fns.vs,
+                self.fns.quad_vs,
+                self.fns.quadbox_fs,
+                self.fns.quad_fs,
+                self.fns.resolve_fs,
+                self.fns.quad_yuv_fs,
                 self.last,
                 self.clip,
                 self.wind,
@@ -574,6 +599,14 @@ impl MetalExecutor {
                 quads_yuv: [std::ptr::null_mut(); 4],
                 externals: external::Imports::default(),
                 resolve: [std::ptr::null_mut(); 4],
+                fns: Functions {
+                    vs: std::ptr::null_mut(),
+                    quad_vs: std::ptr::null_mut(),
+                    quadbox_fs: std::ptr::null_mut(),
+                    quad_fs: std::ptr::null_mut(),
+                    resolve_fs: std::ptr::null_mut(),
+                    quad_yuv_fs: std::ptr::null_mut(),
+                },
                 clip: std::ptr::null_mut(),
                 wind: std::ptr::null_mut(),
                 cover: std::ptr::null_mut(),
@@ -630,29 +663,18 @@ impl MetalExecutor {
             let [quadbox_fs, quad_fs, flat_fs, resolve_fs, quad_yuv_fs] = fns;
             let built = (|| -> Result<(), GpuError> {
                 let dev = device;
-                // Stored as each is made, so a failure part way releases
-                // those before it (`Drop`).
-                for (i, mode) in BLEND_MODES.into_iter().enumerate() {
-                    let blend = Some(mode);
-                    me.quad_boxes[i] =
-                        pipeline(dev, quad_vs, quadbox_fs, PIXEL_BGRA8, blend, true)?;
-                    me.quads[i] = pipeline(dev, quad_vs, quad_fs, PIXEL_BGRA8, blend, true)?;
-                    me.resolve[i] = pipeline(dev, vs, resolve_fs, PIXEL_BGRA8, blend, true)?;
-                }
-                // All of the NV12 states, or none.
-                if !quad_yuv_fs.is_null() {
-                    let made = BLEND_MODES.map(|mode| {
-                        pipeline(dev, quad_vs, quad_yuv_fs, PIXEL_BGRA8, Some(mode), true)
-                            .unwrap_or(std::ptr::null_mut())
-                    });
-                    if made.iter().all(|p| !p.is_null()) {
-                        me.quads_yuv = made;
-                    } else {
-                        for p in made {
-                            release(p);
-                        }
-                    }
-                }
+                // Source-over's states; the other modes' when first drawn
+                // with (`MetalExecutor::pipe`).
+                let over = Some(BlendMode::Normal);
+                me.quad_boxes[0] = pipeline(dev, quad_vs, quadbox_fs, PIXEL_BGRA8, over, true)?;
+                me.quads[0] = pipeline(dev, quad_vs, quad_fs, PIXEL_BGRA8, over, true)?;
+                me.quads_yuv[0] = if quad_yuv_fs.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    pipeline(dev, quad_vs, quad_yuv_fs, PIXEL_BGRA8, over, true)
+                        .unwrap_or(std::ptr::null_mut())
+                };
+                me.resolve[0] = pipeline(dev, vs, resolve_fs, PIXEL_BGRA8, over, true)?;
                 me.clip = pipeline(dev, vs, flat_fs, PIXEL_BGRA8, None, false)?;
                 me.wind = pipeline(dev, vs, flat_fs, PIXEL_R8, None, false)?;
                 me.cover = pipeline(dev, vs, flat_fs, PIXEL_R8, None, true)?;
@@ -681,16 +703,17 @@ impl MetalExecutor {
                 me.ds_cover_eo = depth_stencil(dev, ne, ne, 1, 0);
                 Ok(())
             })();
-            for f in [
+            // The blended pipelines' functions are kept (released when the
+            // executor is dropped).
+            me.fns = Functions {
                 vs,
                 quad_vs,
                 quadbox_fs,
                 quad_fs,
-                flat_fs,
                 resolve_fs,
                 quad_yuv_fs,
-                lib,
-            ] {
+            };
+            for f in [flat_fs, lib] {
                 release(f);
             }
             built?;
@@ -1009,6 +1032,29 @@ impl MetalExecutor {
         [2.0 / w as f32, -2.0 / h as f32, -1.0, 1.0]
     }
 
+    /// The state of the blended pipeline `which` for the blend mode `mode`,
+    /// made now if this is the first draw with the mode. Should it not be
+    /// made, source-over's stands in for it from then on.
+    unsafe fn pipe(&mut self, which: Pipe, mode: BlendMode) -> Id {
+        unsafe {
+            let fns = &self.fns;
+            let (pipes, vs, fs) = match which {
+                Pipe::QuadBoxes => (&mut self.quad_boxes, fns.quad_vs, fns.quadbox_fs),
+                Pipe::Quads => (&mut self.quads, fns.quad_vs, fns.quad_fs),
+                Pipe::QuadsYuv => (&mut self.quads_yuv, fns.quad_vs, fns.quad_yuv_fs),
+                Pipe::Resolve => (&mut self.resolve, fns.vs, fns.resolve_fs),
+            };
+            let i = blend_index(mode);
+            if pipes[i].is_null() && !pipes[0].is_null() {
+                pipes[i] = match pipeline(self.device, vs, fs, PIXEL_BGRA8, Some(mode), true) {
+                    Ok(state) => state,
+                    Err(_) => send!(Id; pipes[0], c"retain"),
+                };
+            }
+            pipes[i]
+        }
+    }
+
     /// Draw `count` quad vertices from `first` of `quads` (see
     /// `super::batch`) in one call: sampling `tex` (nearest-neighbor or
     /// bilinear), or boxes only without one; with `chroma`, `tex` is NV12's
@@ -1026,11 +1072,12 @@ impl MetalExecutor {
         nearest: bool,
     ) -> Result<(), GpuError> {
         unsafe {
-            let pipe = level.pipe(match (tex, chroma) {
-                (Some(_), Some(_)) => &self.quads_yuv,
-                (Some(_), None) => &self.quads,
-                _ => &self.quad_boxes,
-            });
+            let pipe = match (tex, chroma) {
+                (Some(_), Some(_)) => Pipe::QuadsYuv,
+                (Some(_), None) => Pipe::Quads,
+                _ => Pipe::QuadBoxes,
+            };
+            let pipe = self.pipe(pipe, level.blend);
             if count == 0 || !self.bind(f, level, pipe, self.ds_test, level.depth) {
                 return Ok(());
             }
@@ -1146,13 +1193,8 @@ impl MetalExecutor {
             self.draw(f, 6);
 
             // Resolve into the level.
-            if !self.bind(
-                f,
-                level,
-                level.pipe(&self.resolve),
-                self.ds_test,
-                level.depth,
-            ) {
+            let resolve = self.pipe(Pipe::Resolve, level.blend);
+            if !self.bind(f, level, resolve, self.ds_test, level.depth) {
                 return Ok(());
             }
             let st = |x: f32, y: f32| [x, y, (x - x0) * fs, (y - y0) * fs];
