@@ -1,8 +1,9 @@
 //! A pixel-art scene at 320×180: a hero walks over a tilemap, animated from
 //! a sprite sheet, the camera following them, coins spinning, clouds
-//! drifting behind. Everything is drawn with Stipple's game helpers:
-//! `SpriteSheet`, `SpriteAnimation`, `Tilemap`, `Camera2D` and
-//! `PixelViewport` (which scales the 320×180 frame by the largest whole
+//! drifting behind, dust at their boots and a burst of sparkles from each
+//! coin they pass. Everything is drawn with Stipple's game helpers:
+//! `SpriteSheet`, `SpriteAnimation`, `Tilemap`, `Camera2D`, `ParticleSystem`
+//! and `PixelViewport` (which scales the 320×180 frame by the largest whole
 //! number that fits the window, with bars around it). The sprite sheet is
 //! painted pixel by pixel at startup: no image files.
 //!
@@ -23,13 +24,17 @@
 //!   what drew it, and quit. Drawn on a GPU, it fails if anything was
 //!   uploaded to the GPU after the first frames: the sprite sheet is a
 //!   texture uploaded once, and the 320×180 frame is drawn on the GPU into
-//!   an offscreen target, never rasterized on the CPU and uploaded.
+//!   an offscreen target, never rasterized on the CPU and uploaded. It
+//!   fails too if no particle was ever alive.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use stipple::game::{Camera2D, PixelViewport, Playback, SpriteAnimation, SpriteSheet, Tilemap};
+use stipple::game::{
+    Camera2D, EmitShape, ParticleEmitter, ParticleSystem, PixelViewport, Playback, SpriteAnimation,
+    SpriteSheet, Tilemap,
+};
 use stipple::platform::time::Instant;
 use stipple::prelude::*;
 use stipple::render::{ImageOptions, Scene, SoftwareRenderer};
@@ -53,6 +58,7 @@ const CLOUD: usize = 7;
 const WALK: usize = 8; // 8..12
 const IDLE: usize = 12;
 const COIN: usize = 16; // 16..20
+const SPARK: usize = 20; // 20..24
 
 /// Straight RGBA bytes being painted.
 struct Painter {
@@ -254,6 +260,16 @@ fn paint_sheet() -> Pixmap {
             [255, 214, 70, 255],
         );
     }
+    // A sparkle, growing then shrinking: white, for its particles to tint.
+    for (f, arm) in [2, 4, 5, 3].into_iter().enumerate() {
+        let (ox, oy) = cell(SPARK + f);
+        let white = [255, 255, 255, 255];
+        p.rect(ox + 8 - arm, oy + 8, 2 * arm + 1, 1, white);
+        p.rect(ox + 8, oy + 8 - arm, 1, 2 * arm + 1, white);
+        for (dx, dy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            p.px(ox + 8 + dx * (arm / 2), oy + 8 + dy * (arm / 2), white);
+        }
+    }
     p.into_pixmap()
 }
 
@@ -286,6 +302,11 @@ struct Game {
     walk: SpriteAnimation,
     coin: SpriteAnimation,
     coins: Vec<Point>,
+    /// Dust kicked up while the hero walks: solid squares.
+    dust: ParticleSystem,
+    /// Sparkles bursting from a coin the hero passes: frames of the sheet,
+    /// animated over each particle's life.
+    sparks: ParticleSystem,
     vp: PixelViewport,
     cam: Camera2D,
     hero: Point,
@@ -313,6 +334,8 @@ struct SelfTest {
     start: Option<Instant>,
     uploads: usize,
     canvas_bytes: usize,
+    /// The most particles alive at once.
+    particles: usize,
 }
 
 /// Frames before the self-test starts counting (the sprite sheet's upload,
@@ -339,7 +362,36 @@ impl Game {
                 Point::new(x, y)
             })
             .collect();
+        let dust = ParticleEmitter::new()
+            .rate(30.0)
+            .lifetime(0.25, 0.5)
+            .direction(-std::f64::consts::FRAC_PI_2, 1.6)
+            .speed(8.0, 22.0)
+            .gravity(40.0)
+            .size(2.0, 1.0)
+            .fade(
+                Color::rgba(236, 224, 200, 210),
+                Color::rgba(236, 224, 200, 0),
+            )
+            .shape(EmitShape::Rect(Size::new(6.0, 0.0)))
+            .pixel_art();
+        let sparks = ParticleEmitter::new()
+            .lifetime(0.4, 0.7)
+            .direction(0.0, std::f64::consts::TAU)
+            .speed(20.0, 60.0)
+            .gravity(80.0)
+            .drag(2.0)
+            .size(16.0, 8.0)
+            .gradient([
+                Color::WHITE,
+                Color::rgb(255, 230, 120),
+                Color::rgba(255, 180, 60, 0),
+            ])
+            .sprite(&sheet, SPARK..SPARK + 4)
+            .pixel_art();
         Self {
+            dust: ParticleSystem::new(dust, 64).seed(1),
+            sparks: ParticleSystem::new(sparks, 128).seed(2),
             sheet,
             map,
             walk: SpriteAnimation::new(WALK..WALK + 4, 0.12),
@@ -369,6 +421,7 @@ impl Game {
         };
         t.frames += 1;
         let (uploads, canvas_bytes) = gpu_uploads();
+        t.particles = t.particles.max(self.dust.len() + self.sparks.len());
         if t.frames == WARM_UP {
             t.start = Some(Instant::now());
         } else if t.frames > WARM_UP {
@@ -384,7 +437,8 @@ impl Game {
         println!(
             "spritedemo selftest: {TEST_FRAMES} frames in {secs:.2} s ({:.1} fps), drawn with {}, \
              after the warm-up {} textures and {} canvas bytes uploaded; presents {:.2} ms \
-             (max {:.2} ms), {} frames from the display ({}), {} from the timer",
+             (max {:.2} ms), {} frames from the display ({}), {} from the timer; up to {} \
+             particles alive",
             TEST_FRAMES as f64 / secs.max(1e-9),
             drawn.as_deref().unwrap_or("the software renderer"),
             t.uploads,
@@ -394,7 +448,12 @@ impl Game {
             f.from_display,
             stipple::platform::frame::source_name(),
             f.from_timer,
+            t.particles,
         );
+        if t.particles == 0 {
+            eprintln!("spritedemo selftest: FAILED: no particle was ever alive");
+            std::process::exit(1);
+        }
         if drawn.is_some() && (t.uploads > 0 || t.canvas_bytes > 0) {
             eprintln!("spritedemo selftest: FAILED: the GPU frames uploaded pixels each frame");
             std::process::exit(1);
@@ -420,6 +479,7 @@ impl Game {
             .target
             .unwrap_or(if self.facing_left { 0.0 } else { limit });
         let dx = goal - self.hero.x;
+        let from = self.hero.x;
         if self.rest > 0.0 {
             self.rest -= dt;
         } else if dx.abs() < 1.0 {
@@ -433,6 +493,17 @@ impl Game {
             self.facing_left = dx < 0.0;
             self.hero.x += dx.signum() * (speed * dt).min(dx.abs());
         }
+        // Dust at the hero's boots while they move, and sparkles from each
+        // coin they pass under.
+        self.dust.emitting = self.hero.x != from;
+        self.dust.position = Point::new(self.hero.x + 8.0, self.hero.y + 15.0);
+        for c in &self.coins {
+            if (from < c.x) != (self.hero.x < c.x) {
+                self.sparks.burst_at(Point::new(c.x + 8.0, c.y + 8.0), 12);
+            }
+        }
+        self.dust.step(dt);
+        self.sparks.step(dt);
         let center = Point::new(self.hero.x + 8.0, self.hero.y - 20.0);
         self.cam.follow(center, 5.0, dt);
         self.cam.clamp_to(self.map.bounds());
@@ -486,6 +557,8 @@ impl Game {
             let at = Point::new(self.hero.x.round(), self.hero.y);
             self.sheet
                 .draw_at(s, frame, at, &nearest.flip_x(self.facing_left));
+            self.dust.draw(s);
+            self.sparks.draw(s);
         });
     }
 
@@ -621,6 +694,25 @@ fn bench() {
         )
     };
 
+    // Particles from the same sheet: turned, tinted, their frames changing
+    // over their lives, spread over the frame.
+    let mut particles = ParticleSystem::new(
+        ParticleEmitter::new()
+            .lifetime(4.0, 8.0)
+            .direction(0.0, std::f64::consts::TAU)
+            .speed(0.0, 40.0)
+            .size(32.0, 32.0)
+            .rotation(0.0, std::f64::consts::TAU)
+            .spin(-2.0, 2.0)
+            .fade(Color::WHITE, Color::rgba(255, 160, 80, 120))
+            .shape(EmitShape::Rect(Size::new(W - 64.0, H - 64.0)))
+            .sprite(&sheet, 0..64),
+        SPRITES,
+    )
+    .at(Point::new(W / 2.0, H / 2.0));
+    particles.burst(SPRITES);
+    particles.prewarm(1.0, 1.0 / 60.0);
+
     let pixels = PixelViewport::new(640, 360).background(Color::rgb(40, 60, 90));
 
     type Draw<'a> = Box<dyn Fn(&mut Scene) + 'a>;
@@ -698,6 +790,14 @@ fn bench() {
                     let o = ImageOptions::new().rotate(i as f64 * 0.1);
                     sheet.draw(s, i % 64, Rect::from_xywh(x, y, 32.0, 32.0), &o);
                 }
+            }),
+        ),
+        (
+            "particles: a ParticleSystem of the sprites (turned, tinted)",
+            10,
+            Box::new(|s: &mut Scene| {
+                s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                particles.draw(s);
             }),
         ),
         (
