@@ -271,11 +271,54 @@ pub(crate) struct VkExecutor {
     wayland: dmabuf::Wayland,
 }
 
+/// One executor set up or torn down at a time, across the process's threads
+/// (held by [`lifecycle`]).
+///
+/// Vulkan lets instances and devices be created and destroyed from any
+/// thread at once, but NVIDIA's driver (595.99) doesn't survive it: with
+/// several threads each making and dropping a device of their own, a
+/// thread is left spinning inside the driver's teardown and the others
+/// wait on it for good (now and then it crashes instead), and an instance
+/// asked for meanwhile can be refused. An app has one renderer for its
+/// windows, so only tests, which draw on a renderer per test thread, ran
+/// into it; frames aren't serialized, only setting up and tearing down.
+struct Lifecycle(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Drop for Lifecycle {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            let _ = LIFECYCLE_HELD.try_with(|h| h.set(false));
+        }
+    }
+}
+
+thread_local! {
+    /// Whether this thread holds the [`Lifecycle`] lock: an executor that
+    /// fails half-way through being set up is dropped under it.
+    static LIFECYCLE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Take the [`Lifecycle`] lock, unless this thread already holds it.
+fn lifecycle() -> Lifecycle {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A thread's renderer is dropped as the thread ends, when its other
+    // thread-locals may be gone already: then just lock (no executor is
+    // being set up on a thread that is ending).
+    if LIFECYCLE_HELD
+        .try_with(|h| h.replace(true))
+        .unwrap_or(false)
+    {
+        return Lifecycle(None);
+    }
+    Lifecycle(Some(LOCK.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
 impl VkExecutor {
     /// Set up on the system's Vulkan device: an instance (with the window
     /// surface extensions this platform has), a device with a graphics
     /// queue, the render passes and pipelines.
     pub(crate) fn new() -> Result<Self, GpuError> {
+        let _serial = lifecycle();
         unsafe { Self::create() }.map_err(GpuError::Unavailable)
     }
 
@@ -3148,6 +3191,7 @@ impl Executor for VkExecutor {
 
 impl Drop for VkExecutor {
     fn drop(&mut self) {
+        let _serial = lifecycle();
         unsafe {
             let d = self.device;
             if d.is_null() {

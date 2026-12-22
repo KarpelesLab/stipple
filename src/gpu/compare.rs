@@ -865,3 +865,35 @@ fn bench_cpu_against_gpu() {
         );
     }
 }
+
+/// Renderers made, drawn on and dropped on several threads at once, as
+/// the tests of this file do, each on its thread's own: NVIDIA's Vulkan
+/// driver hangs in its teardown (or refuses an instance) unless setting up
+/// and tearing down are serialized (`vk::exec::Lifecycle`).
+#[cfg(all(target_os = "linux", feature = "vk"))]
+#[test]
+fn vulkan_renderers_come_and_go_on_many_threads_at_once() {
+    use super::renderer::{Api, GpuRenderer};
+    for round in 0..3 {
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut r = GpuRenderer::new(Some(Api::Vulkan))?;
+                    let mut scene = Scene::new(Size::new(32.0, 32.0));
+                    scene.fill_rect(Rect::from_xywh(2.0, 2.0, 8.0, 8.0), Color::rgb(255, 0, 0));
+                    let frame = r.render(&scene, BACKGROUND, ScaleFactor::IDENTITY)?;
+                    Ok::<_, super::renderer::GpuError>(frame.pixel(4, 4))
+                })
+            })
+            .collect();
+        for t in threads {
+            match t.join().unwrap() {
+                Ok(pixel) => assert_eq!(pixel, Some([255, 0, 0, 255]), "round {round}"),
+                Err(e) if std::env::var_os("STIPPLE_REQUIRE_GPU").is_some() => {
+                    panic!("round {round}: {e}")
+                }
+                Err(e) => eprintln!("skipping: Vulkan unavailable: {e}"),
+            }
+        }
+    }
+}
