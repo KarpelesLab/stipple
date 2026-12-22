@@ -352,6 +352,11 @@ macro_rules! web_app {
             }
 
             #[unsafe(no_mangle)]
+            pub extern "C" fn stipple_video_muted(id: u32, muted: u32) {
+                glue::video_muted(id, muted != 0);
+            }
+
+            #[unsafe(no_mangle)]
             pub extern "C" fn stipple_video_failed(id: u32, code: u32) {
                 glue::video_failed(id, code);
             }

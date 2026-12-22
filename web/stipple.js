@@ -1062,13 +1062,16 @@ export async function start(canvas, wasmUrl, options = {}) {
           advanced: [{ pointsOfInterest: [{ x, y }], focusMode: "single-shot" }],
         }).catch(() => {});
       },
-      // stipple::video: the file's bytes as a Blob URL in a hidden, muted
-      // <video> (an external source the GPU renderer imports each frame);
-      // each new frame, a seek's and a play or pause are told to the module.
-      video_open(id, ptr, len, autoplay, looping) {
+      // stipple::video: the file's bytes as a Blob URL in a hidden <video>
+      // (an external source the GPU renderer imports each frame); each new
+      // frame, a seek's and a play or pause are told to the module. The
+      // browser plays its sound unless muted; where it won't let the page
+      // start sound (no user gesture yet), the video plays muted instead
+      // and the module is told (stipple_video_muted).
+      video_open(id, ptr, len, autoplay, looping, muted) {
         const url = URL.createObjectURL(new Blob([new Uint8Array(e.memory.buffer, ptr, len).slice()]));
         const video = document.createElement("video");
-        video.muted = true;
+        video.muted = muted !== 0;
         video.playsInline = true;
         video.loop = looping !== 0;
         video.preload = "auto";
@@ -1079,6 +1082,16 @@ export async function start(canvas, wasmUrl, options = {}) {
         });
         document.body.appendChild(video);
         const v = { video, url, closed: false, source: externalSource(video) };
+        // Mute and play on: what a refused start with sound falls back to.
+        v.muteAndPlay = () => {
+          if (v.closed) return;
+          video.muted = true;
+          e?.stipple_video_muted?.(id, 1);
+          video.play().catch(() => {});
+        };
+        v.play = () => video.play().catch((err) => {
+          if (!video.muted && err?.name === "NotAllowedError") v.muteAndPlay();
+        });
         videos.set(id, v);
         const frame = (meta) => {
           const w = video.videoWidth, h = video.videoHeight;
@@ -1102,14 +1115,27 @@ export async function start(canvas, wasmUrl, options = {}) {
         video.addEventListener("ended", () => e?.stipple_video_ended?.(id));
         video.addEventListener("error", () => e?.stipple_video_failed?.(id, video.error?.code ?? 0));
         video.src = url;
-        if (autoplay !== 0) video.play().catch(() => {});
+        if (autoplay !== 0) v.play();
         pump();
       },
       video_play(id, on) {
         const v = videos.get(id);
         if (!v) return;
-        if (on !== 0) v.video.play().catch(() => {});
+        if (on !== 0) v.play();
         else v.video.pause();
+      },
+      video_mute(id, on) {
+        const v = videos.get(id);
+        if (!v) return;
+        const playing = !v.video.paused;
+        v.video.muted = on !== 0;
+        // A browser pauses a video that was playing muted when it's
+        // unmuted without the user's doing.
+        if (on === 0 && playing && v.video.paused) v.muteAndPlay();
+      },
+      video_volume(id, volume) {
+        const v = videos.get(id);
+        if (v) v.video.volume = Math.min(1, Math.max(0, volume));
       },
       video_seek(id, seconds) {
         const v = videos.get(id);

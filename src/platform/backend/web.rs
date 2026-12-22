@@ -57,8 +57,9 @@
 //! | `camera_pause(id, paused)` | stops handing frames over and disables the track, or the reverse |
 //! | `camera_close(id)` | stops the stream's tracks |
 //! | `camera_torch(id, on)`, `camera_zoom(id, factor)`, `camera_focus(id, x, y)` | `applyConstraints` with `torch`, `zoom`, `pointsOfInterest` |
-//! | `video_open(id, ptr, len, autoplay, looping)` | plays the file's bytes (a Blob URL) in a hidden, muted `<video>` (registered as an external source); reports `stipple_video_meta(id, width, height, seconds)` (-1: unknown duration), each new frame (and a seek's, a play's, a pause's) through `stipple_video_frame(id, source, width, height, seconds, paused)`, `stipple_video_ended(id)` and `stipple_video_failed(id, code)` (`MediaError.code`) |
-//! | `video_play(id, on)`, `video_seek(id, seconds)`, `video_loop(id, on)` | `play()` or `pause()`, `currentTime`, `loop` |
+//! | `video_open(id, ptr, len, autoplay, looping, muted)` | plays the file's bytes (a Blob URL) in a hidden `<video>` (registered as an external source), muted or not; reports `stipple_video_meta(id, width, height, seconds)` (-1: unknown duration), each new frame (and a seek's, a play's, a pause's) through `stipple_video_frame(id, source, width, height, seconds, paused)`, `stipple_video_ended(id)` and `stipple_video_failed(id, code)` (`MediaError.code`) |
+//! | `video_play(id, on)`, `video_seek(id, seconds)`, `video_loop(id, on)` | `play()` or `pause()`, `currentTime`, `loop`. A `play()` the browser refuses because the video has sound and the page hasn't been interacted with is tried again muted, and `stipple_video_muted(id, 1)` says so |
+//! | `video_mute(id, on)`, `video_volume(id, volume)` | `muted`, `volume` (0 to 1). A playing video the browser pauses for being unmuted without the user's doing goes back to muted and plays on (`stipple_video_muted(id, 1)`) |
 //! | `video_close(id)` | lets go of the `<video>` and its URL |
 //!
 //! With the `gpu` feature the module also imports `gpu_init`, `gpu_texture`,
@@ -154,7 +155,16 @@ mod js {
         pub fn camera_torch(id: u32, on: u32);
         pub fn camera_zoom(id: u32, factor: f64);
         pub fn camera_focus(id: u32, x: f64, y: f64);
-        pub fn video_open(id: u32, ptr: *const u8, len: usize, autoplay: u32, looping: u32);
+        pub fn video_open(
+            id: u32,
+            ptr: *const u8,
+            len: usize,
+            autoplay: u32,
+            looping: u32,
+            muted: u32,
+        );
+        pub fn video_mute(id: u32, on: u32);
+        pub fn video_volume(id: u32, volume: f64);
         pub fn video_play(id: u32, on: u32);
         pub fn video_seek(id: u32, seconds: f64);
         pub fn video_loop(id: u32, on: u32);
@@ -1230,7 +1240,7 @@ pub fn camera_failed(id: u32, code: u32) {
 }
 
 /// Play the video file `bytes` as video `id`.
-pub(crate) fn video_open(id: u32, bytes: &[u8], autoplay: bool, looping: bool) {
+pub(crate) fn video_open(id: u32, bytes: &[u8], autoplay: bool, looping: bool, muted: bool) {
     unsafe {
         js::video_open(
             id,
@@ -1238,8 +1248,17 @@ pub(crate) fn video_open(id: u32, bytes: &[u8], autoplay: bool, looping: bool) {
             bytes.len(),
             u32::from(autoplay),
             u32::from(looping),
+            u32::from(muted),
         )
     }
+}
+
+pub(crate) fn video_mute(id: u32, on: bool) {
+    unsafe { js::video_mute(id, u32::from(on)) }
+}
+
+pub(crate) fn video_volume(id: u32, volume: f64) {
+    unsafe { js::video_volume(id, volume) }
 }
 
 pub(crate) fn video_play(id: u32, on: bool) {
@@ -1277,6 +1296,14 @@ pub fn video_frame(id: u32, source: u32, width: u32, height: u32, seconds: f64, 
 #[doc(hidden)]
 pub fn video_ended(id: u32) {
     crate::video::web::ended(id);
+    drain();
+}
+
+/// Video `id` was muted (or unmuted) by the page: the browser wouldn't
+/// play its sound unasked.
+#[doc(hidden)]
+pub fn video_muted(id: u32, muted: bool) {
+    crate::video::web::muted(id, muted);
     drain();
 }
 
