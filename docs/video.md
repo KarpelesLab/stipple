@@ -114,8 +114,8 @@ own frames the mixer handed to the device, moving on between two of the
 device's buffers with the clock (as far as the last buffer went), less the
 output's latency: how long after the output asks for a buffer its start is
 heard, which each output measures as it plays or asks the system for (see
-[audio.md](audio.md#latency); only ALSA's has been run, and none has been
-checked by ear). So:
+[audio.md](audio.md#latency); ALSA's has been run, and AAudio's on the
+emulator; none has been checked by ear). So:
 
 - **Pause and resume** hold and release the voice with the picture. A
   **seek** stops it and starts another at the frame the seek shows (the
@@ -151,7 +151,8 @@ progress. So a callback must not wait for a lock that is held where the
 video is dropped. A callback that drops the last handle itself is on the
 player's thread, which isn't waited for: it stops as it returns. The wait
 gives up after 5 s (a decoder hung in its driver, such a callback), says so
-on stderr and leaves the thread to end by itself.
+on stderr and leaves the thread to end by itself (tested with a callback
+that holds the player, and a limit of no time at all in place of the 5 s).
 
 This matters at exit. A driver's library may free its state in the
 process's exit handlers (libnvcuvid, behind `nvidia-vaapi-driver`, does),
@@ -218,9 +219,14 @@ Not yet:
   which leaves Linux without one.
 - **The output's latency, checked.** What the outputs say is subtracted
   as it is. Nobody has compared it with what is heard (ears, or a
-  loopback), on any platform, and Core Audio's, WASAPI's and AAudio's
-  have never run at all. What a Bluetooth device adds is in it only as
-  far as the system counts it.
+  loopback), on any platform, and Core Audio's and WASAPI's have never
+  run at all (AAudio's only on the emulator). What a Bluetooth device
+  adds is in it only as far as the system counts it.
+- **A loop without a gap in the sound.** A loop (and a seek) stops the
+  voice and starts another, and the picture waits for the new one to be
+  heard: the first frame of each loop stays up for the output's latency
+  longer (about 0.17 s on the Android emulator, whose output is that far
+  behind; a few tens of milliseconds through ALSA).
 - **A choice of audio track, a playback rate, more than two channels.**
 - **H.264 and HEVC in software.** oxideav has no working H.264 decoder yet
   (its VP8, VP9, AV1 and Theora decoders are scaffolds too), so without the
@@ -292,6 +298,46 @@ and a seek flushes them.
   has no binder threads for the media service to call back on:
   `ABinderProcess_startThreadPool` starts them (a no-op in an app).
 
+## VA-API
+
+- **One display per video.** The decoder opens a display on the first
+  render node libva initializes on (`vaInitialize`), makes a context and
+  its surfaces for the stream, and keeps them until the video is closed.
+  A seek, and so each loop of a looping video, finishes the picture in
+  progress and carries on with the same context: the IDR picture the seek
+  lands on empties the reference pictures as any does. Only a decoder that
+  can't finish its picture is closed and opened again (the old display
+  first, so a video never has two). On `nvidia-vaapi-driver` a display is
+  a CUDA context: about a quarter of a second to make on an idle GPU
+  (the driver makes them one at a time, whatever the number of threads
+  asking: 16 threads opening decoders got four a second between them, each
+  waiting about four seconds), where a seek within the open one takes
+  about 13 ms (a debug build, the test clip).
+- **A decoder that can't be opened** is `VideoError::Unsupported`, with
+  what libva said: no render node, `vaInitialize` failing (no driver; a
+  driver that refuses another instance, as `nvidia-vaapi-driver` does
+  above `NVD_MAX_INSTANCES`), or the driver listing the profile and then
+  refusing the configuration, the surfaces or the context. `Video::open`
+  says so at once; on the rare seek that opens the decoder again the
+  video goes `Failed` with it.
+- **Threads.** Each video's display is used by one thread at a time (the
+  one that opens the file, then its player's). Several videos have a
+  display each, opened and closed from their own threads at any time. No
+  lock was put around that: 760 decoders opened, used and closed by 4 and
+  by 16 threads at once (`nvidia-vaapi-driver` 0.0.18, NVIDIA 595.99)
+  all decoded right and none crashed, and with a lock around opening and
+  closing nothing failed either.
+- **Read in the driver's source, not seen happen.** `nvidia-vaapi-driver`
+  destroys a context by setting a flag and signalling its resolve thread
+  without holding the thread's mutex, then waiting 5 s for it
+  (`destroyContext`, `pthread_timedjoin_np`): a thread that has just
+  checked the flag and not yet begun to wait misses the signal, the 5 s
+  run out, and the context is freed under it. That would look like a
+  close that takes 5 s and, later, memory used after it was freed. Its
+  log (`NVD_LOG`) says how each wait ended: 1 700 of them here all ended
+  with the thread joined. A context per seek made this many times more
+  likely than a context per video does.
+
 ## The color space
 
 Video is limited range YUV. VideoToolbox's frames carry their matrix (a
@@ -319,9 +365,21 @@ lime and yellow (the sound's tests follow):
 - Elsewhere the H.264 clip plays through the platform's decoder (VA-API,
   Media Foundation, `MediaCodec`): every frame in presentation order at its
   time with the right colors, seeking (to a frame, between two, past the
-  end), and a `Video` played to its last frame; where there's no such
-  decoder it says `Unsupported` (a failure with `STIPPLE_REQUIRE_VIDEO`
-  set); with `hardware(false)` it's always `Unsupported`.
+  end), and a `Video` played to its last frame; with `hardware(false)`
+  it's always `Unsupported`. A decoder that can't be opened (there's
+  none; the driver won't start one just now) says `Unsupported` and the
+  test skips, at the start or at a seek that has to open it again; a
+  decoder that opens and gives a wrong frame, a wrong time or any other
+  error fails. With `STIPPLE_REQUIRE_VIDEO` set it must open (CI's
+  Windows and Android runs; CI's Linux runners have no VA-API, so there
+  these tests skip).
+- The last handle's drop waits for the player (nothing of it left, the
+  file closed), gives up on one held in its frame callback once its limit
+  is over and leaves it to end by itself, and still joins one that has
+  stopped when there's no time left.
+- These tests wait for other threads (the player's, the sound's) by
+  condition, up to two minutes, and assert no upper bound on how long
+  playing took: a loaded machine makes them slower, not red.
 - On Windows, while Direct3D 11 imports NV12, every frame is a shared NV12
   texture, and with the `d3d` feature Direct3D 11 draws them (nothing
   uploaded) with the right colors.
@@ -358,7 +416,17 @@ cargo test --features video,mtl video::      # with Metal, on a Mac
 cargo test --features video,d3d video::      # with Direct3D 11, on Windows
 tools/gpu-mobile.sh android video gl         # on an Android device or emulator
 cargo run --example videoplayer --features video -- --selftest [DIR]
+cargo run --example videoplayer --features video,audio -- --log
+STIPPLE_APK_EXAMPLE=videoplayer_android STIPPLE_APK_FEATURES=video,audio \
+  STIPPLE_APK_MANIFEST=examples/videoplayer/AndroidManifest.xml \
+  bash examples/androiddemo/build-apk.sh x86_64 videoplayer.apk
 ```
+
+`videoplayer --log` (always on in the Android app, in logcat under the
+`stipple` tag) prints what decodes the clip, then a line as each second of
+it starts and at each pause, mute or change of volume: the frame's time,
+how long the app has run, how much sound the output has asked the mixer
+for and the frames it underran.
 
 `videoplayer --selftest` opens each bundled clip this platform plays (the
 MPEG-2 one everywhere) in the app's window off screen, muted, checks the
@@ -378,6 +446,48 @@ GPU through `nvidia-vaapi-driver` (all frames, colors, seeking). Not run
 yet: DXVA (a Windows machine with a GPU), `MediaCodec` on a phone's
 hardware decoder, HEVC on Windows and Android, and iOS (compile-checked).
 
+The `video::` tests in a loop on that Linux machine (NVIDIA RTX 5080,
+driver 595.99, `nvidia-vaapi-driver` 0.0.18, four test processes at a
+time, the machine's load between 50 and 115, its GPU nearly idle), before
+and after the decoder kept its display across seeks and the tests skipped
+on a decoder that won't open:
+
+| | Before | After |
+|---|---|---|
+| 300 runs | 300 passed, 4.0 to 13.0 s each (median 7.5) | 300 passed, 1.7 to 3.5 s each (median 2.0) |
+| 100 runs with `NVD_MAX_INSTANCES=2` (the driver refuses a third decoder, as a busy one refuses one) | 100 failed: `vaInitialize failed (status 34): HW busy now`, at a seek | 100 passed (a run never has three open) |
+| 100 runs with `NVD_MAX_INSTANCES=1` | | 100 passed, one of the two H.264 tests skipping in each (seen in 30 more runs with the tests' output shown) |
+
+No run crashed and none timed out, before or after: the failures and the
+one crash seen earlier on a busy GPU (`vaInitialize failed`, waits over
+their 10 s, a fault in `malloc` on an H.264 test's thread) didn't happen
+again with the GPU idle, and the crash is unexplained (see
+[VA-API](#va-api) for what the driver's source suggests). Before, each
+seek opened a display, so a run opened 7 and a slow or refused one failed
+the test; now a run opens 2.
+
+The Android app (`videoplayer_android`, above) ran on the API 34 x86_64
+emulator (`google_apis`, headless, SwiftShader, `-audio none`: the guest
+has its output device and nothing reaches the host), built for the CPU
+renderer and for GLES: the H.264 clip decoded by `MediaCodec` (the
+emulator's own `c2.goldfish.h264.decoder`) and looping, the picture advancing between
+screenshots a second apart and its timecode the position shown; its Opus
+track playing through AAudio (`dumpsys media.audio_flinger`: one track
+active, 48 kHz stereo, no underrun in the track or the mixer, a latency
+of 170 to 181 ms; the app's own count of underrun frames 0). With `adb`'s
+taps: pause (the picture and the log stop, two screenshots identical) and
+play, mute and unmute (the picture goes on), the volume slider (0.50),
+seeks while paused (to 3.0 s and 0.5 s: that frame shown) and while
+playing (the log goes from second 2 to 0.5 and on). By the app's log the
+frame of each second came 0.99 to 1.02 s after the last while playing,
+the output having asked for 1.00 to 1.02 s of sound meanwhile; after a
+start, a seek or a loop the next second's frame came about 0.17 s later
+than that, the new voice not heard yet (see "Not yet"). `videoplayer
+--selftest` run from `adb shell` passed there too: the MPEG-2 clip in
+software and the H.264 one through `MediaCodec`. Nothing was heard (no
+host audio), and nothing ran on a phone. The GLES build left playing for
+12 minutes (180 loops) was still in step, with no underrun.
+
 Sound, run so far: the tests above on Linux, with and without the `audio`
 feature. The example's clip (Opus) muted through ALSA on PipeWire, when
 the latency subtracted was still the size of ALSA's buffer: its frames
@@ -392,6 +502,7 @@ ears or a loopback. The web in headless Chrome 151
 with its output muted: the clip plays muted, an unmute without a gesture
 falls back to muted and plays on (the app told), and with the autoplay
 policy lifted unmute, volume, mute, pause and play reach the `<video>`,
-which decodes the Opus track. macOS, iOS, Windows and Android: the same
-code over Core Audio, WASAPI and AAudio, compile-checked only (their
+which decodes the Opus track. Android: on the emulator, as above (AAudio
+and its latency ran; unheard). macOS, iOS and Windows: the same
+code over Core Audio and WASAPI, compile-checked only (their
 latency included), as are audio interruptions with a video playing.

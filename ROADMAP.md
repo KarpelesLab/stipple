@@ -1349,8 +1349,18 @@ CPU elsewhere, and the CPU is always the fallback.
   in Matroska), the picture following what the output has played of it,
   less the latency the output says (run on Linux: against an offline
   mixer in the tests, and muted through ALSA, whose latency is
-  `snd_pcm_delay`'s; the web's in headless Chrome; Core Audio, WASAPI and
-  AAudio and their latency compile-checked, never run). Left: AAC sound
+  `snd_pcm_delay`'s; the web's in headless Chrome; on the API 34 Android
+  emulator, `examples/videoplayer` as an app (`videoplayer_android`, CPU
+  and GLES): `MediaCodec` with the emulator's decoder, the Opus track an active
+  AAudio track with no underrun and no host audio behind it, the
+  picture a second on for each second the output asked for, pause,
+  mute, volume and seeks by `adb`'s taps; Core Audio and WASAPI and
+  their latency compile-checked, never run). VA-API keeps its display
+  across seeks and loops (a CUDA context each before, on NVIDIA's
+  driver), and the H.264 tests skip where the decoder won't open, at the
+  start or at a seek (300 loaded runs passed before and after; with the
+  driver limited to two decoders, 100 of 100 failed before and none
+  after). Left: AAC sound
   (not decoded: none of the decoders Stipple depends on reads it, and
   `oxideav-aac` isn't one of them yet, so such a file plays silently),
   and the sound to be heard, and its latency checked, on devices; DXVA, a
@@ -3719,8 +3729,8 @@ game needs on top:
   Windows, Linux and iOS but not run there; not yet run on a real phone
   (its touch input was `adb`'s, its sound unheard, its GPU SwiftShader)
   or with a real gamepad (the same paths `gameloop` and `gamepaddemo`
-  use). `examples/videoplayer` has no Android wrapper, so the video's
-  sound path hasn't run there.*
+  use). `examples/videoplayer` runs on the same emulator as
+  `videoplayer_android`, with its sound: see 6g's video frames.*
 
 ---
 

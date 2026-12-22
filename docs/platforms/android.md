@@ -648,6 +648,38 @@ STIPPLE_APK_MANIFEST=examples/audiodemo/AndroidManifest.xml
 examples/androiddemo/build-apk.sh x86_64 audiodemo.apk`. It passed on an API
 34 emulator; the request form below Android 8 wasn't run.
 
+## Video
+
+`stipple::video` decodes H.264 and HEVC with `MediaCodec` through the NDK
+(`libmediandk.so`, loaded at run time; no Java, no permission) and plays a
+file's sound through AAudio: see [video.md](../video.md).
+`examples/videoplayer` builds as an APK with
+`STIPPLE_APK_EXAMPLE=videoplayer_android STIPPLE_APK_FEATURES=video,audio
+STIPPLE_APK_MANIFEST=examples/videoplayer/AndroidManifest.xml
+examples/androiddemo/build-apk.sh x86_64 videoplayer.apk` (add `gl` or
+`vk` to the features for a GPU renderer). Its bundled clip starts with the
+app, looping, and `adb logcat -s stipple` shows what plays it and a line
+per second played:
+
+```
+videoplayer: MediaCodec decodes it, PhysicalSize { width: 320, height: 180 }, 4s long, sound: Plays { codec: "opus" }
+videoplayer: frame 2.000 s, playing volume 1.00, run 2.420 s, output asked for 2.400 s (0 underrun frames, 1 voices)
+```
+
+Run on the emulator (API 34 `google_apis` x86_64, December 2026, headless
+with SwiftShader and `-audio none`), on the CPU renderer and with GLES:
+the clip decoded by `MediaCodec` (the emulator's own
+`c2.goldfish.h264.decoder`) and drawn, its Opus track an active AAudio track at 48 kHz stereo with no
+underrun (`dumpsys media.audio_flinger`; `dumpsys audio` lists the
+player as `AAudio`, started, `USAGE_GAME`), the audio focus granted (as
+`Game`, the default session kind), the picture a second further on for
+each second of sound the output asked for, and pause, mute, volume and
+seeks through `adb shell input tap`. `videoplayer --selftest`, the
+example built for `x86_64-linux-android` and run from `adb shell`, passed
+(MPEG-2 in software, H.264 through `MediaCodec`). Not run: a phone, a
+hardware decoder, HEVC, Vulkan, and what an interruption (a call) does to
+a playing video; nothing was listened to.
+
 ## Translucent windows
 
 `App::transparent(true)` makes the activity's window translucent at run

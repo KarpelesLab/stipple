@@ -335,7 +335,11 @@ it plays, so it follows a change of device:
 | Web Audio | none: nothing reads it there (the browser keeps a `<video>`'s sound and picture together itself) |
 | null, offline | none |
 
-Only ALSA's was run (muted). WASAPI's, AAudio's and Core Audio's compile
+ALSA's was run (muted), and AAudio's on the API 34 emulator with no host
+audio (`videoplayer_android`: after each start of its voice the picture
+ran about 0.17 s behind the frames the output had asked for, where
+`dumpsys media.audio_flinger` gives the track a latency of 170 to 181 ms;
+the figure itself wasn't printed). WASAPI's and Core Audio's compile
 for their targets and have never run: a call that fails, or a value that
 can't be one (above two seconds), leaves the latency at what it was, zero
 at first. None has been checked against what is heard.
