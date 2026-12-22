@@ -316,9 +316,40 @@ calling thread before `play_music` returns.
 
 A video's sound ([video.md](video.md#sound)) is one more streamed voice, in
 a group named `"video"`. The video shows its frames against what the
-output has played of that voice (less the output's latency, which only
-ALSA reports so far), so the picture waits whenever the output does: a
-paused group, the app in the background, an interruption.
+output has played of that voice, less the output's latency, so the picture
+waits whenever the output does: a paused group, the app in the background,
+an interruption.
+
+**The output's latency** is how long after the output asks the mixer for a
+buffer that buffer's start is heard, as far as the output can tell. Only
+the video's clock uses it (it isn't public). Each output works it out as
+it plays, so it follows a change of device:
+
+| Output | Latency |
+|---|---|
+| ALSA | `snd_pcm_delay` as each period is asked for (while the device runs), smoothed over the last periods; the buffer's size until then. Through PipeWire's or PulseAudio's `default` it counts what the server holds: 51 ms on the machine it was run on, where the buffer is 40 ms |
+| WASAPI | the frames still queued in the client's buffer as each buffer is filled, plus `IAudioClient::GetStreamLatency`, smoothed |
+| AAudio | from the stream's timestamps (`AAudioStream_getTimestamp`: a frame and when it was played, against the frames written), taken in the data callback four times a second and smoothed; the buffer's size until the stream has a timestamp |
+| Core Audio, macOS | the output device's buffer, safety offset and latency and its first stream's latency (the HAL's properties), at the device's rate; asked again after a second |
+| Core Audio, iOS | the `AVAudioSession`'s `outputLatency` plus its `IOBufferDuration`; asked again after a second |
+| Web Audio | none: nothing reads it there (the browser keeps a `<video>`'s sound and picture together itself) |
+| null, offline | none |
+
+Only ALSA's was run (muted). WASAPI's, AAudio's and Core Audio's compile
+for their targets and have never run: a call that fails, or a value that
+can't be one (above two seconds), leaves the latency at what it was, zero
+at first. None has been checked against what is heard.
+
+## Threads at exit
+
+The mixer's own threads (ALSA's and WASAPI's writers, the null output's)
+are joined when the last `Audio` is dropped; `Audio::shared()` is never
+dropped, and its thread ends with the process. A streamed voice's decoder
+thread is told to stop when the voice ends or is stopped and ends within
+10 ms; it isn't waited for, and it runs nothing but Stipple's decoders
+over the track's bytes, so a process may leave while it is still there. A
+video's is waited for ([video.md](video.md#closing)), since it reads the
+video's file.
 
 ## The web and autoplay
 

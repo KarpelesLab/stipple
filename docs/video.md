@@ -49,7 +49,8 @@ let app = App::new(State { video }, view);
   first frame is decoded and shown, paused unless `autoplay`.
 - `play`, `pause`, `seek(Duration)` and `set_looping` work from any thread
   (a `Video` is a cheap handle; clones share it, and it stops when the last
-  one is dropped). `seek` shows the frame at that time (the first at or
+  one is dropped: that drop waits for the player's thread, see
+  [Closing](#closing)). `seek` shows the frame at that time (the first at or
   after it, within half a frame), paused or not; `play` after the end starts
   again.
 - `position`, `duration`, `size`, `status` (`Loading`, `Paused`, `Playing`,
@@ -111,9 +112,10 @@ silently, and `Video::sound()` says why (`VideoSound::Silent { reason }`;
 is shown against is what the output has played of the track: the track's
 own frames the mixer handed to the device, moving on between two of the
 device's buffers with the clock (as far as the last buffer went), less the
-output's latency where the output says it (Linux: ALSA's buffer; elsewhere
-nothing is subtracted yet, so the picture leads by the device's latency,
-some tens of milliseconds at most). So:
+output's latency: how long after the output asks for a buffer its start is
+heard, which each output measures as it plays or asks the system for (see
+[audio.md](audio.md#latency); only ALSA's has been run, and none has been
+checked by ear). So:
 
 - **Pause and resume** hold and release the voice with the picture. A
   **seek** stops it and starts another at the frame the seek shows (the
@@ -135,6 +137,30 @@ some tens of milliseconds at most). So:
 A debug build decodes Opus only a few times faster than it plays (see
 [audio.md](audio.md#formats)); a track that underruns holds the picture
 with it.
+
+### Closing
+
+Dropping the last handle of a `Video` tells its player's thread to stop
+and waits for it. The thread closes the decoder (VA-API's context, the
+`VTDecompressionSession`, the Media Foundation transform, the
+`AMediaCodec`) and stops the sound on its way out, waiting in turn for the
+thread that decodes the audio track: when the drop returns, nothing of the
+video runs and its file is closed. The wait is what the thread was doing:
+a frame being decoded, a seek's frames, a frame callback (`on_frame`) in
+progress. So a callback must not wait for a lock that is held where the
+video is dropped. A callback that drops the last handle itself is on the
+player's thread, which isn't waited for: it stops as it returns.
+
+This matters at exit. A driver's library may free its state in the
+process's exit handlers (libnvcuvid, behind `nvidia-vaapi-driver`, does),
+and a decoder still being closed on another thread then crashes the
+process on its way out. Where `App::run` returns (Linux, Windows, macOS),
+the app's state is dropped with it, a video in it is closed there, and
+`main` returns with no player left. A `Video` kept somewhere that is
+never dropped (a `static`, a leaked box) or a process that leaves through
+`std::process::exit` gets no such wait; neither does an app on iOS or
+Android, where the system ends the process without `run` returning (no
+crash has been seen there, and none was looked for).
 
 On the web the browser plays the `<video>`'s sound and keeps the two
 together itself; `set_volume` and `set_muted` set the element's. A browser
@@ -178,9 +204,11 @@ Not yet:
   platforms' decoders (AudioToolbox, Media Foundation's AAC transform,
   `MediaCodec`'s `audio/mp4a-latm`) could be driven as the video ones are,
   which leaves Linux without one.
-- **The output's latency** is only known on Linux (ALSA's buffer, not what
-  a sound server adds behind it); Core Audio, WASAPI and AAudio don't
-  report theirs to the mixer yet.
+- **The output's latency, checked.** What the outputs say is subtracted
+  as it is. Nobody has compared it with what is heard (ears, or a
+  loopback), on any platform, and Core Audio's, WASAPI's and AAudio's
+  have never run at all. What a Bluetooth device adds is in it only as
+  far as the system counts it.
 - **A choice of audio track, a playback rate, more than two channels.**
 - **H.264 and HEVC in software.** oxideav has no working H.264 decoder yet
   (its VP8, VP9, AV1 and Theora decoders are scaffolds too), so without the
@@ -339,16 +367,19 @@ yet: DXVA (a Windows machine with a GPU), `MediaCodec` on a phone's
 hardware decoder, HEVC on Windows and Android, and iOS (compile-checked).
 
 Sound, run so far: the tests above on Linux, with and without the `audio`
-feature. The example's clip (Opus) muted through ALSA on PipeWire: its
-frames came at their times against the device's clock, steady within
-3 ms over the clip, through a pause and a seek (about 80 ms after the
-sound was handed over, the buffer's latency; the first second or two
-after the device opens run about 10 ms fast while the sound server
-settles). Nobody has listened to it: whether the latency subtracted is
-the one heard needs ears or a loopback. The web in headless Chrome 151
+feature. The example's clip (Opus) muted through ALSA on PipeWire, when
+the latency subtracted was still the size of ALSA's buffer: its frames
+came at their times against the device's clock, steady within 3 ms over
+the clip, through a pause and a seek (the first second or two after the
+device opens ran about 10 ms fast while the sound server settled). The
+latency ALSA now gives (`snd_pcm_delay`), read while the output played
+silence on the same machine: 51 ms where the buffer is 40, within half a
+millisecond from half a second after the device starts. Nobody has
+listened to it: whether the latency subtracted is the one heard needs
+ears or a loopback. The web in headless Chrome 151
 with its output muted: the clip plays muted, an unmute without a gesture
 falls back to muted and plays on (the app told), and with the autoplay
 policy lifted unmute, volume, mute, pause and play reach the `<video>`,
 which decodes the Opus track. macOS, iOS, Windows and Android: the same
-code over Core Audio, WASAPI and AAudio, compile-checked only, as are
-audio interruptions with a video playing.
+code over Core Audio, WASAPI and AAudio, compile-checked only (their
+latency included), as are audio interruptions with a video playing.

@@ -1344,13 +1344,17 @@ CPU elsewhere, and the CPU is always the fallback.
   while the GPU renderer imports them, else converted, with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
   decodes in software (oxideav) as pixels; the web's `<video>` is a web
-  source. The audio track plays through `stipple::audio` (PCM; Opus,
-  Vorbis, MP3 and FLAC with the `audio` feature), the picture following
-  what the output has played of it (run on Linux: against an offline
-  mixer in the tests, and muted through ALSA; the web's in headless
-  Chrome; the other outputs compile-checked). Left: AAC sound (no
-  decoder), and the sound to be heard on devices; DXVA, a phone's
-  hardware decoder and HEVC to run on devices.*
+  source. The audio track plays through `stipple::audio` (PCM in Matroska
+  and MP4; with the `audio` feature Opus, MP3 and FLAC in both and Vorbis
+  in Matroska), the picture following what the output has played of it,
+  less the latency the output says (run on Linux: against an offline
+  mixer in the tests, and muted through ALSA, whose latency is
+  `snd_pcm_delay`'s; the web's in headless Chrome; Core Audio, WASAPI and
+  AAudio and their latency compile-checked, never run). Left: AAC sound
+  (not decoded: none of the decoders Stipple depends on reads it, and
+  `oxideav-aac` isn't one of them yet, so such a file plays silently),
+  and the sound to be heard, and its latency checked, on devices; DXVA, a
+  phone's hardware decoder and HEVC to run on devices.*
 - 🚧 Natively drawn controls (`Theme::native()`) kept as cached textures, so
   the native theme works under the GPU renderers.
   *The bitmaps the OS draws, cached by control, value, state, appearance,
