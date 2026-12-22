@@ -1,0 +1,480 @@
+//! A video's sound: the file's audio track, demuxed by a demuxer of its
+//! own (so neither the picture nor the sound waits for the other's
+//! packets), decoded ahead on a worker thread and played through
+//! [`stipple::audio`](crate::audio)'s mixer as streamed music is. What the
+//! output has played of it is the clock the player shows its frames against.
+//!
+//! PCM is read here. Vorbis, Opus, MP3 and FLAC go through the `audio`
+//! feature's decoders; without it (or for a codec there's no decoder for:
+//! AAC, AC-3) the track is left silent and [`Video::sound`](super::Video::sound)
+//! says why.
+
+use super::player::{open_demuxer, to_duration, to_ticks};
+use super::{Source, VideoSound};
+use crate::audio::{Audio, AudioError, Group, PcmStream, PlayParams, StreamClock, Voice};
+use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
+use std::time::Duration;
+
+/// Frames of silence in one chunk, before a track that starts late.
+const SILENCE_CHUNK: u64 = 4096;
+
+/// A track that starts later than this after the time asked for is taken
+/// as mistimed rather than waited for.
+const MAX_LEAD: Duration = Duration::from_secs(60);
+
+/// How PCM samples are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pcm {
+    bytes: usize,
+    float: bool,
+    big_endian: bool,
+    /// 8-bit samples are unsigned unless this says so.
+    signed8: bool,
+}
+
+impl Pcm {
+    /// From a codec id such as `pcm_s16le`.
+    fn parse(codec: &str) -> Option<Pcm> {
+        let kind = codec.strip_prefix("pcm_")?;
+        let (kind, big_endian) = match kind.strip_suffix("be") {
+            Some(k) => (k, true),
+            None => (kind.strip_suffix("le").unwrap_or(kind), false),
+        };
+        let (bytes, float, signed8) = match kind {
+            "u8" => (1, false, false),
+            "s8" => (1, false, true),
+            "s16" => (2, false, false),
+            "s24" => (3, false, false),
+            "s32" => (4, false, false),
+            "f32" => (4, true, false),
+            "f64" => (8, true, false),
+            _ => return None,
+        };
+        Some(Pcm {
+            bytes,
+            float,
+            big_endian,
+            signed8,
+        })
+    }
+
+    fn sample(&self, b: &[u8]) -> f32 {
+        let mut le = [0u8; 8];
+        let n = self.bytes;
+        le[..n].copy_from_slice(&b[..n]);
+        if self.big_endian {
+            le[..n].reverse();
+        }
+        match (n, self.float) {
+            (1, _) if self.signed8 => f32::from(le[0] as i8) / 128.0,
+            (1, _) => (f32::from(le[0]) - 128.0) / 128.0,
+            (2, _) => f32::from(i16::from_le_bytes([le[0], le[1]])) / 32768.0,
+            (3, _) => (i32::from_le_bytes([0, le[0], le[1], le[2]]) >> 8) as f32 / 8_388_608.0,
+            (4, true) => f32::from_le_bytes([le[0], le[1], le[2], le[3]]),
+            (4, false) => i32::from_le_bytes([le[0], le[1], le[2], le[3]]) as f32 / 2_147_483_648.0,
+            _ => f64::from_le_bytes(le) as f32,
+        }
+    }
+
+    /// A packet's samples, interleaved, the first two of `channels`.
+    fn decode(&self, data: &[u8], channels: usize) -> Vec<f32> {
+        let frame = self.bytes * channels;
+        let out_ch = channels.min(2);
+        let mut out = Vec::with_capacity(data.len() / frame * out_ch);
+        for f in data.chunks_exact(frame) {
+            for c in 0..out_ch {
+                out.push(self.sample(&f[c * self.bytes..]));
+            }
+        }
+        out
+    }
+}
+
+/// What turns the track's packets into samples.
+enum Dec {
+    Pcm(Pcm),
+    #[cfg(feature = "audio")]
+    Codec {
+        decoder: Box<dyn oxideav_core::Decoder>,
+        format: oxideav_core::SampleFormat,
+    },
+}
+
+/// The track's parameters as its decoder wants them.
+fn decoder_params(info: &StreamInfo) -> CodecParameters {
+    let mut params = info.params.clone();
+    if params.codec_id.as_str() == "opus" {
+        // Opus always decodes at 48 kHz; the header's rate is only the
+        // original input's.
+        params.sample_rate = Some(48_000);
+        // MP4's `dOps` box is the Ogg header's fields in big-endian with
+        // version 0, and oxideav-mp4 hands it over as it is behind the
+        // "OpusHead" magic, which the decoder reads as the little-endian
+        // header (a pre-skip of 312 samples as 14 337): put it right.
+        let e = &mut params.extradata;
+        if e.len() >= 19 && e.starts_with(b"OpusHead") && e[8] == 0 {
+            e[8] = 1;
+            e[10..12].reverse();
+            e[12..16].reverse();
+            e[16..18].reverse();
+        }
+    }
+    params
+}
+
+/// The decoder for a track, or why there's none.
+fn decoder(params: &CodecParameters) -> Result<Dec, String> {
+    let codec = params.codec_id.as_str();
+    if let Some(pcm) = Pcm::parse(codec) {
+        return Ok(Dec::Pcm(pcm));
+    }
+    #[cfg(feature = "audio")]
+    if matches!(codec, "vorbis" | "opus" | "mp3" | "flac") {
+        return match crate::audio::decoder_for(params) {
+            Ok(decoder) => Ok(Dec::Codec {
+                decoder,
+                format: crate::audio::emitted_format(params),
+            }),
+            Err(e) => Err(format!("{codec} audio: {e}")),
+        };
+    }
+    Err(match codec {
+        "vorbis" | "opus" | "mp3" | "flac" => {
+            format!("{codec} audio needs stipple's `audio` feature")
+        }
+        "aac" => "AAC audio: Stipple has no AAC decoder yet".into(),
+        other => format!("{other} audio: no decoder for it"),
+    })
+}
+
+/// The file's audio track (the first one), if it has one.
+fn audio_stream(demuxer: &dyn Demuxer) -> Option<&StreamInfo> {
+    demuxer
+        .streams()
+        .iter()
+        .find(|s| s.params.media_type == MediaType::Audio)
+}
+
+/// What `demuxer`'s file has for sound, and whether this build decodes it.
+pub(super) fn probe(demuxer: &dyn Demuxer) -> VideoSound {
+    let Some(info) = audio_stream(demuxer) else {
+        return VideoSound::None;
+    };
+    let params = decoder_params(info);
+    let codec = params.codec_id.as_str().to_owned();
+    if params.sample_rate.is_none_or(|r| r == 0) {
+        return VideoSound::Silent {
+            reason: format!("{codec} audio: no sample rate"),
+        };
+    }
+    match decoder(&params) {
+        Ok(_) => VideoSound::Plays { codec },
+        Err(reason) => VideoSound::Silent { reason },
+    }
+}
+
+/// The audio track from a time on, as the mixer's streams are read.
+pub(super) struct TrackStream {
+    demuxer: Box<dyn Demuxer>,
+    index: u32,
+    dec: Dec,
+    rate: u32,
+    /// Channels in the file (one or two come out).
+    channels: usize,
+    /// Where the stream starts.
+    at: Duration,
+    /// The first packet, read to learn its time.
+    first: Option<Packet>,
+    aligned: bool,
+    /// Frames to drop (the packet at the seek point starts before `at`).
+    skip: u64,
+    /// Frames of silence to play first (the track starts after `at`).
+    lead: u64,
+    flushed: bool,
+}
+
+impl TrackStream {
+    /// Open `source` again for its audio track, at `at`.
+    pub(super) fn open(source: &Source, at: Duration) -> Result<Self, String> {
+        let (mut demuxer, _) = open_demuxer(source).map_err(|e| e.to_string())?;
+        let info = audio_stream(&*demuxer)
+            .ok_or_else(|| "no audio track".to_owned())?
+            .clone();
+        let params = decoder_params(&info);
+        let dec = decoder(&params)?;
+        let rate = params
+            .sample_rate
+            .filter(|&r| r > 0)
+            .ok_or_else(|| "no sample rate".to_owned())?;
+        demuxer.set_active_streams(&[info.index]);
+        let time_base: TimeBase = info.time_base;
+        if !at.is_zero()
+            && demuxer
+                .seek_to(info.index, to_ticks(at, time_base))
+                .is_err()
+        {
+            // No index: read from the start, dropping what comes before.
+            demuxer = open_demuxer(source).map_err(|e| e.to_string())?.0;
+            demuxer.set_active_streams(&[info.index]);
+        }
+        Ok(Self {
+            demuxer,
+            index: info.index,
+            dec,
+            rate,
+            channels: usize::from(params.channels.unwrap_or(2).max(1)),
+            at,
+            first: None,
+            aligned: false,
+            skip: 0,
+            lead: 0,
+            flushed: false,
+        })
+    }
+
+    /// The track's next packet; `None` at the end.
+    fn packet(&mut self) -> Result<Option<Packet>, AudioError> {
+        if let Some(p) = self.first.take() {
+            return Ok(Some(p));
+        }
+        loop {
+            match self.demuxer.next_packet() {
+                Ok(p) if p.stream_index == self.index => return Ok(Some(p)),
+                Ok(_) => {}
+                Err(Error::Eof) => return Ok(None),
+                Err(e) => return Err(AudioError::Decode(e.to_string())),
+            }
+        }
+    }
+
+    /// Read the first packet and line the stream up with `at`: what the
+    /// packet holds before it is dropped, a track that starts after it
+    /// waits in silence.
+    fn align(&mut self) -> Result<(), AudioError> {
+        self.aligned = true;
+        let Some(p) = self.packet()? else {
+            return Ok(());
+        };
+        if let Some(pts) = p.pts {
+            let time = to_duration(pts, p.time_base);
+            let frames = |d: Duration| (d.as_secs_f64() * f64::from(self.rate)).round() as u64;
+            if time < self.at {
+                self.skip = frames(self.at - time);
+            } else if time - self.at <= MAX_LEAD {
+                self.lead = frames(time - self.at);
+            }
+        }
+        self.first = Some(p);
+        Ok(())
+    }
+
+    /// The next decoded samples; `None` at the end.
+    fn decode(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+        loop {
+            #[cfg(feature = "audio")]
+            if let Dec::Codec { decoder, format } = &mut self.dec {
+                match decoder.receive_frame() {
+                    Ok(oxideav_core::Frame::Audio(a)) => {
+                        let out = crate::audio::convert_frame(
+                            *format,
+                            self.channels,
+                            &a.data,
+                            a.samples as usize,
+                        );
+                        if out.is_empty() {
+                            continue;
+                        }
+                        return Ok(Some(out));
+                    }
+                    Ok(_) => continue,
+                    Err(Error::NeedMore) => {}
+                    Err(Error::Eof) => return Ok(None),
+                    Err(e) => return Err(AudioError::Decode(e.to_string())),
+                }
+            }
+            if self.flushed {
+                return Ok(None);
+            }
+            let packet = self.packet()?;
+            match (&mut self.dec, packet) {
+                (Dec::Pcm(pcm), Some(p)) => {
+                    let out = pcm.decode(&p.data, self.channels);
+                    if !out.is_empty() {
+                        return Ok(Some(out));
+                    }
+                }
+                (Dec::Pcm(_), None) => return Ok(None),
+                #[cfg(feature = "audio")]
+                (Dec::Codec { decoder, .. }, Some(p)) => {
+                    // A packet that won't decode is skipped, as players do.
+                    let _ = decoder.send_packet(&p);
+                }
+                #[cfg(feature = "audio")]
+                (Dec::Codec { decoder, .. }, None) => {
+                    self.flushed = true;
+                    decoder
+                        .flush()
+                        .map_err(|e| AudioError::Decode(e.to_string()))?;
+                }
+            }
+        }
+    }
+}
+
+impl PcmStream for TrackStream {
+    fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels.min(2) as u16
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+        if !self.aligned {
+            self.align()?;
+        }
+        let out_ch = self.channels.min(2);
+        if self.lead > 0 {
+            let n = self.lead.min(SILENCE_CHUNK);
+            self.lead -= n;
+            return Ok(Some(vec![0.0; n as usize * out_ch]));
+        }
+        loop {
+            let Some(mut chunk) = self.decode()? else {
+                return Ok(None);
+            };
+            if self.skip > 0 {
+                let n = self.skip.min((chunk.len() / out_ch) as u64);
+                self.skip -= n;
+                chunk.drain(..n as usize * out_ch);
+                if chunk.is_empty() {
+                    continue;
+                }
+            }
+            return Ok(Some(chunk));
+        }
+    }
+
+    /// It plays once, from `at` to the end: the player starts another for
+    /// a seek or a loop.
+    fn rewind(&mut self) -> Result<(), AudioError> {
+        Ok(())
+    }
+}
+
+/// A voice playing the track from `base`.
+struct Live {
+    voice: Voice,
+    clock: StreamClock,
+    base: Duration,
+    running: bool,
+}
+
+enum Playing {
+    /// No voice: none started yet, or stopped for a seek or a loop.
+    Stopped,
+    Live(Live),
+    /// The track couldn't be opened again: silent until the next seek.
+    Dead,
+}
+
+/// The player's end of a video's sound.
+pub(super) struct Sound {
+    source: Source,
+    audio: Audio,
+    group: Group,
+    gain: f32,
+    latency: Duration,
+    playing: Playing,
+}
+
+impl Sound {
+    pub(super) fn new(source: Source, audio: Audio, group: Group) -> Self {
+        let latency = audio.output_latency();
+        Self {
+            source,
+            audio,
+            group,
+            gain: 1.0,
+            latency,
+            playing: Playing::Stopped,
+        }
+    }
+
+    /// Whether there's no voice (one has to be started to play).
+    pub(super) fn stopped(&self) -> bool {
+        matches!(self.playing, Playing::Stopped)
+    }
+
+    /// Start a voice at media time `at`, running or held.
+    pub(super) fn start(&mut self, at: Duration, running: bool) {
+        self.stop();
+        self.playing = match TrackStream::open(&self.source, at) {
+            Ok(stream) => {
+                let params = PlayParams::default().volume(self.gain).group(self.group);
+                let (voice, clock) = self.audio.play_stream(Box::new(stream), params, !running);
+                Playing::Live(Live {
+                    voice,
+                    clock,
+                    base: at,
+                    running,
+                })
+            }
+            Err(e) => {
+                eprintln!("stipple: video: its sound stopped: {e}");
+                Playing::Dead
+            }
+        };
+    }
+
+    /// Stop the voice (a seek, a loop, the video closing).
+    pub(super) fn stop(&mut self) {
+        if let Playing::Live(live) = std::mem::replace(&mut self.playing, Playing::Stopped) {
+            live.voice.stop();
+        }
+    }
+
+    /// Hold the voice where it is, or carry on.
+    pub(super) fn set_running(&mut self, running: bool) {
+        if let Playing::Live(live) = &mut self.playing
+            && live.running != running
+        {
+            live.running = running;
+            if running {
+                live.voice.resume();
+            } else {
+                live.voice.pause();
+            }
+        }
+    }
+
+    /// The voice's volume (the video's, zero while muted).
+    pub(super) fn set_gain(&mut self, gain: f32) {
+        if gain != self.gain {
+            self.gain = gain;
+            if let Playing::Live(live) = &self.playing {
+                live.voice.set_volume(gain);
+            }
+        }
+    }
+
+    /// The media time being heard, while a voice plays the track: where it
+    /// started plus what the output played of it, less the output's
+    /// latency. `None` without a voice, or once the track has played out
+    /// (the player then keeps time by the clock).
+    pub(super) fn now(&self) -> Option<Duration> {
+        match &self.playing {
+            Playing::Live(live) if live.voice.is_playing() => {
+                Some(live.base + live.clock.played().saturating_sub(self.latency))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Sound {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

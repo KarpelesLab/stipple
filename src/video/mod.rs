@@ -28,6 +28,11 @@
 //!   its first frame; [`play`](Video::play), [`pause`](Video::pause),
 //!   [`seek`](Video::seek) and [`set_looping`](Video::set_looping) control it
 //!   from any thread.
+//! - Its sound plays through [`stipple::audio`](crate::audio):
+//!   [`set_volume`](Video::set_volume) and [`set_muted`](Video::set_muted)
+//!   turn it down or off, [`Video::sound`] says whether the file's audio
+//!   track plays. While it does, frames are shown against what has been
+//!   heard, so the picture follows the sound.
 //! - [`video_view`] is the element that shows it: the current frame,
 //!   letterboxed in the element's box, repainted by itself as frames come
 //!   (without the view being rebuilt).
@@ -47,9 +52,10 @@
 //! Decoding natively needs the `video` feature (oxideav's MP4 and Matroska
 //! demuxers, its MPEG-1/2 decoder and its VA-API bridge; VideoToolbox,
 //! Media Foundation and `MediaCodec` are loaded at run time); without it,
-//! [`Video::open`] says [`VideoError::Unsupported`] except on the web. There
-//! is no sound yet: the audio track is ignored (the web's `<video>` plays
-//! muted). See `docs/video.md`.
+//! [`Video::open`] says [`VideoError::Unsupported`] except on the web. The
+//! audio track plays where it is PCM or, with the `audio` feature too,
+//! Vorbis, Opus, MP3 or FLAC; an AAC track is left silent (no decoder yet),
+//! the picture playing on. See `docs/video.md`.
 
 mod view;
 
@@ -69,6 +75,8 @@ mod nv12;
 mod player;
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod soft;
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+mod sound;
 #[cfg(all(feature = "video", target_os = "linux"))]
 #[allow(unsafe_code)]
 mod vaapi;
@@ -79,10 +87,13 @@ mod vt;
 pub(crate) mod web;
 
 #[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
+mod sound_tests;
+#[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
 mod tests;
 
 pub use view::video_view;
 
+use crate::audio::Group;
 use crate::geometry::PhysicalSize;
 use crate::render::ExternalImage;
 use std::fmt;
@@ -105,6 +116,16 @@ pub struct VideoOptions {
     /// Stipple's own software decoders, which only know MPEG-1/2.
     /// The web always plays through the browser.
     pub hardware: bool,
+    /// Start without sound (`false` by default); see
+    /// [`Video::set_muted`]. On the web, a video that plays by itself
+    /// (`autoplay`) only starts with sound where the browser lets the page
+    /// play sound unasked: start muted and unmute on a tap.
+    pub muted: bool,
+    /// The mixer group the sound plays in; `None` (the default) for a group
+    /// named `"video"`, made in [`Audio::shared`](crate::audio::Audio::shared)
+    /// when the first video with sound opens. Not on the web, where the
+    /// browser plays the sound.
+    pub group: Option<Group>,
 }
 
 impl Default for VideoOptions {
@@ -113,6 +134,8 @@ impl Default for VideoOptions {
             autoplay: false,
             looping: false,
             hardware: true,
+            muted: false,
+            group: None,
         }
     }
 }
@@ -138,6 +161,18 @@ impl VideoOptions {
     /// Decode with the platform's decoder where it has one.
     pub fn hardware(mut self, hardware: bool) -> Self {
         self.hardware = hardware;
+        self
+    }
+
+    /// Start without sound.
+    pub fn muted(mut self, muted: bool) -> Self {
+        self.muted = muted;
+        self
+    }
+
+    /// Play the sound in `group`.
+    pub fn group(mut self, group: Group) -> Self {
+        self.group = Some(group);
         self
     }
 }
@@ -186,6 +221,29 @@ pub enum VideoStatus {
     Failed(VideoError),
 }
 
+/// What a [`Video`] has for sound.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoSound {
+    /// The file has no audio track (or, on the web, it isn't known yet).
+    None,
+    /// Its audio track plays, at the video's volume unless muted. `codec`
+    /// is its name (`"opus"`, `"vorbis"`, `"mp3"`, `"flac"`, `"pcm_s16le"`),
+    /// or `"browser"` on the web, where the browser plays whatever the file
+    /// has.
+    Plays {
+        /// The audio codec.
+        codec: String,
+    },
+    /// It has an audio track that doesn't play: a codec this build has no
+    /// decoder for (AAC; Vorbis, Opus, MP3 and FLAC without the `audio`
+    /// feature), or no audio output. The picture plays on, by the clock.
+    Silent {
+        /// Why.
+        reason: String,
+    },
+}
+
 /// A frame of a [`Video`]: the image to draw and its time in the video.
 #[non_exhaustive]
 #[derive(Clone, Debug)]
@@ -219,6 +277,10 @@ pub(crate) struct State {
     pub(crate) size: PhysicalSize,
     pub(crate) status: VideoStatus,
     pub(crate) decoder: &'static str,
+    pub(crate) sound: VideoSound,
+    /// The sound's volume (linear) and whether it's muted.
+    pub(crate) volume: f32,
+    pub(crate) muted: bool,
     /// Repaints each [`video_view`] showing it, by canvas id.
     wakes: Vec<(u32, WakeFn)>,
     on_frame: Option<FrameFn>,
@@ -243,6 +305,9 @@ impl Shared {
                 size: PhysicalSize::new(0, 0),
                 status: VideoStatus::Loading,
                 decoder: "",
+                sound: VideoSound::None,
+                volume: 1.0,
+                muted: options.muted,
                 wakes: Vec::new(),
                 on_frame: None,
             }),
@@ -368,7 +433,7 @@ impl Video {
     pub fn open(bytes: impl Into<Arc<[u8]>>, options: VideoOptions) -> Result<Video, VideoError> {
         let bytes: Arc<[u8]> = bytes.into();
         let shared = Arc::new(Shared::new(&options));
-        let backend = Self::start(Source::Bytes(bytes), &shared, &options)?;
+        let backend = Self::start(Source::Bytes(bytes), &shared, &options, None)?;
         Ok(Video {
             inner: Arc::new(Inner {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -387,7 +452,27 @@ impl Video {
     ) -> Result<Video, VideoError> {
         let path = path.as_ref().to_path_buf();
         let shared = Arc::new(Shared::new(&options));
-        let backend = Self::start(Source::File(path), &shared, &options)?;
+        let backend = Self::start(Source::File(path), &shared, &options, None)?;
+        Ok(Video {
+            inner: Arc::new(Inner {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                shared,
+                backend,
+            }),
+        })
+    }
+
+    /// [`open`](Self::open), its sound through `audio` rather than the
+    /// process's: an offline mixer, which a test renders at its own pace.
+    #[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
+    pub(crate) fn open_with_audio(
+        bytes: impl Into<Arc<[u8]>>,
+        options: VideoOptions,
+        audio: &crate::audio::Audio,
+    ) -> Result<Video, VideoError> {
+        let shared = Arc::new(Shared::new(&options));
+        let source = Source::Bytes(bytes.into());
+        let backend = Self::start(source, &shared, &options, Some(audio.clone()))?;
         Ok(Video {
             inner: Arc::new(Inner {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -402,6 +487,7 @@ impl Video {
         source: Source,
         shared: &Arc<Shared>,
         options: &VideoOptions,
+        audio: Option<crate::audio::Audio>,
     ) -> Result<Backend, VideoError> {
         #[cfg(target_arch = "wasm32")]
         {
@@ -416,7 +502,7 @@ impl Video {
         }
         #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
         {
-            player::start(source, shared.clone(), options).map(|()| Backend::Thread)
+            player::start(source, shared.clone(), options, audio).map(|()| Backend::Thread)
         }
         #[cfg(not(any(feature = "video", target_arch = "wasm32")))]
         {
@@ -487,6 +573,53 @@ impl Video {
         self.inner.shared.lock().looping
     }
 
+    /// Set the sound's volume (linear: 1 as recorded, 0 silent; above 1
+    /// amplifies natively, and is 1 on the web), over the volume of the
+    /// mixer group it plays in.
+    pub fn set_volume(&self, volume: f32) {
+        let volume = if volume.is_finite() {
+            volume.max(0.0)
+        } else {
+            0.0
+        };
+        self.inner.shared.update(|st| st.volume = volume);
+        #[cfg(target_arch = "wasm32")]
+        if let Backend::Web(id) = self.inner.backend {
+            web::set_volume(id, volume);
+        }
+    }
+
+    /// The sound's volume.
+    pub fn volume(&self) -> f32 {
+        self.inner.shared.lock().volume
+    }
+
+    /// Turn the sound off, or back on at its volume. The video plays on
+    /// either way, the picture still following the sound's clock.
+    ///
+    /// On the web a page can only start sound once the user has interacted
+    /// with it: unmute from a tap's handler. A video unmuted while the
+    /// browser doesn't allow it goes back to muted
+    /// ([`is_muted`](Self::is_muted) says so) rather than stopping.
+    pub fn set_muted(&self, muted: bool) {
+        self.inner.shared.update(|st| st.muted = muted);
+        #[cfg(target_arch = "wasm32")]
+        if let Backend::Web(id) = self.inner.backend {
+            web::set_muted(id, muted);
+        }
+    }
+
+    /// Whether the sound is off.
+    pub fn is_muted(&self) -> bool {
+        self.inner.shared.lock().muted
+    }
+
+    /// What the video has for sound: whether its audio track plays, and if
+    /// not, why.
+    pub fn sound(&self) -> VideoSound {
+        self.inner.shared.lock().sound.clone()
+    }
+
     /// The time of the frame showing (zero before the first).
     pub fn position(&self) -> Duration {
         self.inner
@@ -541,6 +674,7 @@ impl Video {
 
 /// Where a video's bytes come from.
 #[cfg_attr(any(not(feature = "video"), target_arch = "wasm32"), allow(dead_code))]
+#[derive(Clone)]
 pub(crate) enum Source {
     Bytes(Arc<[u8]>),
     File(std::path::PathBuf),

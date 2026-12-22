@@ -1,0 +1,461 @@
+//! A video's sound: the committed clips' audio tracks decoded, and the
+//! picture following the sound's clock.
+//!
+//! The `tones-*` clips are the `bars-*` ones (a second at 10 frames per
+//! second) with a mono audio track: 440 Hz for half a second, then 880 Hz,
+//! so what is heard says where in the clip it comes from. The Matroska
+//! ones carry the MPEG-2 picture, which decodes in software everywhere; the
+//! MP4 ones the H.264 picture, so only their audio track is read here.
+//!
+//! Nothing here plays through a device or waits for the clock: each video
+//! plays through an offline mixer the test renders, and the frames shown
+//! are checked against how much sound was rendered.
+
+use super::sound::TrackStream;
+use super::*;
+use crate::audio::{Audio, PcmStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+const PCM: &[u8] = include_bytes!("testdata/tones-pcm.mkv");
+const AAC: &[u8] = include_bytes!("testdata/tones-aac.mkv");
+
+/// The offline mixer's rate.
+const RATE: u32 = 48_000;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The pitch of `samples` (one channel), from its zero crossings.
+fn pitch(samples: &[f32], rate: u32) -> f64 {
+    let crossings = samples
+        .windows(2)
+        .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+        .count();
+    crossings as f64 / 2.0 / (samples.len() as f64 / f64::from(rate))
+}
+
+fn assert_pitch(samples: &[f32], rate: u32, want: f64, what: &str) {
+    let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(peak > 0.1, "{what}: silent (peak {peak})");
+    let got = pitch(samples, rate);
+    assert!(
+        (got - want).abs() < want * 0.06,
+        "{what}: {got:.0} Hz, not about {want} Hz"
+    );
+}
+
+/// A clip's audio track from `at`, decoded whole: (one channel, its rate).
+fn decode(clip: &'static [u8], at: Duration) -> (Vec<f32>, u32) {
+    let mut s = TrackStream::open(&Source::Bytes(clip.into()), at).unwrap();
+    let ch = usize::from(s.channels());
+    let mut out = Vec::new();
+    while let Some(chunk) = s.next_chunk().unwrap() {
+        out.extend(chunk.chunks(ch).map(|f| f[0]));
+    }
+    (out, s.rate())
+}
+
+/// The track is the clip's second of sound, the right pitch in each half,
+/// and from a time on it starts there.
+fn check_track(clip: &'static [u8], name: &str) {
+    let (all, rate) = decode(clip, Duration::ZERO);
+    let secs = all.len() as f64 / f64::from(rate);
+    // (An MP3 or Opus encoder pads its last frame.)
+    assert!((secs - 1.0).abs() < 0.15, "{name}: {secs} s of sound");
+    let at = |t: f64| (t * f64::from(rate)) as usize;
+    assert_pitch(
+        &all[at(0.1)..at(0.4)],
+        rate,
+        440.0,
+        &format!("{name}, early"),
+    );
+    assert_pitch(
+        &all[at(0.6)..at(0.9)],
+        rate,
+        880.0,
+        &format!("{name}, late"),
+    );
+
+    let (tail, rate) = decode(clip, ms(700));
+    let secs = tail.len() as f64 / f64::from(rate);
+    assert!((secs - 0.3).abs() < 0.15, "{name} from 0.7 s: {secs} s");
+    assert_pitch(
+        &tail[at(0.05)..at(0.2)],
+        rate,
+        880.0,
+        &format!("{name}, sought"),
+    );
+    // Across the change of pitch: 0.2 s of the first tone, then the second.
+    let (mid, rate) = decode(clip, ms(300));
+    assert_pitch(
+        &mid[at(0.03)..at(0.15)],
+        rate,
+        440.0,
+        &format!("{name}, mid"),
+    );
+    assert_pitch(&mid[at(0.3)..at(0.5)], rate, 880.0, &format!("{name}, mid"));
+}
+
+#[test]
+fn a_pcm_track_decodes_from_any_time() {
+    check_track(PCM, "PCM in Matroska");
+    check_track(include_bytes!("testdata/tones-pcm.mp4"), "PCM in MP4");
+}
+
+#[cfg(feature = "audio")]
+#[test]
+fn compressed_tracks_decode_from_any_time() {
+    check_track(
+        include_bytes!("testdata/tones-opus.mkv"),
+        "Opus in Matroska",
+    );
+    check_track(
+        include_bytes!("testdata/tones-vorbis.mkv"),
+        "Vorbis in Matroska",
+    );
+    check_track(
+        include_bytes!("testdata/tones-flac.mkv"),
+        "FLAC in Matroska",
+    );
+    check_track(include_bytes!("testdata/tones-mp3.mkv"), "MP3 in Matroska");
+    check_track(include_bytes!("testdata/tones-mp3.mp4"), "MP3 in MP4");
+    check_track(include_bytes!("testdata/tones-opus.mp4"), "Opus in MP4");
+    check_track(include_bytes!("testdata/tones-flac.mp4"), "FLAC in MP4");
+}
+
+/// A video on an offline mixer, with what the test rendered of it.
+struct Rig {
+    audio: Audio,
+    video: Video,
+    /// The latest media time the sound rendered so far allows, in
+    /// microseconds.
+    limit: Arc<AtomicU64>,
+    /// Frames shown: (their time, the limit then).
+    shown: Arc<Mutex<Vec<(Duration, Duration)>>>,
+}
+
+impl Rig {
+    fn new(clip: &'static [u8], options: VideoOptions) -> Rig {
+        let audio = Audio::offline(RATE);
+        let video = Video::open_with_audio(clip, options, &audio).unwrap();
+        let limit = Arc::new(AtomicU64::new(0));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let (l, s) = (limit.clone(), shown.clone());
+        video.on_frame(move |f| {
+            let limit = Duration::from_micros(l.load(Ordering::SeqCst));
+            s.lock().unwrap().push((f.timestamp, limit));
+        });
+        Rig {
+            audio,
+            video,
+            limit,
+            shown,
+        }
+    }
+
+    /// Render `time` of the mix: its left channel.
+    fn render(&self, time: Duration) -> Vec<f32> {
+        self.limit
+            .fetch_add(time.as_micros() as u64, Ordering::SeqCst);
+        let frames = (time.as_secs_f64() * f64::from(RATE)).round() as usize;
+        let mut out = vec![0.0; frames * 2];
+        assert!(self.audio.render(&mut out));
+        out.chunks(2).map(|f| f[0]).collect()
+    }
+
+    /// The sound starts again at `at` (a seek, a loop).
+    fn restart(&self, at: Duration) {
+        self.limit.store(at.as_micros() as u64, Ordering::SeqCst);
+    }
+
+    fn wait_status(&self, status: VideoStatus) {
+        wait_until(&format!("{status:?}"), || self.video.status() == status);
+    }
+
+    fn wait_position(&self, at: Duration) {
+        wait_until(&format!("the frame at {at:?}"), || {
+            self.video.position() == at
+        });
+    }
+
+    /// No frame was shown before the sound got to it (the mixer reads a
+    /// few frames ahead to interpolate: a millisecond's grace).
+    fn assert_never_ahead(&self) {
+        for (time, limit) in self.shown.lock().unwrap().iter() {
+            assert!(
+                *time <= *limit + ms(1),
+                "the frame at {time:?} was shown with {limit:?} of sound rendered"
+            );
+        }
+    }
+}
+
+fn silent(samples: &[f32]) -> bool {
+    samples.iter().all(|s| *s == 0.0)
+}
+
+/// `n` samples from `from` seconds into a render.
+fn part(samples: &[f32], from: f64, to: f64) -> &[f32] {
+    let at = |t: f64| (t * f64::from(RATE)) as usize;
+    &samples[at(from)..at(to).min(samples.len())]
+}
+
+#[test]
+fn the_picture_follows_the_sound_through_pause_seek_and_the_end() {
+    let rig = Rig::new(PCM, VideoOptions::new());
+    let video = &rig.video;
+    assert_eq!(
+        video.sound(),
+        VideoSound::Plays {
+            codec: "pcm_s16le".into()
+        }
+    );
+    wait_until("the first frame", || video.frame().is_some());
+    assert_eq!(video.status(), VideoStatus::Paused);
+    // Paused: nothing is heard, and the mix going by moves nothing.
+    assert!(silent(&rig.render(ms(250))));
+    assert_eq!(video.position(), Duration::ZERO);
+    rig.restart(Duration::ZERO);
+
+    // Playing: the frames come as the sound is rendered, no sooner.
+    video.play();
+    rig.wait_status(VideoStatus::Playing);
+    let out = rig.render(ms(350));
+    assert_pitch(part(&out, 0.05, 0.35), RATE, 440.0, "the start");
+    rig.wait_position(ms(300));
+
+    // Paused again: the sound holds, and so does the picture.
+    video.pause();
+    rig.wait_status(VideoStatus::Paused);
+    assert!(silent(&rig.render(ms(300))));
+    assert_eq!(video.position(), ms(300));
+    rig.limit.fetch_sub(300_000, Ordering::SeqCst);
+
+    // On from where it was: 0.35 s to 0.65 s, across the change of pitch.
+    video.play();
+    rig.wait_status(VideoStatus::Playing);
+    let out = rig.render(ms(300));
+    assert_pitch(part(&out, 0.02, 0.13), RATE, 440.0, "after the pause");
+    assert_pitch(part(&out, 0.17, 0.3), RATE, 880.0, "after the pause");
+    rig.wait_position(ms(600));
+    rig.assert_never_ahead();
+
+    // A seek back while playing: the frame there at once, the sound from
+    // there.
+    rig.restart(ms(200));
+    video.seek(ms(200));
+    rig.wait_position(ms(200));
+    let out = rig.render(ms(150));
+    assert_pitch(part(&out, 0.03, 0.15), RATE, 440.0, "after the seek");
+    rig.wait_position(ms(300));
+    rig.assert_never_ahead();
+
+    // To the end: the last frame, and the sound runs out.
+    let out = rig.render(ms(1000));
+    assert_pitch(part(&out, 0.3, 0.6), RATE, 880.0, "the end");
+    assert!(silent(part(&out, 0.7, 1.0)), "sound after the track's end");
+    rig.wait_status(VideoStatus::Ended);
+    assert_eq!(video.position(), ms(900));
+    rig.assert_never_ahead();
+
+    // Played again from the end: from the top, sound and picture.
+    rig.restart(Duration::ZERO);
+    video.play();
+    wait_until("the restart", || {
+        video.status() == VideoStatus::Playing && video.position() == Duration::ZERO
+    });
+    let out = rig.render(ms(150));
+    assert_pitch(part(&out, 0.03, 0.15), RATE, 440.0, "played again");
+    rig.wait_position(ms(100));
+    rig.assert_never_ahead();
+}
+
+#[test]
+fn a_seek_while_paused_starts_the_sound_there() {
+    let rig = Rig::new(PCM, VideoOptions::new());
+    let video = &rig.video;
+    wait_until("the first frame", || video.frame().is_some());
+    rig.restart(ms(700));
+    video.seek(ms(700));
+    rig.wait_position(ms(700));
+    assert_eq!(video.status(), VideoStatus::Paused);
+    assert!(silent(&rig.render(ms(100))));
+    rig.restart(ms(700));
+    video.play();
+    rig.wait_status(VideoStatus::Playing);
+    let out = rig.render(ms(150));
+    assert_pitch(part(&out, 0.02, 0.15), RATE, 880.0, "from 0.7 s");
+    rig.wait_position(ms(800));
+    rig.assert_never_ahead();
+}
+
+#[test]
+fn a_looping_video_starts_its_sound_again() {
+    let rig = Rig::new(PCM, VideoOptions::new().autoplay(true).looping(true));
+    let video = &rig.video;
+    rig.wait_status(VideoStatus::Playing);
+    let out = rig.render(ms(950));
+    assert_pitch(part(&out, 0.6, 0.9), RATE, 880.0, "the first time through");
+    rig.wait_position(ms(900));
+    rig.assert_never_ahead();
+    // The track runs out; the picture goes back to the first frame and
+    // the sound starts with it.
+    let wrapped = Arc::new(Mutex::new(false));
+    let w = wrapped.clone();
+    video.on_frame(move |f| {
+        if f.timestamp == Duration::ZERO {
+            *w.lock().unwrap() = true;
+        }
+    });
+    let _ = rig.render(ms(120));
+    wait_until("the loop", || *wrapped.lock().unwrap());
+    assert!(video.is_playing());
+    let out = rig.render(ms(350));
+    assert_pitch(
+        part(&out, 0.05, 0.35),
+        RATE,
+        440.0,
+        "the second time through",
+    );
+    rig.wait_position(ms(300));
+}
+
+#[test]
+fn muting_and_the_volume_change_what_is_heard_not_the_clock() {
+    let rig = Rig::new(PCM, VideoOptions::new().autoplay(true).muted(true));
+    let video = &rig.video;
+    assert!(video.is_muted());
+    rig.wait_status(VideoStatus::Playing);
+    // Muted: silence, and the picture follows the sound all the same.
+    assert!(silent(&rig.render(ms(250))));
+    rig.wait_position(ms(200));
+
+    // (A pause around the change, so the player has it before the next
+    // render.)
+    let change = |f: &dyn Fn()| {
+        video.pause();
+        rig.wait_status(VideoStatus::Paused);
+        f();
+        video.play();
+        rig.wait_status(VideoStatus::Playing);
+    };
+    change(&|| video.set_muted(false));
+    let out = rig.render(ms(200));
+    let peak = |s: &[f32]| s.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    let full = peak(part(&out, 0.05, 0.2));
+    assert!((full - 0.5).abs() < 0.03, "unmuted peak {full}");
+    rig.wait_position(ms(400));
+
+    change(&|| video.set_volume(0.5));
+    assert_eq!(video.volume(), 0.5);
+    let out = rig.render(ms(200));
+    let half = peak(part(&out, 0.05, 0.2));
+    assert!((half - 0.25).abs() < 0.02, "at half volume, peak {half}");
+    rig.wait_position(ms(600));
+    rig.assert_never_ahead();
+}
+
+#[test]
+fn the_picture_stops_while_its_mixer_group_is_paused() {
+    let audio = Audio::offline(RATE);
+    let group = audio.group("films").unwrap();
+    drop(audio);
+    let mut rig = Rig::new(PCM, VideoOptions::new().autoplay(true).group(group));
+    // (The rig's mixer is its own: the same group, made first there too.)
+    assert_eq!(rig.audio.group("films"), Some(group));
+    rig.wait_status(VideoStatus::Playing);
+    let _ = rig.render(ms(250));
+    rig.wait_position(ms(200));
+
+    // The group's volume is the video's sound's.
+    rig.audio.set_volume(group, 0.0);
+    assert!(silent(part(&rig.render(ms(100)), 0.02, 0.1)));
+    rig.audio.set_volume(group, 1.0);
+
+    // Paused (a game's pause menu, or the output stopped by a phone call):
+    // nothing is played, so the picture waits, still "playing".
+    rig.audio.pause_group(group);
+    assert!(silent(&rig.render(ms(400))));
+    rig.limit.fetch_sub(400_000, Ordering::SeqCst);
+    assert!(rig.video.is_playing());
+    rig.audio.resume_group(group);
+    // On from 0.35 s: had the picture gone by the clock or by the mix
+    // rendered, it would be past this.
+    let _ = rig.render(ms(100));
+    rig.wait_position(ms(400));
+    rig.assert_never_ahead();
+    rig.shown = Arc::new(Mutex::new(Vec::new()));
+}
+
+#[test]
+fn an_aac_track_is_left_silent_and_the_picture_plays_by_the_clock() {
+    let audio = Audio::offline(RATE);
+    let video = Video::open_with_audio(AAC, VideoOptions::new(), &audio).unwrap();
+    match video.sound() {
+        VideoSound::Silent { reason } => assert!(reason.contains("AAC"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    wait_until("the first frame", || video.frame().is_some());
+    video.play();
+    // No sound is rendered: the frames come by the clock.
+    wait_until("the end", || video.status() == VideoStatus::Ended);
+    assert_eq!(video.position(), ms(900));
+    assert_eq!(audio.stats().voices, 0);
+
+    // A file without an audio track says so.
+    let plain = Video::open(
+        &include_bytes!("testdata/bars-mpeg2.mkv")[..],
+        VideoOptions::new(),
+    );
+    assert_eq!(plain.unwrap().sound(), VideoSound::None);
+}
+
+/// Without the `audio` feature's decoders a compressed track is silent,
+/// and says what it needs.
+#[cfg(not(feature = "audio"))]
+#[test]
+fn compressed_tracks_need_the_audio_feature() {
+    let clip: &[u8] = include_bytes!("testdata/tones-opus.mkv");
+    let video = Video::open(clip, VideoOptions::new()).unwrap();
+    match video.sound() {
+        VideoSound::Silent { reason } => assert!(reason.contains("`audio` feature"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// With them, a compressed track plays and the picture follows it.
+#[cfg(feature = "audio")]
+#[test]
+fn an_opus_track_plays_with_the_picture() {
+    let rig = Rig::new(
+        include_bytes!("testdata/tones-opus.mkv"),
+        VideoOptions::new().autoplay(true),
+    );
+    assert_eq!(
+        rig.video.sound(),
+        VideoSound::Plays {
+            codec: "opus".into()
+        }
+    );
+    rig.wait_status(VideoStatus::Playing);
+    let out = rig.render(ms(350));
+    assert_pitch(part(&out, 0.05, 0.35), RATE, 440.0, "the start");
+    rig.wait_position(ms(300));
+    let out = rig.render(ms(400));
+    assert_pitch(part(&out, 0.2, 0.4), RATE, 880.0, "the second half");
+    rig.wait_position(ms(700));
+    rig.assert_never_ahead();
+}

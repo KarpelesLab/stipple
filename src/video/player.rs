@@ -3,9 +3,13 @@
 //! decoder (VideoToolbox, VA-API, Media Foundation, `MediaCodec`, or
 //! oxideav's MPEG-1/2 software decoder),
 //! puts the frames back in presentation order and shows each when its time
-//! comes, against the clock, waking the views that draw it.
+//! comes, waking the views that draw it. The time is the sound's while the
+//! file's audio track plays (what the output has played of it: see
+//! [`sound`](super::sound)), else the clock's from where playback started.
 
-use super::{Shared, Source, VideoError, VideoFrame, VideoOptions, VideoStatus};
+use super::sound::{self, Sound};
+use super::{Shared, Source, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus};
+use crate::audio::Audio;
 use crate::geometry::PhysicalSize;
 use crate::render::ExternalImage;
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, RuntimeContext, TimeBase};
@@ -75,7 +79,9 @@ pub(super) fn decode_err(e: Error) -> VideoError {
 }
 
 /// Open `source`'s container.
-fn open_demuxer(source: &Source) -> Result<(Box<dyn Demuxer>, &'static str), VideoError> {
+pub(super) fn open_demuxer(
+    source: &Source,
+) -> Result<(Box<dyn Demuxer>, &'static str), VideoError> {
     let ctx = context();
     let mut input: Box<dyn oxideav_core::ReadSeek> = match source {
         Source::Bytes(b) => Box::new(Cursor::new(Bytes(b.clone()))),
@@ -110,7 +116,7 @@ pub(super) fn to_duration(ticks: i64, tb: TimeBase) -> Duration {
     Duration::from_nanos(ns.min(u64::MAX as i128) as u64)
 }
 
-fn to_ticks(t: Duration, tb: TimeBase) -> i64 {
+pub(super) fn to_ticks(t: Duration, tb: TimeBase) -> i64 {
     let (num, den) = (tb.0.num as i128, tb.0.den as i128);
     if num <= 0 || den <= 0 {
         return 0;
@@ -190,6 +196,8 @@ pub(super) struct Stream {
     pub(super) size: PhysicalSize,
     /// One frame's time (from the frame rate; 1/30 s if unknown).
     pub(super) frame_time: Duration,
+    /// What the file has for sound.
+    pub(super) sound: VideoSound,
 }
 
 impl Stream {
@@ -219,6 +227,7 @@ impl Stream {
             info.params.width.unwrap_or(0),
             info.params.height.unwrap_or(0),
         );
+        let sound = sound::probe(&*demuxer);
         let mut me = Self {
             source,
             demuxer,
@@ -231,6 +240,7 @@ impl Stream {
             duration,
             size,
             frame_time,
+            sound,
         };
         me.demuxer.set_active_streams(&[me.stream]);
         Ok(me)
@@ -304,22 +314,43 @@ impl Stream {
 }
 
 /// Open the file (on the caller's thread, so what can't be played says so
-/// at once) and start the player's thread.
+/// at once) and start the player's thread. Its sound plays through `audio`
+/// (the process's, [`Audio::shared`], when `None`), opened only for a file
+/// with an audio track this build decodes.
 pub(super) fn start(
     source: Source,
     shared: Arc<Shared>,
     options: &VideoOptions,
+    audio: Option<Audio>,
 ) -> Result<(), VideoError> {
-    let stream = Stream::open(source, options.hardware)?;
+    let mut stream = Stream::open(source.clone(), options.hardware)?;
+    let mut sound = None;
+    if matches!(stream.sound, VideoSound::Plays { .. }) {
+        let audio = audio.unwrap_or_else(Audio::shared);
+        if audio.backend() == "null" {
+            // Nothing would be heard, and the null output's pace is no
+            // better a clock than the player's own.
+            stream.sound = VideoSound::Silent {
+                reason: "no audio output".into(),
+            };
+        } else {
+            let group = options
+                .group
+                .or_else(|| audio.group("video"))
+                .unwrap_or(crate::audio::Group::MASTER);
+            sound = Some(Sound::new(source, audio, group));
+        }
+    }
     {
         let mut st = shared.lock();
         st.duration = stream.duration;
         st.size = stream.size;
         st.decoder = stream.decoder_name();
+        st.sound = stream.sound.clone();
     }
     std::thread::Builder::new()
         .name("stipple-video".into())
-        .spawn(move || run(stream, shared))
+        .spawn(move || run(stream, shared, sound))
         .map_err(|e| VideoError::Decode(format!("no thread for the player: {e}")))?;
     Ok(())
 }
@@ -328,28 +359,55 @@ pub(super) fn start(
 /// been shown for a while.
 const LATE: Duration = Duration::from_millis(60);
 
-fn run(mut stream: Stream, shared: Arc<Shared>) {
+/// How long the player sleeps between two looks at the sound's clock while
+/// a frame isn't due: the clock stops with the sound (a pause of its group,
+/// an interruption, an underrun), so the frame's time can't just be slept to.
+const SOUND_POLL: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(10));
+
+fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
     // The next frame, decoded, not shown yet.
     let mut pending: Option<Decoded> = None;
-    // The wall-clock instant a media time is due at, while playing.
+    // The wall-clock instant a media time is due at, while playing without
+    // sound.
     let mut anchor: Option<(Instant, Duration)> = None;
+    // The sound's clock when last read: where the wall clock takes over if
+    // the audio track ends before the picture.
+    let mut heard: Option<Duration> = None;
+    // Where a voice starts if one has to be: the first frame's time, a
+    // seek's, a loop's.
+    let mut sound_at: Option<Duration> = None;
     // Show the next frame at once, playing or not (the first, a seek's).
     let mut show_now = true;
     let mut last_shown = Instant::now();
+    // The time of the frame showing.
+    let mut last_time = Duration::ZERO;
     let mut ended = false;
+    // The generation playback ended at: what's left of the sound plays out
+    // until the app does something.
+    let mut tail: Option<u64> = None;
     loop {
-        let (playing, looping, seek, generation) = {
+        let (playing, looping, seek, generation, gain) = {
             let mut st = shared.lock();
             if st.quit {
                 return;
             }
-            (st.playing, st.looping, st.seek.take(), st.generation)
+            let gain = if st.muted { 0.0 } else { st.volume };
+            (st.playing, st.looping, st.seek.take(), st.generation, gain)
         };
+        if let Some(s) = &mut sound {
+            s.set_gain(gain);
+        }
         if let Some(at) = seek {
             ended = false;
             anchor = None;
+            heard = None;
+            tail = None;
+            if let Some(s) = &mut sound {
+                s.stop();
+            }
             match stream.seek(at) {
                 Ok(frame) => {
+                    sound_at = Some(frame.as_ref().map_or(at, |f| f.time));
                     pending = frame;
                     show_now = true;
                 }
@@ -369,6 +427,16 @@ fn run(mut stream: Stream, shared: Arc<Shared>) {
         };
         if ended && pending.is_none() {
             if looping && playing {
+                // The last frame shows for its time, by the sound's clock
+                // while there's sound.
+                let end = last_time + stream.frame_time;
+                if let Some(t) = sound.as_ref().and_then(Sound::now)
+                    && t < end
+                {
+                    heard = Some(t);
+                    wait(Some((end - t).clamp(SOUND_POLL.0, SOUND_POLL.1)));
+                    continue;
+                }
                 ended = false;
                 match stream.seek(Duration::ZERO) {
                     Ok(frame) => pending = frame,
@@ -377,26 +445,41 @@ fn run(mut stream: Stream, shared: Arc<Shared>) {
                         return;
                     }
                 }
-                // The first frame comes a frame's time after the last.
+                sound_at = Some(pending.as_ref().map_or(Duration::ZERO, |f| f.time));
+                if let Some(s) = &mut sound {
+                    s.stop();
+                }
+                // Without sound, the first frame comes a frame's time after
+                // the last.
+                heard = None;
                 anchor = pending
                     .as_ref()
                     .map(|f| (last_shown + stream.frame_time, f.time));
                 continue;
             }
-            {
+            if shared.lock().status != VideoStatus::Ended {
                 let mut st = shared.lock();
                 if st.generation == generation {
                     st.playing = false;
                 }
-            }
-            if shared.lock().status != VideoStatus::Ended {
+                drop(st);
+                tail = Some(generation);
                 shared.set_status(VideoStatus::Ended);
+            } else if tail != Some(generation)
+                && let Some(s) = &mut sound
+            {
+                // Paused after the end: the sound's tail stops too.
+                s.set_running(false);
             }
             wait(None);
             continue;
         }
         if !playing && !show_now {
             anchor = None;
+            heard = None;
+            if let Some(s) = &mut sound {
+                s.set_running(false);
+            }
             if shared.lock().status == VideoStatus::Playing {
                 shared.set_status(VideoStatus::Paused);
             }
@@ -418,15 +501,45 @@ fn run(mut stream: Stream, shared: Arc<Shared>) {
             }
         }
         let frame = pending.as_ref().expect("a pending frame");
+        if playing && let Some(s) = &mut sound {
+            // The sound starts with the picture: at the frame about to
+            // show, or where the one showing is.
+            if s.stopped() {
+                s.start(*sound_at.get_or_insert(frame.time), true);
+            } else {
+                s.set_running(true);
+            }
+        }
+        sound_at.get_or_insert(frame.time);
         let now = Instant::now();
         if !show_now {
-            let (at, media) = *anchor.get_or_insert((now, frame.time));
-            let due = at + frame.time.saturating_sub(media);
-            if now < due {
-                wait(Some(due - now));
-                continue;
+            // Playing from here on, though the next frame isn't due yet.
+            if shared.lock().status == VideoStatus::Paused {
+                shared.set_status(VideoStatus::Playing);
             }
-            if now > due + LATE && now - last_shown < Duration::from_millis(250) {
+            let late = match sound.as_ref().and_then(Sound::now) {
+                Some(t) => {
+                    anchor = None;
+                    heard = Some(t);
+                    if t < frame.time {
+                        wait(Some((frame.time - t).clamp(SOUND_POLL.0, SOUND_POLL.1)));
+                        continue;
+                    }
+                    t > frame.time + LATE
+                }
+                None => {
+                    // (Where the sound stopped, if it just did.)
+                    let from = heard.take().unwrap_or(frame.time).min(frame.time);
+                    let (at, media) = *anchor.get_or_insert((now, from));
+                    let due = at + frame.time.saturating_sub(media);
+                    if now < due {
+                        wait(Some(due - now));
+                        continue;
+                    }
+                    now > due + LATE
+                }
+            };
+            if late && now - last_shown < Duration::from_millis(250) {
                 // Behind: skip this one for the next, unless it is the last
                 // (playback ends on the last frame however late it is).
                 match stream.next() {
@@ -452,6 +565,7 @@ fn run(mut stream: Stream, shared: Arc<Shared>) {
                 st.size = frame.image.size();
             }
         }
+        last_time = frame.time;
         shared.show(VideoFrame {
             timestamp: frame.time,
             image: frame.image,
