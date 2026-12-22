@@ -171,10 +171,13 @@ Not yet:
 
 - **AAC sound.** The usual audio codec of an MP4 has no decoder here, so
   such a file plays silently. `oxideav-aac` (not a dependency yet) would
-  go where the other audio decoders do; without it, the platforms'
-  decoders (AudioToolbox, Media Foundation's AAC transform, `MediaCodec`'s
-  `audio/mp4a-latm`) could be driven as the video ones are, which leaves
-  Linux without one.
+  go where the other audio decoders do: tried, its 0.1.7 decodes an AAC-LC
+  track from Matroska and from MP4 once each packet is given an ADTS
+  header made from the track's `AudioSpecificConfig` (its decoder takes
+  ADTS or LOAS, the containers hold bare access units). Without it, the
+  platforms' decoders (AudioToolbox, Media Foundation's AAC transform,
+  `MediaCodec`'s `audio/mp4a-latm`) could be driven as the video ones are,
+  which leaves Linux without one.
 - **The output's latency** is only known on Linux (ALSA's buffer, not what
   a sound server adds behind it); Core Audio, WASAPI and AAudio don't
   report theirs to the mixer yet.
