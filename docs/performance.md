@@ -264,7 +264,15 @@ the page also runs the app live and times events dispatched to the canvas
 presented after them: `web_hover`, `web_scroll_list`, `web_type_char`,
 `web_theme_switch`, as `median_ms` (which includes waiting for the display's
 next frame) and `work_ms` (the time in the event handler and the frame
-callback), on the software renderer, WebGL2 and WebGPU:
+callback), on the software renderer, WebGL2 and WebGPU. Each event is
+dispatched once the app has stopped presenting frames and the GPU has drawn
+what it was sent: an event leaves some 150 ms of animation behind it (a
+hover fading in, the widgets easing to the new theme's colors, whole frames
+after a theme switch), and SwiftShader on a slow CI runner draws those
+slower than they are submitted. Dispatched two frames apart, as the events
+first were, each waited for the frames of the ones before it, and
+`web_theme_switch` on WebGPU read 70 to 220 ms for 35 ms of work, more with
+every step down in the runner's speed.
 
 ```sh
 cargo build --release --target wasm32-unknown-unknown --features gpu --example bench_web

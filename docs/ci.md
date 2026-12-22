@@ -84,7 +84,11 @@ Each comparison (`tools/bench/compare.py`) writes a table to the run's
 A scenario that regresses past its threshold or breaks a budget is measured
 again, and fails only if it does both times. The JSON reports are the run's
 artifacts. Only the Linux software renderer fails the run; the rest report
-(their jobs are `continue-on-error`) until their numbers prove steady. To
+(their jobs are `continue-on-error`) until their numbers prove steady. A
+job GitHub cancels because no runner took it ("The job was not acquired by
+Runner of type hosted", as the macOS one is when arm64 runners are short)
+fails the run all the same, whatever its `continue-on-error`: look at which
+job is marked cancelled before reading the tables. To
 make a run's numbers the baselines, run the workflow by hand with
 **update_baseline** ticked: its last job commits them to `perf/baseline/`.
 
