@@ -543,6 +543,15 @@ name = "transformdemo_web"
 path = "examples/transformdemo/web.rs"
 crate-type = ["cdylib"]
 
+# examples/videoplayer as an Android app: libvideoplayer_android.so, which
+# `STIPPLE_APK_EXAMPLE=videoplayer_android STIPPLE_APK_FEATURES=video,audio
+# examples/androiddemo/build-apk.sh` packages with
+# examples/videoplayer/AndroidManifest.xml.
+[[example]]
+name = "videoplayer_android"
+path = "examples/videoplayer/android.rs"
+crate-type = ["cdylib"]
+
 [[example]]
 name = "videoplayer_web"
 path = "examples/videoplayer/web.rs"

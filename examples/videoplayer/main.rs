@@ -8,7 +8,10 @@
 //! cargo run --example videoplayer --features video -- FILE    # an MP4 or Matroska file
 //! cargo run --example videoplayer --features video,mtl        # drawn by Metal (macOS)
 //! cargo run --example videoplayer --features video -- --selftest [DIR]
+//! cargo run --example videoplayer --features video,audio -- --log   # a line per second played
 //! ```
+//!
+//! `android.rs` is this example as an Android app (see there for the APK).
 //!
 //! The bundled clip is H.264 in MP4 (`clip.mp4`), which VideoToolbox decodes
 //! on macOS and iOS (its buffers drawn by Metal without a copy), VA-API on
@@ -22,6 +25,14 @@
 //! counter in the picture and the sound can be checked against each other.
 //! In the browser the clip starts muted, as a page can't start sound by
 //! itself: untick Mute.
+//!
+//! **The log** (`--log`; always on Android and iOS, in logcat under the
+//! `stipple` tag there): what plays it, then a line as each second of the
+//! clip starts and at each change of state, with the frame's time, how long
+//! the app has run, and how much sound the output has asked the mixer for
+//! (with the frames it had to play as silence, the track not decoded in
+//! time). The picture follows the sound where, from one line to the next
+//! while it plays, the frame's time moves by what the output played.
 //!
 //! **Self-test** (`--selftest`): off screen, each clip this platform plays
 //! (the MPEG-2 one everywhere) must show its first frame in the window (the
@@ -46,6 +57,9 @@ struct State {
     error: Option<String>,
     /// The frame showing's time (from the video's frame callback).
     position: Duration,
+    /// With `--log`: the log, and the last frame for it.
+    log: Option<std::cell::RefCell<Log>>,
+    shown: Option<Shown>,
 }
 
 /// The file given, else the H.264 clip, else (no hardware decoder) the
@@ -69,6 +83,9 @@ fn secs(d: Duration) -> String {
 
 fn view(state: &State, cx: &mut Cx<State>) -> Element {
     let theme = *cx.theme();
+    if let (Some(log), Some(video), Some(shown)) = (&state.log, &state.video, state.shown) {
+        log.borrow_mut().line(video, shown);
+    }
     let Some(video) = state.video.clone() else {
         return column(vec![
             heading(cx, "Video"),
@@ -152,16 +169,81 @@ fn view(state: &State, cx: &mut Cx<State>) -> Element {
     .grow(1.0)
 }
 
-fn app(path: Option<&str>, options: VideoOptions) -> App<State> {
+/// What `--log` prints: see the top of the file.
+struct Log {
+    start: std::time::Instant,
+    /// The clip's second and the state last written.
+    last: Option<(u64, String)>,
+}
+
+/// A frame as it was shown, for the log: its time, when, and the output's
+/// counters then (where the video has sound: frames asked for, the mixer's
+/// rate, underrun frames, voices).
+#[derive(Clone, Copy)]
+struct Shown {
+    time: Duration,
+    at: std::time::Instant,
+    sound: Option<(u64, u32, u64, u32)>,
+}
+
+impl Log {
+    fn line(&mut self, video: &Video, shown: Shown) {
+        let state = format!(
+            "{}{} volume {:.2}",
+            format!("{:?}", video.status()).to_lowercase(),
+            if video.is_muted() { " muted" } else { "" },
+            video.volume()
+        );
+        let now = (shown.time.as_secs(), state);
+        if self.last.as_ref() == Some(&now) {
+            return;
+        }
+        let sound = match shown.sound {
+            Some((frames, rate, underruns, voices)) => format!(
+                "output asked for {:.3} s ({underruns} underrun frames, {voices} voices)",
+                frames as f64 / f64::from(rate.max(1)),
+            ),
+            None => "no sound".to_owned(),
+        };
+        println!(
+            "videoplayer: frame {:.3} s, {}, run {:.3} s, {sound}",
+            shown.time.as_secs_f64(),
+            now.1,
+            (shown.at - self.start).as_secs_f64()
+        );
+        self.last = Some(now);
+    }
+}
+
+fn app(path: Option<&str>, options: VideoOptions, log: bool) -> App<State> {
     let (video, error) = match open(path, options) {
         Ok(v) => (Some(v), None),
         Err(e) => (None, Some(e.to_string())),
     };
+    if log {
+        match (&video, &error) {
+            (Some(v), _) => println!(
+                "videoplayer: {} decodes it, {:?}, {:?} long, sound: {:?}",
+                v.decoder(),
+                v.size(),
+                v.duration().unwrap_or_default(),
+                v.sound()
+            ),
+            (None, e) => println!("videoplayer: no video: {e:?}"),
+        }
+    }
     let app = App::new(
         State {
             video: video.clone(),
             error,
             position: Duration::ZERO,
+            log: log.then(|| {
+                std::cell::RefCell::new(Log {
+                    start: std::time::Instant::now(),
+                    last: None,
+                })
+            }),
+            shown: None,
         },
         view,
     )
@@ -169,9 +251,23 @@ fn app(path: Option<&str>, options: VideoOptions) -> App<State> {
     .logical_size(Size::new(560.0, 420.0));
     if let Some(video) = video {
         let handle = app.handle();
+        // The output's own counters, only where the video opened one.
+        let audio = (log && matches!(video.sound(), VideoSound::Plays { .. }))
+            .then(stipple::audio::Audio::shared);
         video.on_frame(move |f| {
+            let shown = log.then(|| Shown {
+                time: f.timestamp,
+                at: std::time::Instant::now(),
+                sound: audio.as_ref().map(|a| {
+                    let s = a.stats();
+                    (s.frames, a.rate(), s.underruns, s.voices)
+                }),
+            });
             let t = f.timestamp;
-            handle.update(move |s| s.position = t);
+            handle.update(move |s| {
+                s.position = t;
+                s.shown = shown;
+            });
         });
     }
     app
@@ -203,7 +299,9 @@ pub fn main() {
         .autoplay(true)
         .looping(true)
         .muted(cfg!(target_arch = "wasm32"));
-    let app = app(path, options);
+    let log =
+        cfg!(any(target_os = "android", target_os = "ios")) || args.iter().any(|a| a == "--log");
+    let app = app(path, options, log);
     // Built with a GPU backend, drawn with it: VideoToolbox's buffers then
     // reach Metal as they are.
     #[cfg(any(feature = "mtl", feature = "vk", feature = "gl", feature = "d3d"))]
@@ -229,6 +327,8 @@ fn selftest(png_dir: Option<&str>) -> Result<String, String> {
                 video: Some(video.clone()),
                 error: None,
                 position: Duration::ZERO,
+                log: None,
+                shown: None,
             },
             view,
         )
