@@ -158,19 +158,56 @@ fn from_env() -> Option<Want> {
 }
 
 /// `STIPPLE_RENDERER`, read once.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
 fn from_env() -> Option<Want> {
     static ENV: std::sync::OnceLock<Option<Want>> = std::sync::OnceLock::new();
-    *ENV.get_or_init(|| {
-        let value = std::env::var("STIPPLE_RENDERER").ok()?;
-        let want = parse(&value);
-        if want.is_none() && !value.trim().eq_ignore_ascii_case("auto") {
-            say(format_args!(
-                "stipple: STIPPLE_RENDERER={value:?} isn't one of software, gpu, metal, vulkan, gl, d3d11, webgpu, webgl2, auto"
-            ));
-        }
-        want
-    })
+    *ENV.get_or_init(|| override_of(&std::env::var("STIPPLE_RENDERER").ok()?))
+}
+
+/// In the crate's tests, the override is the one the test set for its
+/// thread ([`test_env::set`]) and never the environment's: what a test
+/// sets up (an app's renderer, a stand-in GPU) is what it gets, whatever
+/// `STIPPLE_RENDERER` the tests are run with (which still picks the API
+/// the GPU comparison tests draw on, `gpu::render_scene_scaled`).
+#[cfg(all(not(target_arch = "wasm32"), test))]
+fn from_env() -> Option<Want> {
+    test_env::get()
+}
+
+/// What a `STIPPLE_RENDERER` of `value` overrides the app's choice with,
+/// saying so when it is no renderer's name.
+#[cfg(not(target_arch = "wasm32"))]
+fn override_of(value: &str) -> Option<Want> {
+    let want = parse(value);
+    if want.is_none() && !value.trim().eq_ignore_ascii_case("auto") {
+        say(format_args!(
+            "stipple: STIPPLE_RENDERER={value:?} isn't one of software, gpu, metal, vulkan, gl, d3d11, webgpu, webgl2, auto"
+        ));
+    }
+    want
+}
+
+/// The `STIPPLE_RENDERER` of the crate's tests: one per thread, unset
+/// until a test sets it (as `platform::time`'s clock is each test's own).
+#[cfg(all(not(target_arch = "wasm32"), test))]
+pub(crate) mod test_env {
+    use super::Want;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENV: Cell<Option<Want>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn get() -> Option<Want> {
+        ENV.with(|e| e.get())
+    }
+
+    /// Run the calling thread's apps as with `STIPPLE_RENDERER=value`
+    /// (`None`: unset) from now on.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn set(value: Option<&str>) {
+        ENV.with(|e| e.set(value.and_then(super::override_of)));
+    }
 }
 
 /// What `choice` (with `env`, the environment's override) draws with.
@@ -840,6 +877,36 @@ mod fallback_tests {
         assert!(super::given_up());
         app.render_once();
         assert_eq!(made.get(), 1, "tried once");
+        super::reset(None);
+    }
+
+    /// `STIPPLE_RENDERER` beats what the app asked for, both ways; the
+    /// tests' own (`test_env`), since the environment's isn't read in them.
+    #[test]
+    fn the_override_beats_the_app_s_renderer() {
+        let made = Rc::new(Cell::new(0));
+        let count = made.clone();
+        super::reset(Some(Box::new(move || {
+            count.set(count.get() + 1);
+            Ok(GpuRenderer::with_executor(Box::new(Fake)))
+        })));
+        // Unset (whatever the tests are run with): the app's choice.
+        assert!(on_gpu(&app().renderer(Renderer::Gpu).render_once()));
+        assert!(!on_gpu(&app().renderer(Renderer::Software).render_once()));
+        assert_eq!(made.get(), 1);
+
+        super::test_env::set(Some("software"));
+        assert!(!on_gpu(&app().renderer(Renderer::Gpu).render_once()));
+        super::test_env::set(Some("gpu"));
+        assert!(on_gpu(&app().renderer(Renderer::Software).render_once()));
+        // `auto`, and a name that is none: the app's choice again.
+        for value in ["auto", "vulkan?"] {
+            super::test_env::set(Some(value));
+            assert!(on_gpu(&app().renderer(Renderer::Gpu).render_once()));
+            assert!(!on_gpu(&app().renderer(Renderer::Software).render_once()));
+        }
+        assert_eq!(made.get(), 1, "one renderer for the thread throughout");
+        super::test_env::set(None);
         super::reset(None);
     }
 

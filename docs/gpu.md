@@ -1235,8 +1235,13 @@ STIPPLE_REQUIRE_GPU=1 cargo test --features vk --lib gpu::   # macOS, MoltenVK
 STIPPLE_REQUIRE_GPU=1 cargo test --features d3d --lib gpu::  # Windows
 ```
 
-(With `STIPPLE_RENDERER` set, the app tests compare the GPU with itself: it
-overrides the CPU baseline's renderer too. Build with only the API to test.)
+With `STIPPLE_RENDERER` set, the comparisons draw on the API it names
+(`vulkan`, `gl`, …; unset, the platform's first that starts), so a build with
+several can be tested on each. It doesn't reach the apps the tests make:
+there the override an app reads is the test's own, one per thread and unset
+unless the test sets it (`app_gpu::test_env`, as the tests' clock is
+`platform::time`'s), so the suite passes with the variable unset, `gl`,
+`vulkan` or `software`, and the CPU baselines stay on the CPU.
 
 CI's GPU job runs them under Mesa's llvmpipe (GLES) and lavapipe (Vulkan) and
 screenshots `gpuwindow` under Xvfb; the `visual-gpu-present` jobs screenshot

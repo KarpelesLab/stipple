@@ -678,10 +678,9 @@ fn an_invalidated_canvas_row_is_all_that_is_uploaded() {
         eprintln!("canvas row, tick {tick}: {d:?}");
         assert!(d.mean < 1.0 && d.bad < 0.01, "tick {tick}: {d:?}");
         let (uploaded, kept) = crate::app_gpu::current(|r| r.unwrap().canvas_bytes());
-        // At scale 2, the canvas is 600x400 pixels; a row is 600x40. (Both
-        // apps draw on the GPU when `STIPPLE_RENDERER` says so.)
-        let apps = kept / (600 * 400 * 4);
-        assert!(apps >= 1 && kept == apps * 600 * 400 * 4, "{kept}");
+        // At scale 2, the canvas is 600x400 pixels; a row is 600x40. One
+        // app's: the baseline draws on the CPU.
+        assert_eq!(kept, 600 * 400 * 4);
         if tick == 0 {
             assert_eq!(uploaded, 600 * 400 * 4, "the first frame: all of it");
         } else {
