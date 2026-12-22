@@ -845,7 +845,55 @@ pub(crate) fn bold_stroke(size_px: f64) -> f32 {
 
 /// A key for the rasterizer's glyph bitmap cache: one face, glyph, size and
 /// synthesis.
+///
+/// The keys last worked out are kept (per thread, a fixed number of them):
+/// text draws the same glyphs frame after frame, and the key is a SipHash
+/// over five fields, several hundred instructions a glyph.
 pub(crate) fn glyph_cache_key(face: &Face, glyph_id: u16, size_px: f64, synth: Synthesis) -> u64 {
+    use std::cell::RefCell;
+    /// A key and what it was made from; `face` is [`Face::id`].
+    #[derive(Clone, Copy, PartialEq)]
+    struct From {
+        face: u64,
+        size: u32,
+        glyph: u16,
+        synth: Synthesis,
+    }
+    const SLOTS: usize = 1024;
+    thread_local! {
+        static KEYS: RefCell<Vec<Option<(From, u64)>>> = const { RefCell::new(Vec::new()) };
+    }
+    let from = From {
+        face: face.id(),
+        size: (size_px * 256.0).round() as u32,
+        glyph: glyph_id,
+        synth,
+    };
+    // Glyphs of one face at one size sit side by side; another face or
+    // size starts elsewhere.
+    let slot = (from.glyph as usize)
+        .wrapping_add((from.face as usize).wrapping_mul(131))
+        .wrapping_add((from.size as usize).wrapping_mul(31))
+        .wrapping_add(usize::from(synth.bold) * 7 + usize::from(synth.oblique) * 13)
+        % SLOTS;
+    KEYS.with(|keys| {
+        let mut keys = keys.borrow_mut();
+        if keys.is_empty() {
+            keys.resize(SLOTS, None);
+        }
+        match keys[slot] {
+            Some((f, key)) if f == from => key,
+            _ => {
+                let key = hashed_glyph_key(face, glyph_id, size_px, synth);
+                keys[slot] = Some((from, key));
+                key
+            }
+        }
+    })
+}
+
+/// [`glyph_cache_key`], worked out.
+fn hashed_glyph_key(face: &Face, glyph_id: u16, size_px: f64, synth: Synthesis) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     b"stipple.glyph.v2".hash(&mut h);
@@ -2477,6 +2525,44 @@ mod tests {
 
     /// The faces of `families` (that this host has) that draw `c` while
     /// `primary` doesn't.
+    #[test]
+    fn kept_glyph_keys_are_the_hashed_ones() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let bold = font.bold();
+        // More glyphs than there are slots, two faces, sizes and syntheses
+        // landing on each other's slots, asked twice over: the key hashed
+        // from scratch every time.
+        let synths = [
+            Synthesis::default(),
+            Synthesis {
+                bold: true,
+                oblique: false,
+            },
+            Synthesis {
+                bold: true,
+                oblique: true,
+            },
+        ];
+        for _ in 0..2 {
+            for f in [&font, &bold] {
+                let chain = f.chain();
+                let face = chain.primary();
+                for size in [9.0, 14.0, 14.004, 14.5, 96.0] {
+                    for synth in synths {
+                        for glyph in (0..2600u16).chain([u16::MAX]) {
+                            assert_eq!(
+                                glyph_cache_key(face, glyph, size, synth),
+                                hashed_glyph_key(face, glyph, size, synth)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn fallbacks_for(primary: &Font, c: char, families: &[&str]) -> Vec<Font> {
         let has = |f: &Font| {
             f.chain()
