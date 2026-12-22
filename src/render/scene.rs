@@ -475,7 +475,11 @@ impl Scene {
     /// same result. Backends that draw from [`DrawCmd`]s are told to fall
     /// back ([`has_effects`](Scene::has_effects)), and
     /// [`into_vector_frame`](Scene::into_vector_frame) lowers the scope's
-    /// content source-over: `oxideav` nodes carry no blend mode.
+    /// content source-over, the mode lost: an `oxideav-core` group has no
+    /// blend mode for an SVG or PDF writer to write (`mix-blend-mode`,
+    /// `/BM`), and its filter nodes can't blend with what is under them
+    /// (`docs/canvas.md`, "In a vector export", has the details and how the
+    /// modes would map). Rasterize a blended picture to export it.
     ///
     /// ```
     /// use stipple::geometry::{Rect, ScaleFactor, Size};
@@ -829,6 +833,29 @@ pub(crate) fn round_rect_commands(rect: Rect, radius: f64) -> Option<[PathComman
 mod tests {
     use super::*;
     use crate::geometry::Point;
+
+    /// A vector frame has no place for a blend mode (`docs/canvas.md`, "In
+    /// a vector export"): a scope is lowered to a plain group of what it
+    /// holds, drawn source-over, whatever its mode.
+    #[test]
+    fn a_blend_scope_is_a_plain_group_in_a_vector_frame() {
+        let frame = |mode: BlendMode| {
+            let mut s = Scene::new(Size::new(8.0, 8.0));
+            s.push_blend(mode);
+            s.fill_rect(Rect::from_xywh(1.0, 1.0, 4.0, 4.0), Color::rgb(10, 20, 30));
+            s.pop_blend();
+            s.into_vector_frame()
+        };
+        for mode in [BlendMode::Add, BlendMode::Multiply, BlendMode::Screen] {
+            let f = frame(mode);
+            let [Node::Group(g)] = f.root.children.as_slice() else {
+                panic!("{mode:?}: {:?}", f.root.children);
+            };
+            assert!(g.opacity == 1.0 && g.clip.is_none() && g.cache_key.is_none());
+            assert_eq!(g.transform, Transform2D::identity());
+            assert!(matches!(g.children.as_slice(), [Node::Path(_)]), "{g:?}");
+        }
+    }
 
     /// An image lands where it's placed, keeps its colors, and blends its alpha
     /// over what's underneath (the path OS-drawn controls take).

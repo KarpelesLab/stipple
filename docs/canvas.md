@@ -199,8 +199,40 @@ tests, see [gpu.md](gpu.md#what-is-drawn-how)). In the software renderer
 source-over keeps its fast paths, and each primitive in a scope is blended
 separately instead of merged into runs with its neighbors, so a scope costs
 somewhat more per primitive. On a GPU a mode is a blend state: a change of
-mode ends a batch, so draw what shares a mode together. A scene exported as
-vectors (`into_vector_frame`: PDF, SVG) draws a scope's content source-over.
+mode ends a batch, so draw what shares a mode together (scopes of one mode
+drawn one after the other, with nothing between them, are one change of
+state: two additive particle systems in a row share their draw calls).
+
+### In a vector export
+
+A scene exported as vectors (`into_vector_frame`, the `oxideav-core`
+`VectorFrame` an SVG or PDF writer takes) draws a scope's content
+source-over: the mode is lost, and nothing marks where the scope was. The
+frame's nodes have no place for it:
+
+- A `Group` carries a transform, an opacity, a clip and a cache key, and no
+  blend mode, so there is nothing for a writer to turn into SVG's
+  `mix-blend-mode` or a PDF graphics state's `/BM`.
+- The one node that blends is a filter (`Node::Filter` with an `feBlend`
+  primitive, in `oxideav-core` 0.1.44 and later; its `BlendMode` has the
+  sixteen PDF and CSS modes, no additive one). It blends two of the filter's
+  own inputs; blending with what is under the node would take the
+  `BackgroundImage` input, which Filter Effects 1 dropped, browsers never
+  drew and `oxideav-raster` doesn't offer. It would also blend the scope once
+  as a whole, where a scope blends each primitive on its own.
+
+Were the frame to get a blend mode on groups, the modes map this way (each
+primitive of the scope its own blended element, a translucent layer one
+element):
+
+| Mode | SVG / CSS `mix-blend-mode` | PDF `/BM` | Exact? |
+| --- | --- | --- | --- |
+| `Screen` | `screen` | `/Screen` | yes, alpha included |
+| `Multiply` | `multiply` | `/Multiply` | over an opaque backdrop. Over a translucent one they also draw the source where nothing is (`s·(1 − da)` more, and alpha grows); `Multiply` here leaves alpha alone |
+| `Add` | `plus-lighter` | none | in SVG and CSS, yes; PDF has no additive mode (the nearest, `/Screen`, is dimmer wherever both are lit) |
+
+Until then, to export a blended picture, rasterize it (`SoftwareRenderer`)
+and place the image.
 
 ## Cost, and checking it
 
