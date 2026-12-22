@@ -621,15 +621,26 @@ pub struct GpuStats {
 
 /// The calling thread's GPU renderers (the one its windows share, and
 /// [`render_scene_scaled`]'s), summed: the texture memory their caches hold,
-/// and their last frame's uploads. All zero when nothing has drawn on the
-/// GPU. For benchmarks and memory budgets (`examples/bench`).
+/// and their last frame's uploads (what two of them share, as OpenGL ES
+/// renderers share their thread's context and its textures, counted once).
+/// All zero when nothing has drawn on the GPU. For benchmarks and memory budgets (`examples/bench`).
 pub fn stats() -> GpuStats {
+    // Executors that share the thread's caches (GLES) report the same
+    // textures and uploads: counted once, with the first.
+    let shared = std::cell::RefCell::new(Vec::new());
     let add = |s: &mut GpuStats, r: &renderer::GpuRenderer| {
         let (uploaded, kept) = r.canvas_bytes();
-        s.texture_bytes += r.texture_bytes();
         s.canvas_bytes += kept;
-        s.uploads += r.uploads();
         s.canvas_upload_bytes += uploaded;
+        if r.shares_thread_caches() {
+            let mut seen = shared.borrow_mut();
+            if seen.contains(&r.api()) {
+                return;
+            }
+            seen.push(r.api());
+        }
+        s.texture_bytes += r.texture_bytes();
+        s.uploads += r.uploads();
     };
     let mut s = GpuStats::default();
     crate::app_gpu::inspect_gpu(|r| {

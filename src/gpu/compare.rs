@@ -866,6 +866,42 @@ fn bench_cpu_against_gpu() {
     }
 }
 
+/// `gpu::stats` with an app's renderer and `render_scene_scaled`'s on one
+/// thread: each one's textures, or, where the two share the thread's
+/// caches (OpenGL ES), those caches once, not once per renderer.
+#[test]
+fn stats_count_a_threads_shared_caches_once() {
+    use crate::prelude::*;
+    use crate::render::Renderer;
+    if gpu(&images(), BACKGROUND, 1.0).is_none() {
+        return;
+    }
+    fn view(_: &(), cx: &mut Cx<()>) -> Element {
+        panel(cx)
+            .children(vec![image(ramp()).width(32.0).height(32.0)])
+            .width(200.0)
+    }
+    crate::app_gpu::reset(None);
+    let mut app = App::new((), view)
+        .logical_size(Size::new(240.0, 160.0))
+        .renderer(Renderer::Gpu);
+    app.render_once();
+    // The scene is kept, so its images' textures are.
+    let scene = images();
+    gpu(&scene, BACKGROUND, 1.0);
+    let of = |r: &super::renderer::GpuRenderer| (r.texture_bytes(), r.shares_thread_caches());
+    let (own, shared) = with_default(|r| Ok(of(r))).unwrap();
+    let app_own = crate::app_gpu::current(|r| r.map(|r| of(r)));
+    assert!(own > 0, "the images are textures");
+    let expected = match app_own {
+        Some((_, true)) if shared => own,
+        Some((bytes, _)) => own + bytes,
+        None => own,
+    };
+    assert_eq!(stats().texture_bytes, expected, "shared: {shared}");
+    crate::app_gpu::reset(None);
+}
+
 /// Renderers made, drawn on and dropped on several threads at once, as
 /// the tests of this file do, each on its thread's own: NVIDIA's Vulkan
 /// driver hangs in its teardown (or refuses an instance) unless setting up

@@ -1896,6 +1896,10 @@ impl Executor for GlExecutor {
         })
     }
 
+    fn shares_thread_caches(&self) -> bool {
+        true
+    }
+
     fn texture_bytes(&self) -> usize {
         STATE.with(|cell| {
             cell.borrow().as_ref().map_or(0, |s| {

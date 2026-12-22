@@ -209,9 +209,15 @@ Vulkan meets the hardware targets and OpenGL ES (NVIDIA's EGL) misses two:
 | `transition` (per frame, p95) | 57 ms | 2.9 ms | 3.2 ms |
 
 Run again in December 2026 (driver 595.99.02, the desktop in use): Vulkan
-0.31 ms, 1.02 ms and p95 3.1 ms; OpenGL ES 5.0 ms, 6.1 ms and p95 3.0 ms,
-its caches holding 69 MB of textures after `sprites_10k`, over the 48 MB
-budget (Vulkan: 36 MB).
+0.31 ms, 1.02 ms and p95 3.1 ms; OpenGL ES 5.0 ms, 6.1 ms and p95 3.0 ms.
+Its caches hold 34 MB of textures after `sprites_10k`, within the 48 MB
+budget (Vulkan: 36 MB). That run reported 69 MB: the benchmark's thread
+has two renderers by then (an app's, and the one that draws whole scenes),
+OpenGL ES renderers on a thread share its context and its textures, and
+`gpu::stats` added the same 34 MB once for each. It counts shared caches
+once now; Vulkan's, Metal's and Direct3D's renderers each have their own
+device and textures, so theirs are summed (Vulkan's 36 MB is two glyph
+atlas pages where OpenGL ES has one).
 
 That's why `Renderer::Auto` picks Vulkan on X11 and leaves OpenGL ES to an
 explicit choice ([gpu.md](gpu.md#the-default)). The report's

@@ -223,6 +223,15 @@ pub(crate) trait Executor {
         0
     }
 
+    /// Whether what [`texture_bytes`](Self::texture_bytes) and
+    /// [`uploads`](Self::uploads) report belongs to the calling thread, not
+    /// to this executor: every executor of this API on the thread shares
+    /// one context and its caches (GLES, whose contexts are bound per
+    /// thread), so their numbers are the same ones and count once.
+    fn shares_thread_caches(&self) -> bool {
+        false
+    }
+
     /// The device's name, as the driver gives it (`llvmpipe`, `Microsoft
     /// Basic Render Driver`, `Apple M2`), if known.
     fn device(&self) -> String {
@@ -615,6 +624,14 @@ impl GpuRenderer {
     /// Bytes of texture the executor's caches hold.
     pub(crate) fn texture_bytes(&self) -> usize {
         self.exec.texture_bytes()
+    }
+
+    /// Whether the executor's caches (and so its
+    /// [`texture_bytes`](Self::texture_bytes) and
+    /// [`uploads`](Self::uploads)) are shared with the thread's other
+    /// renderers on the same API.
+    pub(crate) fn shares_thread_caches(&self) -> bool {
+        self.exec.shares_thread_caches()
     }
 
     /// Bytes of canvas pixels the last frame rasterized and uploaded, and
