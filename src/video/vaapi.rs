@@ -16,13 +16,14 @@ use crate::geometry::PhysicalSize;
 use oxideav_core::CodecParameters;
 use oxideav_vaapi::Display;
 use oxideav_vaapi::h264::{H264Decoder, H264Picture};
-use oxideav_vaapi::session::Planes;
+use oxideav_vaapi::session::{DecodeError, Planes};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
 pub(super) struct VaDecoder {
-    decoder: H264Decoder,
+    /// (`None` only while it is being opened again, and after that failed.)
+    decoder: Option<H264Decoder>,
     /// The parameter sets, fed again after a reset.
     sets: Vec<Vec<u8>>,
     len_size: usize,
@@ -39,6 +40,11 @@ unsafe impl Send for VaDecoder {}
 
 fn va_err(e: impl std::fmt::Display) -> VideoError {
     VideoError::Decode(format!("VA-API: {e}"))
+}
+
+/// A decoder whose display couldn't be opened again.
+fn closed() -> VideoError {
+    VideoError::Decode("VA-API: the decoder is closed".into())
 }
 
 /// The first render node libva initializes on.
@@ -63,7 +69,7 @@ impl VaDecoder {
             VideoError::Unsupported("H.264 without its configuration record".into())
         })?;
         let mut me = Self {
-            decoder: H264Decoder::new(open_display()?),
+            decoder: Some(H264Decoder::new(open_display()?)),
             sets,
             len_size: len_size as usize,
             times: VecDeque::new(),
@@ -77,15 +83,30 @@ impl VaDecoder {
     /// Feed the parameter sets and make the session (a driver that can't
     /// decode the stream says so here).
     fn start(&mut self) -> Result<(), VideoError> {
-        self.decoder
+        let decoder = self.decoder.as_mut().ok_or_else(closed)?;
+        decoder
             .decode(self.sets.iter().map(|s| s.as_slice()))
             .map_err(va_err)?;
-        self.decoder.prepare().map_err(|e| match e {
-            oxideav_vaapi::session::DecodeError::Unsupported(m) => {
-                VideoError::Unsupported(format!("VA-API: {m}"))
+        decoder.prepare().map_err(|e| match e {
+            DecodeError::Unsupported(m) => VideoError::Unsupported(format!("VA-API: {m}")),
+            // The driver wouldn't make the configuration, the surfaces or
+            // the context (out of decoders or of memory, as a busy GPU
+            // is): there's no decoding with it, though it lists the profile.
+            DecodeError::Va(e) => {
+                VideoError::Unsupported(format!("VA-API: no decoder for the stream ({e})"))
             }
             e => va_err(e),
         })
+    }
+
+    /// Close the display and open another (a seek the decoder couldn't
+    /// just carry on from): the old one first, so the driver never has
+    /// two of this video's (`nvidia-vaapi-driver` can be told to refuse a
+    /// second, `NVD_MAX_INSTANCES`).
+    fn reopen(&mut self) -> Result<(), VideoError> {
+        self.decoder = None;
+        self.decoder = Some(H264Decoder::new(open_display()?));
+        self.start()
     }
 
     /// Read the pictures back and keep them.
@@ -102,6 +123,8 @@ impl VaDecoder {
             let mut chroma = vec![0u8; w.div_ceil(2) * 2 * h.div_ceil(2)];
             let cs = w.div_ceil(2) * 2;
             self.decoder
+                .as_mut()
+                .ok_or_else(closed)?
                 .read(&pic, &mut Planes::new(&mut luma, w, &mut chroma, cs))
                 .map_err(va_err)?;
             let size = PhysicalSize::new(w as u32, h as u32);
@@ -119,10 +142,10 @@ impl FrameDecoder for VaDecoder {
         self.times
             .push_back(packet.pts.unwrap_or(self.last + Duration::from_millis(33)));
         let units = split_units(packet.data, self.len_size);
-        match self.decoder.decode(units) {
+        match self.decoder.as_mut().ok_or_else(closed)?.decode(units) {
             Ok(pictures) => self.take(pictures),
             // A picture this bridge can't decode (field coding) is skipped.
-            Err(oxideav_vaapi::session::DecodeError::Unsupported(_)) => Ok(()),
+            Err(DecodeError::Unsupported(_)) => Ok(()),
             Err(e) => Err(va_err(e)),
         }
     }
@@ -132,15 +155,30 @@ impl FrameDecoder for VaDecoder {
     }
 
     fn flush(&mut self) -> Result<(), VideoError> {
-        let pictures = self.decoder.flush().map_err(va_err)?;
+        let pictures = self
+            .decoder
+            .as_mut()
+            .ok_or_else(closed)?
+            .flush()
+            .map_err(va_err)?;
         self.take(pictures)
     }
 
+    /// The display, its context and its surfaces are kept: the picture in
+    /// progress is finished and forgotten with the ones waiting, and the
+    /// IDR picture a seek lands on empties the reference pictures as any
+    /// IDR does. Only a decoder that can't finish its picture is opened
+    /// again. (A display per seek, and so per loop of a looping video, is
+    /// a CUDA context made and destroyed each time on NVIDIA's driver: a
+    /// quarter of a second on an idle GPU, seconds on a busy one, and a
+    /// seek that fails whenever the driver won't start another.)
     fn reset(&mut self) -> Result<(), VideoError> {
-        self.decoder = H264Decoder::new(open_display()?);
         self.times.clear();
         self.out.clear();
-        self.start()
+        match self.decoder.as_mut().map(H264Decoder::flush) {
+            Some(Ok(_)) => Ok(()),
+            _ => self.reopen(),
+        }
     }
 
     fn reorder_depth(&self) -> usize {
