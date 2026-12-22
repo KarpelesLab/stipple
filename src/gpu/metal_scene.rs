@@ -32,11 +32,11 @@
 use super::atlas::{AtlasPage, Upload};
 use super::batch::{self, Cmd, TexRef};
 use super::canvas::rekey;
-use super::ops::{Clip, Op, Plan, Resample};
+use super::ops::{BLEND_MODES, Clip, Factor, Op, Plan, Resample, blend_factors, blend_index};
 use super::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::geometry::{PhysicalSize, ScaleFactor};
 use crate::platform::GpuLayer;
-use crate::render::Pixmap;
+use crate::render::{BlendMode, Pixmap};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::{Arc, Weak};
@@ -103,7 +103,10 @@ const CLEAR: u64 = 2;
 const STORE: u64 = 1;
 const TRIANGLE: u64 = 3;
 const BLEND_ONE: u64 = 1;
+const BLEND_ONE_MINUS_SRC_COLOR: u64 = 3;
 const BLEND_ONE_MINUS_SRC_ALPHA: u64 = 5;
+const BLEND_DST_COLOR: u64 = 6;
+const BLEND_DST_ALPHA: u64 = 8;
 const COMPARE_EQUAL: u64 = 2;
 const COMPARE_NOT_EQUAL: u64 = 5;
 const COMPARE_ALWAYS: u64 = 7;
@@ -384,9 +387,21 @@ struct Level {
     undo: Vec<Undo>,
     /// A resampled layer's composite ([`Op::PushResampled`]).
     resample: Option<Resample>,
+    /// How what is drawn into it is blended ([`Op::Blend`]).
+    blend: BlendMode,
 }
 
+/// A pipeline that draws colors into the frame or a layer: one state per
+/// blend mode (the same functions, another blend state), in
+/// [`BLEND_MODES`]' order.
+type Blended = [Id; BLEND_MODES.len()];
+
 impl Level {
+    /// The state of `pipes` for what is drawn into this level.
+    fn pipe(&self, pipes: &Blended) -> Id {
+        pipes[blend_index(self.blend)]
+    }
+
     fn on(&self) -> On {
         self.layer.map_or(On::Frame, On::Layer)
     }
@@ -445,13 +460,14 @@ pub(crate) struct MetalExecutor {
     queue: Id,
     srgb: *mut c_void,
     /// Batched quads: boxes only, and boxes with textured quads.
-    quad_boxes: Id,
-    quads: Id,
-    /// Textured quads sampling NV12 (an external image's two planes).
-    quads_yuv: Id,
+    quad_boxes: Blended,
+    quads: Blended,
+    /// Textured quads sampling NV12 (an external image's two planes);
+    /// null without the shader.
+    quads_yuv: Blended,
     /// External images bound as textures (`external`).
     externals: external::Imports,
-    resolve: Id,
+    resolve: Blended,
     /// Stencil-only on the frame and layers (clip polygons).
     clip: Id,
     /// Stencil-only and cover on the scratch target (paths).
@@ -497,12 +513,13 @@ impl Drop for MetalExecutor {
                 release(t.tex);
             }
             self.externals.clear();
+            for pipes in [self.quad_boxes, self.quads, self.quads_yuv, self.resolve] {
+                for obj in pipes {
+                    release(obj);
+                }
+            }
             for obj in [
                 self.last,
-                self.quad_boxes,
-                self.quads,
-                self.quads_yuv,
-                self.resolve,
                 self.clip,
                 self.wind,
                 self.cover,
@@ -552,11 +569,11 @@ impl MetalExecutor {
                 device,
                 queue,
                 srgb: CGColorSpaceCreateWithName(kCGColorSpaceSRGB),
-                quad_boxes: std::ptr::null_mut(),
-                quads: std::ptr::null_mut(),
-                quads_yuv: std::ptr::null_mut(),
+                quad_boxes: [std::ptr::null_mut(); 4],
+                quads: [std::ptr::null_mut(); 4],
+                quads_yuv: [std::ptr::null_mut(); 4],
                 externals: external::Imports::default(),
-                resolve: std::ptr::null_mut(),
+                resolve: [std::ptr::null_mut(); 4],
                 clip: std::ptr::null_mut(),
                 wind: std::ptr::null_mut(),
                 cover: std::ptr::null_mut(),
@@ -613,18 +630,32 @@ impl MetalExecutor {
             let [quadbox_fs, quad_fs, flat_fs, resolve_fs, quad_yuv_fs] = fns;
             let built = (|| -> Result<(), GpuError> {
                 let dev = device;
-                me.quad_boxes = pipeline(dev, quad_vs, quadbox_fs, PIXEL_BGRA8, true, true)?;
-                me.quads = pipeline(dev, quad_vs, quad_fs, PIXEL_BGRA8, true, true)?;
-                me.quads_yuv = if quad_yuv_fs.is_null() {
-                    std::ptr::null_mut()
-                } else {
-                    pipeline(dev, quad_vs, quad_yuv_fs, PIXEL_BGRA8, true, true)
-                        .unwrap_or(std::ptr::null_mut())
-                };
-                me.resolve = pipeline(dev, vs, resolve_fs, PIXEL_BGRA8, true, true)?;
-                me.clip = pipeline(dev, vs, flat_fs, PIXEL_BGRA8, false, false)?;
-                me.wind = pipeline(dev, vs, flat_fs, PIXEL_R8, false, false)?;
-                me.cover = pipeline(dev, vs, flat_fs, PIXEL_R8, false, true)?;
+                // Stored as each is made, so a failure part way releases
+                // those before it (`Drop`).
+                for (i, mode) in BLEND_MODES.into_iter().enumerate() {
+                    let blend = Some(mode);
+                    me.quad_boxes[i] =
+                        pipeline(dev, quad_vs, quadbox_fs, PIXEL_BGRA8, blend, true)?;
+                    me.quads[i] = pipeline(dev, quad_vs, quad_fs, PIXEL_BGRA8, blend, true)?;
+                    me.resolve[i] = pipeline(dev, vs, resolve_fs, PIXEL_BGRA8, blend, true)?;
+                }
+                // All of the NV12 states, or none.
+                if !quad_yuv_fs.is_null() {
+                    let made = BLEND_MODES.map(|mode| {
+                        pipeline(dev, quad_vs, quad_yuv_fs, PIXEL_BGRA8, Some(mode), true)
+                            .unwrap_or(std::ptr::null_mut())
+                    });
+                    if made.iter().all(|p| !p.is_null()) {
+                        me.quads_yuv = made;
+                    } else {
+                        for p in made {
+                            release(p);
+                        }
+                    }
+                }
+                me.clip = pipeline(dev, vs, flat_fs, PIXEL_BGRA8, None, false)?;
+                me.wind = pipeline(dev, vs, flat_fs, PIXEL_R8, None, false)?;
+                me.cover = pipeline(dev, vs, flat_fs, PIXEL_R8, None, true)?;
                 let always = |op| (COMPARE_ALWAYS, op);
                 me.ds_test =
                     depth_stencil(dev, (COMPARE_EQUAL, KEEP), (COMPARE_EQUAL, KEEP), 0xff, 0);
@@ -995,11 +1026,11 @@ impl MetalExecutor {
         nearest: bool,
     ) -> Result<(), GpuError> {
         unsafe {
-            let pipe = match (tex, chroma) {
-                (Some(_), Some(_)) => self.quads_yuv,
-                (Some(_), None) => self.quads,
-                _ => self.quad_boxes,
-            };
+            let pipe = level.pipe(match (tex, chroma) {
+                (Some(_), Some(_)) => &self.quads_yuv,
+                (Some(_), None) => &self.quads,
+                _ => &self.quad_boxes,
+            });
             if count == 0 || !self.bind(f, level, pipe, self.ds_test, level.depth) {
                 return Ok(());
             }
@@ -1115,7 +1146,13 @@ impl MetalExecutor {
             self.draw(f, 6);
 
             // Resolve into the level.
-            if !self.bind(f, level, self.resolve, self.ds_test, level.depth) {
+            if !self.bind(
+                f,
+                level,
+                level.pipe(&self.resolve),
+                self.ds_test,
+                level.depth,
+            ) {
                 return Ok(());
             }
             let st = |x: f32, y: f32| [x, y, (x - x0) * fs, (y - y0) * fs];
@@ -1164,6 +1201,7 @@ impl MetalExecutor {
                 depth: 0,
                 undo: Vec::new(),
                 resample: None,
+                blend: BlendMode::Normal,
             };
             if !self.bind(f, &full, self.clip, ds, from) {
                 return Ok(());
@@ -1207,7 +1245,8 @@ impl MetalExecutor {
             }
             self.uploads = 0;
             self.draws = 0;
-            self.externals.begin(self.count, !self.quads_yuv.is_null());
+            self.externals
+                .begin(self.count, !self.quads_yuv[0].is_null());
             self.sync_atlas(f, &plan.atlas)?;
             self.update_textures(f, plan);
             let mut levels = vec![Level {
@@ -1217,6 +1256,7 @@ impl MetalExecutor {
                 depth: 0,
                 undo: Vec::new(),
                 resample: None,
+                blend: BlendMode::Normal,
             }];
             let bg = plan.background;
             let a = bg.a as f32 / 255.0;
@@ -1241,7 +1281,7 @@ impl MetalExecutor {
                                 .and_then(|p| self.atlas.get(&p.id))
                                 .map(|t| t.tex),
                             Some(TexRef::External(image)) => {
-                                let yuv = !self.quads_yuv.is_null();
+                                let yuv = !self.quads_yuv[0].is_null();
                                 match self.externals.get(self.device, image, self.count, yuv) {
                                     Some((t, uv)) => {
                                         chroma = uv;
@@ -1330,9 +1370,11 @@ impl MetalExecutor {
                             depth: 0,
                             undo: Vec::new(),
                             resample,
+                            blend: BlendMode::Normal,
                         });
                         self.open(f, On::Layer(index), Some([0.0; 4]));
                     }
+                    Op::Blend(mode) => levels.last_mut().unwrap().blend = *mode,
                     Op::PopLayer => {
                         if levels.len() < 2 {
                             continue;
@@ -1478,14 +1520,15 @@ fn fan_triangles<'a>(polys: impl Iterator<Item = &'a [[f32; 2]]>) -> Vec<f32> {
 }
 
 /// A render pipeline from `vs` and `fs` drawing into `format` (with a
-/// stencil attachment), premultiplied-alpha `blend`ed, or not writing color
-/// at all unless `write`.
+/// stencil attachment), blended on premultiplied colors with `blend`'s
+/// factors (unblended without one), or not writing color at all unless
+/// `write`.
 unsafe fn pipeline(
     dev: Id,
     vs: Id,
     fs: Id,
     format: u64,
-    blend: bool,
+    blend: Option<BlendMode>,
     write: bool,
 ) -> Result<Id, GpuError> {
     unsafe {
@@ -1501,12 +1544,20 @@ unsafe fn pipeline(
         if !write {
             send!((); a0, c"setWriteMask:", 0u64; u64);
         }
-        if blend {
+        if let Some(mode) = blend {
+            let factor = |f: Factor| match f {
+                Factor::One => BLEND_ONE,
+                Factor::DstColor => BLEND_DST_COLOR,
+                Factor::DstAlpha => BLEND_DST_ALPHA,
+                Factor::OneMinusSrcAlpha => BLEND_ONE_MINUS_SRC_ALPHA,
+                Factor::OneMinusSrcColor => BLEND_ONE_MINUS_SRC_COLOR,
+            };
+            let (src, dst) = blend_factors(mode);
             send!((); a0, c"setBlendingEnabled:", true; bool);
-            send!((); a0, c"setSourceRGBBlendFactor:", BLEND_ONE; u64);
-            send!((); a0, c"setDestinationRGBBlendFactor:", BLEND_ONE_MINUS_SRC_ALPHA; u64);
-            send!((); a0, c"setSourceAlphaBlendFactor:", BLEND_ONE; u64);
-            send!((); a0, c"setDestinationAlphaBlendFactor:", BLEND_ONE_MINUS_SRC_ALPHA; u64);
+            send!((); a0, c"setSourceRGBBlendFactor:", factor(src); u64);
+            send!((); a0, c"setDestinationRGBBlendFactor:", factor(dst); u64);
+            send!((); a0, c"setSourceAlphaBlendFactor:", factor(src.alpha()); u64);
+            send!((); a0, c"setDestinationAlphaBlendFactor:", factor(dst.alpha()); u64);
         }
         send!((); desc, c"setStencilAttachmentPixelFormat:", PIXEL_STENCIL8; u64);
         let mut err: Id = std::ptr::null_mut();
