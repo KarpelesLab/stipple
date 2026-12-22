@@ -208,6 +208,11 @@ Vulkan meets the hardware targets and OpenGL ES (NVIDIA's EGL) misses two:
 | `canvas_row` | 0.62 ms | 1.09 ms | 1.06 ms |
 | `transition` (per frame, p95) | 57 ms | 2.9 ms | 3.2 ms |
 
+Run again in December 2026 (driver 595.99.02, the desktop in use): Vulkan
+0.31 ms, 1.02 ms and p95 3.1 ms; OpenGL ES 5.0 ms, 6.1 ms and p95 3.0 ms,
+its caches holding 69 MB of textures after `sprites_10k`, over the 48 MB
+budget (Vulkan: 36 MB).
+
 That's why `Renderer::Auto` picks Vulkan on X11 and leaves OpenGL ES to an
 explicit choice ([gpu.md](gpu.md#the-default)). The report's
 `gpu_hardware` comes from `stipple::gpu::is_hardware_device`, the test

@@ -1387,10 +1387,30 @@ CPU elsewhere, and the CPU is always the fallback.
   subsurface under Stipple's title bar), so `Auto` presents there too; its
   hardware runs so far: sway on NVIDIA only, locally. CI presents under
   headless Mutter and KWin too, Vulkan and GLES, on Mesa's software GPUs
-  (required; `Auto` stays on the CPU there). Left: iOS (Metal never run on an iPhone, nor presented
-  to a window), Windows (Direct3D 11 never run on a hardware GPU), Android
-  (the benchmark not on a phone); Linux on AMD and Intel, X11 on a real X
-  server.*
+  (required; `Auto` stays on the CPU there). X11 has now run on a real X
+  server (Xorg 21.1.24 under Xfwm4, NVIDIA's 595.99.02 driver on the RTX
+  5080, December 2026): the corpus matched on Vulkan and GLES (47
+  comparisons each, mean at most 0.56 of 255; 123 and 124 tests with the
+  device loss), Vulkan met the targets again (0.31 ms, 1.02 ms, p95 3.1 ms) and
+  GLES didn't (5.0 ms, 6.1 ms); `Auto` picked Vulkan on the hardware
+  device and presented `widgetsdemo` (resized too), `spritedemo
+  --selftest`, `glass`, `multiwindow --selftest` and `framepacing`
+  straight to their windows: 60.0 presents a second paced by Present's
+  vblank, none while idle or minimized. The session's screen
+  saver covered the screen, so the windows were redirected through
+  Composite (as a compositing manager does) and read back from there: not
+  yet watched unredirected on a lit screen, nor under a compositing
+  manager's ARGB blending. Two things it showed: with the display asleep
+  under DPMS the driver answers Present at once with MSC 0, which ran
+  frames as fast as the server answered (fixed: the timer paces them, 58
+  a second) and holds a Vulkan swapchain to one present a second (the
+  driver's); and `STIPPLE_RENDERER=gl` on an X11 window is Mesa's llvmpipe
+  there, as NVIDIA's EGL gives no display for the XCB platform on its own
+  X server (offscreen, GLES is the NVIDIA device). Left: iOS (Metal never
+  run on an iPhone, nor presented to a window), Windows (Direct3D 11 never
+  run on a hardware GPU), Android (the benchmark not on a phone); Linux on
+  AMD and Intel; X11 unredirected on a lit screen, and GLES on a hardware
+  GPU's X11 window.*
 - Later, not planned yet: an app-facing GPU element (custom shaders, 3D
   content in a viewport), wide color and HDR.
 
@@ -3648,9 +3668,22 @@ game needs on top:
   keys, checking its exact score and the saves read back; the X11 visual
   job renders its screens. Run in a window on macOS, and in headless Chrome
   as `game.html` (on the Pages site; it renders and saves to
-  `localStorage`). Compiled for Windows, Linux, iOS and Android but not run
-  there, and its gamepad and touch input not yet played on a real pad or
-  phone (the same paths `gameloop` and `gamepaddemo` use).*
+  `localStorage`). Run on Android on an emulator (API 34, x86_64,
+  December 2026): `gamedemo_android` packages it as a NativeActivity in
+  landscape (`examples/gamedemo/AndroidManifest.xml`, built like the other
+  Android examples), `--selftest` passes there as an executable over
+  `adb` (the same score, 3805), and the game was played with `adb`'s
+  touches: Play tapped, the stick held right and up (Wick walks), the
+  pause button, a volume set in the settings, a game over (Flare was
+  tapped, its effect not checked); the
+  settings and the best score were in the app's files and read back after
+  a restart; drawn on the CPU, and with Vulkan and GLES (SwiftShader)
+  straight to the window. It found the frame clock left suspended when
+  Android recreates the activity in its process (the game froze after
+  Play; fixed). Compiled for Windows, Linux and iOS but not run there, and
+  its gamepad and touch input not yet played on a real pad or phone (the
+  same paths `gameloop` and `gamepaddemo` use); no sound was heard on the
+  emulator (run without audio).*
 
 ---
 
