@@ -207,11 +207,10 @@ impl<'a> Compositor<'a> {
                 // in it is blended on its own.
                 Node::Group(g) if has_sprites(&g.children) || self.mode != BlendMode::Normal => {
                     let local = t.compose(&g.transform);
-                    let blended = self.mode != BlendMode::Normal || has_blends(&g.children);
                     let inner = if g.cache_key.is_some() {
                         Inner::Opaque
                     } else if g.opacity < 1.0 {
-                        if has_blends(&g.children) {
+                        if self.holds_blends(&g.children) {
                             Inner::Isolated
                         } else {
                             Inner::Opaque
@@ -235,7 +234,12 @@ impl<'a> Compositor<'a> {
                                     None => Inner::Empty,
                                 }
                             }
-                            Some(_) if blended => Inner::Masked,
+                            Some(_)
+                                if self.mode != BlendMode::Normal
+                                    || self.holds_blends(&g.children) =>
+                            {
+                                Inner::Masked
+                            }
                             Some(_) => Inner::Opaque,
                         }
                     };
@@ -268,6 +272,11 @@ impl<'a> Compositor<'a> {
             }
             self.push(node.clone(), t, clip);
         }
+    }
+
+    /// Whether `nodes` hold a blend scope (none do in a scene without one).
+    fn holds_blends(&self, nodes: &[Node]) -> bool {
+        !self.blits.blends.is_empty() && has_blends(nodes)
     }
 
     /// Draw the translucent group `g` (through `t`, clipped to `clip`),
