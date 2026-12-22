@@ -25,7 +25,9 @@ use crate::platform::native::NativeState;
 use crate::render::{Color, Font, Scene, TextDirection, TextLayout};
 
 mod limits;
+mod pass;
 pub(crate) use limits::{content_limits, natural_size, same_measure};
+use pass::Pass;
 
 /// Neutral fill painted into an embedded-content viewport before its content is
 /// composited in, so the reserved area reads as a defined surface (a dark slate
@@ -43,7 +45,22 @@ pub fn measure(el: &Element, avail: Size, font: Option<&Font>) -> Size {
     if let Some(size) = mark.and_then(|m| m.measured(avail)) {
         return size;
     }
+    // Measured in this space earlier in this pass (by a container further
+    // up, laying out or measuring its own).
+    let _pass = Pass::enter();
+    let pass = Pass::number(font);
+    if let Some(size) = el.measured.get(pass, avail).filter(|_| Pass::keeps()) {
+        // In tests, every size kept is checked against measuring again.
+        #[cfg(test)]
+        pass::check_kept(size, measure_element(el, avail, font), font, pass);
+        return size;
+    }
     let size = measure_element(el, avail, font);
+    // Not if a font's chain grew meanwhile: parts of this were measured
+    // before it did.
+    if Pass::number(font) == pass {
+        el.measured.set(pass, avail, size);
+    }
     if let Some(mark) = mark {
         mark.remember_measure(avail, size);
     }
@@ -746,6 +763,9 @@ pub fn layout_with_direction(
     if let Some(node) = mark.and_then(|m| m.laid_out(bounds, direction)) {
         return node;
     }
+    // What a container measures of its children, the children's own layout
+    // asks again.
+    let _pass = Pass::enter();
     let node = layout_element(el, bounds, font, direction);
     if let Some(mark) = mark {
         mark.remember_layout(direction, &node);

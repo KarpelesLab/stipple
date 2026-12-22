@@ -459,7 +459,74 @@ pub struct Element {
     /// [`disabled`](Element::disabled) and [`transition`](Element::transition)s.
     /// `None` for an element using none of them.
     pub(crate) reactive: Option<Box<Reactive>>,
+    /// What this element last measured, within the layout pass under way
+    /// (see [`Measured`]). No part of what the element is: a copy starts
+    /// without it, and it never tells two elements apart.
+    pub(crate) measured: Measured,
     pub(crate) kind: ElementKind,
+}
+
+/// The size an [`Element`] measured in some space, during one pass of
+/// [`measure`](crate::core::measure) or [`layout`](crate::core::layout)
+/// over the tree it is in: laying a tree out measures an element once for
+/// each container above it (twice for each grid), in the same space more
+/// often than not, and the subtree under it each time.
+///
+/// It is good for the pass that wrote it only (told by its number): the
+/// tree is borrowed for as long as a pass runs, so the element can't have
+/// changed since. A clone starts empty, so an element built from another
+/// during a pass (text flowing around boxes) measures for itself; such a
+/// copy must not be changed once it has been measured.
+#[derive(Default)]
+pub(crate) struct Measured(std::cell::Cell<Option<MeasuredIn>>);
+
+/// A pass's number, the space measured in, and the size that came out.
+#[derive(Clone, Copy)]
+struct MeasuredIn {
+    pass: u64,
+    avail: crate::geometry::Size,
+    size: crate::geometry::Size,
+}
+
+impl Measured {
+    /// The size measured in `avail` during pass `pass`, if that is what was
+    /// measured last. The space is compared bit for bit.
+    #[inline]
+    pub(crate) fn get(
+        &self,
+        pass: u64,
+        avail: crate::geometry::Size,
+    ) -> Option<crate::geometry::Size> {
+        let m = self.0.get()?;
+        let same = m.pass == pass
+            && m.avail.width.to_bits() == avail.width.to_bits()
+            && m.avail.height.to_bits() == avail.height.to_bits();
+        same.then_some(m.size)
+    }
+
+    /// Keep `size` as measured in `avail` during pass `pass`.
+    #[inline]
+    pub(crate) fn set(&self, pass: u64, avail: crate::geometry::Size, size: crate::geometry::Size) {
+        self.0.set(Some(MeasuredIn { pass, avail, size }));
+    }
+}
+
+impl Clone for Measured {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Measured {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Measured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Measured")
+    }
 }
 
 impl Element {
@@ -497,6 +564,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            measured: Measured::default(),
             kind: ElementKind::Leaf,
         }
     }
@@ -535,6 +603,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            measured: Measured::default(),
             kind: ElementKind::Text {
                 text: text.into(),
                 size,
@@ -611,6 +680,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            measured: Measured::default(),
             kind: ElementKind::Viewport { id },
         }
     }
@@ -651,6 +721,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            measured: Measured::default(),
             kind: ElementKind::Image {
                 source: source.into(),
                 fit: ImageFit::default(),
@@ -699,6 +770,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            measured: Measured::default(),
             kind: ElementKind::Stack {
                 axis,
                 gap: 0.0,

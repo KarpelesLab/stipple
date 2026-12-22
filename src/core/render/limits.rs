@@ -23,6 +23,7 @@ use crate::render::Font;
 /// smallest size at which nothing overflows, `max` the largest the content
 /// has a use for, infinite on an axis where something can take any length.
 pub(crate) fn content_limits(el: &Element, width: f64, font: Option<&Font>) -> (Size, Size) {
+    let _pass = super::Pass::enter();
     let max = Size::new(
         max_extent(el, Axis::Horizontal),
         max_extent(el, Axis::Vertical),
@@ -40,6 +41,7 @@ pub(crate) fn content_limits(el: &Element, width: f64, font: Option<&Font>) -> (
 /// unwrapped width, and the height at that width. A scroll container counts
 /// at its content's full length.
 pub(crate) fn natural_size(el: &Element, font: Option<&Font>) -> Size {
+    let _pass = super::Pass::enter();
     let width = measure(el, Size::new(f64::INFINITY, f64::INFINITY), font).width;
     let height = measure(el, Size::new(width, f64::INFINITY), font).height;
     Size::new(width, height)
@@ -468,6 +470,7 @@ pub(crate) fn same_measure(a: &Element, b: &Element) -> bool {
         hit_through: _,
         indicator: _,
         reactive: _,
+        measured: _,
         kind,
     } = a;
     // Only whether it has any decoration counts (an undecorated empty
