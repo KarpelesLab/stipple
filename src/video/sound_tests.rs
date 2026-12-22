@@ -268,8 +268,10 @@ fn the_picture_follows_the_sound_through_pause_seek_and_the_end() {
             codec: "pcm_s16le".into()
         }
     );
-    wait_until("the first frame", || video.frame().is_some());
-    assert_eq!(video.status(), VideoStatus::Paused);
+    // (The player shows the frame, then says it's paused.)
+    wait_until("the first frame", || {
+        video.frame().is_some() && video.status() == VideoStatus::Paused
+    });
     // Paused: nothing is heard, and the mix going by moves nothing.
     assert!(silent(&rig.render(ms(250))));
     assert_eq!(video.position(), Duration::ZERO);

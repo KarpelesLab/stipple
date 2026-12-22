@@ -100,8 +100,10 @@ fn a_video_shows_its_first_frame_plays_to_the_end_and_seeks() {
 /// seek while ended.
 fn plays_to_the_end_and_seeks(video: Video) {
     assert_eq!(video.size(), PhysicalSize::new(160, 120));
-    wait_until("the first frame", || video.frame().is_some());
-    assert_eq!(video.status(), VideoStatus::Paused);
+    // (The player shows the frame, then says it's paused.)
+    wait_until("the first frame", || {
+        video.frame().is_some() && video.status() == VideoStatus::Paused
+    });
     assert!(!video.is_playing());
     let first = video.frame().unwrap();
     assert_eq!(first.timestamp, Duration::ZERO);
