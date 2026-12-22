@@ -314,7 +314,8 @@ impl Stream {
 }
 
 /// Open the file (on the caller's thread, so what can't be played says so
-/// at once) and start the player's thread. Its sound plays through `audio`
+/// at once) and start the player's thread, which the last handle's drop
+/// joins: the decoder and the sound are closed on it, before it ends. Its sound plays through `audio`
 /// (the process's, [`Audio::shared`], when `None`), opened only for a file
 /// with an audio track this build decodes.
 pub(super) fn start(
@@ -322,7 +323,7 @@ pub(super) fn start(
     shared: Arc<Shared>,
     options: &VideoOptions,
     audio: Option<Audio>,
-) -> Result<(), VideoError> {
+) -> Result<std::thread::JoinHandle<()>, VideoError> {
     let mut stream = Stream::open(source.clone(), options.hardware)?;
     let mut sound = None;
     if matches!(stream.sound, VideoSound::Plays { .. }) {
@@ -351,8 +352,7 @@ pub(super) fn start(
     std::thread::Builder::new()
         .name("stipple-video".into())
         .spawn(move || run(stream, shared, sound))
-        .map_err(|e| VideoError::Decode(format!("no thread for the player: {e}")))?;
-    Ok(())
+        .map_err(|e| VideoError::Decode(format!("no thread for the player: {e}")))
 }
 
 /// Frames this late are dropped (decoded, not shown), unless nothing has

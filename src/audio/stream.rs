@@ -43,6 +43,9 @@ pub(crate) struct Ring {
     /// When that buffer was asked for ([`stamp`]); 0 for a mixer with no
     /// device, whose audio is played as soon as it's rendered.
     played_at: AtomicU64,
+    /// The thread decoding into it, for [`StreamClock::close`] to wait for.
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// Now, as nanoseconds on a clock of the process's own, plus one (so 0 can
@@ -87,6 +90,32 @@ impl StreamClock {
         let rate = f64::from(self.rate.max(1));
         std::time::Duration::from_secs_f64(played_at(played, before, at, now, rate) / rate)
     }
+
+    /// Stop decoding the stream and wait for the thread that does (it is
+    /// woken; what it waits for is the chunk it is decoding), so the
+    /// stream itself (a video's file, open a second time) is gone when this
+    /// returns. The voice plays what is left in the ring, then ends: stop
+    /// it first.
+    ///
+    /// A voice that ends by itself only tells its thread, which ends
+    /// within 10 ms: it runs Stipple's own decoders over memory or a file
+    /// and nothing else, so nothing is lost if the process leaves first.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn close(&self) {
+        self.ring.closed.store(true, Ordering::Release);
+        let worker = self
+            .ring
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(worker) = worker {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+        // Nothing more comes: the consumer ends once the ring is empty.
+        self.ring.set_ended();
+    }
 }
 
 /// The frames (of a stream at `rate`) played by `now`, given those read by
@@ -118,6 +147,8 @@ impl Ring {
             played: AtomicU64::new(0),
             played_before: AtomicU64::new(0),
             played_at: AtomicU64::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: std::sync::Mutex::new(None),
         })
     }
 
@@ -206,6 +237,11 @@ impl Ring {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// Tell the producer to stop: the voice is over.
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
     }
 }
 
@@ -438,9 +474,18 @@ impl Consumer {
     }
 }
 
+impl Consumer {
+    /// The voice is over: stop the decoder now (an atomic store, fit for
+    /// the audio thread) rather than when the voice is freed, which waits
+    /// for the next sound to be played.
+    pub(crate) fn close(&self) {
+        self.ring.close();
+    }
+}
+
 impl Drop for Consumer {
     fn drop(&mut self) {
-        self.ring.closed.store(true, Ordering::Release);
+        self.ring.close();
     }
 }
 
@@ -469,13 +514,20 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints) -> Consumer {
                 loop {
                     match feeder.step() {
                         Step::Progress => {}
-                        Step::Full => std::thread::sleep(std::time::Duration::from_millis(10)),
+                        // Until the consumer has made room; `close` wakes
+                        // it sooner.
+                        Step::Full => {
+                            std::thread::park_timeout(std::time::Duration::from_millis(10));
+                        }
                         Step::Done => break,
                     }
                 }
             });
-        if spawned.is_err() {
-            ring.set_ended();
+        match spawned {
+            Ok(worker) => {
+                *ring.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(worker);
+            }
+            Err(_) => ring.set_ended(),
         }
         Consumer::new(ring)
     }

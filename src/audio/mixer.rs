@@ -790,6 +790,9 @@ impl Renderer {
             if self.voices[i].done {
                 let v = self.voices.swap_remove(i);
                 v.state.playing.store(false, Ordering::Release);
+                if let Source::Stream(c) = &v.source {
+                    c.close();
+                }
                 if let Ok(mut t) = shared.trash.try_lock() {
                     t.push(v);
                 }

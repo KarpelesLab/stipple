@@ -432,6 +432,8 @@ impl Sound {
     pub(super) fn stop(&mut self) {
         if let Playing::Live(live) = std::mem::replace(&mut self.playing, Playing::Stopped) {
             live.voice.stop();
+            // And the thread decoding it, waited for: it holds the file.
+            live.clock.close();
         }
     }
 

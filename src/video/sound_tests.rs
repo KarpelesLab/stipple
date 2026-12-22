@@ -283,6 +283,27 @@ fn the_picture_follows_the_sound_through_pause_seek_and_the_end() {
     rig.assert_never_ahead();
 }
 
+/// Dropping the video stops the sound's worker too, and waits for it: the
+/// file it read the track from is let go of.
+#[test]
+fn dropping_a_video_waits_for_its_sound() {
+    let bytes: Arc<[u8]> = PCM.into();
+    let audio = Audio::offline(RATE);
+    let options = VideoOptions::new().autoplay(true);
+    let video = Video::open_with_audio(bytes.clone(), options, &audio).unwrap();
+    let shared = video.shared().clone();
+    // Playing: a voice plays the track, a thread decoding it ahead.
+    wait_until("the sound", || video.status() == VideoStatus::Playing);
+    assert!(Arc::strong_count(&bytes) > 2);
+    drop(video);
+    assert_eq!(Arc::strong_count(&shared), 1, "the player is still there");
+    assert_eq!(Arc::strong_count(&bytes), 1, "the file is still held");
+    // The voice ends with what was decoded, without waiting for more.
+    let mut out = vec![0.0; RATE as usize * 2];
+    assert!(audio.render(&mut out));
+    assert_eq!(audio.stats().voices, 0);
+}
+
 #[test]
 fn a_seek_while_paused_starts_the_sound_there() {
     let rig = Rig::new(PCM, VideoOptions::new());

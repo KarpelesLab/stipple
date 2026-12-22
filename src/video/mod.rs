@@ -368,8 +368,9 @@ impl Shared {
 /// What the player hands back to [`Video::open`].
 #[allow(dead_code)] // nothing to hold where there's no player
 pub(crate) enum Backend {
-    /// The player thread (native), stopped when the handle goes.
-    Thread,
+    /// The player's thread (native), told to stop and waited for when the
+    /// last handle goes (`None` once it has been).
+    Thread(Option<std::thread::JoinHandle<()>>),
     /// The page's `<video>`, by the id the page knows it by.
     #[cfg(target_arch = "wasm32")]
     Web(u32),
@@ -378,7 +379,6 @@ pub(crate) enum Backend {
 struct Inner {
     id: u32,
     shared: Arc<Shared>,
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     backend: Backend,
 }
 
@@ -393,13 +393,30 @@ impl Drop for Inner {
         if let Backend::Web(id) = self.backend {
             web::close(id);
         }
+        // Wait for the player's thread: it closes the decoder (VA-API's
+        // context, the system's codec) and stops the sound's worker on its
+        // way out, and none of that may still be going on when the process
+        // runs its exit handlers (a driver's own destructors free under it).
+        // The state's lock is released by now, which the thread needs to
+        // see `quit`. Not from the thread itself (a callback of its own
+        // dropping the last handle): it is on its way out already.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Backend::Thread(thread) = &mut self.backend
+            && let Some(thread) = thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
+        }
     }
 }
 
 /// The next video's number (its views' canvas ids).
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-/// An open video. Clones share it; it stops when the last one is dropped.
+/// An open video. Clones share it; it stops when the last one is dropped,
+/// and that drop waits for the player's thread to close the decoder and the
+/// sound (a moment: as long as the frame being decoded takes), so nothing of
+/// it is left running when the drop returns.
 /// Its methods can be called from any thread.
 #[derive(Clone)]
 pub struct Video {
@@ -502,7 +519,8 @@ impl Video {
         }
         #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
         {
-            player::start(source, shared.clone(), options, audio).map(|()| Backend::Thread)
+            player::start(source, shared.clone(), options, audio)
+                .map(|thread| Backend::Thread(Some(thread)))
         }
         #[cfg(not(any(feature = "video", target_arch = "wasm32")))]
         {
@@ -659,7 +677,9 @@ impl Video {
 
     /// Hear each frame as it's shown, on the player's thread (the page's
     /// thread on the web), replacing the last callback. Return quickly, and
-    /// don't call the video's methods from it.
+    /// don't call the video's methods from it. Dropping the last handle
+    /// waits for a callback in progress: don't have it wait for a lock that
+    /// is held where the video is dropped.
     pub fn on_frame(&self, f: impl FnMut(&VideoFrame) + Send + 'static) {
         self.inner.shared.lock().on_frame = Some(Box::new(f));
     }

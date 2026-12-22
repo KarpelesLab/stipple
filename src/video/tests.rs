@@ -152,6 +152,36 @@ fn a_looping_video_starts_again() {
     assert_eq!(video.status(), VideoStatus::Playing);
 }
 
+/// The last handle's drop waits for the player's thread, which closes the
+/// decoder on its way out: nothing of the video is left when it returns.
+#[test]
+fn dropping_a_video_waits_for_its_player() {
+    let bytes: Arc<[u8]> = MPEG2.into();
+    let video = Video::open(bytes.clone(), VideoOptions::new().autoplay(true)).unwrap();
+    let shared = video.shared().clone();
+    let again = video.clone();
+    drop(video);
+    // A clone keeps it going.
+    assert!(Arc::strong_count(&shared) > 1);
+    drop(again);
+    assert_eq!(Arc::strong_count(&shared), 1, "the player is still there");
+    assert_eq!(Arc::strong_count(&bytes), 1, "the file is still held");
+}
+
+/// A callback that drops the last handle does so on the player's thread,
+/// which can't wait for itself: it stops all the same.
+#[test]
+fn a_video_dropped_from_its_own_callback_stops() {
+    let video = Video::open(MPEG2, VideoOptions::new().autoplay(true)).unwrap();
+    let shared = video.shared().clone();
+    let last = Arc::new(Mutex::new(None::<Video>));
+    let slot = last.clone();
+    video.on_frame(move |_| drop(slot.lock().unwrap().take()));
+    *last.lock().unwrap() = Some(video);
+    wait_until("the player to stop", || Arc::strong_count(&shared) == 1);
+    assert!(last.lock().unwrap().is_none());
+}
+
 #[test]
 fn h264_needs_a_platform_decoder() {
     match Video::open(H264, VideoOptions::new().hardware(false)) {
