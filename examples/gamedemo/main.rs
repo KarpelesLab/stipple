@@ -30,7 +30,7 @@ const EXPECT_SCORE: u32 = 3805;
 /// When the scripted player stops dodging.
 const TIRED_AT: f32 = 75.0;
 
-fn main() {
+pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--selftest") {
         match selftest() {
@@ -47,7 +47,13 @@ fn main() {
         shots(Path::new(&dir));
         return;
     }
-    lampwick::make_app().run();
+    let app = lampwick::make_app();
+    // On Android, an APK built with a GPU backend (`STIPPLE_APK_FEATURES=vk`
+    // for build-apk.sh) draws with it, straight to the window (there is no
+    // environment for STIPPLE_RENDERER there).
+    #[cfg(all(target_os = "android", any(feature = "vk", feature = "gl")))]
+    let app = app.renderer(stipple::render::Renderer::Gpu);
+    app.run();
 }
 
 /// Keys the scripted player holds, fed to an `InputState` as events.

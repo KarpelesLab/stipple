@@ -288,6 +288,14 @@ name = "audiodemo_android"
 path = "examples/audiodemo/android.rs"
 crate-type = ["cdylib"]
 
+# examples/gamedemo (Lampwick) as an Android app: libgamedemo_android.so,
+# which `STIPPLE_APK_EXAMPLE=gamedemo_android examples/androiddemo/build-apk.sh`
+# packages with examples/gamedemo/AndroidManifest.xml.
+[[example]]
+name = "gamedemo_android"
+path = "examples/gamedemo/android.rs"
+crate-type = ["cdylib"]
+
 # examples/glass as an Android app: libglass_android.so, which
 # `STIPPLE_APK_EXAMPLE=glass_android examples/androiddemo/build-apk.sh`
 # packages with examples/glass/AndroidManifest.xml.
