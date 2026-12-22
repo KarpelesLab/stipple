@@ -43,7 +43,7 @@ use crate::geometry::{PhysicalSize, ScaleFactor};
 use crate::gpu::atlas::{AtlasPage, Upload};
 use crate::gpu::batch::QUAD_FLOATS;
 use crate::gpu::canvas::{TextureUpdate, rekey};
-use crate::gpu::ops::{BLEND_MODES, Factor, Plan, blend_factors};
+use crate::gpu::ops::{Factor, Plan, blend_factors};
 use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::platform::GpuLayer;
 use crate::render::{BlendMode, Pixmap};
@@ -235,8 +235,10 @@ pub(crate) struct VkExecutor {
     layout: VkPipelineLayout,
     linear: VkSampler,
     nearest: VkSampler,
-    /// Each pipeline, by the blend mode it draws with (every one has a
-    /// `Normal`; those drawing into a frame or a layer one per mode).
+    /// Each pipeline, by the blend mode it draws with: every one has a
+    /// `Normal`, made at start; those drawing into a frame or a layer get
+    /// one per other mode, made the first time the mode is drawn with
+    /// ([`blend_variant`](Self::blend_variant)).
     pipes: HashMap<(Pipe, BlendMode), VkPipeline>,
     pool: VkCommandPool,
     cmd: VkCommandBuffer,
@@ -856,28 +858,48 @@ impl VkExecutor {
                     Pipe::Resolve => (scene_vs, resolve),
                     _ => (scene_vs, flat),
                 };
-                // A variant per blend mode for those that blend: the same
-                // shaders, another blend state.
-                let modes = if pipe.blends() {
-                    &BLEND_MODES[..]
-                } else {
-                    &BLEND_MODES[..1]
-                };
-                for &mode in modes {
-                    match self.pipeline(pipe, mode, vs, fs, self.layout) {
-                        Ok(p) => {
-                            pipes.insert((pipe, mode), p);
+                let mode = BlendMode::Normal;
+                match self.pipeline(pipe, mode, vs, fs, self.layout) {
+                    Ok(p) => {
+                        pipes.insert((pipe, mode), p);
+                    }
+                    Err(e) => {
+                        for (_, p) in pipes {
+                            (self.vk.vkDestroyPipeline)(self.device, p, std::ptr::null());
                         }
-                        Err(e) => {
-                            for (_, p) in pipes {
-                                (self.vk.vkDestroyPipeline)(self.device, p, std::ptr::null());
-                            }
-                            return Err(e);
-                        }
+                        return Err(e);
                     }
                 }
             }
             Ok(pipes)
+        }
+    }
+
+    /// The variant of `pipe` (one that blends) for the blend mode `mode`:
+    /// the same shaders with another blend state. Made when a frame first
+    /// draws with the mode, so a program that never does pays nothing for
+    /// it at start.
+    unsafe fn blend_variant(&self, pipe: Pipe, mode: BlendMode) -> Result<VkPipeline, GpuError> {
+        unsafe {
+            let (vs, fs) = match pipe {
+                Pipe::Quads => (shaders::QUAD_VERT, shaders::QUAD_FRAG),
+                Pipe::QuadsYuv => (shaders::QUAD_VERT, shaders::QUAD_YUV_FRAG),
+                Pipe::QuadBoxes => (shaders::QUAD_VERT, shaders::QUADBOX_FRAG),
+                _ => (shaders::SCENE_VERT, shaders::RESOLVE_FRAG),
+            };
+            let n = std::ptr::null();
+            let vs = self.shader(vs)?;
+            let fs = match self.shader(fs) {
+                Ok(m) => m,
+                Err(e) => {
+                    (self.vk.vkDestroyShaderModule)(self.device, vs, n);
+                    return Err(e);
+                }
+            };
+            let made = self.pipeline(pipe, mode, vs, fs, self.layout);
+            (self.vk.vkDestroyShaderModule)(self.device, vs, n);
+            (self.vk.vkDestroyShaderModule)(self.device, fs, n);
+            made
         }
     }
 
@@ -2211,13 +2233,17 @@ impl VkExecutor {
                 *bound = None;
                 layout = own_layout;
             } else if *bound != Some((pipe, d.blend)) {
-                // Only the pipelines that blend have the other modes'.
+                // Only the pipelines that blend have the other modes', made
+                // when first drawn with.
                 let key = (pipe, d.blend);
-                let pipeline = self
-                    .pipes
-                    .get(&key)
-                    .or(self.pipes.get(&(pipe, BlendMode::Normal)));
-                let Some(&pipeline) = pipeline else {
+                if pipe.blends()
+                    && !self.pipes.contains_key(&key)
+                    && let Ok(made) = self.blend_variant(pipe, d.blend)
+                {
+                    self.pipes.insert(key, made);
+                }
+                let normal = self.pipes.get(&(pipe, BlendMode::Normal));
+                let Some(&pipeline) = self.pipes.get(&key).or(normal) else {
                     return;
                 };
                 (self.vk.vkCmdBindPipeline)(cmd, BIND_POINT_GRAPHICS, pipeline);
