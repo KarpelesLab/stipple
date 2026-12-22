@@ -2,7 +2,8 @@
 
 `stipple::video` plays a video file: its frames are decoded (in hardware
 where the platform has a decoder Stipple drives), put back in presentation
-order, shown each at its time, and drawn by the renderer. Where the
+order, shown each at its time, and drawn by the renderer. Its sound plays
+through `stipple::audio`, and while it does the picture follows it. Where the
 decoder's buffers can be imported by the GPU renderer, they reach the
 screen without a copy: on macOS and iOS, VideoToolbox's `CVPixelBuffer`s are
 `IOSurface`s that Metal binds as textures and converts in its shader; on
@@ -12,6 +13,7 @@ Direct3D 11 samples.
 
 ```sh
 cargo run --example videoplayer --features video
+cargo run --example videoplayer --features video,audio      # with the clip's sound
 cargo run --example videoplayer --features video -- clip.mp4
 ```
 
@@ -52,6 +54,8 @@ let app = App::new(State { video }, view);
   again.
 - `position`, `duration`, `size`, `status` (`Loading`, `Paused`, `Playing`,
   `Ended`, `Failed`) and `decoder` say where it stands.
+- `set_volume`, `set_muted` and `sound` are its sound's: see
+  [Sound](#sound).
 - `video_view(cx, &video)` is the element: the current frame letterboxed in
   its box (black bars around it), black until the first frame. It grows to
   fill its parent; size it like any element. It repaints by itself as frames
@@ -67,9 +71,78 @@ let app = App::new(State { video }, view);
 Each video decodes on a thread of its own, a few frames ahead of the one
 shown. Frames come out of a decoder in decode order (B-frames before the
 reference they're shown after); the player holds a few back and sorts them
-by presentation time. It shows each when its time comes against the clock
-from where playback started, and drops a frame that's more than 60 ms late
-rather than falling further behind.
+by presentation time. It shows each when its time comes (by the sound's
+clock while the audio track plays, else against the clock from where
+playback started), and drops a frame that's more than 60 ms late rather
+than falling further behind.
+
+## Sound
+
+A file's audio track (the first, if there are several) plays through
+`stipple::audio`'s mixer, as streamed music does: a second demuxer reads
+the track's packets, a worker thread decodes them about 0.7 s ahead, and
+the mixer plays them in a voice of its own. Nothing is asked of the app:
+a video with a track this build decodes opens `Audio::shared()` and plays.
+
+| Audio codec | `video` | `video` and `audio` | Containers run |
+|---|---|---|---|
+| PCM (16-bit run; 8 to 32-bit integers and floats are read too) | ✅ | ✅ | Matroska, MP4 |
+| Opus | silent | ✅ | Matroska, MP4 |
+| Vorbis | silent | ✅ | Matroska |
+| MP3 | silent | ✅ | Matroska, MP4 |
+| FLAC | silent | ✅ | Matroska, MP4 |
+| AAC, AC-3 and the rest | silent | silent | |
+| Web | whatever the browser plays | | |
+
+The compressed codecs are the `audio` feature's oxideav decoders; PCM is
+read here. Mono and stereo play as they are; of more channels, the first
+two. A track that can't be decoded doesn't stop the video: it plays
+silently, and `Video::sound()` says why (`VideoSound::Silent { reason }`;
+`Plays { codec }` when it plays, `None` without a track).
+
+- `Video::set_volume(v)` (linear, 1 as recorded) and `set_muted(bool)`
+  (and `VideoOptions::muted`) turn it down or off.
+- It plays in a mixer group named `"video"`, made in `Audio::shared()` when
+  the first video with sound opens: `Audio::shared().group("video")` is
+  the group, for a settings screen's slider or a pause. `VideoOptions::group`
+  puts it in another (`Group::MUSIC`, one of the app's).
+
+**The picture follows the sound.** While the track plays, the time a frame
+is shown against is what the output has played of the track: the track's
+own frames the mixer handed to the device, moving on between two of the
+device's buffers with the clock (as far as the last buffer went), less the
+output's latency where the output says it (Linux: ALSA's buffer; elsewhere
+nothing is subtracted yet, so the picture leads by the device's latency,
+some tens of milliseconds at most). So:
+
+- **Pause and resume** hold and release the voice with the picture. A
+  **seek** stops it and starts another at the frame the seek shows (the
+  packet before it decoded, the samples before the frame's time dropped),
+  when playing resumes if it was paused. At **the end** what's left of
+  the sound plays out; a **loop** shows the last frame for its time, then
+  starts picture and sound again from the top.
+- Whatever stops the sound stops the picture: its group or the whole mixer
+  paused (`Audio::pause_group`, `pause_all`), the output stopped while the
+  app is in the background or [interrupted](audio.md#the-audio-session) (a
+  phone call), the decoder falling behind. The video still says `Playing`,
+  and carries on with the sound, by the session's policy, without the app
+  doing anything. Muted, it plays on: the voice is silent, not stopped.
+- With no clock to follow, the player keeps its own: a file without an
+  audio track, one that's silent (above), no audio output (the null one,
+  `STIPPLE_AUDIO=null`), and from where the track ends if it's shorter
+  than the picture.
+
+A debug build decodes Opus only a few times faster than it plays (see
+[audio.md](audio.md#formats)); a track that underruns holds the picture
+with it.
+
+On the web the browser plays the `<video>`'s sound and keeps the two
+together itself; `set_volume` and `set_muted` set the element's. A browser
+doesn't let a page start sound before the user has interacted with it: a
+video that would start with sound (an unmuted `autoplay`, `play` or
+`set_muted(false)` outside a tap's handler) plays muted instead, and
+`is_muted()` says so. Open it muted and unmute from a tap, as the example
+does.
 
 ## What plays where
 
@@ -96,9 +169,16 @@ everywhere but the web, which needs nothing.
 
 Not yet:
 
-- **Sound.** The audio track is ignored (the web's `<video>` plays muted).
-  Playing it through `stipple::audio`, the clock following the audio, is
-  next.
+- **AAC sound.** The usual audio codec of an MP4 has no decoder here, so
+  such a file plays silently. `oxideav-aac` (not a dependency yet) would
+  go where the other audio decoders do; without it, the platforms'
+  decoders (AudioToolbox, Media Foundation's AAC transform, `MediaCodec`'s
+  `audio/mp4a-latm`) could be driven as the video ones are, which leaves
+  Linux without one.
+- **The output's latency** is only known on Linux (ALSA's buffer, not what
+  a sound server adds behind it); Core Audio, WASAPI and AAudio don't
+  report theirs to the mixer yet.
+- **A choice of audio track, a playback rate, more than two channels.**
 - **H.264 and HEVC in software.** oxideav has no working H.264 decoder yet
   (its VP8, VP9, AV1 and Theora decoders are scaffolds too), so without the
   platform's decoder (a Linux machine without VA-API, a Windows without
@@ -181,7 +261,7 @@ and BT.709 above, as MPEG-2 streams nearly always are.
 
 `src/video/tests.rs` plays two clips committed beside it, a second each at
 10 frames per second, 160×120, red and blue halves for half a second, then
-lime and yellow:
+lime and yellow (the sound's tests follow):
 
 - `bars-mpeg2.mkv` (MPEG-2, closed GOPs, B-frames) decodes in software,
   every frame in presentation order with the right colors and times;
@@ -206,8 +286,31 @@ lime and yellow:
   `AHardwareBuffer` with the right colors when its planes are read, and
   with the `gl` feature GLES draws them (nothing uploaded).
 
+`src/video/sound_tests.rs` plays the `tones-*` clips: the same pictures
+with a mono audio track, 440 Hz for half a second then 880 Hz, so what is
+heard says where in the clip it comes from. No device is opened and no
+test waits for time to pass: each video plays through an offline mixer
+(`Audio::offline`) that the test renders, and what is shown is checked
+against how much sound was rendered.
+
+- The tracks decode whole and from 0.3 s and 0.7 s, with the right length
+  and pitch on each side of the change: PCM in Matroska and MP4, and with
+  the `audio` feature Opus, MP3 and FLAC in both and Vorbis in Matroska.
+- Paused, nothing is heard and the mix going by moves nothing. Playing,
+  no frame is ever shown before the sound rendered has reached it, and the
+  frame at the sound's time shows once it has: through a pause (the sound
+  holds, then carries on from where it was), a seek while playing and
+  while paused (the sound from there), the end (the last frame, the track
+  run out), playing again from the end, and a loop.
+- Muted, the mix is silent and the picture follows all the same; unmuted
+  and at half volume the tone's level is the track's and half of it.
+- With its mixer group paused, the picture waits and carries on with it.
+- An AAC track leaves the video silent, saying why, and playing by the
+  clock; without the `audio` feature an Opus track says it needs it.
+
 ```sh
 cargo test --features video video::
+cargo test --features video,audio video::    # the compressed audio tracks too
 cargo test --features video,mtl video::      # with Metal, on a Mac
 cargo test --features video,d3d video::      # with Direct3D 11, on Windows
 tools/gpu-mobile.sh android video gl         # on an Android device or emulator
@@ -215,8 +318,9 @@ cargo run --example videoplayer --features video -- --selftest [DIR]
 ```
 
 `videoplayer --selftest` opens each bundled clip this platform plays (the
-MPEG-2 one everywhere) in the app's window off screen, checks the picture
-in it, plays half a second and checks again.
+MPEG-2 one everywhere) in the app's window off screen, muted, checks the
+picture in it, plays half a second and checks again, and reports what each
+has for sound.
 
 Run so far: all of the above on an Apple M5 Max (macOS: VideoToolbox, the
 software decoder, Metal and the software renderer). CI runs the MPEG-2 tests
@@ -229,5 +333,19 @@ renders into the image reader, GLES draws the hardware buffers, and the
 `ByteBuffer` fallback decodes the clip too. VA-API's H.264 ran on an NVIDIA
 GPU through `nvidia-vaapi-driver` (all frames, colors, seeking). Not run
 yet: DXVA (a Windows machine with a GPU), `MediaCodec` on a phone's
-hardware decoder, HEVC on Windows and Android, iOS and the web's `<video>`
-glue (compile-checked).
+hardware decoder, HEVC on Windows and Android, and iOS (compile-checked).
+
+Sound, run so far: the tests above on Linux, with and without the `audio`
+feature. The example's clip (Opus) muted through ALSA on PipeWire: its
+frames came at their times against the device's clock, steady within
+3 ms over the clip, through a pause and a seek (about 80 ms after the
+sound was handed over, the buffer's latency; the first second or two
+after the device opens run about 10 ms fast while the sound server
+settles). Nobody has listened to it: whether the latency subtracted is
+the one heard needs ears or a loopback. The web in headless Chrome 151
+with its output muted: the clip plays muted, an unmute without a gesture
+falls back to muted and plays on (the app told), and with the autoplay
+policy lifted unmute, volume, mute, pause and play reach the `<video>`,
+which decodes the Opus track. macOS, iOS, Windows and Android: the same
+code over Core Audio, WASAPI and AAudio, compile-checked only, as are
+audio interruptions with a video playing.

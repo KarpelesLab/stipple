@@ -1344,8 +1344,13 @@ CPU elsewhere, and the CPU is always the fallback.
   while the GPU renderer imports them, else converted, with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
   decodes in software (oxideav) as pixels; the web's `<video>` is a web
-  source. Left: sound; DXVA, a phone's hardware decoder and HEVC to run on
-  devices.*
+  source. The audio track plays through `stipple::audio` (PCM; Opus,
+  Vorbis, MP3 and FLAC with the `audio` feature), the picture following
+  what the output has played of it (run on Linux: against an offline
+  mixer in the tests, and muted through ALSA; the web's in headless
+  Chrome; the other outputs compile-checked). Left: AAC sound (no
+  decoder), and the sound to be heard on devices; DXVA, a phone's
+  hardware decoder and HEVC to run on devices.*
 - 🚧 Natively drawn controls (`Theme::native()`) kept as cached textures, so
   the native theme works under the GPU renderers.
   *The bitmaps the OS draws, cached by control, value, state, appearance,

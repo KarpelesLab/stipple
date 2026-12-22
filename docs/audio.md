@@ -314,6 +314,12 @@ roughly 30–60 ms on the web (the script processor's buffer and the
 browser's). Streamed music starts at once: a first stretch is decoded on the
 calling thread before `play_music` returns.
 
+A video's sound ([video.md](video.md#sound)) is one more streamed voice, in
+a group named `"video"`. The video shows its frames against what the
+output has played of that voice (less the output's latency, which only
+ALSA reports so far), so the picture waits whenever the output does: a
+paused group, the app in the background, an interruption.
+
 ## The web and autoplay
 
 Browsers keep audio silent until the user interacts with the page. The first
