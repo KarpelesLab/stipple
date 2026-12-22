@@ -65,7 +65,10 @@ pub(crate) const D3D10_MAX_TEXTURE_SIZE: i32 = 8192;
 
 // --- d3d11.h: pipeline state ---
 pub(crate) const D3D11_BLEND_ONE: u32 = 2;
+pub(crate) const D3D11_BLEND_INV_SRC_COLOR: u32 = 4;
 pub(crate) const D3D11_BLEND_INV_SRC_ALPHA: u32 = 6;
+pub(crate) const D3D11_BLEND_DEST_ALPHA: u32 = 7;
+pub(crate) const D3D11_BLEND_DEST_COLOR: u32 = 9;
 pub(crate) const D3D11_BLEND_OP_ADD: u32 = 1;
 pub(crate) const D3D11_COLOR_WRITE_ENABLE_ALL: u8 = 0xf;
 pub(crate) const D3D11_FILL_SOLID: u32 = 3;

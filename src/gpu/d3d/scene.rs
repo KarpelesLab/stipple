@@ -35,10 +35,10 @@ use crate::gpu::atlas::{AtlasPage, Upload};
 use crate::gpu::batch::{self, Cmd, QUAD_FLOATS, TexRef};
 use crate::gpu::canvas::rekey;
 use crate::gpu::d3d_abi::*;
-use crate::gpu::ops::{Clip, Op, Plan, Resample};
+use crate::gpu::ops::{BLEND_MODES, Clip, Factor, Op, Plan, Resample, blend_factors, blend_index};
 use crate::gpu::renderer::{Api, DamageLog, Executor, GpuError};
 use crate::platform::GpuLayer;
-use crate::render::Pixmap;
+use crate::render::{BlendMode, Pixmap};
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -224,6 +224,8 @@ struct Level {
     undo: Vec<Undo>,
     /// A resampled layer's composite ([`Op::PushResampled`]).
     resample: Option<Resample>,
+    /// How what is drawn into it is blended ([`Op::Blend`]).
+    blend: BlendMode,
 }
 
 impl Level {
@@ -279,8 +281,9 @@ pub(crate) struct D3dExecutor {
     quad_bound: bool,
     ps_flat: Com,
     ps_resolve: Com,
-    /// Premultiplied source-over; plain writes; no color writes.
-    blend_premul: Com,
+    /// Premultiplied, one state per blend mode (in [`BLEND_MODES`]'
+    /// order, source-over first); plain writes; no color writes.
+    blend_premul: [Com; BLEND_MODES.len()],
     blend_opaque: Com,
     blend_none: Com,
     raster: Com,
@@ -427,7 +430,7 @@ impl D3dExecutor {
                 quad_bound: false,
                 ps_flat: Com::null(),
                 ps_resolve: Com::null(),
-                blend_premul: Com::null(),
+                blend_premul: [Com::null(), Com::null(), Com::null(), Com::null()],
                 blend_opaque: Com::null(),
                 blend_none: Com::null(),
                 raster: Com::null(),
@@ -541,15 +544,26 @@ impl D3dExecutor {
             self.ps_flat = pixel(c"flat_ps")?;
             self.ps_resolve = pixel(c"resolve_ps")?;
 
-            let blend = |enable: bool, mask: u8| -> Result<Com, GpuError> {
+            // Blended on premultiplied colors with `mode`'s factors (the
+            // alpha channel's named as alpha ones, as D3D wants them), or
+            // unblended without one.
+            let blend = |mode: Option<BlendMode>, mask: u8| -> Result<Com, GpuError> {
+                let factor = |f: Factor| match f {
+                    Factor::One => D3D11_BLEND_ONE,
+                    Factor::DstColor => D3D11_BLEND_DEST_COLOR,
+                    Factor::DstAlpha => D3D11_BLEND_DEST_ALPHA,
+                    Factor::OneMinusSrcAlpha => D3D11_BLEND_INV_SRC_ALPHA,
+                    Factor::OneMinusSrcColor => D3D11_BLEND_INV_SRC_COLOR,
+                };
+                let (src, dst) = blend_factors(mode.unwrap_or_default());
                 let mut desc = BlendDesc::default();
                 desc.RenderTarget[0] = RenderTargetBlendDesc {
-                    BlendEnable: enable as i32,
-                    SrcBlend: D3D11_BLEND_ONE,
-                    DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                    BlendEnable: mode.is_some() as i32,
+                    SrcBlend: factor(src),
+                    DestBlend: factor(dst),
                     BlendOp: D3D11_BLEND_OP_ADD,
-                    SrcBlendAlpha: D3D11_BLEND_ONE,
-                    DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                    SrcBlendAlpha: factor(src.alpha()),
+                    DestBlendAlpha: factor(dst.alpha()),
                     BlendOpAlpha: D3D11_BLEND_OP_ADD,
                     RenderTargetWriteMask: mask,
                 };
@@ -561,9 +575,11 @@ impl D3dExecutor {
                 )?;
                 Ok(Com(state))
             };
-            self.blend_premul = blend(true, D3D11_COLOR_WRITE_ENABLE_ALL)?;
-            self.blend_opaque = blend(false, D3D11_COLOR_WRITE_ENABLE_ALL)?;
-            self.blend_none = blend(false, 0)?;
+            for (i, mode) in BLEND_MODES.into_iter().enumerate() {
+                self.blend_premul[i] = blend(Some(mode), D3D11_COLOR_WRITE_ENABLE_ALL)?;
+            }
+            self.blend_opaque = blend(None, D3D11_COLOR_WRITE_ENABLE_ALL)?;
+            self.blend_none = blend(None, 0)?;
 
             let raster = RasterizerDesc {
                 FillMode: D3D11_FILL_SOLID,
@@ -1067,7 +1083,7 @@ impl D3dExecutor {
                 (Some(_), None) => &self.ps_quad,
                 _ => &self.ps_quadbox,
             };
-            let prog = Self::prog(ps, &self.blend_premul);
+            let prog = Self::prog(ps, &self.blend_premul[blend_index(level.blend)]);
             if verts.is_empty() || !self.bind(f, level, prog, &self.ds_test, level.depth) {
                 return Ok(());
             }
@@ -1181,7 +1197,8 @@ impl D3dExecutor {
             self.submit(&quad, &flat_constants(xf, white))?;
 
             // Resolve into the level.
-            let prog = Self::prog(&self.ps_resolve, &self.blend_premul);
+            let blend = &self.blend_premul[blend_index(level.blend)];
+            let prog = Self::prog(&self.ps_resolve, blend);
             if !self.bind(f, level, prog, &self.ds_test, level.depth) {
                 return Ok(());
             }
@@ -1225,6 +1242,7 @@ impl D3dExecutor {
                 depth: 0,
                 undo: Vec::new(),
                 resample: None,
+                blend: BlendMode::Normal,
             };
             let ds = if dec {
                 &self.ds_clip_dec
@@ -1284,6 +1302,7 @@ impl D3dExecutor {
                 depth: 0,
                 undo: Vec::new(),
                 resample: None,
+                blend: BlendMode::Normal,
             }];
             let bg = plan.background;
             let a = bg.a as f32 / 255.0;
@@ -1404,9 +1423,11 @@ impl D3dExecutor {
                             depth: 0,
                             undo: Vec::new(),
                             resample,
+                            blend: BlendMode::Normal,
                         });
                         self.open(f, On::Layer(index), Some([0.0; 4]));
                     }
+                    Op::Blend(mode) => levels.last_mut().unwrap().blend = *mode,
                     Op::PopLayer => {
                         if levels.len() < 2 {
                             continue;
