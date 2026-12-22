@@ -136,6 +136,51 @@ fn compressed_tracks_decode_from_any_time() {
     check_track(include_bytes!("testdata/tones-flac.mp4"), "FLAC in MP4");
 }
 
+/// MP4's `dOps` behind the `OpusHead` magic becomes the header, once: a
+/// header (from Matroska, or from a demuxer that makes one itself) is left
+/// as it is.
+#[test]
+fn an_mp4_opus_config_becomes_an_opus_head_once() {
+    use super::sound::opus_head_from_dops;
+    // Version 0, mono, a pre-skip of 312, 48 kHz, a gain of -2 (Q7.8),
+    // family 0: big-endian, as `dOps` is.
+    let dops = [0, 1, 0x01, 0x38, 0x00, 0x00, 0xBB, 0x80, 0xFF, 0xFE, 0];
+    let head = [1, 1, 0x38, 0x01, 0x80, 0xBB, 0x00, 0x00, 0xFE, 0xFF, 0];
+    let behind_magic = |body: &[u8]| [b"OpusHead".as_slice(), body].concat();
+
+    let mut e = behind_magic(&dops);
+    assert!(opus_head_from_dops(&mut e));
+    assert_eq!(e, behind_magic(&head));
+    assert_eq!(u16::from_le_bytes([e[10], e[11]]), 312);
+    assert_eq!(u32::from_le_bytes([e[12], e[13], e[14], e[15]]), 48_000);
+    // Already a header: not swapped back.
+    assert!(!opus_head_from_dops(&mut e));
+    assert_eq!(e, behind_magic(&head));
+    // The bare box, something shorter, nothing at all: not ours to change.
+    for other in [dops.to_vec(), behind_magic(&dops[..10]), Vec::new()] {
+        let mut e = other.clone();
+        assert!(!opus_head_from_dops(&mut e));
+        assert_eq!(e, other);
+    }
+}
+
+/// What the committed MP4 clip's Opus track gives its decoder is a header
+/// with the encoder's pre-skip, whichever of the demuxer and this module
+/// made it one.
+#[cfg(feature = "audio")]
+#[test]
+fn the_mp4_clips_opus_track_has_a_sane_pre_skip() {
+    let clip: &'static [u8] = include_bytes!("testdata/tones-opus.mp4");
+    let (demuxer, _) = super::player::open_demuxer(&Source::Bytes(clip.into())).unwrap();
+    let e = super::sound::audio_params(&*demuxer).unwrap().extradata;
+    assert!(e.starts_with(b"OpusHead") && e.len() >= 19, "{e:?}");
+    assert_eq!(e[8], 1, "the header's version");
+    let pre_skip = u16::from_le_bytes([e[10], e[11]]);
+    // (Encoders use 312, or 3.5 ms more; 80 ms is the most that's sane.)
+    assert!((1..=3840).contains(&pre_skip), "a pre-skip of {pre_skip}");
+    assert_eq!(u32::from_le_bytes([e[12], e[13], e[14], e[15]]), 48_000);
+}
+
 /// A video on an offline mixer, with what the test rendered of it.
 struct Rig {
     audio: Audio,

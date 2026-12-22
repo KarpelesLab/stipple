@@ -107,19 +107,43 @@ fn decoder_params(info: &StreamInfo) -> CodecParameters {
         // Opus always decodes at 48 kHz; the header's rate is only the
         // original input's.
         params.sample_rate = Some(48_000);
-        // MP4's `dOps` box is the Ogg header's fields in big-endian with
-        // version 0, and oxideav-mp4 hands it over as it is behind the
-        // "OpusHead" magic, which the decoder reads as the little-endian
-        // header (a pre-skip of 312 samples as 14 337): put it right.
-        let e = &mut params.extradata;
-        if e.len() >= 19 && e.starts_with(b"OpusHead") && e[8] == 0 {
-            e[8] = 1;
-            e[10..12].reverse();
-            e[12..16].reverse();
-            e[16..18].reverse();
-        }
+        opus_head_from_dops(&mut params.extradata);
     }
     params
+}
+
+/// Make an Opus track's extradata from MP4 the Ogg `OpusHead` its decoder
+/// reads; whether anything was changed.
+///
+/// A workaround for `oxideav-mp4` (seen in 0.0.11, `demux.rs`, the `dOps`
+/// arm of the sample entry's child boxes): it hands over the `dOps` box's
+/// body as it is behind the 8-byte `OpusHead` magic. But `dOps`
+/// (Opus in ISOBMFF, 4.3.2) is not `OpusHead` (RFC 7845, 5.1) without its
+/// magic: its `Version` is 0 where the header's is 1, and its `PreSkip`
+/// (16 bits), `InputSampleRate` (32) and `OutputGain` (16) are big-endian
+/// where the header's are little-endian. `oxideav-opus` (0.0.17) reads the
+/// result as a header, so a pre-skip of 312 samples (`01 38`) is taken for
+/// 14 337 and the first 0.3 s of the track is dropped. The fix belongs in
+/// the demuxer: write version 1 and swap those three fields when it
+/// prepends the magic.
+///
+/// Only extradata that still looks like `dOps` is touched (the magic, then
+/// version 0, which no `OpusHead` has): once the demuxer hands a real
+/// header over (version 1), or the bare `dOps` body (no magic), this leaves
+/// it alone, and so does a second call. Matroska's `CodecPrivate` is an
+/// `OpusHead` already.
+pub(super) fn opus_head_from_dops(extradata: &mut [u8]) -> bool {
+    let e = extradata;
+    // The magic (8), version, channels, pre-skip (2), rate (4), gain (2),
+    // mapping family.
+    if e.len() < 19 || !e.starts_with(b"OpusHead") || e[8] != 0 {
+        return false;
+    }
+    e[8] = 1;
+    e[10..12].reverse();
+    e[12..16].reverse();
+    e[16..18].reverse();
+    true
 }
 
 /// The decoder for a track, or why there's none.
@@ -153,6 +177,12 @@ fn audio_stream(demuxer: &dyn Demuxer) -> Option<&StreamInfo> {
         .streams()
         .iter()
         .find(|s| s.params.media_type == MediaType::Audio)
+}
+
+/// The audio track's parameters as its decoder gets them.
+#[cfg(all(test, feature = "audio"))]
+pub(super) fn audio_params(demuxer: &dyn Demuxer) -> Option<CodecParameters> {
+    audio_stream(demuxer).map(decoder_params)
 }
 
 /// What `demuxer`'s file has for sound, and whether this build decodes it.
