@@ -538,14 +538,17 @@ most)`, and each particle draws its own value between the two.
 | `drag` | How fast it loses its speed (the fraction lost per second, for small values). |
 | `size(start, end)`, `size_variation` | Its size at birth and at death (a square's side, a disc's diameter, a sprite's width), and how much sizes differ between particles. |
 | `color`, `fade(start, end)`, `gradient([…])` | Its color over its life, as stops spread evenly. A sprite is tinted by it; the alpha fades the particle. |
-| `rotation`, `spin` | The angle a sprite is born turned by and how fast it turns (ranges). |
+| `rotation`, `spin` | The angle a square or a sprite is born turned by and how fast it turns (ranges). |
 | `shape` | Where particles are born about the system's position: `EmitShape::Point`, `Rect(size)` (a zero height makes a line), `Circle(radius)`. |
 | `look` | What a particle is drawn as: `ParticleLook::Square` (the default), `Circle` (`.circles()`), or frames of a sprite sheet (`.sprite(&sheet, frames)`: one frame, or several played once over the particle's life). |
-| `pixel_art()` | Sprites sampled nearest, and upright particles drawn on whole units, at least one across. |
+| `pixel_art()` | Sprites sampled nearest, upright particles drawn on whole units, at least one across, and squares kept upright whatever their rotation. |
+| `blend(mode)`, `additive()` | How the particles are combined with what is under them: a [blend mode](#blend-modes), `BlendMode::Normal` unless set. `additive()` is `BlendMode::Add`, for fire, sparks and glows. |
 
 `ParticleEmitter::burst()`, `fountain()`, `smoke()` and `snow(width)` are
 presets to start from; they are sized for a window, and `.scaled(k)`
-multiplies every length (`.scaled(0.25)` for a 320×180 frame).
+multiplies every length (`.scaled(0.25)` for a 320×180 frame). `burst()` is
+additive (`.blend(BlendMode::Normal)` draws its sparks over what is under
+them instead); the others are source-over.
 
 The system:
 
@@ -574,31 +577,81 @@ The system:
 - **Drawing.** `draw(scene)` draws the particles oldest first and returns
   how many it drew. Each is one primitive: a solid rect, a round rect, or
   an image region of the sheet, tinted and turned through `ImageOptions`.
-  Sprite particles are regions of the sheet's one texture, so on a GPU
-  renderer they batch as sprites do, and upload nothing. `particles()` gives
-  the live `Particle`s (position, velocity, age, lifetime, rotation) to draw
-  them some other way.
-
-A system has no blend mode of its own: for sparks that add to what is under
-them, wrap `draw` in a [blend scope](#blend-modes)
-(`scene.push_blend(BlendMode::Add)` … `scene.pop_blend()`).
+  A square that is turned is drawn as a region too, of a 1×1 white image
+  every system shares, tinted; one with no rotation, or in `pixel_art()`,
+  is the solid rect. Sprite particles are regions of the sheet's one
+  texture, so on a GPU renderer they batch as sprites do, and upload
+  nothing. `particles()` gives the live `Particle`s (position, velocity,
+  age, lifetime, rotation) to draw them some other way.
+- **Between steps.** `draw_interpolated(scene, step.alpha())` draws the
+  particles where they were between the last two steps
+  ([`FixedStep::alpha`](#a-fixed-time-step): 0 is the state before the last
+  step, 1 the state after it, which is what `draw` draws), so particles
+  stepped at 60 Hz move evenly on a 144 Hz display. Each is taken back along
+  its velocity by the part of the last step still to come, which is exactly
+  the line between its last two positions, and its age (so its size, color
+  and frame) and rotation with it. Nothing is stepped and nothing kept: the
+  system only remembers the length of its last step. A particle born during
+  the step is taken back no further than its birth; one that died in it is
+  already gone, up to one step early.
+- **Blending.** With a `blend` other than `Normal`, `draw` puts all the
+  system's particles in one [blend scope](#blend-modes): on a GPU the mode
+  is set once before the system's draw call and once after, however many
+  particles there are. Each system has its own scope, so two additive
+  systems drawn one after the other are two draw calls with the mode set
+  and reset around each; to draw several systems in one scope, leave their
+  emitters at `Normal` and wrap the draws in `scene.push_blend(mode)` …
+  `scene.pop_blend()`. Additive particles of a color fading to black fade
+  out, as those fading to no alpha do.
 
 In `spritedemo` the dust is a system of squares with a rate, switched on
-while the hero moves, and the sparkles are a system of four sheet frames
-played over each particle's life, burst from each coin passed. `spritedemo
---bench` has a case drawing 2000 particles from its sheet, turned and tinted:
-with the background, 2 draw calls on Vulkan and GLES (an RTX 5080: 0.45 and
-1.5 ms), like the plain sprite cases; 47 ms on the software renderer, the cost
-of 2000 turned bilinear regions (upright particles take the fast blits).
-`spritedemo --selftest` still fails if a GPU frame uploads anything, now with
+while the hero moves, and the sparkles are an additive system of four sheet
+frames played over each particle's life, burst from each coin passed.
+`spritedemo --selftest` still fails if a GPU frame uploads anything, with
 both systems in the scene.
+
+On a GPU, upright squares and discs are boxes, which need no texture and
+join whatever run of quads they fall in; sprites and turned squares are
+textured quads, which share a draw call with those of the same image and
+sampling. So each look alone is one draw call, squares, discs and the
+sprites of one sheet drawn one after the other are one, and turned squares
+(the white image) next to a sheet's sprites are two. Unit tests count this
+on the GPU lowering (`game::particles`, with the `gpu` feature), without a
+GPU.
+
+`spritedemo --bench` draws systems of 2000 particles over its 1920×1080
+background image (itself one textured quad, in a draw call of its own
+unless boxes follow it): sprites of its sheet 32 across, turned and tinted;
+squares and discs 12 across, translucent. Release build, Linux, offscreen
+on an RTX 5080 (Vulkan, and GLES2 through the NVIDIA driver) and
+single-threaded on the software renderer, on a machine busy with other
+work (three runs; the range where they differed):
+
+| What, over the background | Draw calls | Vulkan, ms | GLES2, ms | Software, ms |
+|---|---|---|---|---|
+| 2000 sprites, turned and tinted | 2 | 0.47–0.52 | 1.6 | 50–52 |
+| The same, additive | 2, and 2 changes of mode | 0.49–0.62 | 1.6–1.8 | 49–50 |
+| 2000 squares, upright | 1 | 0.42–0.46 | 1.5 | 9–10 |
+| 2000 squares, turned | 2 | 0.46–0.51 | 1.6 | 9–10 |
+| 2000 discs | 1 | 0.68–0.76 | 2.1–2.4 | 12–14 |
+| Squares, discs and sprites (6000) | 2 | 2.1–2.7 | 2.6–3.1 | 69–73 |
+| Those, turned squares and additive sprites (10000) | 4, and 2 changes of mode | 3.7–4.6 | 7.1–8.3 | 126–130 |
+
+The draw calls are what the lowering tests predict, and the additive case
+is within the noise of the plain one. The mixed cases take longer on the
+GPU than their parts add up to (on Vulkan, the 6000 take 2.1 ms or more
+where the three systems drawn alone add about 0.5 ms to the background's
+0.4) though the draw calls don't grow: where that time goes hasn't been
+looked into. On the software renderer the sprites cost what 2000 turned bilinear
+regions cost (upright particles take the fast blits).
 
 ### Blend modes
 
 Glows, fire and sparks add to what is under them, shadows multiply it:
 wrap the draws in `s.push_blend(BlendMode::Add)` … `s.pop_blend()`
-(`stipple::render::BlendMode`: `Add`, `Multiply`, `Screen`; `Normal` is
-source-over). It works on the canvas, inside a camera and inside a
+(`stipple::render::BlendMode`, also in the prelude: `Add`, `Multiply`,
+`Screen`; `Normal` is source-over). A particle system takes one as its
+emitter's `blend` ([above](#particles)). It works on the canvas, inside a camera and inside a
 `PixelViewport`, for sprites, tiles, shapes and text, the same on the
 software renderer and every GPU one. Draw everything of one mode together:
 on a GPU a change of mode ends the batch. The arithmetic and the rules for

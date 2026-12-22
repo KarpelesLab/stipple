@@ -3552,7 +3552,21 @@ game needs on top:
   run under Xvfb on Vulkan (an RTX 5080), GLES (llvmpipe) and the software
   renderer, uploading nothing after the warm-up; `--bench` draws 2000 sheet
   particles in the one draw call sprites take (Vulkan and GLES, offscreen).
-  Source-over only: no additive blending yet. See
+  An emitter has a blend mode (`.blend(mode)`, `.additive()`; the `burst`
+  preset and `spritedemo`'s sparkles are additive): `draw` puts the system
+  in one blend scope, one change of mode before its draw call and one
+  after. Squares turn with their rotation and spin (a region of a shared
+  white texel, so they batch; upright ones stay solid rects).
+  `draw_interpolated(scene, alpha)` draws between the last two steps with
+  `FixedStep::alpha`, changing nothing. Pixel tests on the software
+  renderer (additive and multiplied particles, a turned square), and tests
+  counting draw calls on the GPU lowering: each look is one, squares, discs
+  and one sheet's sprites together are one, turned squares next to a
+  sheet's sprites two. `--selftest` and `--bench` run again as above
+  (Xvfb; Vulkan and GLES offscreen on the RTX 5080); the bench's mixed
+  cases of 6000 and 10000 particles take longer on the GPU than their
+  parts add up to at the same draw calls, not looked into. Not run on
+  Metal, Direct3D 11 or the web. See
   [games.md](docs/games.md#particles).*
 
 #### 9d — Audio
