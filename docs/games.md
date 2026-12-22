@@ -579,8 +579,9 @@ The system:
   the live `Particle`s (position, velocity, age, lifetime, rotation) to draw
   them some other way.
 
-Particles are drawn source-over, like everything else today; there is no
-additive blending yet.
+A system has no blend mode of its own: for sparks that add to what is under
+them, wrap `draw` in a [blend scope](#blend-modes)
+(`scene.push_blend(BlendMode::Add)` … `scene.pop_blend()`).
 
 In `spritedemo` the dust is a system of squares with a rate, switched on
 while the hero moves, and the sparkles are a system of four sheet frames
@@ -591,6 +592,17 @@ with the background, 2 draw calls on Vulkan and GLES (an RTX 5080: 0.45 and
 of 2000 turned bilinear regions (upright particles take the fast blits).
 `spritedemo --selftest` still fails if a GPU frame uploads anything, now with
 both systems in the scene.
+
+### Blend modes
+
+Glows, fire and sparks add to what is under them, shadows multiply it:
+wrap the draws in `s.push_blend(BlendMode::Add)` … `s.pop_blend()`
+(`stipple::render::BlendMode`: `Add`, `Multiply`, `Screen`; `Normal` is
+source-over). It works on the canvas, inside a camera and inside a
+`PixelViewport`, for sprites, tiles, shapes and text, the same on the
+software renderer and every GPU one. Draw everything of one mode together:
+on a GPU a change of mode ends the batch. The arithmetic and the rules for
+layers are in [canvas.md](canvas.md#blend-modes).
 
 ### How it draws, and what it costs
 

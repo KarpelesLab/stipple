@@ -152,6 +152,56 @@ pixels are moved; on a GPU renderer the canvas's texture moves its own (see
   and `fill_layout`, as anywhere else.
 - Anything else: `push_node` takes an `oxideav-core` node.
 
+## Blend modes
+
+Everything is drawn source-over unless it is inside a blend scope:
+`push_blend(mode)` … `pop_blend()` on the canvas (or any `Scene`), with
+`stipple::render::BlendMode`.
+
+```rust
+use stipple::render::BlendMode;
+
+c.push_blend(BlendMode::Add);
+c.fill_round_rect(glow, 12.0, Color::rgba(255, 160, 40, 120));
+c.draw_image_region(src, dst, &sparks, &opts);
+c.pop_blend();
+```
+
+Colors are premultiplied by their alpha; with `s` the color being drawn, `d`
+what is there and `sa` the alpha of `s`, per channel:
+
+| Mode | Color | Alpha | For |
+| --- | --- | --- | --- |
+| `Normal` | `s + d·(1 − sa)` | `sa + da·(1 − sa)` | the default |
+| `Add` | `min(1, s + d)` | `min(1, sa + da)` | glows, fire, sparks |
+| `Multiply` | `d·(s + 1 − sa)` | unchanged | shadows, tinting |
+| `Screen` | `s + d·(1 − s)` | `sa + da·(1 − sa)` | lightening without clipping |
+
+So a fully transparent pixel never changes anything, in any mode, and
+`Multiply` draws nothing where nothing was drawn yet (it only darkens what is
+there). Antialiased edges and translucent colors scale `s` and `sa` alike,
+which fades each mode toward leaving the destination alone.
+
+- Each primitive in the scope (a rect, a path, a glyph, an image region)
+  blends on its own with what is under it, in order: two overlapping additive
+  rects add twice where they overlap.
+- A translucent layer (`push_layer` with an opacity below 1) inside a scope
+  is drawn on its own, source-over, and then blended once as a whole with the
+  scope's mode.
+- Scopes nest; the inner mode replaces the outer one until it is popped
+  (`push_blend(BlendMode::Normal)` inside a scope draws source-over again).
+  The content of a translucent layer or of `draw_offscreen` starts at
+  `Normal`, whatever scope the layer itself is in.
+- Clips, transforms and opacity work as outside a scope.
+
+The software and GPU renderers give the same result (compared in the GPU
+tests, see [gpu.md](gpu.md#what-is-drawn-how)). In the software renderer
+source-over keeps its fast paths, and each primitive in a scope is blended
+separately instead of merged into runs with its neighbors, so a scope costs
+somewhat more per primitive. On a GPU a mode is a blend state: a change of
+mode ends a batch, so draw what shares a mode together. A scene exported as
+vectors (`into_vector_frame`: PDF, SVG) draws a scope's content source-over.
+
 ## Cost, and checking it
 
 The software rasterizer works area by area: for an area repaint, everything that

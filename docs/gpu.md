@@ -207,12 +207,33 @@ renderer does, and turns it into device-space draw operations:
   (the web's op buffer has a resampled-layer op); drawn rotated or flipped,
   or bigger than the frame, the scene is drawn as the software renderer's
   bitmap instead. See [games.md](games.md#on-the-gpu).
+- **Blend modes** (`Scene::push_blend`: add, multiply, screen; see
+  [canvas.md](canvas.md#blend-modes)) are a state of the plan
+  (`Op::Blend`): what follows in the current target is drawn with the mode's
+  fixed-function blend state, on premultiplied colors `(source factor,
+  destination factor)`: add `(ONE, ONE)`, multiply `(DST_COLOR,
+  ONE_MINUS_SRC_ALPHA)` (which leaves the destination's alpha as it is),
+  screen `(ONE, ONE_MINUS_SRC_COLOR)`; where an API takes the alpha
+  channel's factors apart they are the same ones named for alpha
+  (`DST_ALPHA`, `ONE_MINUS_SRC_ALPHA`). No shader changes: GLES2 and WebGL2
+  set `glBlendFunc`; Vulkan, Metal and WebGPU have a pipeline per mode for
+  the pipelines that draw colors (quads, textured quads, the path resolve,
+  external images), source-over's made at start and the others the first
+  time a frame draws with the mode; Direct3D 11 has a blend state per mode.
+  The frame and every layer start at source-over, and a layer is composited
+  with the mode of the target it is drawn into. A change of mode ends a
+  batch. A window canvas holding a blend scope is drawn straight into the
+  frame instead of through its cached texture (its content has to blend
+  with what is under the canvas). An Android hardware buffer that Vulkan
+  converts with the driver's own conversion is drawn source-over even in a
+  scope.
 - Gradients, soft masks, raw `oxideav` image nodes and concave clips (none of
   which Stipple's own widgets make) are rasterized on the CPU for just their
   bounds and drawn as an image.
 
-Everything is blended in premultiplied alpha. The context, shaders, render
-targets and both caches are kept from frame to frame.
+Everything is blended in premultiplied alpha, source-over outside a blend
+scope. The context, shaders, render targets and both caches are kept from
+frame to frame.
 
 The lowering (`src/gpu/ops.rs`), the glyph atlas (`src/gpu/atlas.rs`) and
 batching (`src/gpu/batch.rs`) are shared; each GPU API is an executor of the

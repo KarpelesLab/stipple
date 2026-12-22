@@ -3496,6 +3496,22 @@ game needs on top:
   the resampled layer too (an op of its own in the op buffer), and the site
   check fails `spritedemo@gpu` if a frame after the warm-up uploads a
   texture. See [games.md](docs/games.md#on-the-gpu).*
+- ✅ Blend modes other than source-over: additive (glows), multiply
+  (shadows) and screen.
+  *`Scene::push_blend(BlendMode)` … `pop_blend()`, a scope on the canvas:
+  each primitive in it blends on its own, a translucent layer in it as a
+  whole. Fixed arithmetic on premultiplied colors
+  ([canvas.md](docs/canvas.md#blend-modes)); the software blits are
+  monomorphized per mode and source-over keeps its paths. On the GPU a
+  state op of the plan (`Op::Blend`) executed with fixed-function blend
+  states, a pipeline or blend state per mode and no shader change; a
+  change of mode ends a batch. A corpus case per mode (at 1×, 2× and
+  1.5×) and one of nested scopes and layers are compared with the software
+  renderer. Run
+  locally on GLES2 (llvmpipe), Vulkan (NVIDIA, headless) and, in headless
+  Chrome on SwiftShader, WebGPU and WebGL2; Metal and Direct3D 11 are
+  compile-checked only, to be run by CI's macOS, iOS-simulator and WARP
+  jobs, like the Vulkan run on lavapipe.*
 
 - ✅ Particles: an emitter (a rate and bursts, lifetimes, a direction, spread
   and speed, gravity and drag, sizes and colors over life, rotation and spin,
