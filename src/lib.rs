@@ -5295,7 +5295,8 @@ pub mod prelude {
     pub use crate::platform::{WindowAttributes, WindowId, WindowInfo};
     pub use crate::render::Ellipsis;
     pub use crate::render::{
-        Canvas, Color, Font, GlyphRun, ImageFit, Path, Pixmap, StrokeStyle, Svg, TextDirection,
+        BlendMode, Canvas, Color, Font, GlyphRun, ImageFit, Path, Pixmap, StrokeStyle, Svg,
+        TextDirection,
     };
     pub use crate::render::{Decoration, FontStyle, FontWeight, TextPaint, UnderlineStyle};
     pub use crate::render::{FloatImage, FlowItem, FlowOptions, FlowShape, TextFlow, WrapSide};

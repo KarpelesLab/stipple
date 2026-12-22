@@ -37,7 +37,7 @@ use stipple::game::{
 };
 use stipple::platform::time::Instant;
 use stipple::prelude::*;
-use stipple::render::{BlendMode, ImageOptions, Scene, SoftwareRenderer};
+use stipple::render::{ImageOptions, Scene, SoftwareRenderer};
 
 const GAME: CanvasId = CanvasId(1);
 const TILE: u32 = 16;
