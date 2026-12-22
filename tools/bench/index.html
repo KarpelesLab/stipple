@@ -11,7 +11,9 @@
      events dispatched to the canvas (a hover, a click, a key, a wheel step)
      to the next frame presented after them: `median_ms` is that latency
      (which includes waiting for the display's next frame), `work_ms` the
-     time spent in the event handler and the frame callback.
+     time spent in the event handler and the frame callback. Each event is
+     dispatched once the app has stopped presenting frames and the GPU has
+     drawn what it was sent (`settle`), so that it is timed on its own.
 
   tools/bench/run_web.py serves this page next to stipple.js, gpu.js, the
   module and font.ttf, runs it in headless Chrome and saves the report. The
@@ -204,13 +206,36 @@
             requestAnimationFrame(check);
           });
         });
+        // The app at rest and the GPU caught up: no frame presented for two
+        // display frames (at most a second: a caret goes on blinking), then
+        // everything submitted has been drawn. An event leaves animations
+        // behind it (a hover fading in, a press fading out, the widgets
+        // easing to a new theme's colors: frames for 150 ms or so, whole
+        // ones after a theme switch); the next event is timed after them,
+        // not through them. A CPU implementation of the GPU (SwiftShader on
+        // CI) that draws those frames slower than they are submitted falls
+        // behind, the browser holds the page's frames back for it, and an
+        // event fired meanwhile would be timed to the end of that queue:
+        // several times the latency for a runner half as fast.
+        const settle = async () => {
+          let last = app.stats.presents;
+          for (let i = 0, still = 0; i < 60 && still < 2; i++) {
+            await frame();
+            if (app.stats.presents === last) still++;
+            else { still = 0; last = app.stats.presents; }
+          }
+          await app.gpu.finish();
+        };
         const interaction = async (name, fire, after = null) => {
           const latency = [], work = [];
           let missed = 0;
           for (let i = 0; i < events + 3; i++) {
+            await settle();
             const r = await once(() => fire(i));
-            if (after) await once(() => after(i));
-            await frame();
+            if (after) {
+              await settle();
+              await once(() => after(i));
+            }
             if (!r) { missed++; continue; }
             if (i >= 3) { latency.push(r.latency); work.push(r.work); }
           }
