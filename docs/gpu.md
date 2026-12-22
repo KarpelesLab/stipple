@@ -1129,7 +1129,7 @@ executor take a process-wide lock (`vk::exec::Lifecycle`): NVIDIA's driver
 threads each create and destroy an instance and a device at the same
 time, which the `gpu::` tests do (a renderer per test thread) and an app,
 with one renderer for its windows, doesn't. Frames aren't serialized. The
-same driver gives a process 63 devices at most (`vkCreateDevice` fails
+same driver gives a process 64 devices at most (`vkCreateDevice` fails
 with `VK_ERROR_INITIALIZATION_FAILED` for the next).
 
 On Wayland, a compositor that hides a window without `suspended` (sway 1.11
