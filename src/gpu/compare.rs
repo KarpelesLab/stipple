@@ -925,7 +925,12 @@ fn vulkan_renderers_come_and_go_on_many_threads_at_once() {
         for t in threads {
             match t.join().unwrap() {
                 Ok(pixel) => assert_eq!(pixel, Some([255, 0, 0, 255]), "round {round}"),
-                Err(e) if std::env::var_os("STIPPLE_REQUIRE_GPU").is_some() => {
+                // Required where the suite runs on Vulkan (not when
+                // `STIPPLE_RENDERER` has it on another API).
+                Err(e)
+                    if std::env::var_os("STIPPLE_REQUIRE_GPU").is_some()
+                        && matches!(api_from_env(), None | Some(Api::Vulkan)) =>
+                {
                     panic!("round {round}: {e}")
                 }
                 Err(e) => eprintln!("skipping: Vulkan unavailable: {e}"),
