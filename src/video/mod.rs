@@ -413,11 +413,12 @@ impl Drop for Inner {
             // callback waiting for a lock held here, mustn't hang whoever
             // drops the video (the UI's thread, usually). The thread is
             // then left to end by itself.
+            let limit = close_wait();
             let st = self.shared.lock();
             let (st, _) = self
                 .shared
                 .changed
-                .wait_timeout_while(st, CLOSE_WAIT, |st| !st.exited)
+                .wait_timeout_while(st, limit, |st| !st.exited)
                 .unwrap_or_else(|e| e.into_inner());
             let exited = st.exited;
             drop(st);
@@ -426,8 +427,10 @@ impl Drop for Inner {
             } else {
                 eprintln!(
                     "stipple: video: the player didn't stop within {} s; left running",
-                    CLOSE_WAIT.as_secs()
+                    limit.as_secs_f32()
                 );
+                #[cfg(test)]
+                LEFT_RUNNING.with(|n| n.set(n.get() + 1));
             }
         }
     }
@@ -438,6 +441,27 @@ impl Drop for Inner {
 /// short enough to get out of a hang.
 #[cfg(not(target_arch = "wasm32"))]
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// [`CLOSE_WAIT`]; in a test, what [`CLOSE_WAIT_IN_TEST`] says on this
+/// thread instead, so the giving up is tested without waiting for it.
+#[cfg(not(target_arch = "wasm32"))]
+fn close_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = CLOSE_WAIT_IN_TEST.with(|w| w.get()) {
+        return limit;
+    }
+    CLOSE_WAIT
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The wait of a video dropped on this thread, in place of
+    /// [`CLOSE_WAIT`].
+    pub(crate) static CLOSE_WAIT_IN_TEST: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+    /// Players this thread's drops gave up waiting for.
+    pub(crate) static LEFT_RUNNING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// The next video's number (its views' canvas ids).
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);

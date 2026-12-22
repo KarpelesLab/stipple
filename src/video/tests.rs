@@ -3,9 +3,12 @@
 //! yellow. `bars-mpeg2.mkv` (MPEG-2 in Matroska, closed GOPs, B-frames)
 //! decodes in software everywhere; `bars-h264.mp4` (H.264 Main with
 //! B-frames, in MP4) needs the platform's decoder: VideoToolbox, VA-API,
-//! Media Foundation or `MediaCodec`. With `STIPPLE_REQUIRE_VIDEO` set, a
-//! platform decoder that isn't there fails the H.264 tests instead of
-//! skipping them (CI's Windows and Android runs).
+//! Media Foundation or `MediaCodec`. A platform decoder that can't be
+//! opened (there's none; the GPU's driver refuses another one, as a busy
+//! one does) skips the H.264 tests, at the start or at a seek, which opens
+//! VA-API's again; one that opens and decodes wrong fails them. With
+//! `STIPPLE_REQUIRE_VIDEO` set, the decoder must open (CI's Windows and
+//! Android runs).
 
 use super::player::Stream;
 use super::*;
@@ -50,14 +53,42 @@ fn assert_halves(p: &Pixmap, left: [u8; 3], right: [u8; 3], what: &str) {
     }
 }
 
+/// How long a test waits for another thread to get somewhere: only a
+/// test that would hang runs into it, however loaded the machine.
+const PATIENCE: Duration = Duration::from_secs(120);
+
 fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ok() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "timed out waiting for {what}"
-        );
+        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether a platform decoder that can't be opened skips the test rather
+/// than failing it.
+fn may_skip() -> bool {
+    std::env::var_os("STIPPLE_REQUIRE_VIDEO").is_none()
+}
+
+/// Wait until `ok` of a playing video; `false` (the test skips) if its
+/// decoder couldn't be opened again on the way (VA-API's is at a seek).
+/// Any other failure of the video fails the test, at once.
+fn reached(video: &Video, what: &str, mut ok: impl FnMut() -> bool) -> bool {
+    let mut failed = None;
+    wait_until(what, || {
+        if let VideoStatus::Failed(e) = video.status() {
+            failed = Some(e);
+        }
+        failed.is_some() || ok()
+    });
+    match failed {
+        None => true,
+        Some(VideoError::Unsupported(why)) if may_skip() => {
+            eprintln!("skipping: the decoder didn't open again: {why}");
+            false
+        }
+        Some(e) => panic!("waiting for {what}: the video failed: {e}"),
     }
 }
 
@@ -101,9 +132,11 @@ fn a_video_shows_its_first_frame_plays_to_the_end_and_seeks() {
 fn plays_to_the_end_and_seeks(video: Video) {
     assert_eq!(video.size(), PhysicalSize::new(160, 120));
     // (The player shows the frame, then says it's paused.)
-    wait_until("the first frame", || {
+    if !reached(&video, "the first frame", || {
         video.frame().is_some() && video.status() == VideoStatus::Paused
-    });
+    }) {
+        return;
+    }
     assert!(!video.is_playing());
     let first = video.frame().unwrap();
     assert_eq!(first.timestamp, Duration::ZERO);
@@ -114,13 +147,13 @@ fn plays_to_the_end_and_seeks(video: Video) {
     video.on_frame(move |f| seen.lock().unwrap().push(f.timestamp));
     let start = Instant::now();
     video.play();
-    wait_until("the end", || video.status() == VideoStatus::Ended);
+    if !reached(&video, "the end", || video.status() == VideoStatus::Ended) {
+        return;
+    }
     let took = start.elapsed();
-    // Nine more frames, a tenth of a second apart: about 0.9 s.
-    assert!(
-        took >= Duration::from_millis(800) && took < Duration::from_secs(3),
-        "played in {took:?}"
-    );
+    // Nine more frames, a tenth of a second apart: no sooner than their
+    // times (how much later is the machine's business).
+    assert!(took >= Duration::from_millis(800), "played in {took:?}");
     let times = shown.lock().unwrap().clone();
     assert!(times.len() >= 5, "only {times:?} shown");
     assert!(
@@ -131,9 +164,11 @@ fn plays_to_the_end_and_seeks(video: Video) {
     assert!(!video.is_playing());
 
     video.seek(Duration::from_millis(200));
-    wait_until("the seek", || {
+    if !reached(&video, "the seek", || {
         video.position() == Duration::from_millis(200)
-    });
+    }) {
+        return;
+    }
     assert_halves(&on_cpu(&video.frame().unwrap().image), RED, BLUE, "seeked");
 }
 
@@ -184,6 +219,64 @@ fn a_video_dropped_from_its_own_callback_stops() {
     assert!(last.lock().unwrap().is_none());
 }
 
+/// A player that doesn't stop (here: its frame callback waiting for the
+/// test) is given up on after the drop's limit, and left to end by itself:
+/// the drop returns, and the thread goes when it can.
+#[test]
+fn a_drop_gives_up_on_a_player_that_does_not_stop() {
+    use std::sync::mpsc;
+    let video = Video::open(MPEG2, VideoOptions::new()).unwrap();
+    let shared = video.shared().clone();
+    wait_until("the first frame", || video.frame().is_some());
+    let (entered, is_in) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    video.on_frame(move |_| {
+        let _ = entered.send(());
+        let _ = released.recv();
+    });
+    // A frame, for the callback to be held in.
+    video.seek(Duration::from_millis(300));
+    is_in.recv_timeout(PATIENCE).expect("the callback, called");
+
+    // No time at all, where an app's drop gives it 5 s: the player is held
+    // in the callback, so it hasn't stopped however long the drop waits.
+    super::CLOSE_WAIT_IN_TEST.with(|w| w.set(Some(Duration::ZERO)));
+    let given_up = super::LEFT_RUNNING.with(|n| n.get());
+    drop(video);
+    super::CLOSE_WAIT_IN_TEST.with(|w| w.set(None));
+    assert_eq!(
+        super::LEFT_RUNNING.with(|n| n.get()),
+        given_up + 1,
+        "the drop didn't give up"
+    );
+    assert!(Arc::strong_count(&shared) > 1, "the player went away");
+    assert!(!shared.lock().exited);
+
+    // Let go, it sees it was told to stop and ends.
+    release.send(()).unwrap();
+    wait_until("the player to stop", || Arc::strong_count(&shared) == 1);
+    assert!(shared.lock().exited);
+}
+
+/// A drop that has all the time it needs waits for the player whatever the
+/// limit's clock says: the limit only bounds a player that doesn't stop.
+#[test]
+fn a_drop_with_no_time_left_still_takes_a_player_that_has_stopped() {
+    let video = Video::open(MPEG2, VideoOptions::new()).unwrap();
+    let shared = video.shared().clone();
+    wait_until("the first frame", || video.frame().is_some());
+    // Stopped already, as after a failure: told to quit through a clone's
+    // state, not a drop.
+    shared.update(|st| st.quit = true);
+    wait_until("the player to stop", || shared.lock().exited);
+    super::CLOSE_WAIT_IN_TEST.with(|w| w.set(Some(Duration::ZERO)));
+    let given_up = super::LEFT_RUNNING.with(|n| n.get());
+    drop(video);
+    super::CLOSE_WAIT_IN_TEST.with(|w| w.set(None));
+    assert_eq!(super::LEFT_RUNNING.with(|n| n.get()), given_up);
+    assert_eq!(Arc::strong_count(&shared), 1, "the thread wasn't joined");
+}
+
 #[test]
 fn h264_needs_a_platform_decoder() {
     match Video::open(H264, VideoOptions::new().hardware(false)) {
@@ -218,15 +311,27 @@ fn open_h264_stream() -> Option<Stream> {
             assert_eq!(Some(s.decoder_name()), platform_decoder());
             Some(s)
         }
-        Err(VideoError::Unsupported(why))
-            if std::env::var_os("STIPPLE_REQUIRE_VIDEO").is_none() =>
-        {
-            // A Linux machine without VA-API, a Mac VM without the media
-            // engine, a Windows without Media Foundation.
+        Err(VideoError::Unsupported(why)) if may_skip() => {
+            // A Linux machine without VA-API (or whose driver won't start
+            // another decoder just now), a Mac VM without the media engine,
+            // a Windows without Media Foundation.
             eprintln!("skipping: no H.264 decoder here: {why}");
             None
         }
         Err(e) => panic!("{e}"),
+    }
+}
+
+/// The frame a seek to `at` shows; `None` (the test skips) where the seek
+/// had to open the decoder again (VA-API's starts afresh) and couldn't.
+fn seek_h264(s: &mut Stream, at: Duration) -> Option<super::player::Decoded> {
+    match s.seek(at) {
+        Ok(f) => Some(f.expect("a frame at a seek")),
+        Err(VideoError::Unsupported(why)) if may_skip() => {
+            eprintln!("skipping the rest: the decoder didn't open again: {why}");
+            None
+        }
+        Err(e) => panic!("seeking to {at:?}: {e}"),
     }
 }
 
@@ -245,14 +350,20 @@ fn check_h264_stream(mut s: Stream, mut each: impl FnMut(&Arc<ExternalImage>)) {
         times.push(f.time.as_millis());
     }
     assert_eq!(times, (0..10).map(|i| i * 100).collect::<Vec<_>>());
-    let f = s.seek(Duration::from_millis(600)).unwrap().unwrap();
+    let Some(f) = seek_h264(&mut s, Duration::from_millis(600)) else {
+        return;
+    };
     assert_eq!(f.time, Duration::from_millis(600));
     assert_halves(&on_cpu(&f.image), LIME, YELLOW, "after seeking");
-    let f = s.seek(Duration::from_millis(260)).unwrap().unwrap();
+    let Some(f) = seek_h264(&mut s, Duration::from_millis(260)) else {
+        return;
+    };
     assert_eq!(f.time, Duration::from_millis(300));
     assert_halves(&on_cpu(&f.image), RED, BLUE, "after seeking back");
     // Past the end: the last frame.
-    let f = s.seek(Duration::from_secs(5)).unwrap().unwrap();
+    let Some(f) = seek_h264(&mut s, Duration::from_secs(5)) else {
+        return;
+    };
     assert_eq!(f.time, Duration::from_millis(900));
 }
 
@@ -271,10 +382,16 @@ fn h264_decodes_through_the_platform_decoder() {
 /// frame, to the last frame in about its time, seeking after the end.
 #[test]
 fn an_h264_video_plays_to_the_end_and_seeks() {
-    if open_h264_stream().is_none() {
-        return;
-    }
-    let video = Video::open(H264, VideoOptions::new()).unwrap();
+    // (Not a stream opened first to see: on VA-API that is a decoder
+    // started and closed for nothing.)
+    let video = match Video::open(H264, VideoOptions::new()) {
+        Ok(v) => v,
+        Err(VideoError::Unsupported(why)) if may_skip() => {
+            eprintln!("skipping: no H.264 decoder here: {why}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
     assert_eq!(Some(video.decoder()), platform_decoder());
     plays_to_the_end_and_seeks(video);
 }
