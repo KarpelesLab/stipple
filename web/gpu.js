@@ -46,7 +46,7 @@
 
 const OP_PATH = 2, OP_CLIP_RECT = 4, OP_CLIP_POLY = 5,
   OP_POP_CLIP = 6, OP_LAYER = 7, OP_POP_LAYER = 8, OP_QUADS = 9,
-  OP_RESAMPLED = 10, OP_QUADS_EXTERNAL = 11;
+  OP_RESAMPLED = 10, OP_QUADS_EXTERNAL = 11, OP_BLEND = 12;
 
 // What a recorded draw uses: its pipeline (shader, blending, stencil state).
 // P_QUAD draws a batch of boxes and textured quads, P_QUADBOX one of boxes
@@ -59,6 +59,33 @@ const TEXTURED = [true, false, true, false, false, false, false, false, false, t
 const QUAD = [true, true, false, false, false, false, false, false, false, true];
 const QUAD_FLOATS = 20;
 const NO_EDGE = 1e4;
+
+// Blend modes (OP_BLEND's word; src/gpu/ops.rs's blend_index): source-over,
+// add, multiply, screen, each a fixed blend state on premultiplied colors,
+// `[source factor, destination factor]` (see src/render/blend.rs). The
+// pipelines that draw colors into the frame or a layer (BLENDED) have one
+// variant per mode: `pipes[p + BLEND_PIPE * mode]` on WebGPU (source-over's
+// made at start, the others when first drawn with), a blendFunc on WebGL2.
+const BLEND_MODES = 4, BLEND_PIPE = 16;
+const BLENDED = [true, true, true, false, false, false, false, false, false, true];
+const GPU_BLEND = [
+  { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+    alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } },
+  { color: { srcFactor: "one", dstFactor: "one" },
+    alpha: { srcFactor: "one", dstFactor: "one" } },
+  { color: { srcFactor: "dst", dstFactor: "one-minus-src-alpha" },
+    alpha: { srcFactor: "dst-alpha", dstFactor: "one-minus-src-alpha" } },
+  { color: { srcFactor: "one", dstFactor: "one-minus-src" },
+    alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } },
+];
+const glBlend = (gl, mode) => {
+  switch (mode) {
+    case 1: gl.blendFunc(gl.ONE, gl.ONE); break;
+    case 2: gl.blendFunc(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA); break;
+    case 3: gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_COLOR); break;
+    default: gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  }
+};
 
 // Render targets: the frame, a layer (0, 1, ...), the path scratch.
 const T_FRAME = -1, T_SCRATCH = -2;
@@ -249,14 +276,17 @@ function record(u, rec, max, stride) {
   const partial = (u[6] & FLAG_PARTIAL) !== 0;
   rec.reset(W, H, [f[2], f[3], f[4], f[5]], stride, partial);
   const xfFrame = [2 / W, -2 / H, -1, 1];
-  const levels = [{ layer: T_FRAME, opacity: 1, scissor: [0, 0, W, H], depth: 0, undo: [] }];
+  // `blend`: the mode of what is drawn into the level (OP_BLEND).
+  const levels = [{ layer: T_FRAME, opacity: 1, scissor: [0, 0, W, H], depth: 0, undo: [], blend: 0 }];
   let on = null;
   const open = (target, clear, vw, vh) => {
     rec.cmd(C_OPEN, target, clear === true ? CLEAR : clear === false ? KEEP : clear, vw, vh);
     on = target;
   };
-  const draw = (pipe, slot, tex, first, count, s, ref, nearest = 0) =>
-    rec.cmd(C_DRAW, pipe, slot, tex, first, count, s[0], s[1], s[2] - s[0], s[3] - s[1], ref, nearest);
+  // The last word: bit 0 nearest, the rest the blend mode.
+  const draw = (pipe, slot, tex, first, count, s, ref, nearest = 0, blend = 0) =>
+    rec.cmd(C_DRAW, pipe, slot, tex, first, count, s[0], s[1], s[2] - s[0], s[3] - s[1], ref,
+      (nearest ? 1 : 0) | (blend << 1));
   // Get ready to draw into `level`; false when its scissor is empty.
   const bind = (level) => {
     if (empty(level.scissor)) return false;
@@ -273,11 +303,13 @@ function record(u, rec, max, stride) {
     if (r) {
       const first = rec.resampledQuad(W, H, r);
       const slot = rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, r.nearest]);
-      draw(P_QUAD, slot, layerTex(layer.layer), first, 6, parent.scissor, parent.depth, r.nearest);
+      draw(P_QUAD, slot, layerTex(layer.layer), first, 6, parent.scissor, parent.depth, r.nearest,
+        parent.blend);
       return;
     }
     const first = rec.layerQuad(W, H, layer.opacity);
-    draw(P_QUAD, rec.slot(xfFrame), layerTex(layer.layer), first, 6, parent.scissor, parent.depth);
+    draw(P_QUAD, rec.slot(xfFrame), layerTex(layer.layer), first, 6, parent.scissor, parent.depth, 0,
+      parent.blend);
   };
 
   open(T_FRAME, partial ? CLEAR_STENCIL : CLEAR, W, H);
@@ -294,7 +326,7 @@ function record(u, rec, max, stride) {
         // p1.w: nearest (WebGPU's shader picks its sampler by it).
         const slot = rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, nearest]);
         draw(id ? P_QUAD : P_QUADBOX, slot, id, rec.copyQuads(f, at, n), n, level.scissor,
-          level.depth, nearest);
+          level.depth, nearest, level.blend);
         break;
       }
       case OP_QUADS_EXTERNAL: {
@@ -305,7 +337,7 @@ function record(u, rec, max, stride) {
         rec.externals.add(id);
         const slot = rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, nearest]);
         draw(P_QUAD_EXT, slot, extTex(id), rec.copyQuads(f, at, n), n, level.scissor,
-          level.depth, nearest);
+          level.depth, nearest, level.blend);
         break;
       }
       case OP_PATH: {
@@ -337,7 +369,7 @@ function record(u, rec, max, stride) {
         // p2: the scratch's texel size (filled in at replay) and the taps.
         const slot = rec.slot(xfFrame, null, color, null, null, null, null, [0, 0, ss > 1 ? ss * 0.25 : 0, 0]);
         const first = rec.quad(x0, y0, x1, y1, (x, y) => [(x - x0) * ss, (y - y0) * ss]);
-        draw(P_RESOLVE, slot, TEX_SCRATCH, first, 6, level.scissor, level.depth);
+        draw(P_RESOLVE, slot, TEX_SCRATCH, first, 6, level.scissor, level.depth, 0, level.blend);
         break;
       }
       case OP_CLIP_RECT: {
@@ -372,7 +404,7 @@ function record(u, rec, max, stride) {
         const opacity = f[p++];
         const index = levels.length - 1;
         rec.layers = Math.max(rec.layers, index + 1);
-        levels.push({ layer: index, opacity, scissor: level.scissor, depth: 0, undo: [] });
+        levels.push({ layer: index, opacity, scissor: level.scissor, depth: 0, undo: [], blend: 0 });
         open(index, true, W, H);
         break;
       }
@@ -386,8 +418,15 @@ function record(u, rec, max, stride) {
         const index = levels.length - 1;
         rec.layers = Math.max(rec.layers, index + 1);
         levels.push({ layer: index, opacity: 1, scissor: [0, 0, Math.min(w, W), Math.min(h, H)],
-          depth: 0, undo: [], resample: { w, h, dst, nearest } });
+          depth: 0, undo: [], blend: 0, resample: { w, h, dst, nearest } });
         open(index, true, W, H);
+        break;
+      }
+      case OP_BLEND: {
+        // What follows in this level; a layer starts at source-over and is
+        // composited with its parent's mode.
+        const mode = u[p++];
+        level.blend = mode < BLEND_MODES ? mode : 0;
         break;
       }
       case OP_POP_LAYER: {
@@ -590,29 +629,36 @@ async function createWebGpu(claim, log, fallback) {
   const plT = device.createPipelineLayout({ bindGroupLayouts: [layoutT] });
   const plE = device.createPipelineLayout({ bindGroupLayouts: [layoutE] });
   const moduleExt = device.createShaderModule({ code: WGSL_EXT });
-  const blend = { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
-    alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } };
   const face = (compare, passOp) => ({ compare, passOp, failOp: "keep", depthFailOp: "keep" });
   const plain = { entryPoint: "vs", buffers: [{ arrayStride: 16, attributes: [
     { shaderLocation: 0, offset: 0, format: "float32x2" },
     { shaderLocation: 1, offset: 8, format: "float32x2" }] }] };
   const quads = { entryPoint: "quad_vs", buffers: [{ arrayStride: QUAD_FLOATS * 4,
     attributes: [0, 1, 2, 3, 4].map((i) => ({ shaderLocation: i, offset: i * 16, format: "float32x4" })) }] };
-  const pipeline = (fs, layout, target, { blended = false, write = true, front, back = front, read = 0xff, writeMask = 0, vertex = plain, mod = module }) =>
+  // `blend`: the blend state (one of GPU_BLEND), unblended without.
+  const pipeline = (fs, layout, target, { blend, write = true, front, back = front, read = 0xff, writeMask = 0, vertex = plain, mod = module }) =>
     device.createRenderPipeline({
       layout,
       vertex: { module: mod, ...vertex },
       fragment: { module: mod, entryPoint: fs, targets: [{ format: target,
-        blend: blended ? blend : undefined, writeMask: write ? GPUColorWrite.ALL : 0 }] },
+        blend, writeMask: write ? GPUColorWrite.ALL : 0 }] },
       primitive: { topology: "triangle-list", cullMode: "none" },
       depthStencil: { format: "stencil8", depthWriteEnabled: false, depthCompare: "always",
         stencilFront: front, stencilBack: back, stencilReadMask: read, stencilWriteMask: writeMask },
     });
   const test = face("equal", "keep");
   const pipes = [];
-  pipes[P_QUAD] = pipeline("quad_fs", plT, format, { blended: true, front: test, vertex: quads });
-  pipes[P_QUADBOX] = pipeline("quadbox_fs", plU, format, { blended: true, front: test, vertex: quads });
-  pipes[P_RESOLVE] = pipeline("resolve_fs", plT, format, { blended: true, front: test });
+  // The blended ones: `variant(p, mode)` makes pipeline `p` for a blend
+  // mode. Source-over's now; another mode's the first time a frame draws
+  // with it (WebGpuRenderer.frame), so a page that never does builds none.
+  const blended = {
+    [P_QUAD]: (blend) => pipeline("quad_fs", plT, format, { blend, front: test, vertex: quads }),
+    [P_QUADBOX]: (blend) => pipeline("quadbox_fs", plU, format, { blend, front: test, vertex: quads }),
+    [P_RESOLVE]: (blend) => pipeline("resolve_fs", plT, format, { blend, front: test }),
+    [P_QUAD_EXT]: (blend) => pipeline("quad_ext_fs", plE, format, { blend, front: test, vertex: quads, mod: moduleExt }),
+  };
+  pipes.variant = (p, mode) => blended[p](GPU_BLEND[mode]);
+  for (const p of [P_QUAD, P_QUADBOX, P_RESOLVE, P_QUAD_EXT]) pipes[p] = pipes.variant(p, 0);
   pipes[P_CLIP_INC] = pipeline("flat_fs", plU, format, { write: false, front: face("equal", "increment-clamp"), writeMask: 0xff });
   pipes[P_CLIP_DEC] = pipeline("flat_fs", plU, format, { write: false, front: face("equal", "decrement-clamp"), writeMask: 0xff });
   pipes[P_WIND_NZ] = pipeline("flat_fs", plU, "r8unorm", { write: false,
@@ -620,7 +666,6 @@ async function createWebGpu(claim, log, fallback) {
   pipes[P_WIND_EO] = pipeline("flat_fs", plU, "r8unorm", { write: false, front: face("always", "invert"), writeMask: 0xff });
   pipes[P_COVER_NZ] = pipeline("flat_fs", plU, "r8unorm", { front: face("not-equal", "keep") });
   pipes[P_COVER_EO] = pipeline("flat_fs", plU, "r8unorm", { front: face("not-equal", "keep"), read: 1 });
-  pipes[P_QUAD_EXT] = pipeline("quad_ext_fs", plE, format, { blended: true, front: test, vertex: quads, mod: moduleExt });
   const error = await device.popErrorScope();
   if (error) {
     log(`stipple: WebGPU couldn't build its pipelines: ${error.message}`);
@@ -925,7 +970,13 @@ class WebGpuRenderer {
         quadsBound = QUAD[p];
         pass.setVertexBuffer(0, quadsBound ? this.qbuf : this.vbuf);
       }
-      if (p !== pipe) { pass.setPipeline(this.pipes[p]); pipe = p; }
+      // The variant of its blend mode, for those that have them.
+      const mode = BLENDED[p] ? c[o + 11] >> 1 : 0;
+      const key = p + BLEND_PIPE * mode;
+      if (key !== pipe) {
+        pass.setPipeline(this.pipes[key] ??= this.pipes.variant(p, mode));
+        pipe = key;
+      }
       pass.setBindGroup(0, group, [slot * rec.stride * 4]);
       pass.setScissorRect(c[o + 6], c[o + 7], c[o + 8], c[o + 9]);
       pass.setStencilReference(c[o + 10]);
@@ -1291,13 +1342,18 @@ class WebGl2Renderer {
     gl.deleteRenderbuffer(t.rb);
   }
 
-  // Blending, color writes and the stencil test for pipeline `p`, at
-  // stencil reference `ref`.
-  state(p, ref) {
+  // Blending (with blend mode `blend` for the pipelines that blend), color
+  // writes and the stencil test for pipeline `p`, at stencil reference
+  // `ref`.
+  state(p, ref, blend) {
     const gl = this.gl;
     switch (p) {
       case P_QUAD: case P_QUADBOX: case P_RESOLVE: case P_QUAD_EXT:
         gl.enable(gl.BLEND);
+        if (blend !== this.blend) {
+          glBlend(gl, blend);
+          this.blend = blend;
+        }
         gl.colorMask(true, true, true, true);
         gl.stencilFunc(gl.EQUAL, ref, 0xff);
         gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
@@ -1370,7 +1426,8 @@ class WebGl2Renderer {
     let quadsBound = false;
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.ubo);
     gl.bufferData(gl.UNIFORM_BUFFER, rec.unis.subarray(0, Math.max(rec.nslot, 1) * rec.stride), gl.STREAM_DRAW);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    glBlend(gl, 0);
+    this.blend = 0;
     gl.enable(gl.STENCIL_TEST);
     gl.enable(gl.SCISSOR_TEST);
     gl.disable(gl.CULL_FACE);
@@ -1411,7 +1468,7 @@ class WebGl2Renderer {
           : tex === TEX_SCRATCH ? this.scratch?.tex : tex < 0 ? this.layers[-tex - 1]?.tex : this.textures.get(tex);
         if (t) {
           gl.bindTexture(gl.TEXTURE_2D, t);
-          gl.bindSampler(0, (p === P_QUAD || p === P_QUAD_EXT) && c[o + 11] ? this.near : this.lin);
+          gl.bindSampler(0, (p === P_QUAD || p === P_QUAD_EXT) && (c[o + 11] & 1) ? this.near : this.lin);
         } else if (p === P_QUAD || p === P_QUAD_EXT) {
           p = P_QUADBOX; // its boxes still draw
         } else {
@@ -1431,7 +1488,7 @@ class WebGl2Renderer {
         gl.uniform1f(pr.flip, flip);
         pr.flipped = flip;
       }
-      this.state(p, c[o + 10]);
+      this.state(p, c[o + 10], c[o + 11] >> 1);
       const sx = c[o + 6], sy = c[o + 7], sw = c[o + 8], sh = c[o + 9];
       gl.scissor(sx, flip > 0 ? th - (sy + sh) : sy, sw, sh);
       gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, this.ubo, slot * rec.stride * 4, SLOT_BYTES);
