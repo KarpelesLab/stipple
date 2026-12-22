@@ -52,6 +52,23 @@ pub use mixer::{AudioStats, Group, MAX_GROUPS, PlayParams, Voice};
 pub use sound::Sound;
 pub use synth::{Tone, Waveform, note_frequency};
 
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(unused_imports)
+)]
+pub(crate) use decode::PcmStream;
+#[cfg(feature = "audio")]
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(unused_imports)
+)]
+pub(crate) use decode::oxide::{convert as convert_frame, decoder_for, emitted_format};
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(unused_imports)
+)]
+pub(crate) use stream::StreamClock;
+
 use mixer::{Renderer, Shared, Source};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -156,6 +173,9 @@ pub struct Audio {
 struct Inner {
     shared: Arc<Shared>,
     backend: &'static str,
+    /// How long after the output asks for a buffer its start is heard, as
+    /// far as the output knows.
+    latency: Duration,
     /// The output; `None` for an offline mixer.
     _device: Option<Arc<Mutex<Box<dyn output::Device>>>>,
     /// An offline mixer's renderer, driven by [`Audio::render`].
@@ -204,19 +224,24 @@ impl Audio {
         let device = output::open(
             &mut |rate| {
                 let s = Shared::new(rate);
+                s.realtime.store(true, std::sync::atomic::Ordering::Relaxed);
                 shared = Some(s.clone());
                 let mut renderer = Renderer::new(s);
                 Box::new(move |buf: &mut [f32]| renderer.render(buf))
             },
             null,
         );
-        let backend = output::lock(&device).name();
+        let (backend, latency) = {
+            let d = output::lock(&device);
+            (d.name(), d.latency())
+        };
         let shared = shared.expect("the output asked for a renderer");
         session::output_opened(&shared);
         Audio {
             inner: Arc::new(Inner {
                 shared,
                 backend,
+                latency,
                 _device: Some(device),
                 offline: None,
             }),
@@ -239,6 +264,7 @@ impl Audio {
             inner: Arc::new(Inner {
                 shared: shared.clone(),
                 backend: "offline",
+                latency: Duration::ZERO,
                 _device: None,
                 offline: Some(Mutex::new(Renderer::new(shared))),
             }),
@@ -292,6 +318,7 @@ impl Audio {
             rate,
             mono,
             &params,
+            false,
         )
     }
 
@@ -326,7 +353,56 @@ impl Audio {
         Ok(self
             .inner
             .shared
-            .play(Source::Stream(consumer), rate, false, &p))
+            .play(Source::Stream(consumer), rate, false, &p, false))
+    }
+
+    /// Play `stream` (a video's audio track, decoded by its player) as
+    /// streamed music is: decoded ahead on a worker thread, from where the
+    /// stream stands to its end. `paused` holds it at its first frame until
+    /// [`Voice::resume`]. The clock says how much of it the output has
+    /// played, which is what the video shows its frames against.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn play_stream(
+        &self,
+        stream: Box<dyn PcmStream>,
+        params: PlayParams,
+        paused: bool,
+    ) -> (Voice, StreamClock) {
+        let rate = stream.rate();
+        let consumer = stream::start(
+            stream,
+            stream::LoopPoints {
+                looping: false,
+                start: 0,
+                end: None,
+            },
+        );
+        let clock = consumer.clock(rate);
+        let p = PlayParams {
+            pan: 0.0,
+            speed: 1.0,
+            looping: false,
+            ..params
+        };
+        let voice = self
+            .inner
+            .shared
+            .play(Source::Stream(consumer), rate, false, &p, paused);
+        (voice, clock)
+    }
+
+    /// How long after the output asks for a buffer its start is heard, as
+    /// far as the output says (zero where it doesn't: the offline mixer,
+    /// and the outputs that don't report it yet).
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn output_latency(&self) -> Duration {
+        self.inner.latency
     }
 
     /// The group named `name`, made the first time (`None` once there are

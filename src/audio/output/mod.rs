@@ -25,6 +25,11 @@ pub(crate) trait Device: Send {
     /// Stop pulling audio (the app went to the background, or the system
     /// interrupted it), or start again.
     fn set_paused(&mut self, paused: bool);
+    /// How long after it asks for a buffer that buffer's start is heard,
+    /// where the output knows (what it keeps queued ahead of the device).
+    fn latency(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     /// Make the OS's objects again, after the system's audio server
     /// restarted and took them with it (iOS's media services reset).
     fn rebuild(&mut self) {}

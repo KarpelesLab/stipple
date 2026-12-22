@@ -228,7 +228,7 @@ pub(crate) fn encode_wav(samples: &[f32], channels: u16, rate: u32) -> Vec<u8> {
 }
 
 #[cfg(feature = "audio")]
-mod oxide {
+pub(crate) mod oxide {
     //! Everything else, through oxideav's demuxers and decoders.
 
     use super::{AudioError, PcmStream};
@@ -312,13 +312,7 @@ mod oxide {
                 .filter(|&r| r > 0)
                 .ok_or_else(|| AudioError::Decode("no sample rate".into()))?;
             let file_channels = usize::from(params.channels.unwrap_or(2).max(1));
-            // What each decoder emits.
-            let format = match codec.as_str() {
-                "vorbis" => SampleFormat::F32P,
-                "mp3" => SampleFormat::S16P,
-                "opus" => SampleFormat::S16,
-                _ => params.sample_format.unwrap_or(SampleFormat::S16),
-            };
+            let format = emitted_format(&params);
             let decoder = ctx.codecs.first_decoder(&params).map_err(err)?;
             Ok(Self {
                 data,
@@ -331,58 +325,80 @@ mod oxide {
                 flushed: false,
             })
         }
+    }
 
-        /// Convert one decoded frame to interleaved `f32`, one or two
-        /// channels.
-        fn convert(&self, planes: &[Vec<u8>], samples: usize) -> Vec<f32> {
-            let ch = self.file_channels;
-            let out_ch = self.channels() as usize;
-            let planar = planes.len() > 1 || (self.format.is_planar() && ch == 1);
-            // Trust the sizes over the declared format where they disagree.
-            let per_plane = if planar { samples } else { samples * ch };
-            let width = planes
-                .first()
-                .and_then(|p| p.len().checked_div(per_plane))
-                .unwrap_or(0);
-            let float = matches!(
-                self.format,
-                SampleFormat::F32 | SampleFormat::F32P | SampleFormat::F64 | SampleFormat::F64P
-            );
-            let read = |b: &[u8]| -> f32 {
-                match (width, float) {
-                    (1, _) => match self.format {
-                        SampleFormat::S8 => f32::from(b[0] as i8) / 128.0,
-                        _ => (f32::from(b[0]) - 128.0) / 128.0,
-                    },
-                    (2, _) => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0,
-                    (3, _) => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,
-                    (4, true) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                    (4, false) => {
-                        i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0
-                    }
-                    (8, _) => {
-                        f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
-                    }
-                    _ => 0.0,
-                }
-            };
-            if width == 0 {
-                return Vec::new();
-            }
-            let mut out = Vec::with_capacity(samples * out_ch);
-            for i in 0..samples {
-                for c in 0..out_ch {
-                    let (plane, at) = if planar {
-                        (planes.get(c).or(planes.first()), i * width)
-                    } else {
-                        (planes.first(), (i * ch + c.min(ch - 1)) * width)
-                    };
-                    let v = plane.and_then(|p| p.get(at..at + width)).map_or(0.0, read);
-                    out.push(v);
-                }
-            }
-            out
+    /// The decoder for `params`, of those Stipple has.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn decoder_for(params: &CodecParameters) -> Result<Box<dyn Decoder>, AudioError> {
+        context().codecs.first_decoder(params).map_err(err)
+    }
+
+    /// The sample format the decoder for `params` emits.
+    pub(crate) fn emitted_format(params: &CodecParameters) -> SampleFormat {
+        match params.codec_id.as_str() {
+            "vorbis" => SampleFormat::F32P,
+            "mp3" => SampleFormat::S16P,
+            "opus" => SampleFormat::S16,
+            _ => params.sample_format.unwrap_or(SampleFormat::S16),
         }
+    }
+
+    /// Convert one decoded frame (of a stream with `file_channels`, in
+    /// `format`) to interleaved `f32`, one or two channels.
+    pub(crate) fn convert(
+        format: SampleFormat,
+        file_channels: usize,
+        planes: &[Vec<u8>],
+        samples: usize,
+    ) -> Vec<f32> {
+        let ch = file_channels.max(1);
+        let out_ch = ch.min(2);
+        let planar = planes.len() > 1 || (format.is_planar() && ch == 1);
+        // Trust the sizes over the declared format where they disagree.
+        let per_plane = if planar { samples } else { samples * ch };
+        let width = planes
+            .first()
+            .and_then(|p| p.len().checked_div(per_plane))
+            .unwrap_or(0);
+        let float = matches!(
+            format,
+            SampleFormat::F32 | SampleFormat::F32P | SampleFormat::F64 | SampleFormat::F64P
+        );
+        let read = |b: &[u8]| -> f32 {
+            match (width, float) {
+                (1, _) => match format {
+                    SampleFormat::S8 => f32::from(b[0] as i8) / 128.0,
+                    _ => (f32::from(b[0]) - 128.0) / 128.0,
+                },
+                (2, _) => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0,
+                (3, _) => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,
+                (4, true) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                (4, false) => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0,
+                (8, _) => {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
+                }
+                _ => 0.0,
+            }
+        };
+        if width == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(samples * out_ch);
+        for i in 0..samples {
+            for c in 0..out_ch {
+                let (plane, at) = if planar {
+                    (planes.get(c).or(planes.first()), i * width)
+                } else {
+                    (planes.first(), (i * ch + c.min(ch - 1)) * width)
+                };
+                let v = plane.and_then(|p| p.get(at..at + width)).map_or(0.0, read);
+                out.push(v);
+            }
+        }
+        out
     }
 
     impl PcmStream for OxideStream {
@@ -398,7 +414,8 @@ mod oxide {
             loop {
                 match self.decoder.receive_frame() {
                     Ok(Frame::Audio(a)) => {
-                        let out = self.convert(&a.data, a.samples as usize);
+                        let out =
+                            convert(self.format, self.file_channels, &a.data, a.samples as usize);
                         if out.is_empty() {
                             continue;
                         }

@@ -77,6 +77,8 @@ struct Ctl {
 
 struct Alsa {
     ctl: Arc<Ctl>,
+    /// The device's buffer, in frames (0 if it didn't say).
+    buffer: u32,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -191,6 +193,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         .ok()?;
     Some(Box::new(Alsa {
         ctl,
+        buffer: buffer.min(RATE as c_ulong) as u32,
         thread: Some(thread),
     }))
 }
@@ -202,6 +205,14 @@ impl Device for Alsa {
 
     fn set_paused(&mut self, paused: bool) {
         self.ctl.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// The device's buffer, which a blocking write keeps about full: a
+    /// period rendered now is heard once what's queued before it has
+    /// played. (Whatever a sound server adds behind the `default` device
+    /// isn't known here.)
+    fn latency(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(f64::from(self.buffer) / f64::from(RATE))
     }
 }
 

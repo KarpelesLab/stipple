@@ -320,6 +320,9 @@ pub(crate) struct Shared {
     group_paused: [AtomicBool; MAX_GROUPS],
     group_names: Mutex<Vec<String>>,
     paused: AtomicBool,
+    /// Plays through a device: its buffers are stamped with the time they
+    /// were asked for, for [`StreamClock`](super::stream::StreamClock)s.
+    pub(crate) realtime: AtomicBool,
     /// A gain over the master volume while the system asks for quieter
     /// sound (see [`session`](super::session)); 1 otherwise.
     duck: AtomicU32,
@@ -349,6 +352,7 @@ impl Shared {
             group_paused: std::array::from_fn(|_| AtomicBool::new(false)),
             group_names: Mutex::new(vec!["master".into(), "music".into(), "effects".into()]),
             paused: AtomicBool::new(false),
+            realtime: AtomicBool::new(false),
             duck: AtomicU32::new(1.0f32.to_bits()),
             next_id: AtomicU64::new(1),
             frames: AtomicU64::new(0),
@@ -369,19 +373,21 @@ impl Shared {
         drop(dead);
     }
 
-    /// Start a voice playing `source`, whose frames run at `source_rate`.
+    /// Start a voice playing `source`, whose frames run at `source_rate`
+    /// (`paused`: held from its first frame until resumed).
     pub(crate) fn play(
         self: &Arc<Self>,
         source: Source,
         source_rate: u32,
         mono: bool,
         p: &PlayParams,
+        paused: bool,
     ) -> Voice {
         self.collect_trash();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(VoiceState {
             playing: AtomicBool::new(true),
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(paused),
             position: AtomicU64::new(0),
             rate: source_rate.max(1),
             seekable: matches!(source, Source::Buffer { .. }),
@@ -405,7 +411,7 @@ impl Shared {
                 done: 0,
                 stop: false,
             }),
-            paused: false,
+            paused,
             hist: [[0.0; 2]; 4],
             frac: 0.0,
             tail: 0,
@@ -714,6 +720,10 @@ pub(crate) struct Renderer {
     voices: Vec<Box<VoiceRt>>,
     pending: Vec<Cmd>,
     group_gain: [f32; MAX_GROUPS],
+    /// The buffer being rendered: when it was asked for (0 without a
+    /// device), and its number.
+    stamp: u64,
+    buffer: u64,
 }
 
 impl fmt::Debug for Renderer {
@@ -739,6 +749,8 @@ impl Renderer {
             voices: Vec::with_capacity(64),
             pending: Vec::with_capacity(64),
             group_gain,
+            stamp: 0,
+            buffer: 0,
         }
     }
 
@@ -746,6 +758,12 @@ impl Renderer {
     pub(crate) fn render(&mut self, out: &mut [f32]) {
         out.fill(0.0);
         let shared = self.shared.clone();
+        self.stamp = if shared.realtime.load(Ordering::Relaxed) {
+            super::stream::stamp()
+        } else {
+            0
+        };
+        self.buffer += 1;
         shared.callbacks.fetch_add(1, Ordering::Relaxed);
         shared
             .frames
@@ -890,6 +908,9 @@ impl Renderer {
             }
             v.done = v.ended || stop;
             v.publish_position();
+            if let Source::Stream(c) = &mut v.source {
+                c.publish(self.stamp, self.buffer);
+            }
         }
     }
 }

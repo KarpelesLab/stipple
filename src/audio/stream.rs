@@ -32,6 +32,76 @@ pub(crate) struct Ring {
     ended: AtomicBool,
     /// The consumer is gone: the producer should stop.
     closed: AtomicBool,
+    /// What the consumer played, for a [`StreamClock`]: three values the
+    /// audio thread writes together, under a sequence number that's odd
+    /// while it writes (the reader tries again), so nobody locks.
+    seq: AtomicU64,
+    /// Frames read as of the output's last buffer.
+    played: AtomicU64,
+    /// Frames read before that buffer.
+    played_before: AtomicU64,
+    /// When that buffer was asked for ([`stamp`]); 0 for a mixer with no
+    /// device, whose audio is played as soon as it's rendered.
+    played_at: AtomicU64,
+}
+
+/// Now, as nanoseconds on a clock of the process's own, plus one (so 0 can
+/// say "no time"): what the mixer stamps a device's buffers with.
+pub(crate) fn stamp() -> u64 {
+    use crate::platform::time::Instant;
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    (Instant::now() - epoch)
+        .as_nanos()
+        .min(u128::from(u64::MAX - 1)) as u64
+        + 1
+}
+
+/// How far a stream has played, read from any thread: what a video shows
+/// its frames against. See [`Audio::play_stream`](super::Audio::play_stream).
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+#[derive(Clone, Debug)]
+pub(crate) struct StreamClock {
+    ring: Arc<Ring>,
+    rate: u32,
+}
+
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+impl StreamClock {
+    /// The time into the stream that has been handed to the output: the
+    /// stream's own frames, so the silence of an underrun, a pause (the
+    /// voice's, its group's, the mixer's) or a stopped output doesn't count.
+    ///
+    /// A device asks for a buffer at a time and plays it over the time that
+    /// follows, so between two buffers this moves on with the clock, as far
+    /// as the last buffer went. An offline mixer's is what was rendered.
+    pub(crate) fn played(&self) -> std::time::Duration {
+        let (played, before, at) = self.ring.read_played();
+        let now = if at == 0 { 0 } else { stamp() };
+        let rate = f64::from(self.rate.max(1));
+        std::time::Duration::from_secs_f64(played_at(played, before, at, now, rate) / rate)
+    }
+}
+
+/// The frames (of a stream at `rate`) played by `now`, given those read by
+/// the end of the last buffer (`played`), those read before it (`before`)
+/// and when it was asked for (`at`; 0: no device, all of it is played).
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn played_at(played: u64, before: u64, at: u64, now: u64, rate: f64) -> f64 {
+    if at == 0 {
+        return played as f64;
+    }
+    let since = now.saturating_sub(at) as f64 * 1e-9 * rate;
+    before as f64 + since.min(played.saturating_sub(before) as f64)
 }
 
 impl Ring {
@@ -44,7 +114,44 @@ impl Ring {
             tail: AtomicUsize::new(0),
             ended: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            played: AtomicU64::new(0),
+            played_before: AtomicU64::new(0),
+            played_at: AtomicU64::new(0),
         })
+    }
+
+    /// Publish what was played. Consumer only.
+    fn write_played(&self, played: u64, before: u64, at: u64) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        self.played.store(played, Ordering::Release);
+        self.played_before.store(before, Ordering::Release);
+        self.played_at.store(at, Ordering::Release);
+        self.seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// (frames played, frames played before the last buffer, its stamp).
+    fn read_played(&self) -> (u64, u64, u64) {
+        let mut tries = 0u32;
+        loop {
+            let seq = self.seq.load(Ordering::Acquire);
+            let v = (
+                self.played.load(Ordering::Acquire),
+                self.played_before.load(Ordering::Acquire),
+                self.played_at.load(Ordering::Acquire),
+            );
+            if seq & 1 == 0 && self.seq.load(Ordering::Acquire) == seq {
+                return v;
+            }
+            // The audio thread is between its two increments: a few
+            // instructions, unless it was descheduled there.
+            tries += 1;
+            if tries > 64 {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
     }
 
     /// Frames there's room for.
@@ -236,6 +343,13 @@ impl Feeder {
 /// The audio thread's end of a music stream.
 pub(crate) struct Consumer {
     ring: Arc<Ring>,
+    /// Frames read from the ring.
+    read: u64,
+    /// The buffer being mixed ([`publish`](Self::publish)'s stamp) and the
+    /// frames read before it.
+    buffer: u64,
+    before: u64,
+    published: u64,
     /// On the web, the decoder runs here, on the audio callback.
     #[cfg(target_arch = "wasm32")]
     feeder: Option<Feeder>,
@@ -274,13 +388,53 @@ impl Consumer {
             }
         }
         match self.ring.pop() {
-            Some(f) => Some(f),
+            Some(f) => {
+                self.read += 1;
+                Some(f)
+            }
             None if self.ring.is_ended() => None,
             None => {
                 underruns.fetch_add(1, Ordering::Relaxed);
                 Some([0.0; 2])
             }
         }
+    }
+}
+
+impl Consumer {
+    fn new(ring: Arc<Ring>, #[cfg(target_arch = "wasm32")] feeder: Option<Feeder>) -> Self {
+        Self {
+            ring,
+            read: 0,
+            buffer: 0,
+            before: 0,
+            published: 0,
+            #[cfg(target_arch = "wasm32")]
+            feeder,
+        }
+    }
+
+    /// The clock of what this plays, at the stream's `rate`.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn clock(&self, rate: u32) -> StreamClock {
+        StreamClock {
+            ring: self.ring.clone(),
+            rate,
+        }
+    }
+
+    /// Tell the clock what was read, after mixing a block of the output's
+    /// buffer stamped `at` ([`stamp`]; 0 without a device).
+    pub(crate) fn publish(&mut self, at: u64, buffer: u64) {
+        if buffer != self.buffer {
+            self.buffer = buffer;
+            self.before = self.published;
+        }
+        self.published = self.read;
+        self.ring.write_played(self.read, self.before, at);
     }
 }
 
@@ -302,15 +456,12 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints) -> Consumer {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Consumer {
-            ring,
-            feeder: (step != Step::Done).then_some(feeder),
-        }
+        Consumer::new(ring, (step != Step::Done).then_some(feeder))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if step == Step::Done {
-            return Consumer { ring };
+            return Consumer::new(ring);
         }
         let spawned = std::thread::Builder::new()
             .name("stipple-music".into())
@@ -326,6 +477,29 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints) -> Consumer {
         if spawned.is_err() {
             ring.set_ended();
         }
-        Consumer { ring }
+        Consumer::new(ring)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_devices_buffer_plays_over_the_time_after_it_was_asked_for() {
+        let rate = 48_000.0;
+        let ms = |n: u64| n * 1_000_000;
+        // A buffer of 480 frames (10 ms), asked for at 1 s, after 4800.
+        let at = |now: u64| played_at(5280, 4800, ms(1000), now, rate);
+        assert_eq!(at(ms(1000)), 4800.0);
+        assert_eq!(at(ms(1005)), 5040.0);
+        assert_eq!(at(ms(1010)), 5280.0);
+        // No further than it went: an output that stopped asking (the app
+        // in the background, an interruption) stops the clock.
+        assert_eq!(at(ms(5000)), 5280.0);
+        // A reader a little behind the stamp.
+        assert_eq!(at(ms(999)), 4800.0);
+        // Without a device, what was rendered is played.
+        assert_eq!(played_at(5280, 4800, 0, 0, rate), 5280.0);
     }
 }

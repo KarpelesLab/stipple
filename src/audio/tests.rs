@@ -725,3 +725,40 @@ fn position_follows_playback_and_seek_jumps() {
     render(&audio, 256);
     assert!(!v.is_playing());
 }
+
+/// A stream played for a video: held until resumed, and its clock counts
+/// the stream's own frames the output took, whatever the output's rate and
+/// whatever holds the voice.
+#[test]
+fn a_streams_clock_counts_what_the_output_played() {
+    let audio = Audio::offline(RATE);
+    // A second at half the output's rate.
+    let src = Sound::from_samples(RATE / 2, 1, vec![0.25; RATE as usize / 2]);
+    let stream = decode::open(src.to_wav().into()).unwrap();
+    let (voice, clock) = audio.play_stream(stream, PlayParams::default(), true);
+    assert!(voice.is_paused());
+    let out = render(&audio, 4800);
+    assert!(out.iter().all(|&x| x == 0.0), "held from its first frame");
+    assert_eq!(clock.played(), Duration::ZERO);
+
+    voice.resume();
+    let out = render(&audio, 4800);
+    assert!(out[..9600].iter().all(|&x| x != 0.0));
+    // 0.1 s, and the three frames the mixer reads ahead to interpolate.
+    let frames = |d: Duration| (d.as_secs_f64() * f64::from(RATE / 2)).round() as u64;
+    assert_eq!(frames(clock.played()), 2400 + 3);
+
+    // Its group paused, the mixer paused: nothing is taken.
+    audio.pause_group(Group::EFFECTS);
+    render(&audio, 4800);
+    audio.resume_group(Group::EFFECTS);
+    audio.pause_all();
+    render(&audio, 4800);
+    audio.resume_all();
+    assert_eq!(frames(clock.played()), 2400 + 3);
+
+    // To the end: all of it, no more.
+    render(&audio, RATE as usize);
+    assert!(!voice.is_playing());
+    assert_eq!(clock.played(), Duration::from_secs(1));
+}
