@@ -84,10 +84,10 @@ impl Pass {
     #[inline]
     pub(super) fn keeps() -> bool {
         #[cfg(test)]
-        if OFF.with(std::cell::Cell::get) {
-            return false;
-        }
-        true
+        let keeps = !OFF.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let keeps = true;
+        keeps
     }
 }
 
