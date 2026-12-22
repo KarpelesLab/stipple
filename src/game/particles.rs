@@ -464,6 +464,7 @@ impl Rng {
 /// }
 /// assert_eq!(smoke.particles(), again.particles());
 /// ```
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct ParticleSystem {
     /// How particles are born and change. It can be changed at any time:
