@@ -164,6 +164,16 @@ never dropped (a `static`, a leaked box) or a process that leaves through
 Android, where the system ends the process without `run` returning (no
 crash has been seen there, and none was looked for).
 
+Run on Linux with VA-API on an NVIDIA GPU, the machine busy: a test
+process that plays the H.264 clip, drops the video and leaves crashed on
+its way out 7 times in 300 before the drop waited (`free(): invalid
+pointer`, or a fault in the driver on the player's thread), and not once
+in 300 since. The example closed by its window while playing left cleanly
+40 times out of 40 both before and after: the crash wasn't reproduced in
+an app, though nothing kept it from happening there. The other
+platforms' decoders are closed by the same thread and the same wait,
+compile-checked only.
+
 On the web the browser plays the `<video>`'s sound and keeps the two
 together itself; `set_volume` and `set_muted` set the element's. A browser
 doesn't let a page start sound before the user has interacted with it: a
