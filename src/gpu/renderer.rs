@@ -706,6 +706,7 @@ mod tests {
             window: std::ptr::null_mut(),
             size: (1, 1),
             content: [0, 0, 1, 1],
+            margin: [0; 4],
             alpha,
         };
         assert_eq!(presented_background(glass, &android(true)), glass);

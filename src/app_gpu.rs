@@ -552,6 +552,20 @@ impl<S: 'static> Pane<S> {
             } else {
                 gpu_dirty(&shown, scale, scale.to_physical(scene.logical_size()))
             };
+            // Android colors the system bars and the window around the
+            // content from the frame's corners, as it does from the
+            // pixmaps its `Surface` takes: a change of them is a whole
+            // present, into the layer with the new color around it.
+            #[cfg(target_os = "android")]
+            let (layer, dirty) = {
+                let height = scale.to_physical(scene.logical_size()).height as i32;
+                let pixel = |x, y| corners::pixel(&scene, background, scale, x, y);
+                if corners::reaches_left(dirty, height) && window.gpu_frame(&pixel) {
+                    (window.gpu_layer().unwrap_or(layer), None)
+                } else {
+                    (layer, dirty)
+                }
+            };
             let scrolls = self.canvas_scrolls.clone();
             let owner = self.gpu.owner();
             let shown = shared::with(which, auto, |g| {
@@ -840,3 +854,5 @@ mod fallback_tests {
 
 #[cfg(all(test, feature = "gpu"))]
 mod auto_tests;
+#[cfg(all(feature = "gpu", any(test, target_os = "android")))]
+mod corners;

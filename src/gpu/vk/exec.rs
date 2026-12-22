@@ -2747,8 +2747,19 @@ impl VkExecutor {
             self.wait()?;
             let (w, h) = self.check_size(plan)?;
             let (want, offset) = match *layer {
-                GpuLayer::Android { size, content, .. } => (size, (content[0], content[1])),
-                _ => ((w, h), (0, 0)),
+                GpuLayer::Android {
+                    size,
+                    content,
+                    margin: [r, g, b, a],
+                    ..
+                } => (
+                    size,
+                    (
+                        (content[0], content[1]),
+                        Some(crate::render::Color::rgba(r, g, b, a)),
+                    ),
+                ),
+                _ => ((w, h), ((0, 0), None)),
             };
             if !self.swaps.contains_key(&key) {
                 let surface = self.create_surface(layer)?;
@@ -2809,7 +2820,7 @@ impl VkExecutor {
         key: usize,
         swap: &mut Swap,
         want: (i32, i32),
-        offset: (i32, i32),
+        (offset, margin): ((i32, i32), Option<crate::render::Color>),
         dirty: Option<[i32; 4]>,
     ) -> Result<(), GpuError> {
         unsafe {
@@ -2900,7 +2911,9 @@ impl VkExecutor {
             let (ox, oy) = (offset.0.clamp(0, ew), offset.1.clamp(0, eh));
             let (cw, ch) = ((ew - ox).min(pw), (eh - oy).min(ph));
             if (ox, oy) != (0, 0) || (cw, ch) != (ew, eh) {
-                let bg = plan.background;
+                // Around the frame: the window's margin color (Android), or
+                // the background.
+                let bg = margin.unwrap_or(plan.background);
                 let a = bg.a as f32 / 255.0;
                 let clear = VkClearValue::color([
                     bg.r as f32 / 255.0 * a,

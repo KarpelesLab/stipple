@@ -1302,14 +1302,15 @@ impl State {
     }
 
     /// Render `plan` into window `key`'s surface `surface` (current) at
-    /// `offset` in it, the rest the background, and swap. `dirty` is what
-    /// changed since the window's last frame (see [`Executor::present`]).
+    /// `offset` in it, the rest `margin` (the background without one), and
+    /// swap. `dirty` is what changed since the window's last frame (see
+    /// [`Executor::present`]).
     unsafe fn present(
         &mut self,
         plan: &mut Plan,
         key: usize,
         surface: EGLSurface,
-        offset: (i32, i32),
+        (offset, margin): ((i32, i32), Option<crate::render::Color>),
         dirty: Option<[i32; 4]>,
     ) -> Result<(), String> {
         unsafe {
@@ -1340,7 +1341,7 @@ impl State {
             glDisable(GL_STENCIL_TEST);
             glDisable(GL_BLEND);
             glColorMask(1, 1, 1, 1);
-            let bg = plan.background;
+            let bg = margin.unwrap_or(plan.background);
             let a = bg.a as f32 / 255.0;
             glClearColor(
                 bg.r as f32 / 255.0 * a,
@@ -1835,13 +1836,20 @@ impl Executor for GlExecutor {
         if let Some((surface, sink)) = crate::gpu::dmabuf_present::sink_of(layer) {
             return with_state(|state| unsafe { state.present_dmabuf(plan, surface, sink, dirty) });
         }
-        let offset = match *layer {
-            GpuLayer::Android { content, .. } => (content[0], content[1]),
-            _ => (0, 0),
+        let place = match *layer {
+            GpuLayer::Android {
+                content,
+                margin: [r, g, b, a],
+                ..
+            } => (
+                (content[0], content[1]),
+                Some(crate::render::Color::rgba(r, g, b, a)),
+            ),
+            _ => ((0, 0), None),
         };
         let key = layer_key(layer).unwrap_or(0);
         with_window(layer, |state, surface| {
-            unsafe { state.present(plan, key, surface, offset, dirty) }.map_err(GpuError::Lost)
+            unsafe { state.present(plan, key, surface, place, dirty) }.map_err(GpuError::Lost)
         })
     }
 

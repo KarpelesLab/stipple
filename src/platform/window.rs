@@ -648,13 +648,16 @@ pub(crate) enum GpuLayer {
     /// The activity's `ANativeWindow` (Android): the window is `size`
     /// pixels, and the app draws in its `content` rectangle (`[x0, y0, x1,
     /// y1]`, clear of the system bars unless edge to edge); the rest shows
-    /// the background. With `alpha` the window is translucent
-    /// (`RGBA_8888`): its frames keep their premultiplied alpha.
+    /// `margin` (straight RGBA: the color the backend last took from a
+    /// frame's corner, see [`Window::gpu_frame`]). With `alpha` the window
+    /// is translucent (`RGBA_8888`): its frames keep their premultiplied
+    /// alpha.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     Android {
         window: *mut std::ffi::c_void,
         size: (i32, i32),
         content: [i32; 4],
+        margin: [u8; 4],
         alpha: bool,
     },
 }
@@ -724,6 +727,18 @@ pub trait Window {
     /// Take the GPU layer away again (the renderer fell back to the CPU):
     /// the [`Surface`]'s frames show from the next present on.
     fn drop_gpu_layer(&self) {}
+
+    /// A frame is about to be presented into the [GPU layer](Self::gpu_layer):
+    /// `pixel` gives the pixel of it at a physical position (straight RGBA,
+    /// as a [`Surface`]'s pixmap would hold it), for a backend that colors
+    /// what is around its frames from them (Android's system bars and the
+    /// window around the content rectangle). Returns whether that changed,
+    /// and so the frame must be presented whole. Default: nothing to color.
+    #[cfg_attr(not(all(feature = "gpu", target_os = "android")), allow(dead_code))]
+    fn gpu_frame(&self, pixel: &dyn Fn(u32, u32) -> Option<[u8; 4]>) -> bool {
+        let _ = pixel;
+        false
+    }
 
     /// Read the system clipboard's text, if any. Default: `None` (backends that
     /// don't implement the clipboard fall back to the in-process mirror).

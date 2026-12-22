@@ -8,7 +8,9 @@
 # The second argument is the API's name as Stipple says it ("Vulkan",
 # "OpenGL ES"). Passes when the app logs that it draws with that API and
 # presents with it to the window, keeps ticking, and doesn't fall back to the
-# CPU; the screenshot lands in the directory.
+# CPU, and the system bars were told what is under them (their icons dark
+# over light content: the backend reads the corners of the GPU's frames as it
+# does the CPU's); the screenshot lands in the directory.
 set -euo pipefail
 
 apk="${1:?usage: test-renderer.sh app.apk API [screenshot-dir]}"
@@ -41,6 +43,7 @@ adb shell am start -W -n "$pkg/android.app.NativeActivity"
 status=0
 wait_for "stipple: drawing with $api" 60 || status=1
 wait_for "stipple: presenting with $api straight to the window" 30 || status=1
+wait_for "Stipple Android: bars (over light content: status|#[0-9a-f]{6})" 10 || status=1
 wait_for "androiddemo: tick 3 " 30 || status=1
 sleep 1
 adb exec-out screencap -p > "$shots/android-$name.png" || true

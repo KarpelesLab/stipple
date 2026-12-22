@@ -1401,17 +1401,18 @@ impl View {
         self.window_size.replace(size) != size
     }
 
-    /// Copy `pixmap` into the window at the content rectangle, filling the rest
-    /// with the background. With `damage` (in the pixmap's pixels), only that
-    /// part is copied, and the window keeps the rest of its last frame.
-    fn present(&self, pixmap: &Pixmap, damage: &[Rect]) {
-        let window = self.window.get();
-        if window.is_null() {
-            return;
-        }
-        let content = self.content_rect();
-        let new_background = pixmap
-            .pixel(0, 0)
+    /// Color what is around a frame from its corners: the window around the
+    /// content rectangle and the system bars from its top-left pixel, or,
+    /// edge to edge, the bars' icons from what is under them. `pixel` reads
+    /// the frame (`size` pixels), a pixmap or what the GPU is about to
+    /// present. Returns whether the color around the content changed.
+    fn frame_corners(
+        &self,
+        pixel: &dyn Fn(u32, u32) -> Option<[u8; 4]>,
+        size: PhysicalSize,
+    ) -> bool {
+        let top = pixel(0, 0);
+        let changed = top
             .is_some_and(|p| self.set_background(translucent::margin_color(p, self.transparent)));
         if self.edge_to_edge {
             // The bars are see-through: their icons go dark over light
@@ -1421,15 +1422,29 @@ impl View {
                     299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) > 128_000
                 })
             };
-            let size = pixmap.size();
-            let bars = (
-                light(pixmap.pixel(0, 0)),
-                light(pixmap.pixel(0, size.height.saturating_sub(1))),
-            );
+            let bars = (light(top), light(pixel(0, size.height.saturating_sub(1))));
             if self.bars_light.replace(Some(bars)) != Some(bars) {
                 self.instance.request(|req| req.bars = Some((0, bars)));
+                // CI looks for this line in logcat.
+                log(&format!(
+                    "Stipple Android: bars over light content: status {} navigation {}",
+                    bars.0, bars.1
+                ));
             }
         }
+        changed
+    }
+
+    /// Copy `pixmap` into the window at the content rectangle, filling the rest
+    /// with the background. With `damage` (in the pixmap's pixels), only that
+    /// part is copied, and the window keeps the rest of its last frame.
+    fn present(&self, pixmap: &Pixmap, damage: &[Rect]) {
+        let window = self.window.get();
+        if window.is_null() {
+            return;
+        }
+        let content = self.content_rect();
+        let new_background = self.frame_corners(&|x, y| pixmap.pixel(x, y), pixmap.size());
         // The part of the window to redraw: the damage, moved to the content's
         // place, or everything.
         let mut dirty = (!damage.is_empty() && !new_background).then(|| {
@@ -1571,6 +1586,8 @@ impl View {
         let light = 299 * r + 587 * g + 114 * b > 128_000;
         self.instance
             .request(|req| req.bars = Some((argb, (light, light))));
+        // CI looks for this line in logcat.
+        log(&format!("Stipple Android: bars #{:06x}", argb & 0xff_ffff));
         true
     }
 }
@@ -1586,6 +1603,7 @@ fn release_gpu(window: *mut c_void) {
         window,
         size: (0, 0),
         content: [0; 4],
+        margin: [0; 4],
         alpha: false,
     });
 }
@@ -1692,7 +1710,7 @@ impl Window for AndroidWindow {
     fn gpu_layer(&self) -> Option<crate::platform::GpuLayer> {
         // The window itself: a GPU renderer makes its swapchain (or EGL
         // surface) on it, sized to the whole window, and draws the frame at
-        // the content rectangle.
+        // the content rectangle, the margin color around it.
         let window = self.view.window.get();
         if window.is_null() {
             return None;
@@ -1702,8 +1720,14 @@ impl Window for AndroidWindow {
             window,
             size: self.view.window_size.get(),
             content: [r.left, r.top, r.right, r.bottom],
+            margin: self.view.background.get(),
             alpha: self.view.transparent,
         })
+    }
+    fn gpu_frame(&self, pixel: &dyn Fn(u32, u32) -> Option<[u8; 4]>) -> bool {
+        // As `present` does from a pixmap: the GPU's frame is at the content
+        // rectangle, the rest of the window in the color of its corner.
+        self.view.frame_corners(pixel, self.view.inner_size())
     }
     fn create_surface(&self) -> Box<dyn Surface> {
         Box::new(AndroidSurface {
