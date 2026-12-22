@@ -494,6 +494,38 @@ pub(crate) fn system_fallback_for(c: char, tried: &[&str]) -> Option<&'static st
     candidates.iter().copied().find(|g| !tried.contains(g))
 }
 
+/// [`Face::stable_id`], kept per face: the id hashes the font's header
+/// (256 bytes, about a thousand instructions) on every call, and drawing
+/// asks for it several times per glyph (the outline cache, the rasterizer's
+/// cache key, whether the face has color glyphs). Faces are told apart by
+/// [`Face::id`], which is unique to each loaded face for the life of the
+/// process.
+pub(crate) fn stable_id(face: &Face) -> u64 {
+    use std::cell::RefCell;
+    /// More faces than any text mixes; started over past it.
+    const MAX_FACES: usize = 256;
+    thread_local! {
+        static IDS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+    let id = face.id();
+    IDS.with(|ids| {
+        let mut ids = ids.borrow_mut();
+        if let Some(at) = ids.iter().position(|&(k, _)| k == id) {
+            // The face asked about last is asked about next, mostly.
+            ids.swap(0, at);
+            return ids[0].1;
+        }
+        let stable = face.stable_id();
+        if ids.len() >= MAX_FACES {
+            ids.clear();
+        }
+        ids.push((id, stable));
+        let last = ids.len() - 1;
+        ids.swap(0, last);
+        stable
+    })
+}
+
 fn next_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
@@ -920,6 +952,23 @@ impl Font {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_stable_id_is_the_faces_own() {
+        let Some(a) = Font::system_default() else {
+            return;
+        };
+        let b = a.bold();
+        // Asked in turn, again and again: each face's own id every time,
+        // whichever was asked about last.
+        for _ in 0..3 {
+            for font in [&a, &b] {
+                let chain = font.chain();
+                let face = chain.primary();
+                assert_eq!(stable_id(face), face.stable_id());
+            }
+        }
+    }
 
     fn style(weight: u16, italic: bool) -> FontStyle {
         FontStyle {

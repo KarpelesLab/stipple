@@ -50,7 +50,7 @@ fn lock<T>(m: &Mutex<Option<T>>) -> std::sync::MutexGuard<'_, Option<T>> {
 }
 
 fn has_color(face: &oxideav_scribe::Face) -> bool {
-    let id = face.stable_id();
+    let id = crate::render::font::stable_id(face);
     if let Some(&b) = lock(&HAS_COLOR).as_ref().and_then(|m| m.get(&id)) {
         return b;
     }
@@ -82,7 +82,7 @@ pub(crate) fn color_glyph(
     }
     let fg = u32::from_be_bytes([foreground.r, foreground.g, foreground.b, foreground.a]);
     let key = (
-        face.stable_id(),
+        crate::render::font::stable_id(face),
         glyph,
         (size * 64.0).round() as u32,
         (size * scale * 64.0).round() as u32,

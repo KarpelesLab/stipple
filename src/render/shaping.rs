@@ -140,7 +140,7 @@ fn default_ligatures(font: &oxideav_ttf::Font<'_>) -> Vec<u16> {
 }
 
 fn face_shaping(face: &oxideav_scribe::Face) -> Arc<FaceShaping> {
-    let id = face.stable_id();
+    let id = crate::render::font::stable_id(face);
     let mut cache = FACES.lock().unwrap_or_else(|e| e.into_inner());
     let map = cache.get_or_insert_with(HashMap::new);
     if let Some(l) = map.get(&id) {

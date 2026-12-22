@@ -159,7 +159,13 @@ const MAX_OUTLINES: usize = 8192;
 pub(crate) fn outline(font: &Font, face_idx: u16, glyph: u16, size: f64) -> Option<Node> {
     let chain = font.chain();
     let face = chain.face(face_idx);
-    with_outline(face, face.stable_id(), glyph, size, |n, _| n.clone())
+    with_outline(
+        face,
+        crate::render::font::stable_id(face),
+        glyph,
+        size,
+        |n, _| n.clone(),
+    )
 }
 
 /// `f` of the outline of `glyph` of `face` (whose `stable_id` is `id`: it
@@ -365,7 +371,7 @@ impl Scene {
                                 .with_child(node),
                         )),
                         ColorGlyph::Bitmap(pixmap, rect) => {
-                            let face = chain.face(g.face_idx).stable_id();
+                            let face = crate::render::font::stable_id(chain.face(g.face_idx));
                             let rect = rect.translate(crate::geometry::Vec2::new(
                                 at as f64,
                                 pen.y + g.y_offset as f64,
@@ -382,7 +388,7 @@ impl Scene {
                         let synth = font.synthesis(g.face_idx);
                         faces.push(RunFace {
                             idx: g.face_idx,
-                            id: face.stable_id(),
+                            id: crate::render::font::stable_id(face),
                             synth,
                             base: glyph_cache_key(face, 0, run.size, synth),
                         });

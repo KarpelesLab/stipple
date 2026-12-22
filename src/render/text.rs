@@ -849,7 +849,7 @@ pub(crate) fn glyph_cache_key(face: &Face, glyph_id: u16, size_px: f64, synth: S
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     b"stipple.glyph.v2".hash(&mut h);
-    face.stable_id().hash(&mut h);
+    crate::render::font::stable_id(face).hash(&mut h);
     glyph_id.hash(&mut h);
     ((size_px * 256.0).round() as u32).hash(&mut h);
     synth.hash(&mut h);
@@ -1788,7 +1788,12 @@ impl Scene {
                                     origin.x + lx + x as f64,
                                     baseline + g.y_offset as f64,
                                 ));
-                                bitmaps.push((at, gface.stable_id(), g.glyph_id, pixmap));
+                                bitmaps.push((
+                                    at,
+                                    crate::render::font::stable_id(gface),
+                                    g.glyph_id,
+                                    pixmap,
+                                ));
                             }
                             ColorGlyph::Bitmap(..) => {}
                         }
