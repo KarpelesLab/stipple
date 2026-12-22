@@ -1043,6 +1043,12 @@ fn available(
     width: f64,
     min: f64,
 ) -> Option<Vec<(f64, f64)>> {
+    // A region with no width has nothing to block: its text goes down it
+    // as it would with no objects (and no band further down would do
+    // better, however far).
+    if width <= 0.0 {
+        return None;
+    }
     let mut blocked = Vec::new();
     for p in placed {
         p.block(top, bottom, width, &mut blocked);

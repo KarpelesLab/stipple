@@ -612,3 +612,25 @@ fn positioned_objects_keep_their_place_relative_to_their_paragraph() {
         .float_rects()[0];
     assert_eq!((r.max_x(), r.min_y()), (300.0, 0.0));
 }
+
+#[test]
+fn text_around_an_object_in_no_width_is_laid_out() {
+    use crate::core::{BoxStyle, Element};
+    let Some(font) = font() else { return };
+    // No band has room for a segment, however far down: the text goes down
+    // the region as it would alone (this used to look further down forever).
+    for item in [FlowItem::float_left(), FlowItem::at(Point::new(30.0, 20.0))] {
+        for child in [
+            Element::boxed(BoxStyle::default()).aspect_ratio(1.5),
+            Element::boxed(BoxStyle::default()).width(40.0).height(20.0),
+        ] {
+            let el = Element::flow_text(Element::text(LOREM, 14.0, Color::rgb(0, 0, 0)))
+                .flow_child(item.clone(), child);
+            for width in [0.0, 5.0, 40.0] {
+                let node =
+                    crate::core::layout(&el, Rect::from_xywh(0.0, 0.0, width, 0.0), Some(&font));
+                assert_eq!(node.children.len(), 2);
+            }
+        }
+    }
+}
