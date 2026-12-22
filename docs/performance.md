@@ -286,6 +286,40 @@ python3 tools/bench/run_web.py --out target/bench                 # software, we
 python3 tools/bench/run_web.py --renderer software --swiftshader  # as on CI: no GPU, SwiftShader
 ```
 
+### A frame's layout and text, December 2026
+
+Between the baselines of 16 November (`dca8f97`) and 23 December, `hover`
+and `type_char` on the software renderer had grown by 12% and 25% in
+instructions (callgrind, per iteration; a `type_char` iteration is two
+frames). Three things, found and fixed on Linux (a Threadripper 9970X, the
+benchmark pinned to four cores, medians of three to five runs):
+
+- **A face's id hashed for every glyph.** `Face::stable_id` hashes 256
+  bytes of the font; drawing asked for it twice per glyph, and a third time
+  since color glyphs. It is kept per face now, and so is a glyph's cache key
+  (a SipHash over five fields).
+- **Elements measured again and again.** Laying a tree out measured each
+  element once for every container above it, with its subtree: about 5900
+  measurements a frame of the benchmark's window, 2300 of them of text.
+  `measure` keeps the last space and size on the element for the pass under
+  way, which is also what the window's content limits (new since the
+  baseline, and measured again whenever the text changes) cost less for.
+- **Two allocations per stack** to say that no child keeps an aspect ratio.
+
+| | `dca8f97` | before | after |
+|---|---|---|---|
+| `hover`, instructions | 16.2 M | 18.1 M | 12.3 M |
+| `type_char`, instructions (two frames) | 29.2 M | 36.6 M | 23.2 M |
+| `hover` | 1.03 ms | 1.15 ms | 0.82 ms |
+| `type_char` | 0.92 ms | 1.15 ms | 0.78 ms |
+| `scroll_list` | 3.21 ms | 3.53 ms | 3.16 ms |
+| `first_frame_1x` | 6.0 ms | 6.8 ms | 6.2 ms |
+| `theme_switch` | 5.7 ms | 6.2 ms | 5.8 ms |
+
+No other scenario of the software run got slower by more than 2%
+(`first_frame_2x`, within the noise of three runs); `startup` and the
+canvas scenarios are 6 to 14% faster.
+
 ### Baselines and budgets
 
 `tools/bench/compare.py` compares a run with its baseline,
