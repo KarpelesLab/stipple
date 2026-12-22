@@ -37,7 +37,7 @@ use stipple::game::{
 };
 use stipple::platform::time::Instant;
 use stipple::prelude::*;
-use stipple::render::{ImageOptions, Scene, SoftwareRenderer};
+use stipple::render::{BlendMode, ImageOptions, Scene, SoftwareRenderer};
 
 const GAME: CanvasId = CanvasId(1);
 const TILE: u32 = 16;
@@ -305,7 +305,7 @@ struct Game {
     /// Dust kicked up while the hero walks: solid squares.
     dust: ParticleSystem,
     /// Sparkles bursting from a coin the hero passes: frames of the sheet,
-    /// animated over each particle's life.
+    /// animated over each particle's life, additive.
     sparks: ParticleSystem,
     vp: PixelViewport,
     cam: Camera2D,
@@ -388,7 +388,9 @@ impl Game {
                 Color::rgba(255, 180, 60, 0),
             ])
             .sprite(&sheet, SPARK..SPARK + 4)
-            .pixel_art();
+            .pixel_art()
+            // Light: they brighten the sky and each other.
+            .additive();
         Self {
             dust: ParticleSystem::new(dust, 64).seed(1),
             sparks: ParticleSystem::new(sparks, 128).seed(2),
@@ -712,6 +714,9 @@ fn bench() {
     .at(Point::new(W / 2.0, H / 2.0));
     particles.burst(SPRITES);
     particles.prewarm(1.0, 1.0 / 60.0);
+    // The same particles, adding to what is under them.
+    let mut glowing = particles.clone();
+    glowing.emitter.blend = BlendMode::Add;
 
     let pixels = PixelViewport::new(640, 360).background(Color::rgb(40, 60, 90));
 
@@ -798,6 +803,14 @@ fn bench() {
             Box::new(|s: &mut Scene| {
                 s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
                 particles.draw(s);
+            }),
+        ),
+        (
+            "particles: the same, additive (one blend scope)",
+            10,
+            Box::new(|s: &mut Scene| {
+                s.draw_image_with(Rect::from_xywh(0.0, 0.0, W, H), &bg, &ImageOptions::new());
+                glowing.draw(s);
             }),
         ),
         (

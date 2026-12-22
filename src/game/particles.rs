@@ -9,7 +9,7 @@
 
 use crate::game::SpriteSheet;
 use crate::geometry::{Point, Rect, Size, Vec2};
-use crate::render::{Color, ImageOptions, Pixmap, Scene};
+use crate::render::{BlendMode, Color, ImageOptions, Pixmap, Scene};
 use std::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
@@ -132,9 +132,10 @@ pub struct ParticleEmitter {
     /// Draw upright particles on whole units, at least one across: pixel
     /// art that doesn't shimmer, and the renderers' fastest paths.
     pub snap: bool,
-    // A blend mode (additive for fire and sparks) goes here once the
-    // renderers have one: a field, a builder, and `ParticleSystem::draw`
-    // passing it on with each particle. Everything is source-over until then.
+    /// How the particles are combined with what is under them
+    /// ([`BlendMode::Normal`]: drawn over it; [`BlendMode::Add`] for fire,
+    /// sparks and glows, which brighten it and each other).
+    pub blend: BlendMode,
 }
 
 impl Default for ParticleEmitter {
@@ -164,6 +165,7 @@ impl ParticleEmitter {
             look: ParticleLook::Square,
             nearest: false,
             snap: false,
+            blend: BlendMode::Normal,
         }
     }
 
@@ -283,6 +285,21 @@ impl ParticleEmitter {
         self
     }
 
+    /// Combine the particles with what is under them by `mode` (see
+    /// [`blend`](Self::blend)). A system draws all its particles in one
+    /// [blend scope](Scene::push_blend).
+    pub fn blend(mut self, mode: BlendMode) -> Self {
+        self.blend = mode;
+        self
+    }
+
+    /// Particles that add their light to what is under them and to each
+    /// other ([`BlendMode::Add`]): fire, sparks, glows. Black adds nothing,
+    /// so a color fading to black fades out, as one fading to no alpha does.
+    pub fn additive(self) -> Self {
+        self.blend(BlendMode::Add)
+    }
+
     /// Every length multiplied by `k` (speeds, the acceleration, sizes and
     /// the shape): a preset made for a window, at a 320×180 frame's scale.
     pub fn scaled(mut self, k: f64) -> Self {
@@ -297,7 +314,9 @@ impl ParticleEmitter {
         self
     }
 
-    /// A preset: sparks thrown every way, falling and fading. It emits
+    /// A preset: sparks thrown every way, falling and fading, adding their
+    /// light to what is under them ([`additive`](Self::additive);
+    /// `.blend(BlendMode::Normal)` draws them over it instead). It emits
     /// nothing by itself: call [`ParticleSystem::burst`].
     pub fn burst() -> Self {
         Self::new()
@@ -313,6 +332,7 @@ impl ParticleEmitter {
                 Color::rgb(255, 196, 60),
                 Color::rgba(255, 110, 20, 0),
             ])
+            .additive()
     }
 
     /// A preset: a jet thrown upward that falls back.
@@ -654,9 +674,28 @@ impl ParticleSystem {
     ///
     /// Each is one primitive: a solid rect, a round rect, or an image
     /// region of the look's image, so on a GPU renderer the particles of a
-    /// system batch as sprites from one sheet do. Draw it inside a
+    /// system batch as sprites from one sheet do. With a
+    /// [blend mode](ParticleEmitter::blend) other than `Normal`, they are
+    /// all in one [blend scope](Scene::push_blend): on a GPU, one change of
+    /// state before the system's draw call and one after, whatever the
+    /// number of particles. Draw it inside a
     /// [`Camera2D`](crate::game::Camera2D) for particles in the world.
     pub fn draw(&self, scene: &mut Scene) -> usize {
+        let e = &self.emitter;
+        // One scope for the whole system (a scope left empty draws nothing).
+        let blended = e.blend != BlendMode::Normal;
+        if blended {
+            scene.push_blend(e.blend);
+        }
+        let drawn = self.draw_particles(scene);
+        if blended {
+            scene.pop_blend();
+        }
+        drawn
+    }
+
+    /// The particles' primitives, in the blend mode `scene` is in.
+    fn draw_particles(&self, scene: &mut Scene) -> usize {
         let e = &self.emitter;
         let mut base = ImageOptions::new();
         if e.nearest {
@@ -670,7 +709,6 @@ impl ParticleSystem {
             if color.a == 0 || !w.is_finite() || w <= 0.0 {
                 continue;
             }
-            // The blend mode would be passed on here, with each primitive.
             match &e.look {
                 ParticleLook::Square | ParticleLook::Circle => {
                     if e.snap {
@@ -1108,7 +1146,10 @@ mod tests {
             let mut scene = Scene::new(Size::new(160.0, 120.0));
             let drawn = s.draw(&mut scene);
             assert!(drawn > 0 && drawn <= s.len(), "{name}");
-            assert_eq!(scene.primitive_count(), drawn, "{name}");
+            // One more for a blend scope, which the scene holds as one.
+            let scope = usize::from(s.emitter.blend != BlendMode::Normal);
+            assert_eq!(scope, usize::from(name == "burst"), "{name}");
+            assert_eq!(scene.primitive_count(), drawn + scope, "{name}");
             let out = render(name, scene);
             let lit = (0..120)
                 .flat_map(|y| (0..160).map(move |x| (x, y)))
@@ -1116,5 +1157,132 @@ mod tests {
                 .count();
             assert!(lit > 20, "{name}: {lit} pixels");
         }
+    }
+
+    /// One still square of `color`, 4 across, at (4, 4).
+    fn one_square(color: Color) -> ParticleEmitter {
+        ParticleEmitter::new()
+            .lifetime(1.0, 1.0)
+            .color(color)
+            .pixel_art()
+    }
+
+    #[test]
+    fn additive_particles_brighten_what_is_under_them() {
+        let grey = Color::rgb(100, 100, 100);
+        let frame = |e: ParticleEmitter| {
+            let mut s = ParticleSystem::new(e, 4);
+            s.burst_at(Point::new(4.0, 4.0), 1);
+            // A second one over half of the first.
+            s.burst_at(Point::new(6.0, 4.0), 1);
+            let mut scene = Scene::new(Size::new(16.0, 8.0));
+            scene.fill_rect(Rect::from_xywh(0.0, 0.0, 16.0, 8.0), grey);
+            assert_eq!(s.draw(&mut scene), 2);
+            // What is drawn after the system is drawn normally again.
+            scene.fill_rect(Rect::from_xywh(12.0, 0.0, 4.0, 8.0), Color::rgb(1, 2, 3));
+            scene
+        };
+        let color = Color::rgb(50, 60, 0);
+        assert_eq!(one_square(color).blend, BlendMode::Normal);
+        let over = render("blend_normal", frame(one_square(color)));
+        assert_eq!(px(&over, 3, 4), [50, 60, 0, 255], "drawn over the grey");
+        assert_eq!(px(&over, 5, 4), [50, 60, 0, 255]);
+        assert_eq!(px(&over, 10, 4), [100, 100, 100, 255]);
+        let e = one_square(color).additive();
+        assert_eq!(e.blend, BlendMode::Add);
+        let add = render("blend_add", frame(e));
+        assert_eq!(px(&add, 3, 4), [150, 160, 100, 255], "added to the grey");
+        assert_eq!(px(&add, 5, 4), [200, 220, 100, 255], "and to each other");
+        assert_eq!(px(&add, 7, 4), [150, 160, 100, 255]);
+        assert_eq!(px(&add, 10, 4), [100, 100, 100, 255], "nothing elsewhere");
+        assert_eq!(px(&add, 13, 4), [1, 2, 3, 255], "the scope has ended");
+        // Half the alpha adds half the light.
+        let half = one_square(Color::rgba(50, 60, 0, 128)).additive();
+        let add = render("blend_add_half", frame(half));
+        assert_eq!(px(&add, 3, 4), [125, 130, 100, 255]);
+        // Multiply darkens.
+        let e = one_square(Color::rgb(128, 255, 0)).blend(BlendMode::Multiply);
+        let mul = render("blend_multiply", frame(e));
+        assert_eq!(px(&mul, 3, 4), [50, 100, 0, 255]);
+        // A system with nothing to draw leaves no scope behind.
+        let s = ParticleSystem::new(ParticleEmitter::burst(), 4);
+        let mut scene = Scene::new(Size::new(16.0, 8.0));
+        assert_eq!(s.draw(&mut scene), 0);
+        assert_eq!(scene.primitive_count(), 0);
+        assert!(!scene.has_effects());
+    }
+
+    /// A frame's GPU draw calls and state changes, in order, as the GPU
+    /// renderers' lowering and batching make them: `"8 quads"` for a draw
+    /// call of that many boxes and textured quads, `"Add"` for a change of
+    /// blend mode, `"path"` for a path's stencil-and-cover.
+    #[cfg(feature = "gpu")]
+    fn gpu_calls(scene: &Scene) -> Vec<String> {
+        use crate::gpu::batch::{Cmd, QUAD_VERTICES};
+        use crate::gpu::ops::{self, Op, RasterCache};
+        let size = scene.logical_size();
+        let physical = PhysicalSize::new(size.width as u32, size.height as u32);
+        let plan = ops::plan(scene, Color::BLACK, physical, &mut RasterCache::default());
+        plan.cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::Quads(q) => format!("{} quads", q.count as usize / QUAD_VERTICES),
+                Cmd::Op(i) => match &plan.ops[*i] {
+                    Op::Blend(mode) => format!("{mode:?}"),
+                    Op::Path { .. } => "path".into(),
+                    other => panic!("{other:?}"),
+                },
+            })
+            .collect()
+    }
+
+    /// A 64×64 sheet of sixteen 16×16 frames, white.
+    #[cfg(feature = "gpu")]
+    fn white_sheet() -> SpriteSheet {
+        let image = Pixmap::from_rgba8(PhysicalSize::new(64, 64), vec![255; 64 * 64 * 4]);
+        SpriteSheet::grid(Arc::new(image), 16, 16)
+    }
+
+    /// 200 particles of `e` spread over a 400×300 frame, half a second old.
+    #[cfg(feature = "gpu")]
+    fn spread(e: ParticleEmitter) -> ParticleSystem {
+        let e = e
+            .lifetime(2.0, 4.0)
+            .speed(0.0, 20.0)
+            .direction(0.0, TAU)
+            .size(12.0, 6.0)
+            .shape(EmitShape::Rect(Size::new(360.0, 260.0)));
+        let mut s = ParticleSystem::new(e, 200).at(Point::new(200.0, 150.0));
+        s.burst(200);
+        s.prewarm(0.5, DT);
+        s
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn a_blended_system_is_one_draw_call_between_two_state_changes() {
+        let sheet = white_sheet();
+        let sprites = ParticleEmitter::new()
+            .rotation(0.0, TAU)
+            .spin(-2.0, 2.0)
+            .fade(Color::WHITE, Color::rgba(255, 160, 80, 120))
+            .sprite(&sheet, 0..16);
+        let frame = |e: ParticleEmitter| {
+            let mut scene = Scene::new(Size::new(400.0, 300.0));
+            scene.fill_rect(
+                Rect::from_xywh(0.0, 0.0, 400.0, 300.0),
+                Color::rgb(20, 30, 40),
+            );
+            assert_eq!(spread(e).draw(&mut scene), 200);
+            gpu_calls(&scene)
+        };
+        // Source-over: the particles join the background's draw call.
+        assert_eq!(frame(sprites.clone()), ["201 quads"]);
+        // Additive: still one draw call for the 200, and the mode set
+        // before it and set back after it, once each.
+        assert_eq!(
+            frame(sprites.additive()),
+            ["1 quads", "Add", "200 quads", "Normal"]
+        );
     }
 }
