@@ -3497,6 +3497,23 @@ game needs on top:
   check fails `spritedemo@gpu` if a frame after the warm-up uploads a
   texture. See [games.md](docs/games.md#on-the-gpu).*
 
+- ✅ Particles: an emitter (a rate and bursts, lifetimes, a direction, spread
+  and speed, gravity and drag, sizes and colors over life, rotation and spin,
+  born at a point, in a rect or a disc) and a system that steps and draws
+  them, as solid squares, discs or frames of a sprite sheet.
+  *`game::ParticleEmitter` (presets `burst`, `fountain`, `smoke`, `snow`) and
+  `game::ParticleSystem`: a pool of a fixed capacity (nothing allocated after
+  `new`), its own seeded generator and no clock, so the same seed and steps
+  give the same particles; fractional rates add up across steps; `is_alive`
+  says when no frame is needed. Unit-tested (determinism, lifetimes, the
+  capacity, the rate, aliveness) and drawn through the software renderer in
+  golden-pixel tests. In `spritedemo` (dust, coin sparkles): its `--selftest`
+  run under Xvfb on Vulkan (an RTX 5080), GLES (llvmpipe) and the software
+  renderer, uploading nothing after the warm-up; `--bench` draws 2000 sheet
+  particles in the one draw call sprites take (Vulkan and GLES, offscreen).
+  Source-over only: no additive blending yet. See
+  [games.md](docs/games.md#particles).*
+
 #### 9d — Audio
 - ✅ Audio output on every platform, each through the OS's own API with
   hand-written FFI: CoreAudio (`AudioUnit`) on macOS and iOS, WASAPI on

@@ -15,8 +15,8 @@ that are a game's own:
 - **Actions** ([below](#actions)): "jump", "move left", bound to inputs the
   player can change and save.
 - **Drawing** ([below](#drawing)): sprite sheets and animations, tilemaps, a
-  camera, and pixel art scaled by whole numbers, on fast blit paths, or all
-  on the GPU when a GPU renderer draws the window.
+  camera, particles, and pixel art scaled by whole numbers, on fast blit
+  paths, or all on the GPU when a GPU renderer draws the window.
 - **Game UI** ([below](#game-ui)): a game theme, menus driven by the
   keyboard and gamepads, settings rows (volume, rebinding, display), a HUD
   and dialogue boxes.
@@ -483,11 +483,114 @@ fn paint(w: &World, c: &mut Canvas) {
 
 The `spritedemo` example is a complete scene: a sprite sheet painted pixel by
 pixel at startup, a hero walking over a tilemap at 320×180 with the camera
-following, coins spinning, clouds in parallax, a click to send the hero
-somewhere (through `pointer_to_virtual` and `screen_to_world`), and the frame
+following, coins spinning, clouds in parallax, dust at the hero's boots and
+sparkles from each coin they pass ([particles](#particles)), a click to send
+the hero somewhere (through `pointer_to_virtual` and `screen_to_world`), and the frame
 rate printed every second. `spritedemo --png FILE` renders a frame
 off-screen; `spritedemo --selftest` runs 240 frames in a window and prints
 the frame rate and what drew them.
+
+### Particles
+
+Sparkles when a building is finished, coins bursting from a chest, smoke,
+snow: many small short-lived things, each with a position, a velocity and
+an age. A `ParticleEmitter` says how they are born and how they change over
+their lives; a `ParticleSystem` holds the live ones, steps them and draws
+them.
+
+```rust
+use stipple::game::{ParticleEmitter, ParticleSystem};
+use stipple::geometry::{Point, Size};
+use stipple::render::{Color, Scene};
+
+// Sparks thrown up and out, falling back, fading from yellow to nothing.
+let sparks = ParticleEmitter::new()
+    .lifetime(0.4, 0.8)
+    .direction(-std::f64::consts::FRAC_PI_2, 1.2)
+    .speed(80.0, 160.0)
+    .gravity(300.0)
+    .size(4.0, 1.0)
+    .fade(Color::rgb(255, 230, 90), Color::rgba(255, 120, 0, 0));
+let mut system = ParticleSystem::new(sparks, 256).seed(7);
+
+// When something happens:
+system.burst_at(Point::new(100.0, 80.0), 20);
+// In the update, once per fixed step:
+system.step(1.0 / 60.0);
+// In the canvas's paint (inside the camera, for particles in the world):
+let mut scene = Scene::new(Size::new(320.0, 180.0));
+system.draw(&mut scene);
+// Nothing left to step or draw: no frame is needed for it.
+if !system.is_alive() { /* don't repaint on its account */ }
+```
+
+The emitter's fields are public, each with a builder method. Lengths are in
+the units of the scene drawn into, times in seconds, angles in radians
+clockwise on screen from the x axis (`-FRAC_PI_2` is up); a range is `(least,
+most)`, and each particle draws its own value between the two.
+
+| | |
+|---|---|
+| `rate` | Particles a second while the system's `emitting` is on. 0 for bursts only. |
+| `lifetime` | How long a particle lives (a range). |
+| `direction(angle, spread)`, `speed` | The velocity it sets off with: within an arc of `spread` centered on `angle` (`TAU`: every way), at a speed in a range. |
+| `acceleration`, `gravity(g)` | A constant acceleration. |
+| `drag` | How fast it loses its speed (the fraction lost per second, for small values). |
+| `size(start, end)`, `size_variation` | Its size at birth and at death (a square's side, a disc's diameter, a sprite's width), and how much sizes differ between particles. |
+| `color`, `fade(start, end)`, `gradient([…])` | Its color over its life, as stops spread evenly. A sprite is tinted by it; the alpha fades the particle. |
+| `rotation`, `spin` | The angle a sprite is born turned by and how fast it turns (ranges). |
+| `shape` | Where particles are born about the system's position: `EmitShape::Point`, `Rect(size)` (a zero height makes a line), `Circle(radius)`. |
+| `look` | What a particle is drawn as: `ParticleLook::Square` (the default), `Circle` (`.circles()`), or frames of a sprite sheet (`.sprite(&sheet, frames)`: one frame, or several played once over the particle's life). |
+| `pixel_art()` | Sprites sampled nearest, and upright particles drawn on whole units, at least one across. |
+
+`ParticleEmitter::burst()`, `fountain()`, `smoke()` and `snow(width)` are
+presets to start from; they are sized for a window, and `.scaled(k)`
+multiplies every length (`.scaled(0.25)` for a 320×180 frame).
+
+The system:
+
+- **Emitting.** `position` is where particles are born (move it to trail
+  something); `emitting` turns the rate on and off. `burst(n)` bears `n`
+  particles at once and `burst_at(point, n)` somewhere else, so one system
+  serves every coin on screen. A rate that isn't a whole number of
+  particles per step adds up across steps (25 a second at 60 Hz is 5 every
+  12 steps), and particles born within a step have already moved by the
+  part of the step they were alive for, so a stream is even whatever the
+  step. `prewarm(seconds, dt)` runs a system ahead, for snow that should
+  already be falling.
+- **Repeatable.** A system has its own random numbers (`.seed(n)`; SplitMix64)
+  and reads no clock: the same emitter, seed and calls give the same
+  particles, exactly, so a test or a `--selftest` can compare a frame. Step
+  it with the game's fixed `dt` ([above](#a-fixed-time-step)). Give systems
+  that run side by side different seeds.
+- **A pool.** `ParticleSystem::new(emitter, capacity)` allocates room for
+  `capacity` particles once. Stepping, bursting and drawing allocate
+  nothing more; a particle due when the pool is full isn't born (`burst`
+  returns how many were).
+- **Alive or not.** `is_alive()` is true while a particle lives or a rate is
+  emitting. When it is false there is nothing to step or draw: don't
+  `frame.repaint` on its account, so a game where nothing moves draws no
+  frames.
+- **Drawing.** `draw(scene)` draws the particles oldest first and returns
+  how many it drew. Each is one primitive: a solid rect, a round rect, or
+  an image region of the sheet, tinted and turned through `ImageOptions`.
+  Sprite particles are regions of the sheet's one texture, so on a GPU
+  renderer they batch as sprites do, and upload nothing. `particles()` gives
+  the live `Particle`s (position, velocity, age, lifetime, rotation) to draw
+  them some other way.
+
+Particles are drawn source-over, like everything else today; there is no
+additive blending yet.
+
+In `spritedemo` the dust is a system of squares with a rate, switched on
+while the hero moves, and the sparkles are a system of four sheet frames
+played over each particle's life, burst from each coin passed. `spritedemo
+--bench` has a case drawing 2000 particles from its sheet, turned and tinted:
+with the background, 2 draw calls on Vulkan and GLES (an RTX 5080: 0.45 and
+1.5 ms), like the plain sprite cases; 47 ms on the software renderer, the cost
+of 2000 turned bilinear regions (upright particles take the fast blits).
+`spritedemo --selftest` still fails if a GPU frame uploads anything, now with
+both systems in the scene.
 
 ### How it draws, and what it costs
 
