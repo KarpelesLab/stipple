@@ -262,9 +262,10 @@ fn min_height(el: &Element, width: f64, font: Option<&Font>) -> f64 {
             children
                 .iter()
                 .zip(&spans)
-                .zip(sizes.iter().zip(&aspect))
-                .map(|((c, span), (m, &settled))| {
-                    if settled {
+                .zip(&sizes)
+                .enumerate()
+                .map(|(k, ((c, span), m))| {
+                    if aspect.has(k) {
                         m.height
                     } else {
                         min_height(c, span.length, font)

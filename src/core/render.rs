@@ -418,16 +418,17 @@ fn settle_row_aspect(
     main: f64,
     children: &[Element],
     measured: &mut [Size],
-) -> Vec<bool> {
-    let settled: Vec<bool> = children.iter().map(row_aspect).collect();
+) -> Settled {
+    // Most stacks have no such child: nothing to work out, or to allocate.
     if axis != Axis::Horizontal
         || el.wrap
         || el.scroll.is_some()
         || !main.is_finite()
-        || !settled.contains(&true)
+        || !children.iter().any(row_aspect)
     {
-        return vec![false; children.len()];
+        return Settled(Vec::new());
     }
+    let settled: Vec<bool> = children.iter().map(row_aspect).collect();
     let items: Vec<FlexItem> = children
         .iter()
         .zip(measured.iter())
@@ -460,7 +461,18 @@ fn settle_row_aspect(
             *m = Size::new(span.length, h);
         }
     }
-    settled
+    Settled(settled)
+}
+
+/// Which children of a row [`settle_row_aspect`] gave their size: one flag
+/// per child, or none at all when it settled nothing.
+struct Settled(Vec<bool>);
+
+impl Settled {
+    /// Whether child `k` was given its size.
+    fn has(&self, k: usize) -> bool {
+        self.0.get(k).copied().unwrap_or(false)
+    }
 }
 
 /// The axis of a scroll container that keeps a gutter for its scroll bar
@@ -1087,7 +1099,6 @@ fn layout_element(
     for line in lines {
         let line_children = &children[line.clone()];
         let line_measured = &measured[line.clone()];
-        let line_settled = &settled[line.clone()];
         // A scroll container lays its children out at their *natural* main size
         // (so content can overflow the viewport), stacked from the start with no
         // grow/shrink; the offset + clip are applied afterward (see
@@ -1102,11 +1113,11 @@ fn layout_element(
             let items: Vec<FlexItem> = line_children
                 .iter()
                 .zip(line_measured)
-                .zip(line_settled)
-                .map(|((c, m), &settled)| {
+                .enumerate()
+                .map(|(k, (c, m))| {
                     // A child keeping its aspect ratio already took its
                     // share of the row (see `settle_row_aspect`).
-                    if settled {
+                    if settled.has(line.start + k) {
                         FlexItem::fixed(axis.main(*m))
                     } else {
                         flex_item(c, axis, *m)
