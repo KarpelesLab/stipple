@@ -108,9 +108,31 @@ pub(crate) enum Cmd {
 
 /// Batch `ops` (whose atlas regions are on `atlas`'s pages): the commands,
 /// and the quad vertices they draw.
+#[cfg(test)]
 pub(crate) fn batch(ops: &[Op], atlas: &[AtlasPage]) -> (Vec<Cmd>, Vec<f32>) {
-    let mut cmds: Vec<Cmd> = Vec::new();
-    let mut verts: Vec<f32> = Vec::new();
+    let mut cmds = Vec::new();
+    let mut verts = Vec::new();
+    batch_into(ops, atlas, &mut cmds, &mut verts);
+    (cmds, verts)
+}
+
+/// [`batch`] into `cmds` and `verts`, replacing what they hold and keeping
+/// their memory: a frame's worth of vertices is megabytes for a few
+/// thousand quads (480 bytes each), which allocated and grown anew every
+/// frame costs more than filling it.
+pub(crate) fn batch_into(
+    ops: &[Op],
+    atlas: &[AtlasPage],
+    cmds: &mut Vec<Cmd>,
+    verts: &mut Vec<f32>,
+) {
+    cmds.clear();
+    verts.clear();
+    let quads = ops
+        .iter()
+        .filter(|op| matches!(op, Op::Box { .. } | Op::Image { .. }))
+        .count();
+    verts.reserve(quads * QUAD_VERTICES * QUAD_FLOATS);
     for (i, op) in ops.iter().enumerate() {
         let before = verts.len();
         let (texture, nearest) = match op {
@@ -120,7 +142,7 @@ pub(crate) fn batch(ops: &[Op], atlas: &[AtlasPage]) -> (Vec<Cmd>, Vec<f32>) {
                 stroke,
                 color,
             } => {
-                box_quad(&mut verts, *rect, *radius, *stroke, *color);
+                box_quad(verts, *rect, *radius, *stroke, *color);
                 (None, false)
             }
             Op::Image {
@@ -162,7 +184,7 @@ pub(crate) fn batch(ops: &[Op], atlas: &[AtlasPage]) -> (Vec<Cmd>, Vec<f32>) {
                         )
                     }
                 };
-                tex_quad(&mut verts, transform, *rect, *opacity, false, true, &sample);
+                tex_quad(verts, transform, *rect, *opacity, false, true, &sample);
                 (Some(texture), *nearest)
             }
             _ => {
@@ -196,7 +218,6 @@ pub(crate) fn batch(ops: &[Op], atlas: &[AtlasPage]) -> (Vec<Cmd>, Vec<f32>) {
             count: added,
         }));
     }
-    (cmds, verts)
 }
 
 /// Push the six vertices of the quad over the corners `top-left, top-right,
@@ -204,10 +225,13 @@ pub(crate) fn batch(ops: &[Op], atlas: &[AtlasPage]) -> (Vec<Cmd>, Vec<f32>) {
 /// (`a2`, `a3`, `a4`).
 fn push(out: &mut Vec<f32>, corners: [[f32; 8]; 4], rest: &[f32; 12]) {
     let [a, b, c, d] = corners;
-    for v in [a, b, c, c, b, d] {
-        out.extend_from_slice(&v);
-        out.extend_from_slice(rest);
+    let mut quad = [0.0; QUAD_VERTICES * QUAD_FLOATS];
+    let (vertices, _) = quad.as_chunks_mut::<QUAD_FLOATS>();
+    for (v, corner) in vertices.iter_mut().zip([a, b, c, c, b, d]) {
+        v[..8].copy_from_slice(&corner);
+        v[8..].copy_from_slice(rest);
     }
+    out.extend_from_slice(&quad);
 }
 
 /// A box (see [`Op::Box`]) as a quad, padded for its antialiased edge and

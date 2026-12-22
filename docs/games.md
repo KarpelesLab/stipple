@@ -631,18 +631,24 @@ work (three runs; the range where they differed):
 |---|---|---|---|---|
 | 2000 sprites, turned and tinted | 2 | 0.47–0.52 | 1.6 | 50–52 |
 | The same, additive | 2, and 2 changes of mode | 0.49–0.62 | 1.6–1.8 | 49–50 |
-| 2000 squares, upright | 1 | 0.42–0.46 | 1.5 | 9–10 |
+| 2000 squares, upright | 1 | 0.36–0.37 | 1.5–2.0 | 9–10 |
 | 2000 squares, turned | 2 | 0.46–0.51 | 1.6 | 9–10 |
-| 2000 discs | 1 | 0.68–0.76 | 2.1–2.4 | 12–14 |
-| Squares, discs and sprites (6000) | 2 | 2.1–2.7 | 2.6–3.1 | 69–73 |
-| Those, turned squares and additive sprites (10000) | 4, and 2 changes of mode | 3.7–4.6 | 7.1–8.3 | 126–130 |
+| 2000 discs | 1 | 0.48–0.53 | 1.7–2.0 | 12–14 |
+| Squares, discs and sprites (6000) | 2 | 1.2–1.3 | 2.2–2.4 | 69–73 |
+| Those, turned squares and additive sprites (10000) | 4, and 2 changes of mode | 2.1 | 3.1–3.3 | 126–130 |
 
 The draw calls are what the lowering tests predict, and the additive case
-is within the noise of the plain one. The mixed cases take longer on the
-GPU than their parts add up to (on Vulkan, the 6000 take 2.1 ms or more
-where the three systems drawn alone add about 0.5 ms to the background's
-0.4) though the draw calls don't grow: where that time goes hasn't been
-looked into. On the software renderer the sprites cost what 2000 turned bilinear
+is within the noise of the plain one. The background alone is 0.04 ms on
+Vulkan, so each system of 2000 costs 0.3 to 0.5 ms, nearly all of it on the
+CPU (building the scene, lowering it, batching it, copying the vertices: 480
+bytes a quad), and the mixed cases cost what their parts add up to. They
+used to take about twice that (2.1–2.7 ms and 3.7–4.6 ms on Vulkan, 7.1–8.3
+ms for the 10000 on GLES2): not fill rate (particles a quarter the size
+took as long) but memory. A frame's operations and vertices were vectors
+allocated and grown anew each frame, megabytes past a few thousand quads,
+which the allocator gave back to the system and faulted in again every
+frame, and the Vulkan executor copied the vertices twice. The renderer now
+keeps a frame's vectors for the next and copies the vertices once. On the software renderer the sprites cost what 2000 turned bilinear
 regions cost (upright particles take the fast blits).
 
 ### Blend modes

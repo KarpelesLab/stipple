@@ -139,8 +139,9 @@ pub(crate) struct Draw {
     pub scissor: [i32; 4],
     /// The stencil reference (the clip depth, or 0).
     pub reference: u32,
-    /// The first vertex in [`Recording::vertices`] (in
-    /// [`Recording::quads`] for a [`Pipe::quad`] one) and how many.
+    /// The first vertex in [`Recording::vertices`] (for a [`Pipe::quad`]
+    /// one, in the plan's quads followed by [`Recording::quads`]) and how
+    /// many.
     pub first: u32,
     pub count: u32,
     pub push: Push,
@@ -169,7 +170,11 @@ pub(crate) struct Recording {
     pub cmds: Vec<Cmd>,
     /// `[x, y, aux_x, aux_y]` per vertex.
     pub vertices: Vec<f32>,
-    /// The batched quads' vertices, [`QUAD_FLOATS`] each.
+    /// The quad vertices the recording adds to the plan's (layers
+    /// composited), [`QUAD_FLOATS`] each: a quad draw's vertices are
+    /// numbered through the plan's (`Plan::quads`, which the executor
+    /// copies to its vertex buffer once, straight from the plan) and then
+    /// these.
     pub quads: Vec<f32>,
     /// The images the frame draws, each once.
     pub images: Vec<Arc<Pixmap>>,
@@ -249,6 +254,8 @@ struct Recorder {
     scratch: (i32, i32),
     max: i32,
     images: HashMap<usize, usize>,
+    /// The plan's quad vertices: the recording's own are numbered after.
+    plan_quads: u32,
 }
 
 /// Device pixels of a `w`×`h` target to Vulkan's clip space (y down).
@@ -268,6 +275,7 @@ pub(crate) fn record(plan: &Plan, scratch: (i32, i32), max: i32) -> Recording {
         scratch,
         max,
         images: HashMap::new(),
+        plan_quads: (plan.quads.len() / QUAD_FLOATS) as u32,
     };
     r.frame(plan);
     r.out
@@ -350,14 +358,13 @@ impl Recorder {
         Some(i)
     }
 
-    /// Draw the quad vertices `verts` (see `crate::gpu::batch`) with one
-    /// call: sampling `texture`, or boxes only without one.
-    fn draw_quads(&mut self, level: &Level, verts: &[f32], texture: Option<Texture>) {
-        if verts.is_empty() || !self.bind(level) {
+    /// Draw `count` quad vertices from `first` (see `crate::gpu::batch`;
+    /// numbered as [`Draw::first`]) with one call: sampling `texture`, or
+    /// boxes only without one.
+    fn draw_quads(&mut self, level: &Level, first: u32, count: u32, texture: Option<Texture>) {
+        if count == 0 || !self.bind(level) {
             return;
         }
-        let first = (self.out.quads.len() / QUAD_FLOATS) as u32;
-        self.out.quads.extend_from_slice(verts);
         let pipe = if texture.is_some() {
             Pipe::Quads
         } else {
@@ -368,7 +375,7 @@ impl Recorder {
             scissor: level.scissor,
             reference: level.depth,
             first,
-            count: (verts.len() / QUAD_FLOATS) as u32,
+            count,
             push: Self::push(xf(self.w, self.h)),
             texture,
             blend: level.blend,
@@ -499,7 +506,11 @@ impl Recorder {
         } else {
             Texture::Layer(index)
         };
-        self.draw_quads(parent, &v, Some(texture));
+        // After the plan's quads, and the layers composited before.
+        let first = self.plan_quads + (self.out.quads.len() / QUAD_FLOATS) as u32;
+        self.out.quads.extend_from_slice(&v);
+        let count = (v.len() / QUAD_FLOATS) as u32;
+        self.draw_quads(parent, first, count, Some(texture));
     }
 
     fn frame(&mut self, plan: &Plan) {
@@ -555,10 +566,8 @@ impl Recorder {
                             })
                         }
                     };
-                    let n = QUAD_FLOATS;
-                    let verts = &plan.quads[q.first as usize * n..(q.first + q.count) as usize * n];
                     let level = levels.last().unwrap();
-                    self.draw_quads(level, verts, texture);
+                    self.draw_quads(level, q.first, q.count, texture);
                     continue;
                 }
                 batch::Cmd::Op(i) => &plan.ops[*i],
@@ -687,6 +696,13 @@ mod tests {
         }
     }
 
+    /// The quad vertices from `first` on, numbered as a draw's: the plan's,
+    /// then the recording's own.
+    fn quad_vertices(plan: &Plan, r: &Recording, first: u32) -> Vec<f32> {
+        let all: Vec<f32> = plan.quads.iter().chain(&r.quads).copied().collect();
+        all[first as usize * QUAD_FLOATS..].to_vec()
+    }
+
     fn passes(r: &Recording) -> Vec<(Target, bool)> {
         r.cmds
             .iter()
@@ -763,7 +779,8 @@ mod tests {
 
     #[test]
     fn boxes_are_one_draw_of_quads() {
-        let r = record(&plan(vec![a_box(), a_box()]), (0, 0), 4096);
+        let plan = plan(vec![a_box(), a_box()]);
+        let r = record(&plan, (0, 0), 4096);
         let d = draws(&r);
         assert_eq!(d.len(), 1);
         let d = d[0];
@@ -775,9 +792,12 @@ mod tests {
         assert_eq!(&d.push[XF..XF + 4], &[0.02, 0.04, -1.0, -1.0]);
         // Padded by a pixel for the antialiased edge, the rect and color
         // beside it.
-        assert_eq!(&r.quads[..8], &[9.0, 9.0, 9.0, 9.0, 10.0, 10.0, 30.0, 20.0]);
-        assert_eq!(&r.quads[8..12], &[0.5, 0.0, 0.0, 0.5]);
-        assert_eq!(r.quads.len(), 12 * QUAD_FLOATS);
+        let v = quad_vertices(&plan, &r, d.first);
+        assert_eq!(&v[..8], &[9.0, 9.0, 9.0, 9.0, 10.0, 10.0, 30.0, 20.0]);
+        assert_eq!(&v[8..12], &[0.5, 0.0, 0.0, 0.5]);
+        assert_eq!(v.len(), 12 * QUAD_FLOATS);
+        // The plan's vertices, drawn from where they are: none copied.
+        assert!(r.quads.is_empty());
         assert!(r.vertices.is_empty());
     }
 
@@ -917,18 +937,15 @@ mod tests {
 
     #[test]
     fn a_layer_is_drawn_apart_and_composited_into_its_parent() {
-        let r = record(
-            &plan(vec![
-                Op::PushLayer { opacity: 0.5 },
-                a_box(),
-                Op::PushLayer { opacity: 0.25 },
-                a_box(),
-                Op::PopLayer,
-                Op::PopLayer,
-            ]),
-            (0, 0),
-            4096,
-        );
+        let plan = plan(vec![
+            Op::PushLayer { opacity: 0.5 },
+            a_box(),
+            Op::PushLayer { opacity: 0.25 },
+            a_box(),
+            Op::PopLayer,
+            Op::PopLayer,
+        ]);
+        let r = record(&plan, (0, 0), 4096);
         assert_eq!(r.layers, 2);
         assert_eq!(
             passes(&r),
@@ -945,14 +962,14 @@ mod tests {
         assert_eq!(d[2].pipe, Pipe::Quads);
         // Premultiplied texels, at the layer's opacity, edges not
         // antialiased.
-        let v = &r.quads[d[2].first as usize * QUAD_FLOATS..];
+        let v = quad_vertices(&plan, &r, d[2].first);
         assert_eq!(
             &v[12..17],
             &[0.25, 0.25, 0.25, 0.25, batch::MODE_TEX_PREMUL]
         );
         assert_eq!(v[4], batch::NO_EDGE);
         assert_eq!(d[3].texture, Some(Texture::Layer(0)));
-        let v = &r.quads[d[3].first as usize * QUAD_FLOATS..];
+        let v = quad_vertices(&plan, &r, d[3].first);
         assert_eq!(v[12], 0.5);
         assert_eq!(r.textures(), vec![Texture::Layer(1), Texture::Layer(0)]);
     }
@@ -1026,15 +1043,12 @@ mod tests {
     fn images_are_listed_once_and_sampled_as_asked() {
         let a = image(16, 16);
         let b = image(8, 4);
-        let r = record(
-            &plan(vec![
-                draw_image(&a, false),
-                draw_image(&b, true),
-                draw_image(&a, true),
-            ]),
-            (0, 0),
-            4096,
-        );
+        let plan = plan(vec![
+            draw_image(&a, false),
+            draw_image(&b, true),
+            draw_image(&a, true),
+        ]);
+        let r = record(&plan, (0, 0), 4096);
         assert_eq!(r.images.len(), 2);
         assert!(Arc::ptr_eq(&r.images[0], &a));
         let t: Vec<_> = draws(&r).iter().map(|d| d.texture).collect();
@@ -1057,7 +1071,7 @@ mod tests {
         );
         // Kept half a texel inside the image.
         let d = &draws(&r)[1];
-        let v = &r.quads[d.first as usize * QUAD_FLOATS..];
+        let v = quad_vertices(&plan, &r, d.first);
         assert_eq!(
             &v[8..12],
             &[1.0 / 16.0, 1.0 / 8.0, 1.0 - 1.0 / 16.0, 1.0 - 1.0 / 8.0]

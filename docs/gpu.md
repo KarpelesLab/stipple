@@ -310,6 +310,17 @@ vertex buffer. Nothing is reordered, so the frame is the same, just drawn
 with fewer calls. A batch of boxes alone is drawn by a variant of the shader
 without a texture.
 
+A quad is six vertices, 480 bytes, so a few thousand of them are megabytes a
+frame. A renderer keeps the vectors of the frame it just drew (operations,
+commands, quad vertices) and fills them again for the next, so a steady
+frame allocates none of that (a vector over a megabyte of which a frame used
+less than a quarter is let go); the Vulkan executor copies the quads'
+vertices to its vertex buffer once, straight from the plan. Allocating and
+growing them each frame cost more than lowering and batching did: glibc
+gives memory of that size back to the system, to be faulted in again the
+next frame (`spritedemo --bench`'s 6000 particles took 2.1–2.7 ms a frame so,
+1.2–1.3 ms now, [games.md](games.md#particles)).
+
 Glyph rasters go into the **glyph atlas**: square pages of straight-alpha
 RGBA, 512 pixels on a side at first, packed on shelves (rows of one height,
 filled left to right, freed spans and emptied shelves reused). A full page is

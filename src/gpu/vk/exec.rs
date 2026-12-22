@@ -1640,17 +1640,26 @@ impl VkExecutor {
             let images = self.upload(&rec, &plan.atlas, &plan.updates)?;
             let sets = self.descriptor_sets(&rec, &images, &externals, &plan.atlas)?;
             // The paths' vertices, then the quads' (at `quads`).
+            // The quads are the plan's, copied from it once, then the
+            // recording's own (layers composited).
             let plain = std::mem::size_of_val(rec.vertices.as_slice());
             let quads = plain.next_multiple_of(256);
-            let bytes = quads + std::mem::size_of_val(rec.quads.as_slice());
+            let batched = std::mem::size_of_val(plan.quads.as_slice());
+            let own = std::mem::size_of_val(rec.quads.as_slice());
+            let bytes = quads + batched + own;
             if bytes > 0 {
                 self.ensure_buffer(|s| &mut s.vertices, bytes as u64, BUFFER_VERTEX, false)?;
                 let vb = self.vertices.as_ref().unwrap();
                 std::ptr::copy_nonoverlapping(rec.vertices.as_ptr() as *const u8, vb.ptr, plain);
                 std::ptr::copy_nonoverlapping(
-                    rec.quads.as_ptr() as *const u8,
+                    plan.quads.as_ptr() as *const u8,
                     vb.ptr.add(quads),
-                    bytes - quads,
+                    batched,
+                );
+                std::ptr::copy_nonoverlapping(
+                    rec.quads.as_ptr() as *const u8,
+                    vb.ptr.add(quads + batched),
+                    own,
                 );
             }
             self.passes(&rec, &sets, quads as u64);

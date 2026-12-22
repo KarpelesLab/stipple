@@ -52,7 +52,7 @@ use crate::render::Filter;
 use crate::render::glyph_mask::FastHasher;
 use crate::render::glyphs::GlyphDraw;
 use crate::render::lower::{self, Bounds, Deferred, Offscreen};
-use crate::render::scene::{rect_path, round_rect_path};
+use crate::render::scene::{rect_path, round_rect_commands};
 use crate::render::sprite::ExternalDraw;
 use crate::render::sprite::SpriteDraw;
 use crate::render::{BlendMode, CanvasPaint, Color, ExternalImage, Pixmap, Scene};
@@ -340,10 +340,8 @@ impl Plan {
         }));
         ops.push(Op::PopClip);
         // Batched anew: what's left of the frame.
-        let (cmds, quads) = batch::batch(&ops, &self.atlas);
+        batch::batch_into(&ops, &self.atlas, &mut self.cmds, &mut self.quads);
         self.ops = ops;
-        self.cmds = cmds;
-        self.quads = quads;
         self.partial = Some(r);
     }
 }
@@ -413,6 +411,28 @@ pub(crate) struct RasterCache {
     /// Rasters in the atlas, each with its offset (see [`Cached::offset`]).
     atlas: Atlas<(i32, i32)>,
     frame: u64,
+    /// The last frame's vectors, emptied, for the next one's
+    /// ([`recycle`](Self::recycle)).
+    spare: Spare,
+}
+
+/// A [`Plan`]'s vectors, empty, their memory kept.
+#[derive(Default)]
+struct Spare {
+    ops: Vec<Op>,
+    cmds: Vec<Cmd>,
+    quads: Vec<f32>,
+}
+
+/// `v` emptied, its memory kept unless it is over a megabyte of which the
+/// frame used less than a quarter (one big frame isn't kept for ever).
+fn emptied<T>(mut v: Vec<T>) -> Vec<T> {
+    let used = v.len();
+    v.clear();
+    if v.capacity() * std::mem::size_of::<T>() > 1 << 20 && v.capacity() / 4 > used {
+        return Vec::new();
+    }
+    v
 }
 
 struct Cached {
@@ -431,6 +451,19 @@ const MAX_ENTRIES: usize = 4096;
 const SUBPIXEL: f32 = 16.0;
 
 impl RasterCache {
+    /// Take back a frame's `plan` once it is drawn, for its memory: the
+    /// next frame's operations and quad vertices are written where this
+    /// one's were, instead of into vectors allocated and grown again
+    /// (megabytes a frame for a few thousand quads, which costs more than
+    /// lowering and batching them does).
+    pub(crate) fn recycle(&mut self, plan: Plan) {
+        self.spare = Spare {
+            ops: emptied(plan.ops),
+            cmds: emptied(plan.cmds),
+            quads: emptied(plan.quads),
+        };
+    }
+
     /// Rasters currently held.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -490,7 +523,8 @@ pub(crate) fn plan_with(
     let (w, h) = (physical.width as f32, physical.height as f32);
     let logical = scene.logical_size();
     let (lw, lh) = (logical.width as f32, logical.height as f32);
-    let mut ops = Vec::new();
+    let spare = std::mem::take(&mut cache.spare);
+    let (mut ops, mut cmds, mut quads) = (spare.ops, spare.cmds, spare.quads);
     if lw > 0.0 && lh > 0.0 && w > 0.0 && h > 0.0 {
         // xMidYMid meet, as the rasterizer maps the scene's view box.
         let s = (w / lw).min(h / lh);
@@ -523,7 +557,7 @@ pub(crate) fn plan_with(
     }
     let atlas = cache.atlas.snapshot();
     cache.sweep();
-    let (cmds, quads) = batch::batch(&ops, &atlas);
+    batch::batch_into(&ops, &atlas, &mut cmds, &mut quads);
     Plan {
         size: physical,
         background,
@@ -590,7 +624,7 @@ pub(crate) fn as_rect(path: &Path) -> Option<[f32; 4]> {
     lower::path_bounds(path)
 }
 
-/// The rounded rectangle `path` is (what [`round_rect_path`] makes), as its
+/// The rounded rectangle `path` is (what `render::scene::round_rect_path` makes), as its
 /// box and corner radius.
 pub(crate) fn as_round_rect(path: &Path) -> Option<([f32; 4], f32)> {
     let [
@@ -616,33 +650,29 @@ pub(crate) fn as_round_rect(path: &Path) -> Option<([f32; 4], f32)> {
         return None;
     }
     let rect = Rect::from_xywh(x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64);
-    let again = round_rect_path(rect, r as f64);
+    let again = round_rect_commands(rect, r as f64)?;
     let close = |a: &oxideav_core::Point, b: &oxideav_core::Point| {
         (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3
     };
-    let same = again.commands.len() == path.commands.len()
-        && again
-            .commands
-            .iter()
-            .zip(&path.commands)
-            .all(|pair| match pair {
-                (PathCommand::MoveTo(a), PathCommand::MoveTo(b))
-                | (PathCommand::LineTo(a), PathCommand::LineTo(b)) => close(a, b),
-                (
-                    PathCommand::CubicCurveTo {
-                        c1: a1,
-                        c2: a2,
-                        end: a3,
-                    },
-                    PathCommand::CubicCurveTo {
-                        c1: b1,
-                        c2: b2,
-                        end: b3,
-                    },
-                ) => close(a1, b1) && close(a2, b2) && close(a3, b3),
-                (PathCommand::Close, PathCommand::Close) => true,
-                _ => false,
-            });
+    let same = again.len() == path.commands.len()
+        && again.iter().zip(&path.commands).all(|pair| match pair {
+            (PathCommand::MoveTo(a), PathCommand::MoveTo(b))
+            | (PathCommand::LineTo(a), PathCommand::LineTo(b)) => close(a, b),
+            (
+                PathCommand::CubicCurveTo {
+                    c1: a1,
+                    c2: a2,
+                    end: a3,
+                },
+                PathCommand::CubicCurveTo {
+                    c1: b1,
+                    c2: b2,
+                    end: b3,
+                },
+            ) => close(a1, b1) && close(a2, b2) && close(a3, b3),
+            (PathCommand::Close, PathCommand::Close) => true,
+            _ => false,
+        });
     same.then_some(([x0, y0, x1, y1], r))
 }
 
@@ -1417,6 +1447,7 @@ impl Walker<'_> {
 mod tests {
     use super::*;
     use crate::geometry::{Affine, Point, Size, Vec2};
+    use crate::render::scene::round_rect_path;
 
     fn rotate_about(radians: f64, c: Point) -> Affine {
         Affine::translate(Vec2::new(-c.x, -c.y))

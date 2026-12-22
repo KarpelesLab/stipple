@@ -8,13 +8,13 @@
 
 use crate::geometry::{Affine, Point, Rect, Size};
 use crate::render::canvas::CanvasPaint;
-use crate::render::convert::{to_ox_point, to_transform2d};
+use crate::render::convert::to_transform2d;
 use crate::render::lower::{Deferred, Lower, Offscreen, placeholder};
 use crate::render::sprite::{ExternalDraw, SpriteDraw};
 use crate::render::{BlendMode, Color, ImageOptions, Pixmap};
 use oxideav_core::{
-    Group, Node, Paint, Path, PathNode, Point as OxPoint, Rgba, Stroke, Transform2D, VectorFrame,
-    ViewBox,
+    Group, Node, Paint, Path, PathCommand, PathNode, Point as OxPoint, Rgba, Stroke, Transform2D,
+    VectorFrame, ViewBox,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -769,64 +769,60 @@ pub(crate) fn frame_for(view: Rect, root: Vec<Node>) -> VectorFrame {
 
 pub(crate) fn rect_path(rect: Rect) -> Path {
     let (x0, y0, x1, y1) = (rect.min_x(), rect.min_y(), rect.max_x(), rect.max_y());
-    let mut p = Path::new();
-    p.move_to(OxPoint {
-        x: x0 as f32,
-        y: y0 as f32,
-    });
-    p.line_to(OxPoint {
-        x: x1 as f32,
-        y: y0 as f32,
-    });
-    p.line_to(OxPoint {
-        x: x1 as f32,
-        y: y1 as f32,
-    });
-    p.line_to(OxPoint {
-        x: x0 as f32,
-        y: y1 as f32,
-    });
-    p.close();
-    p
+    let at = |x: f64, y: f64| OxPoint {
+        x: x as f32,
+        y: y as f32,
+    };
+    // Built whole: one allocation of the right size (a frame of particles
+    // makes thousands of these).
+    Path {
+        commands: vec![
+            PathCommand::MoveTo(at(x0, y0)),
+            PathCommand::LineTo(at(x1, y0)),
+            PathCommand::LineTo(at(x1, y1)),
+            PathCommand::LineTo(at(x0, y1)),
+            PathCommand::Close,
+        ],
+    }
 }
 
 pub(crate) fn round_rect_path(rect: Rect, radius: f64) -> Path {
+    match round_rect_commands(rect, radius) {
+        Some(commands) => Path {
+            commands: commands.to_vec(),
+        },
+        None => rect_path(rect),
+    }
+}
+
+/// The commands of [`round_rect_path`] for a `radius` that rounds anything
+/// (`None` for a plain rectangle): what the GPU lowering compares a path
+/// with to know it for a rounded box, without building one.
+pub(crate) fn round_rect_commands(rect: Rect, radius: f64) -> Option<[PathCommand; 10]> {
     let r = radius.max(0.0).min(rect.width().min(rect.height()) / 2.0);
     if r <= 0.0 {
-        return rect_path(rect);
+        return None;
     }
     let (x0, y0, x1, y1) = (rect.min_x(), rect.min_y(), rect.max_x(), rect.max_y());
     let k = r * KAPPA;
-    use crate::geometry::Point as P;
-    let mut p = Path::new();
+    let at = |x: f64, y: f64| OxPoint {
+        x: x as f32,
+        y: y as f32,
+    };
+    let curve = |c1: OxPoint, c2: OxPoint, end: OxPoint| PathCommand::CubicCurveTo { c1, c2, end };
     // Start at the top edge just right of the top-left corner, go clockwise.
-    p.move_to(to_ox_point(P::new(x0 + r, y0)));
-    p.line_to(to_ox_point(P::new(x1 - r, y0)));
-    p.cubic_to(
-        to_ox_point(P::new(x1 - r + k, y0)),
-        to_ox_point(P::new(x1, y0 + r - k)),
-        to_ox_point(P::new(x1, y0 + r)),
-    );
-    p.line_to(to_ox_point(P::new(x1, y1 - r)));
-    p.cubic_to(
-        to_ox_point(P::new(x1, y1 - r + k)),
-        to_ox_point(P::new(x1 - r + k, y1)),
-        to_ox_point(P::new(x1 - r, y1)),
-    );
-    p.line_to(to_ox_point(P::new(x0 + r, y1)));
-    p.cubic_to(
-        to_ox_point(P::new(x0 + r - k, y1)),
-        to_ox_point(P::new(x0, y1 - r + k)),
-        to_ox_point(P::new(x0, y1 - r)),
-    );
-    p.line_to(to_ox_point(P::new(x0, y0 + r)));
-    p.cubic_to(
-        to_ox_point(P::new(x0, y0 + r - k)),
-        to_ox_point(P::new(x0 + r - k, y0)),
-        to_ox_point(P::new(x0 + r, y0)),
-    );
-    p.close();
-    p
+    Some([
+        PathCommand::MoveTo(at(x0 + r, y0)),
+        PathCommand::LineTo(at(x1 - r, y0)),
+        curve(at(x1 - r + k, y0), at(x1, y0 + r - k), at(x1, y0 + r)),
+        PathCommand::LineTo(at(x1, y1 - r)),
+        curve(at(x1, y1 - r + k), at(x1 - r + k, y1), at(x1 - r, y1)),
+        PathCommand::LineTo(at(x0 + r, y1)),
+        curve(at(x0 + r - k, y1), at(x0, y1 - r + k), at(x0, y1 - r)),
+        PathCommand::LineTo(at(x0, y0 + r)),
+        curve(at(x0, y0 + r - k), at(x0 + r - k, y0), at(x0 + r, y0)),
+        PathCommand::Close,
+    ])
 }
 
 #[cfg(test)]

@@ -623,6 +623,7 @@ impl GpuRenderer {
         self.lost()?;
         let plan = self.plan(scene, background, scale);
         let frame = self.exec.read_back(&plan);
+        self.rasters.recycle(plan);
         self.counted(frame)
     }
 
@@ -658,6 +659,7 @@ impl GpuRenderer {
         let background = presented_background(background, layer);
         let mut plan = self.plan(scene, background, scale);
         let frame = self.exec.present(&mut plan, layer, scale, dirty);
+        self.rasters.recycle(plan);
         self.counted(frame)
     }
 
@@ -676,6 +678,7 @@ impl GpuRenderer {
         let mut plan = self.plan(scene, background, scale);
         plan.limit(region);
         let frame = self.exec.read_back(&plan);
+        self.rasters.recycle(plan);
         self.counted(frame)
     }
 
@@ -699,6 +702,7 @@ impl GpuRenderer {
             plan.limit(r);
         }
         let frame = self.exec.finish(&plan);
+        self.rasters.recycle(plan);
         self.counted(frame)
     }
 
