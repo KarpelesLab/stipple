@@ -13,6 +13,11 @@
 //! in both between two notifies is the display's refresh as the server sees
 //! it, which is reported to the frame clock. Under Xvfb, and for a window on
 //! no CRTC, the server's fake vblank (60 Hz in Xorg) answers instead.
+//! A CRTC that is off has no vblank at all: with the display asleep under
+//! DPMS, NVIDIA's driver answers every request at once with MSC 0. Such a
+//! notify (one whose MSC is short of the one asked for) doesn't tick, so
+//! the frame clock's timer paces those frames instead of the app drawing
+//! as fast as the server answers.
 //!
 //! Without Present, or once the window is gone, the source is taken away and
 //! the frame clock's timer paces frames at RandR's refresh, as before.
@@ -108,6 +113,14 @@ pub(super) fn refresh(prev: Complete, next: Complete) -> Option<Duration> {
     Some(Duration::from_nanos(micros.saturating_mul(1000) / frames))
 }
 
+/// Whether a notify asked for at `target` came at a vblank: its MSC got
+/// there. A CRTC that is off (a display asleep under DPMS, on NVIDIA's
+/// driver) answers at once with the MSC it stopped at, or 0; ticking on
+/// those would run frames as fast as the server answers.
+pub(super) fn reached(target: u64, complete: Complete) -> bool {
+    complete.msc >= target
+}
+
 /// How many bytes the packet at the start of `buf` takes, once its header is
 /// in: 32, and a generic event's extra words.
 fn packet_len(buf: &[u8]) -> Option<usize> {
@@ -173,6 +186,8 @@ fn run(window: u32) -> io::Result<()> {
     let mut serial = 0u32;
     let mut last: Option<Complete> = None;
     let mut anchor: Option<Complete> = None;
+    // The server is answering without a vblank (see `reached`).
+    let mut stalled = false;
     loop {
         {
             let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
@@ -199,6 +214,20 @@ fn run(window: u32) -> io::Result<()> {
         let Some(complete) = complete else {
             continue;
         };
+        if !reached(target, complete) {
+            // Not a vblank: left to the frame clock's timer, which paces
+            // frames at the refresh while this goes on.
+            if !std::mem::replace(&mut stalled, true) {
+                dbg(format_args!(
+                    "present clock: MSC {} answered for {target}: no vblank to wait for",
+                    complete.msc
+                ));
+            }
+            last = Some(complete);
+            anchor = None;
+            continue;
+        }
+        stalled = false;
         // The refresh over a second or so of vblanks, which evens out the
         // jitter of a fake vblank (a timer, under Xvfb).
         match anchor {
@@ -330,5 +359,21 @@ mod tests {
         assert_eq!(refresh(a, c), Some(Duration::from_nanos(16_666_666)));
         assert_eq!(refresh(b, a), None, "backwards");
         assert_eq!(refresh(a, a), None, "no vblank between");
+    }
+
+    #[test]
+    fn a_notify_short_of_its_target_is_no_vblank() {
+        let at = |msc| Complete {
+            serial: 1,
+            ust: 0,
+            msc,
+        };
+        // The first frame asks for MSC 0: whatever comes is the vblank.
+        assert!(reached(0, at(0)));
+        assert!(reached(101, at(101)));
+        assert!(reached(101, at(103)), "asked late, already passed");
+        // A CRTC that is off answers at once, its counter standing still.
+        assert!(!reached(1, at(0)));
+        assert!(!reached(101, at(100)));
     }
 }
