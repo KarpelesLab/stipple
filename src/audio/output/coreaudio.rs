@@ -95,6 +95,123 @@ unsafe extern "C" {
     fn AudioOutputUnitStop(unit: AudioUnit) -> i32;
 }
 
+/// The HAL's device properties, for the output's latency.
+#[cfg(target_os = "macos")]
+mod hal {
+    use super::{AudioUnit, AudioUnitGetProperty, fourcc};
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    #[repr(C)]
+    struct AudioObjectPropertyAddress {
+        selector: u32,
+        scope: u32,
+        element: u32,
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    unsafe extern "C" {
+        fn AudioObjectGetPropertyData(
+            object: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            size: *mut u32,
+            data: *mut c_void,
+        ) -> i32;
+    }
+
+    const K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE: u32 = 2000;
+    const K_AUDIO_UNIT_SCOPE_GLOBAL: u32 = 0;
+    const SCOPE_GLOBAL: u32 = fourcc(b"glob");
+    const SCOPE_OUTPUT: u32 = fourcc(b"outp");
+    /// `kAudioDevicePropertyLatency`, and `kAudioStreamPropertyLatency`.
+    const LATENCY: u32 = fourcc(b"ltnc");
+    const SAFETY_OFFSET: u32 = fourcc(b"saft");
+    const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
+    const NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
+    const STREAMS: u32 = fourcc(b"stm#");
+
+    /// A property of `object` read into `out`; whether all of it came.
+    ///
+    /// # Safety
+    /// `T` must be plain data the property's value may be written over.
+    unsafe fn get<T>(object: u32, selector: u32, scope: u32, out: &mut T) -> bool {
+        let address = AudioObjectPropertyAddress {
+            selector,
+            scope,
+            element: 0,
+        };
+        let want = std::mem::size_of::<T>() as u32;
+        let mut size = want;
+        unsafe {
+            AudioObjectGetPropertyData(
+                object,
+                &address,
+                0,
+                std::ptr::null(),
+                &mut size,
+                std::ptr::from_mut(out).cast(),
+            ) == 0
+                && size == want
+        }
+    }
+
+    /// The latency of the device `unit` plays through: its buffer, its
+    /// safety offset, the device's own latency and its first output
+    /// stream's, in frames at the device's rate. `None` if the device or
+    /// its rate can't be asked; a part that can't be counts for nothing.
+    pub(super) fn latency(unit: AudioUnit) -> Option<Duration> {
+        if unit.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut device: u32 = 0;
+            let mut size = 4u32;
+            if AudioUnitGetProperty(
+                unit,
+                K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE,
+                K_AUDIO_UNIT_SCOPE_GLOBAL,
+                0,
+                (&raw mut device).cast(),
+                &mut size,
+            ) != 0
+                || size != 4
+                || device == 0
+            {
+                return None;
+            }
+            let mut rate = 0f64;
+            if !get(device, NOMINAL_SAMPLE_RATE, SCOPE_GLOBAL, &mut rate)
+                || !(8000.0..=768_000.0).contains(&rate)
+            {
+                return None;
+            }
+            let mut frames = 0u64;
+            for selector in [BUFFER_FRAME_SIZE, SAFETY_OFFSET, LATENCY] {
+                let mut n = 0u32;
+                if get(device, selector, SCOPE_OUTPUT, &mut n) {
+                    frames += u64::from(n);
+                }
+            }
+            // The first output stream (there's room for one id).
+            let mut stream = 0u32;
+            if get(device, STREAMS, SCOPE_OUTPUT, &mut stream) && stream != 0 {
+                let mut n = 0u32;
+                if get(stream, LATENCY, SCOPE_GLOBAL, &mut n) {
+                    frames += u64::from(n);
+                }
+            }
+            let latency = Duration::from_secs_f64(frames as f64 / rate);
+            (latency <= Duration::from_secs(2)).then_some(latency)
+        }
+    }
+}
+
+/// How long the latency last asked of the system is kept before it's asked
+/// again (the device may have changed: headphones, a Bluetooth speaker).
+const LATENCY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
+
 const fn fourcc(s: &[u8; 4]) -> u32 {
     u32::from_be_bytes(*s)
 }
@@ -147,6 +264,19 @@ struct CoreAudio {
     /// The rate the mixer renders at, which the unit is told to take.
     rate: u32,
     running: bool,
+    /// The latency the system last gave, and when it was asked.
+    latency: std::cell::Cell<Option<(std::time::Instant, std::time::Duration)>>,
+}
+
+impl CoreAudio {
+    /// The output's latency as the system says it now; zero if it doesn't.
+    fn system_latency(&self) -> std::time::Duration {
+        #[cfg(target_os = "macos")]
+        let latency = hal::latency(self.unit);
+        #[cfg(target_os = "ios")]
+        let latency = ios::latency();
+        latency.unwrap_or_default()
+    }
 }
 
 // SAFETY: the unit may be started, stopped and disposed from any thread.
@@ -268,6 +398,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         render,
         rate,
         running: true,
+        latency: std::cell::Cell::new(None),
     }))
 }
 
@@ -299,7 +430,24 @@ impl Device for CoreAudio {
         }
     }
 
+    /// macOS: the device's buffer, safety offset and latency and its
+    /// stream's, from the HAL. iOS: the session's `outputLatency` and
+    /// `IOBufferDuration`. Asked again a second after the last time, so a
+    /// change of device is followed.
+    fn latency(&self) -> std::time::Duration {
+        let now = std::time::Instant::now();
+        if let Some((at, latency)) = self.latency.get()
+            && now.saturating_duration_since(at) < LATENCY_KEPT
+        {
+            return latency;
+        }
+        let latency = self.system_latency();
+        self.latency.set(Some((now, latency)));
+        latency
+    }
+
     fn rebuild(&mut self) {
+        self.latency.set(None);
         unsafe {
             // The old unit is an orphan of the server that died; stopping
             // waits for a callback in progress all the same.
@@ -423,6 +571,24 @@ mod ios {
         set_active(true);
         let rate: f64 = unsafe { msg!(s, "sampleRate", () -> f64) };
         Some(rate)
+    }
+
+    /// The session's latency: what the hardware adds (`outputLatency`) and
+    /// the buffer the unit is asked for at a time (`IOBufferDuration`).
+    pub(super) fn latency() -> Option<std::time::Duration> {
+        let s = session();
+        if s.is_null() {
+            return None;
+        }
+        let (output, buffer): (f64, f64) = unsafe {
+            (
+                msg!(s, "outputLatency", () -> f64),
+                msg!(s, "IOBufferDuration", () -> f64),
+            )
+        };
+        let total = output + buffer;
+        (total.is_finite() && (0.0..=2.0).contains(&total))
+            .then(|| std::time::Duration::from_secs_f64(total))
     }
 
     pub(super) fn set_active(active: bool) {

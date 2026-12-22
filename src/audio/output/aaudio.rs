@@ -16,7 +16,7 @@
 use super::{Device, Render};
 use crate::audio::session::Usage;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Stream = *mut c_void;
@@ -32,6 +32,31 @@ const AAUDIO_USAGE_ASSISTANCE_SONIFICATION: i32 = 13;
 const AAUDIO_USAGE_GAME: i32 = 14;
 const AAUDIO_CALLBACK_RESULT_CONTINUE: i32 = 0;
 const AAUDIO_ERROR_DISCONNECTED: i32 = -899;
+const CLOCK_MONOTONIC: i32 = 1;
+
+#[repr(C)]
+struct Timespec {
+    sec: std::ffi::c_long,
+    nsec: std::ffi::c_long,
+}
+
+unsafe extern "C" {
+    fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
+}
+
+/// Now on the clock AAudio's timestamps are asked on, in nanoseconds.
+fn monotonic_ns() -> Option<i64> {
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: a valid `timespec` to fill.
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut t) } != 0 {
+        return None;
+    }
+    // (`c_long` is 32 bits on 32-bit Android.)
+    #[allow(clippy::useless_conversion)]
+    i64::from(t.sec)
+        .checked_mul(1_000_000_000)?
+        .checked_add(i64::from(t.nsec))
+}
 dlsym::library! {
     struct Lib {
         unsafe extern "C" {
@@ -61,6 +86,17 @@ dlsym::library! {
             fn delete_builder(b: Builder) -> i32;
             #[link_name = "AAudioStream_getSampleRate"]
             fn get_sample_rate(s: Stream) -> i32;
+            #[optional]
+            #[link_name = "AAudioStream_getBufferSizeInFrames"]
+            fn get_buffer_size(s: Stream) -> i32;
+            #[optional]
+            #[link_name = "AAudioStream_getFramesWritten"]
+            fn get_frames_written(s: Stream) -> i64;
+            /// A frame's position and the time (on `clock`) it was, or will
+            /// be, played at.
+            #[optional]
+            #[link_name = "AAudioStream_getTimestamp"]
+            fn get_timestamp(s: Stream, clock: i32, position: *mut i64, time_ns: *mut i64) -> i32;
             #[link_name = "AAudioStream_requestStart"]
             fn request_start(s: Stream) -> i32;
             #[link_name = "AAudioStream_requestPause"]
@@ -91,6 +127,12 @@ struct State {
     rate: u32,
     paused: AtomicBool,
     closed: AtomicBool,
+    /// How long after a callback its first frame is played: from the
+    /// stream's timestamps, its buffer's size until it has one.
+    latency: super::Latency,
+    /// Frames the callbacks were asked for since the latency was last
+    /// measured.
+    since_measured: AtomicU32,
 }
 
 struct StreamPtr(Stream);
@@ -98,13 +140,51 @@ struct StreamPtr(Stream);
 // SAFETY: AAudio streams may be controlled from any thread.
 unsafe impl Send for StreamPtr {}
 
-unsafe extern "C" fn data_cb(_s: Stream, user: *mut c_void, data: *mut c_void, frames: i32) -> i32 {
+/// Measure how long until the frame the next callback writes is played:
+/// the stream says which frame it played when (`AAudioStream_getTimestamp`),
+/// and how many were written. Nothing is taken in while the stream has no
+/// timestamp yet (just started) or says something that can't be.
+fn measure_latency(lib: &Lib, s: Stream, state: &State) {
+    let (mut position, mut time) = (0i64, 0i64);
+    // SAFETY: the stream is open (this is its callback), the pointers are
+    // to locals.
+    let Some(0) = (unsafe { lib.get_timestamp(s, CLOCK_MONOTONIC, &mut position, &mut time) })
+    else {
+        return;
+    };
+    let (Some(written), Some(now)) = (unsafe { lib.get_frames_written(s) }, monotonic_ns()) else {
+        return;
+    };
+    let rate = i64::from(state.rate.max(1));
+    let ahead = written.saturating_sub(position);
+    if !(0..=rate * 2).contains(&ahead) {
+        return;
+    }
+    // The frame `written` plays `ahead` frames after `position` did.
+    let ns = time.saturating_add(ahead * 1_000_000_000 / rate) - now;
+    if ns >= 0 {
+        state.latency.measure(ns as u64);
+    }
+}
+
+unsafe extern "C" fn data_cb(s: Stream, user: *mut c_void, data: *mut c_void, frames: i32) -> i32 {
     // SAFETY: `user` is the `State` the device keeps alive until the stream
     // is closed.
     if user.is_null() || data.is_null() || frames <= 0 {
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
     let state = unsafe { &*user.cast::<State>() };
+    // A few times a second is plenty (and the first callbacks have no
+    // timestamp to give).
+    let since = state.since_measured.load(Ordering::Relaxed) + frames as u32;
+    if since >= state.rate / 4 {
+        state.since_measured.store(0, Ordering::Relaxed);
+        if let Some(lib) = lib() {
+            measure_latency(lib, s, state);
+        }
+    } else {
+        state.since_measured.store(since, Ordering::Relaxed);
+    }
     // SAFETY: AAudio hands `frames` frames of the stream's format (stereo
     // float).
     let out = unsafe { std::slice::from_raw_parts_mut(data.cast::<f32>(), frames as usize * 2) };
@@ -239,9 +319,19 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         rate,
         paused: AtomicBool::new(false),
         closed: AtomicBool::new(false),
+        latency: super::Latency::new(),
+        since_measured: AtomicU32::new(0),
     });
     let user = Arc::as_ptr(&state).cast_mut().cast();
     let s = open_stream(lib, rate, session_usage(), user)?;
+    // Until the stream has a timestamp: what its buffer holds.
+    if let Some(frames) = unsafe { lib.get_buffer_size(s) }
+        && frames > 0
+    {
+        state
+            .latency
+            .set(frames as u64 * 1_000_000_000 / u64::from(rate));
+    }
     if unsafe { lib.request_start(s) } != 0 {
         unsafe { lib.close(s) };
         return None;
@@ -275,6 +365,14 @@ impl Device for AAudio {
 
     fn reopen(&mut self, usage: Usage) {
         change_usage(&self.state, usage);
+    }
+
+    /// From the stream's timestamps (`AAudioStream_getTimestamp`: the frame
+    /// it played and when, against the frames written), measured a few
+    /// times a second from the data callback; the stream's buffer until it
+    /// has given one.
+    fn latency(&self) -> std::time::Duration {
+        self.state.latency.get().unwrap_or_default()
     }
 }
 

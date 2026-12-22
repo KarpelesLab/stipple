@@ -145,6 +145,11 @@ struct Client {
     client: Com,
     event: Handle,
     buffer_frames: u32,
+    /// The rate its frames are counted at.
+    rate: u32,
+    /// `IAudioClient::GetStreamLatency`: what the audio engine and the
+    /// device add after the buffer, in nanoseconds (0 if it didn't say).
+    stream_latency_ns: u64,
 }
 
 impl Drop for Client {
@@ -266,6 +271,18 @@ unsafe fn open_client(rate: u32) -> Result<Client, Hresult> {
             std::mem::transmute(client.method(4));
         let mut buffer_frames = 0;
         ok(get_buffer_size(client.0, &mut buffer_frames))?;
+        // IAudioClient::GetStreamLatency, in 100 ns units. Left at zero
+        // if it fails or says something absurd.
+        let get_stream_latency: unsafe extern "system" fn(*mut c_void, *mut i64) -> Hresult =
+            std::mem::transmute(client.method(5));
+        let mut stream_latency: i64 = 0;
+        let stream_latency_ns = if get_stream_latency(client.0, &mut stream_latency) >= 0
+            && (0..=10_000_000).contains(&stream_latency)
+        {
+            stream_latency as u64 * 100
+        } else {
+            0
+        };
         let event = CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
         if event.is_null() {
             return Err(-1);
@@ -291,6 +308,8 @@ unsafe fn open_client(rate: u32) -> Result<Client, Hresult> {
             client,
             event,
             buffer_frames,
+            rate,
+            stream_latency_ns,
         };
         let start: unsafe extern "system" fn(*mut c_void) -> Hresult =
             std::mem::transmute(c.client.method(10));
@@ -300,7 +319,12 @@ unsafe fn open_client(rate: u32) -> Result<Client, Hresult> {
 }
 
 /// Fill what's free of the device's buffer. `Err` when the device is gone.
-unsafe fn feed(c: &Client, render: &mut Render, silent: bool) -> Result<(), Hresult> {
+unsafe fn feed(
+    c: &Client,
+    render: &mut Render,
+    silent: bool,
+    latency: &super::Latency,
+) -> Result<(), Hresult> {
     unsafe {
         let get_padding: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult =
             std::mem::transmute(c.client.method(6));
@@ -310,6 +334,11 @@ unsafe fn feed(c: &Client, render: &mut Render, silent: bool) -> Result<(), Hres
         if frames == 0 {
             return Ok(());
         }
+        // What is mixed now is heard once what's still queued before it
+        // (the padding) has played, and then what the engine adds.
+        latency.measure(
+            u64::from(padding) * 1_000_000_000 / u64::from(c.rate.max(1)) + c.stream_latency_ns,
+        );
         // IAudioRenderClient::GetBuffer / ReleaseBuffer
         let get_buffer: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> Hresult =
             std::mem::transmute(c.render.method(3));
@@ -353,6 +382,9 @@ unsafe fn boost_thread() {
 struct Ctl {
     stop: AtomicBool,
     paused: AtomicBool,
+    /// What's queued ahead of each buffer as it's filled, and the stream's
+    /// latency after that.
+    latency: super::Latency,
 }
 
 struct Wasapi {
@@ -366,6 +398,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
     let ctl = Arc::new(Ctl {
         stop: AtomicBool::new(false),
         paused: AtomicBool::new(false),
+        latency: super::Latency::new(),
     });
     let c = ctl.clone();
     let thread = std::thread::Builder::new()
@@ -408,7 +441,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
                     // No event: paused by the system, or gone; check below.
                 }
                 let paused = c.paused.load(Ordering::Relaxed);
-                if feed(cl, &mut render, paused).is_err() {
+                if feed(cl, &mut render, paused, &c.latency).is_err() {
                     client = None;
                 }
             }
@@ -442,6 +475,13 @@ impl Device for Wasapi {
         // Paused, the thread keeps the stream fed with silence (cheaper and
         // simpler than stopping and restarting the client).
         self.ctl.paused.store(paused, Ordering::Relaxed);
+    }
+
+    /// What was queued in the client's buffer ahead of the last buffers
+    /// filled, plus `IAudioClient::GetStreamLatency`; zero until the first
+    /// buffer.
+    fn latency(&self) -> Duration {
+        self.ctl.latency.get().unwrap_or_default()
     }
 }
 

@@ -20,6 +20,7 @@ const LATENCY_US: c_uint = 40_000;
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+const SND_PCM_STATE_RUNNING: c_int = 3;
 type Pcm = *mut c_void;
 
 dlsym::library! {
@@ -40,6 +41,13 @@ dlsym::library! {
             ) -> c_int;
             #[link_name = "snd_pcm_get_params"]
             fn get_params(pcm: Pcm, buffer: *mut c_ulong, period: *mut c_ulong) -> c_int;
+            /// Frames between one written now and the device playing it.
+            #[optional]
+            #[link_name = "snd_pcm_delay"]
+            fn delay(pcm: Pcm, frames: *mut c_long) -> c_int;
+            #[optional]
+            #[link_name = "snd_pcm_state"]
+            fn state(pcm: Pcm) -> c_int;
             #[link_name = "snd_pcm_writei"]
             fn writei(pcm: Pcm, buf: *const c_void, frames: c_ulong) -> c_long;
             #[link_name = "snd_pcm_recover"]
@@ -73,12 +81,13 @@ unsafe impl Send for PcmHandle {}
 struct Ctl {
     stop: AtomicBool,
     paused: AtomicBool,
+    /// What `snd_pcm_delay` says is queued as each period is asked for
+    /// (the device's buffer until it has).
+    latency: super::Latency,
 }
 
 struct Alsa {
     ctl: Arc<Ctl>,
-    /// The device's buffer, in frames (0 if it didn't say).
-    buffer: u32,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -135,7 +144,14 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
     let ctl = Arc::new(Ctl {
         stop: AtomicBool::new(false),
         paused: AtomicBool::new(false),
+        latency: super::Latency::new(),
     });
+    // Until the device has said: its buffer, which a blocking write keeps
+    // about full.
+    let buffer = buffer.min(RATE as c_ulong) as u64;
+    if buffer > 0 {
+        ctl.latency.set(buffer * 1_000_000_000 / u64::from(RATE));
+    }
     let c = ctl.clone();
     let handle = PcmHandle(pcm);
     let thread = std::thread::Builder::new()
@@ -168,6 +184,19 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
                     unsafe { lib.prepare(pcm) };
                     dropped = false;
                 }
+                // What is queued ahead of the period about to be mixed:
+                // how long until its start is heard. Only while the device
+                // runs: it starts once its buffer has filled, and what is
+                // queued until then (or after an underrun) is less than the
+                // wait.
+                let mut queued: c_long = 0;
+                if unsafe { lib.state(pcm) } == Some(SND_PCM_STATE_RUNNING)
+                    && unsafe { lib.delay(pcm, &mut queued) } == Some(0)
+                    && queued > 0
+                {
+                    c.latency
+                        .measure(queued as u64 * 1_000_000_000 / u64::from(RATE));
+                }
                 super::render_guarded(&mut render, &mut buf);
                 let mut done = 0usize;
                 while done < period && !lost && !c.stop.load(Ordering::Relaxed) {
@@ -193,7 +222,6 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         .ok()?;
     Some(Box::new(Alsa {
         ctl,
-        buffer: buffer.min(RATE as c_ulong) as u32,
         thread: Some(thread),
     }))
 }
@@ -207,12 +235,12 @@ impl Device for Alsa {
         self.ctl.paused.store(paused, Ordering::Relaxed);
     }
 
-    /// The device's buffer, which a blocking write keeps about full: a
-    /// period rendered now is heard once what's queued before it has
-    /// played. (Whatever a sound server adds behind the `default` device
-    /// isn't known here.)
+    /// What `snd_pcm_delay` said was queued ahead of the last periods as
+    /// they were asked for (through PipeWire's or PulseAudio's plugin that
+    /// counts what the sound server holds too). Before it has said, or
+    /// where libasound has no such call: the device's buffer.
     fn latency(&self) -> std::time::Duration {
-        std::time::Duration::from_secs_f64(f64::from(self.buffer) / f64::from(RATE))
+        self.ctl.latency.get().unwrap_or_default()
     }
 }
 

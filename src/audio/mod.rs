@@ -173,18 +173,15 @@ pub struct Audio {
 struct Inner {
     shared: Arc<Shared>,
     backend: &'static str,
-    /// How long after the output asks for a buffer its start is heard, as
-    /// far as the output knows.
-    latency: Duration,
     /// The output; `None` for an offline mixer.
-    _device: Option<Arc<Mutex<Box<dyn output::Device>>>>,
+    device: Option<Arc<Mutex<Box<dyn output::Device>>>>,
     /// An offline mixer's renderer, driven by [`Audio::render`].
     offline: Option<Mutex<Renderer>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if self._device.is_some() {
+        if self.device.is_some() {
             session::output_closed();
         }
     }
@@ -231,18 +228,14 @@ impl Audio {
             },
             null,
         );
-        let (backend, latency) = {
-            let d = output::lock(&device);
-            (d.name(), d.latency())
-        };
+        let backend = output::lock(&device).name();
         let shared = shared.expect("the output asked for a renderer");
         session::output_opened(&shared);
         Audio {
             inner: Arc::new(Inner {
                 shared,
                 backend,
-                latency,
-                _device: Some(device),
+                device: Some(device),
                 offline: None,
             }),
         }
@@ -264,8 +257,7 @@ impl Audio {
             inner: Arc::new(Inner {
                 shared: shared.clone(),
                 backend: "offline",
-                latency: Duration::ZERO,
-                _device: None,
+                device: None,
                 offline: Some(Mutex::new(Renderer::new(shared))),
             }),
         }
@@ -395,14 +387,18 @@ impl Audio {
     }
 
     /// How long after the output asks for a buffer its start is heard, as
-    /// far as the output says (zero where it doesn't: the offline mixer,
-    /// and the outputs that don't report it yet).
+    /// far as the output says now (it measures as it plays, so this moves a
+    /// little, and with the device the sound goes to). Zero where there's
+    /// nothing to say: the offline mixer, the null output.
     #[cfg_attr(
         not(all(feature = "video", not(target_arch = "wasm32"))),
         allow(dead_code)
     )]
     pub(crate) fn output_latency(&self) -> Duration {
-        self.inner.latency
+        match &self.inner.device {
+            Some(d) => output::lock(d).latency(),
+            None => Duration::ZERO,
+        }
     }
 
     /// The group named `name`, made the first time (`None` once there are

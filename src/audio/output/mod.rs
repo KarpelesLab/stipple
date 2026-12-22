@@ -26,7 +26,10 @@ pub(crate) trait Device: Send {
     /// interrupted it), or start again.
     fn set_paused(&mut self, paused: bool);
     /// How long after it asks for a buffer that buffer's start is heard,
-    /// where the output knows (what it keeps queued ahead of the device).
+    /// as far as the output knows now (what is queued ahead of the device,
+    /// and what the system says it adds); zero where it doesn't know. Read
+    /// often (a video asks each time it looks at its sound's clock), so it
+    /// answers from what it has measured, without waiting for anything.
     fn latency(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
@@ -140,6 +143,64 @@ pub(crate) fn null_for_tests(render: Render) -> Box<dyn Device> {
     null::open(&mut |_| render.take().expect("one render function"))
 }
 
+/// A latency an output measures as it plays, read from other threads:
+/// nanoseconds in an atomic, smoothed so one odd reading (a buffer taken
+/// late) doesn't move a video's clock.
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_arch = "wasm32"),
+    allow(dead_code)
+)]
+pub(crate) struct Latency(std::sync::atomic::AtomicU64);
+
+/// A reading beyond this is taken for a mistake and left out.
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_arch = "wasm32"),
+    allow(dead_code)
+)]
+const MAX_LATENCY_NS: u64 = 2_000_000_000;
+
+#[cfg_attr(
+    any(target_os = "macos", target_os = "ios", target_arch = "wasm32"),
+    allow(dead_code)
+)]
+impl Latency {
+    /// Not measured yet.
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    /// Start from `ns` (what the output expects before it has measured).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub(crate) fn set(&self, ns: u64) {
+        use std::sync::atomic::Ordering;
+        self.0.store(ns.clamp(1, MAX_LATENCY_NS), Ordering::Relaxed);
+    }
+
+    /// Take a reading of `ns` in: the first as it is, each later one moves
+    /// the value an eighth of the way. The measuring thread only.
+    pub(crate) fn measure(&self, ns: u64) {
+        use std::sync::atomic::Ordering;
+        if ns > MAX_LATENCY_NS {
+            return;
+        }
+        let ns = ns.max(1);
+        let now = match self.0.load(Ordering::Relaxed) {
+            0 => ns,
+            old if ns >= old => old + (ns - old).div_ceil(8),
+            old => old - (old - ns).div_ceil(8),
+        };
+        self.0.store(now, Ordering::Relaxed);
+    }
+
+    /// The latency, if there's one.
+    pub(crate) fn get(&self) -> Option<std::time::Duration> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            ns => Some(std::time::Duration::from_nanos(ns)),
+        }
+    }
+}
+
 pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -150,5 +211,40 @@ pub(crate) fn render_guarded(render: &mut Render, buf: &mut [f32]) {
     let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(buf))).is_ok();
     if !ok {
         buf.fill(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Latency;
+    use std::time::Duration;
+
+    #[test]
+    fn a_measured_latency_follows_its_readings_smoothly() {
+        let l = Latency::new();
+        assert_eq!(l.get(), None);
+        l.measure(80_000_000);
+        assert_eq!(l.get(), Some(Duration::from_millis(80)));
+        // One late buffer moves it an eighth of the way.
+        l.measure(160_000_000);
+        assert_eq!(l.get(), Some(Duration::from_millis(90)));
+        // It gets all the way there, up and down.
+        for _ in 0..200 {
+            l.measure(160_000_000);
+        }
+        assert_eq!(l.get(), Some(Duration::from_millis(160)));
+        for _ in 0..200 {
+            l.measure(40_000_000);
+        }
+        assert_eq!(l.get(), Some(Duration::from_millis(40)));
+        // A reading that can't be one is left out; zero is a latency.
+        l.measure(u64::MAX);
+        assert_eq!(l.get(), Some(Duration::from_millis(40)));
+        for _ in 0..200 {
+            l.measure(0);
+        }
+        assert_eq!(l.get(), Some(Duration::from_nanos(1)));
+        l.set(20_000_000);
+        assert_eq!(l.get(), Some(Duration::from_millis(20)));
     }
 }

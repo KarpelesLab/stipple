@@ -385,19 +385,16 @@ pub(super) struct Sound {
     audio: Audio,
     group: Group,
     gain: f32,
-    latency: Duration,
     playing: Playing,
 }
 
 impl Sound {
     pub(super) fn new(source: Source, audio: Audio, group: Group) -> Self {
-        let latency = audio.output_latency();
         Self {
             source,
             audio,
             group,
             gain: 1.0,
-            latency,
             playing: Playing::Stopped,
         }
     }
@@ -468,7 +465,9 @@ impl Sound {
     pub(super) fn now(&self) -> Option<Duration> {
         match &self.playing {
             Playing::Live(live) if live.voice.is_playing() => {
-                Some(live.base + live.clock.played().saturating_sub(self.latency))
+                // (Asked each time: the output measures it as it plays.)
+                let latency = self.audio.output_latency();
+                Some(live.base + live.clock.played().saturating_sub(latency))
             }
             _ => None,
         }
