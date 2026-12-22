@@ -1022,4 +1022,32 @@ mod tests {
         app.lifecycle_changed(Lifecycle::Background);
         assert!(app.lifecycle_changed(Lifecycle::Foreground));
     }
+
+    #[test]
+    fn an_app_run_again_in_the_process_has_frames() {
+        let _lock = crate::platform::frame::SUSPEND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Android destroys an activity to recreate it: the app goes to the
+        // background, its run ends, and nothing says it came back.
+        let mut old = App::new(State::default(), view).no_font();
+        old.render_frame();
+        old.lifecycle_changed(Lifecycle::Background);
+        drop(old);
+        assert!(crate::platform::frame::suspended());
+        crate::platform::frame::request();
+        assert!(!crate::platform::frame::wanted(), "left suspended");
+        assert!(!crate::platform::frame::deliver_in_test());
+
+        // The new activity's app, as its run starts: frames are asked for
+        // and delivered again.
+        let mut app = App::new(State::default(), view).no_font();
+        App::<State>::allow_frames();
+        assert!(!crate::platform::frame::suspended());
+        app.render_frame();
+        assert!(!app.in_background());
+        crate::platform::frame::request();
+        assert!(crate::platform::frame::wanted());
+        assert!(crate::platform::frame::deliver_in_test(), "a frame comes");
+    }
 }

@@ -3817,12 +3817,17 @@ impl<S: 'static> App<S> {
         // Native message boxes can show from now on (not in tests, which
         // build handlers of their own but run no loop).
         crate::platform::dialog::set_event_loop_running(true);
-        // The frame clock is the process's, and so is whether it's
-        // suspended: on Android a recreated activity (a font size change,
-        // a first launch turning to landscape) runs the app again in the
-        // process the last one left in the background, its windows gone.
-        crate::platform::frame::set_suspended(false);
+        Self::allow_frames();
         backend::run(attrs, handler);
+    }
+
+    /// What [`run`](Self::run) starts with: frames allowed. The frame clock
+    /// is the process's, and so is whether it's suspended: on Android a
+    /// recreated activity (a font size change, a first launch turning to
+    /// landscape) runs the app again in the process the last one left in
+    /// the background, its windows gone.
+    pub(crate) fn allow_frames() {
+        crate::platform::frame::set_suspended(false);
     }
 
     /// The primary window's attributes and the event handler [`run`](Self::run)
