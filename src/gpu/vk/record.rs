@@ -18,7 +18,7 @@
 
 use crate::gpu::batch::{self, QUAD_FLOATS, TexRef};
 use crate::gpu::ops::{Clip, Op, Plan, Premul, Resample};
-use crate::render::Pixmap;
+use crate::render::{BlendMode, Pixmap};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -82,6 +82,15 @@ impl Pipe {
     }
 
     /// Whether it draws [`Recording::quads`] (else [`Recording::vertices`]).
+    /// Whether the pipeline draws colors into the frame or a layer, so has
+    /// a variant per blend mode.
+    pub(crate) fn blends(self) -> bool {
+        matches!(
+            self,
+            Pipe::QuadBoxes | Pipe::Quads | Pipe::QuadsYuv | Pipe::Resolve
+        )
+    }
+
     pub(crate) fn quad(self) -> bool {
         matches!(self, Pipe::QuadBoxes | Pipe::Quads | Pipe::QuadsYuv)
     }
@@ -136,6 +145,10 @@ pub(crate) struct Draw {
     pub count: u32,
     pub push: Push,
     pub texture: Option<Texture>,
+    /// How it is blended into the target ([`Op::Blend`]): which variant of
+    /// the pipeline draws it. Only the pipelines drawing into a frame or a
+    /// layer have variants ([`Pipe::blends`]).
+    pub blend: BlendMode,
 }
 
 /// A render pass begun, or a draw in it.
@@ -217,6 +230,8 @@ struct Level {
     undo: Vec<Undo>,
     /// A resampled layer's composite ([`Op::PushResampled`]).
     resample: Option<Resample>,
+    /// How what is drawn into it is blended ([`Op::Blend`]).
+    blend: BlendMode,
 }
 
 impl Level {
@@ -292,6 +307,7 @@ impl Recorder {
         verts: &[f32],
         push: Push,
         texture: Option<Texture>,
+        blend: BlendMode,
     ) {
         if verts.is_empty() {
             return;
@@ -305,6 +321,7 @@ impl Recorder {
             count,
             push,
             texture,
+            blend,
         }));
     }
 
@@ -354,6 +371,7 @@ impl Recorder {
             count: (verts.len() / QUAD_FLOATS) as u32,
             push: Self::push(xf(self.w, self.h)),
             texture,
+            blend: level.blend,
         }));
     }
 
@@ -406,7 +424,7 @@ impl Recorder {
         } else {
             Pipe::WindNonZero
         };
-        self.draw(wind, all, 0, &fans, white, None);
+        self.draw(wind, all, 0, &fans, white, None, BlendMode::Normal);
 
         let cover = if even_odd {
             Pipe::CoverEvenOdd
@@ -419,7 +437,7 @@ impl Recorder {
             x0, y0, 0.0, 0.0,  x1, y0, 0.0, 0.0,  x0, y1, 0.0, 0.0,
             x0, y1, 0.0, 0.0,  x1, y0, 0.0, 0.0,  x1, y1, 0.0, 0.0,
         ];
-        self.draw(cover, all, 0, &quad, white, None);
+        self.draw(cover, all, 0, &quad, white, None, BlendMode::Normal);
 
         // Resolve into the level.
         if !self.bind(level) {
@@ -447,6 +465,7 @@ impl Recorder {
             &v,
             p,
             Some(Texture::Scratch),
+            level.blend,
         );
     }
 
@@ -460,13 +479,14 @@ impl Recorder {
             depth: 0,
             undo: Vec::new(),
             resample: None,
+            blend: BlendMode::Normal,
         };
         if !self.bind(&full) {
             return;
         }
         let fans = fan_triangles(std::iter::once(pts));
         let p = Self::push(xf(self.w, self.h));
-        self.draw(pipe, full.scissor, from, &fans, p, None);
+        self.draw(pipe, full.scissor, from, &fans, p, None, BlendMode::Normal);
     }
 
     fn composite(&mut self, layer: &Level, parent: &Level) {
@@ -491,6 +511,7 @@ impl Recorder {
             depth: 0,
             undo: Vec::new(),
             resample: None,
+            blend: BlendMode::Normal,
         }];
         let bg = plan.background;
         let a = bg.a as f32 / 255.0;
@@ -605,6 +626,7 @@ impl Recorder {
                         depth: 0,
                         undo: Vec::new(),
                         resample,
+                        blend: BlendMode::Normal,
                     });
                     self.pass(Target::Layer(index), Some([0.0; 4]));
                 }
@@ -615,6 +637,7 @@ impl Recorder {
                     let layer = levels.pop().unwrap();
                     self.composite(&layer, levels.last().unwrap());
                 }
+                Op::Blend(mode) => levels.last_mut().unwrap().blend = *mode,
             }
         }
         // Close any layers left open.
@@ -840,6 +863,49 @@ mod tests {
         };
         let r = record(&big, (64, 64), 8192);
         assert_eq!(r.scratch, (6000, 20));
+    }
+
+    /// A blend mode is the pipeline variant of what is drawn into the
+    /// target, not of what goes through the scratch or the stencil; a
+    /// layer starts at source-over and is composited with its parent's.
+    #[test]
+    fn a_blend_mode_picks_the_pipeline_variant_of_color_draws() {
+        let path = Op::Path {
+            contours: vec![vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0]]],
+            even_odd: false,
+            color: [1.0; 4],
+            bbox: [0, 0, 20, 10],
+        };
+        let r = record(
+            &plan(vec![
+                a_box(),
+                Op::Blend(BlendMode::Add),
+                a_box(),
+                path,
+                Op::PushLayer { opacity: 0.5 },
+                a_box(),
+                Op::PopLayer,
+                Op::Blend(BlendMode::Normal),
+                a_box(),
+            ]),
+            (64, 64),
+            4096,
+        );
+        let got: Vec<_> = draws(&r).iter().map(|d| (d.pipe, d.blend)).collect();
+        use BlendMode::{Add, Normal};
+        assert_eq!(
+            got,
+            vec![
+                (Pipe::QuadBoxes, Normal),
+                (Pipe::QuadBoxes, Add),
+                (Pipe::WindNonZero, Normal),
+                (Pipe::CoverNonZero, Normal),
+                (Pipe::Resolve, Add),
+                (Pipe::QuadBoxes, Normal), // in the layer
+                (Pipe::Quads, Add),        // the layer, composited
+                (Pipe::QuadBoxes, Normal),
+            ]
+        );
     }
 
     #[test]

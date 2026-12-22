@@ -35,9 +35,10 @@ use super::*;
 use crate::gpu::atlas::{AtlasPage, Upload};
 use crate::gpu::batch::{self, Cmd, QUAD_FLOATS, TexRef};
 use crate::gpu::canvas::rekey;
-use crate::gpu::ops::{Clip, Op, Plan, Resample, Sample};
+use crate::gpu::ops::{Clip, Factor, Op, Plan, Resample, Sample, blend_factors};
 use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::platform::GpuLayer;
+use crate::render::BlendMode;
 use oxideav_core::Transform2D;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -69,6 +70,9 @@ const GL_DECR_WRAP: GLenum = 0x8508;
 const GL_FRONT: GLenum = 0x0404;
 const GL_BACK: GLenum = 0x0405;
 const GL_ONE: GLenum = 1;
+const GL_ONE_MINUS_SRC_COLOR: GLenum = 0x0301;
+const GL_DST_ALPHA: GLenum = 0x0304;
+const GL_DST_COLOR: GLenum = 0x0306;
 const GL_MAX_TEXTURE_SIZE: GLenum = 0x0D33;
 const GL_RENDERER: GLenum = 0x1F01;
 const GL_MAX_RENDERBUFFER_SIZE: GLenum = 0x84E8;
@@ -430,6 +434,19 @@ struct Level {
     undo: Vec<Undo>,
     /// A resampled layer's composite ([`Op::PushResampled`]).
     resample: Option<Resample>,
+    /// How what is drawn into it is blended ([`Op::Blend`]).
+    blend: BlendMode,
+}
+
+/// A blend factor as GL names it.
+fn gl_factor(f: Factor) -> GLenum {
+    match f {
+        Factor::One => GL_ONE,
+        Factor::DstColor => GL_DST_COLOR,
+        Factor::DstAlpha => GL_DST_ALPHA,
+        Factor::OneMinusSrcAlpha => GL_ONE_MINUS_SRC_ALPHA,
+        Factor::OneMinusSrcColor => GL_ONE_MINUS_SRC_COLOR,
+    }
 }
 
 /// Which EGL display a context is on.
@@ -765,7 +782,8 @@ impl State {
             }
             glColorMask(1, 1, 1, 1);
             glEnable(GL_BLEND);
-            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            let (src, dst) = blend_factors(level.blend);
+            glBlendFunc(gl_factor(src), gl_factor(dst));
         }
     }
 
@@ -1426,6 +1444,7 @@ impl State {
                 depth: 0,
                 undo: Vec::new(),
                 resample: None,
+                blend: BlendMode::Normal,
             }];
             self.bind(&levels[0]);
             let bg = plan.background;
@@ -1568,6 +1587,7 @@ impl State {
                             depth: 0,
                             undo: Vec::new(),
                             resample,
+                            blend: BlendMode::Normal,
                         };
                         self.bind(&layer);
                         glStencilMask(0xff);
@@ -1575,6 +1595,12 @@ impl State {
                         glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
                         glStencilMask(0);
                         levels.push(layer);
+                    }
+                    Op::Blend(mode) => {
+                        let level = levels.last_mut().unwrap();
+                        level.blend = *mode;
+                        let level = levels.last().unwrap();
+                        self.bind(level);
                     }
                     Op::PopLayer => {
                         if levels.len() < 2 {

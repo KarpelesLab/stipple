@@ -29,6 +29,9 @@
 //!   applied to the geometry.
 //! - **Clips.** An upright rect clip is a scissor rectangle, any other convex
 //!   clip a stencil polygon ([`Op::PushClip`]).
+//! - **Blend scopes** ([`Scene::push_blend`]) are a state change
+//!   ([`Op::Blend`]) before and after what they hold: the executors' fixed
+//!   blend state, no shader of its own.
 //! - **Canvases** of a window's frame are kept as textures, updated where the
 //!   frame is damaged (`gpu::canvas`); others run their paint callback into a
 //!   scene that is walked in turn.
@@ -52,7 +55,7 @@ use crate::render::lower::{self, Bounds, Deferred, Offscreen};
 use crate::render::scene::{rect_path, round_rect_path};
 use crate::render::sprite::ExternalDraw;
 use crate::render::sprite::SpriteDraw;
-use crate::render::{CanvasPaint, Color, ExternalImage, Pixmap, Scene};
+use crate::render::{BlendMode, CanvasPaint, Color, ExternalImage, Pixmap, Scene};
 use oxideav_core::{
     FillRule, Group, LineJoin, Node, Paint, Path, PathCommand, PathNode, Rgba, Stroke, Transform2D,
 };
@@ -111,6 +114,74 @@ pub(crate) enum Op {
     /// a game's frame at a low resolution, scaled up).
     PushResampled(Resample),
     PopLayer,
+    /// Blend what follows in the current target with this mode, until the
+    /// next `Blend` there. The frame and every layer start at
+    /// [`BlendMode::Normal`]; a layer is composited into its parent with the
+    /// mode its parent is in when it is popped. (So a blend scope is a
+    /// `Blend` before and one after, and a layer inside it needs neither.)
+    Blend(BlendMode),
+}
+
+/// The fixed-function blend state of a [`BlendMode`], on premultiplied
+/// colors: the result is `src·source_factor + dst·destination_factor`,
+/// color and alpha alike (`SrcColor`/`DstColor` are the alpha in the alpha
+/// channel). The same for every executor, so they agree (and with the
+/// software renderer's arithmetic, `render::blend`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // not every executor names them all
+pub(crate) enum Factor {
+    One,
+    DstColor,
+    /// What [`Factor::DstColor`] is in the alpha channel.
+    DstAlpha,
+    OneMinusSrcAlpha,
+    OneMinusSrcColor,
+}
+
+#[allow(dead_code)] // for the APIs that set alpha's factors apart
+impl Factor {
+    /// The same factor named for the alpha channel, for the APIs that take
+    /// the alpha channel's factors apart and want alpha ones there.
+    pub(crate) fn alpha(self) -> Factor {
+        match self {
+            Factor::DstColor => Factor::DstAlpha,
+            Factor::OneMinusSrcColor => Factor::OneMinusSrcAlpha,
+            other => other,
+        }
+    }
+}
+
+/// `mode`'s blend state: `(source factor, destination factor)`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn blend_factors(mode: BlendMode) -> (Factor, Factor) {
+    match mode {
+        BlendMode::Normal => (Factor::One, Factor::OneMinusSrcAlpha),
+        BlendMode::Add => (Factor::One, Factor::One),
+        BlendMode::Multiply => (Factor::DstColor, Factor::OneMinusSrcAlpha),
+        BlendMode::Screen => (Factor::One, Factor::OneMinusSrcColor),
+    }
+}
+
+/// Every blend mode, in the order of [`blend_index`]: for the executors
+/// that build a pipeline per mode.
+#[allow(dead_code)] // for the executors with pipeline objects
+pub(crate) const BLEND_MODES: [BlendMode; 4] = [
+    BlendMode::Normal,
+    BlendMode::Add,
+    BlendMode::Multiply,
+    BlendMode::Screen,
+];
+
+/// `mode`'s index in [`BLEND_MODES`] (and its number in the web's op
+/// buffer).
+#[allow(dead_code)] // not every executor indexes by it
+pub(crate) fn blend_index(mode: BlendMode) -> usize {
+    match mode {
+        BlendMode::Normal => 0,
+        BlendMode::Add => 1,
+        BlendMode::Multiply => 2,
+        BlendMode::Screen => 3,
+    }
 }
 
 /// How an [`Op::PushResampled`] layer is drawn and composited.
@@ -326,7 +397,8 @@ fn op_bounds(op: &Op) -> Option<Bounds> {
         | Op::PopClip
         | Op::PushLayer { .. }
         | Op::PushResampled(_)
-        | Op::PopLayer => None,
+        | Op::PopLayer
+        | Op::Blend(_) => None,
     }
 }
 
@@ -442,6 +514,7 @@ pub(crate) fn plan_with(
             cache,
             canvases: frame.as_mut().map(|(f, _)| f),
             target,
+            blend: BlendMode::Normal,
         };
         scene.with_root(|nodes, deferred| walker.nodes(deferred, nodes, &root));
         if let Some((f, c)) = frame {
@@ -470,6 +543,9 @@ struct Walker<'a> {
     canvases: Option<&'a mut CanvasFrame>,
     /// The target's extent, for culling.
     target: Bounds,
+    /// The blend mode of the target being drawn into, as the ops so far
+    /// leave it.
+    blend: BlendMode,
 }
 
 /// What [`Walker::clip`] did with a group's clip.
@@ -728,6 +804,24 @@ impl Walker<'_> {
                         }) => self.canvas(*bounds, paint, *scale, &local, *id),
                         Some(Deferred::Offscreen(o)) => self.offscreen(o, rect, &local),
                         Some(Deferred::Glyphs(g)) => self.glyph_run(deferred, g, &local),
+                        Some(Deferred::Blend { mode, nodes }) => {
+                            let outer = self.blend;
+                            if *mode != outer {
+                                self.ops.push(Op::Blend(*mode));
+                            }
+                            self.blend = *mode;
+                            let before = self.ops.len();
+                            self.nodes(deferred, nodes, t);
+                            self.blend = outer;
+                            if *mode != outer {
+                                if self.ops.len() == before {
+                                    // Nothing of it shows.
+                                    self.ops.pop();
+                                } else {
+                                    self.ops.push(Op::Blend(outer));
+                                }
+                            }
+                        }
                         None => {}
                     }
                 }
@@ -896,7 +990,14 @@ impl Walker<'_> {
                 }
             },
         };
+        // A layer is drawn on its own, source-over, and composited with
+        // the mode around it.
+        let outer = self.blend;
+        if layer {
+            self.blend = BlendMode::Normal;
+        }
         self.nodes(deferred, &g.children, &local);
+        self.blend = outer;
         if clipped {
             self.ops.push(Op::PopClip);
         }
@@ -1224,10 +1325,12 @@ impl Walker<'_> {
         // own) are painted straight.
         let target = std::mem::replace(&mut self.target, [0.0, 0.0, w, h]);
         let canvases = self.canvases.take();
+        let blend = std::mem::replace(&mut self.blend, BlendMode::Normal);
         o.content
             .with_root(|nodes, deferred| self.nodes(deferred, nodes, &root));
         self.target = target;
         self.canvases = canvases;
+        self.blend = blend;
         self.ops.push(Op::PopLayer);
     }
 
@@ -1269,7 +1372,10 @@ impl Walker<'_> {
         local: &Transform2D,
         id: Option<CanvasId>,
     ) {
-        if let (Some(id), Some(frame)) = (id, self.canvases.as_deref_mut())
+        // In a blend scope it is walked, so what it draws blends primitive
+        // by primitive as on the software renderer.
+        if self.blend == BlendMode::Normal
+            && let (Some(id), Some(frame)) = (id, self.canvases.as_deref_mut())
             && let Some(op) = frame.draw(id, bounds, paint, scale, local)
         {
             self.ops.push(op);
@@ -1393,6 +1499,49 @@ mod tests {
         assert_eq!(contours.len(), 1);
         assert!(matches!(ops[2], Op::PopLayer));
         assert_eq!(ops.len(), 3);
+    }
+
+    /// A blend scope is an [`Op::Blend`] before and after what it holds. A
+    /// translucent layer in it needs none (it starts at source-over, and
+    /// is composited with the mode around it); a scope in the layer does;
+    /// a scope nothing shows of leaves nothing.
+    #[test]
+    fn a_blend_scope_brackets_its_ops() {
+        let r = Rect::from_xywh(10.0, 10.0, 20.0, 20.0);
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.fill_rect(r, Color::WHITE);
+        s.push_blend(BlendMode::Add);
+        s.fill_rect(r, Color::WHITE);
+        s.push_layer(Affine::IDENTITY, 0.5);
+        s.fill_rect(r, Color::WHITE);
+        s.push_blend(BlendMode::Add); // the layer starts at Normal
+        s.fill_rect(r, Color::WHITE);
+        s.pop_blend();
+        s.pop_layer();
+        s.push_blend(BlendMode::Add); // already the mode: nothing to change
+        s.fill_rect(r, Color::WHITE);
+        s.pop_blend();
+        s.pop_blend();
+        s.push_blend(BlendMode::Multiply);
+        s.fill_rect(Rect::from_xywh(500.0, 0.0, 5.0, 5.0), Color::WHITE); // culled
+        s.pop_blend();
+        let ops = lower(&s, &mut RasterCache::default());
+        let shape: Vec<String> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Box { .. } => "box".into(),
+                Op::Blend(m) => format!("{m:?}"),
+                Op::PushLayer { .. } => "layer".into(),
+                Op::PopLayer => "pop".into(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "box", "Add", "box", "layer", "box", "Add", "box", "Normal", "pop", "box", "Normal"
+            ]
+        );
     }
 
     #[test]

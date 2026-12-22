@@ -409,6 +409,62 @@ mod tests {
         assert_eq!(q[0].count as usize, 10 * QUAD_VERTICES);
     }
 
+    /// A blend scope is a state change: the boxes before it, in it and
+    /// after it are three draws, though nothing else separates them.
+    #[test]
+    fn a_blend_change_breaks_the_batch() {
+        use crate::render::BlendMode;
+        let boxes = |s: &mut Scene, n: usize| {
+            for i in 0..n {
+                let r = Rect::from_xywh(i as f64 * 8.0, 0.0, 6.0, 6.0);
+                s.fill_rect(r, Color::WHITE);
+            }
+        };
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        boxes(&mut s, 3);
+        s.push_blend(BlendMode::Add);
+        boxes(&mut s, 4);
+        s.pop_blend();
+        boxes(&mut s, 2);
+        let plan = ops::plan(
+            &s,
+            Color::BLACK,
+            PhysicalSize::new(100, 100),
+            &mut RasterCache::default(),
+        );
+        let counts: Vec<_> = plan
+            .cmds
+            .iter()
+            .map(|c| match c {
+                Cmd::Quads(q) => Ok(q.count as usize / QUAD_VERTICES),
+                Cmd::Op(i) => Err(match plan.ops[*i] {
+                    Op::Blend(m) => m,
+                    ref other => panic!("{other:?}"),
+                }),
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                Ok(3),
+                Err(BlendMode::Add),
+                Ok(4),
+                Err(BlendMode::Normal),
+                Ok(2)
+            ]
+        );
+        // Without the scope: one draw.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        boxes(&mut s, 9);
+        let plan = ops::plan(
+            &s,
+            Color::BLACK,
+            PhysicalSize::new(100, 100),
+            &mut RasterCache::default(),
+        );
+        assert_eq!(quads(&plan.cmds).len(), 1);
+    }
+
     #[test]
     fn a_textured_quad_interpolates_its_texture_coordinates_and_edges() {
         let mut out = Vec::new();

@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod bidi;
+pub(crate) mod blend;
 mod blit;
 mod canvas;
 mod color;
@@ -51,6 +52,7 @@ pub(crate) mod surface;
 mod text;
 
 pub use bidi::TextDirection;
+pub use blend::BlendMode;
 pub use canvas::{Canvas, CanvasPaint};
 pub use color::Color;
 pub use decoration::{Decoration, UnderlineStyle};

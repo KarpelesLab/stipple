@@ -19,7 +19,7 @@ use crate::render::canvas::{Canvas, CanvasPaint};
 use crate::render::glyphs::GlyphDraw;
 use crate::render::scene::Scene;
 use crate::render::sprite::{ExternalDraw, SpriteDraw};
-use crate::render::{Filter, ImageOptions, Pixmap, SoftwareRenderer};
+use crate::render::{BlendMode, Filter, ImageOptions, Pixmap, SoftwareRenderer};
 use oxideav_core::{
     Group, ImageRef, Node, Path, PathCommand, Rect as OxRect, Transform2D, VideoFrame, VideoPlane,
 };
@@ -28,12 +28,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 thread_local! {
-    /// External images this thread drew on the CPU so far, for the GPU's
-    /// canvas cache: a canvas that draws one is drawn on the GPU instead.
+    /// External images and blend scopes this thread drew on the CPU so far,
+    /// for the GPU's canvas cache: a canvas that draws one is drawn on the
+    /// GPU instead (an external image is better imported than read back; a
+    /// blend scope blends with what is under the canvas, which a texture of
+    /// the canvas alone doesn't hold).
     static EXTERNALS_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// How many external images this thread has drawn on the CPU so far.
+/// How many external images and blend scopes this thread has drawn on the
+/// CPU so far.
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 pub(crate) fn externals_drawn() -> u64 {
     EXTERNALS_DRAWN.with(|n| n.get())
@@ -66,19 +70,29 @@ pub(crate) enum Deferred {
     External(ExternalDraw),
     /// A glyph run, shaped and placed ([`Scene::fill_glyph_run`]).
     Glyphs(Rc<GlyphDraw>),
+    /// A blend scope ([`Scene::push_blend`]): `nodes` (in the coordinates
+    /// the placeholder sits in, their own placeholders in the same scene's
+    /// table), each blended with `mode`. `oxideav`'s groups carry no blend
+    /// mode, so the scope is Stipple's own, kept beside the node tree.
+    Blend {
+        mode: BlendMode,
+        nodes: Rc<Vec<Node>>,
+    },
 }
 
 /// What a lowering for the software compositor leaves to it (each as a
-/// marker node, see `render::blit`): image regions, and glyph runs.
+/// marker node, see `render::blit`): image regions, glyph runs, and blend
+/// scopes (each with its nodes, lowered).
 #[derive(Default)]
 pub(crate) struct Blits {
     pub sprites: Vec<SpriteDraw>,
     pub glyphs: Vec<Rc<GlyphDraw>>,
+    pub blends: Vec<(BlendMode, Vec<Node>)>,
 }
 
 impl Blits {
     pub(crate) fn is_empty(&self) -> bool {
-        self.sprites.is_empty() && self.glyphs.is_empty()
+        self.sprites.is_empty() && self.glyphs.is_empty() && self.blends.is_empty()
     }
 }
 
@@ -137,6 +151,11 @@ impl std::fmt::Debug for Deferred {
             Deferred::Offscreen(o) => f.debug_tuple("Offscreen").field(&o.pixels).finish(),
             Deferred::External(e) => f.debug_tuple("External").field(&e.src).finish(),
             Deferred::Glyphs(g) => f.debug_tuple("Glyphs").field(&g.glyphs().len()).finish(),
+            Deferred::Blend { mode, nodes } => f
+                .debug_tuple("Blend")
+                .field(mode)
+                .field(&nodes.len())
+                .finish(),
         }
     }
 }
@@ -201,6 +220,17 @@ const GLYPHS_TAG: i64 = 0x474C_5950_0000_0000;
 pub(crate) fn glyphs_index(img: &ImageRef) -> Option<usize> {
     let pts = img.frame.pts?;
     (img.frame.planes.is_empty() && pts & TAG_MASK == GLYPHS_TAG)
+        .then_some((pts & !TAG_MASK) as usize)
+}
+
+/// Blend scopes lowered for the software compositor are markers too, with
+/// this tag and the index into the scopes recorded.
+const BLEND_TAG: i64 = 0x424C_4E44_0000_0000;
+
+/// The recorded blend scope a marker stands for.
+pub(crate) fn blend_index(img: &ImageRef) -> Option<usize> {
+    let pts = img.frame.pts?;
+    (img.frame.planes.is_empty() && pts & TAG_MASK == BLEND_TAG)
         .then_some((pts & !TAG_MASK) as usize)
 }
 
@@ -504,6 +534,27 @@ impl Lower<'_> {
                 }
                 None => g.node(),
             }),
+            Deferred::Blend { mode, nodes } => {
+                let children = self.nodes(nodes, t);
+                if children.is_empty() {
+                    return None;
+                }
+                if *mode != BlendMode::Normal {
+                    EXTERNALS_DRAWN.with(|n| n.set(n.get() + 1));
+                }
+                Some(match self.sprites {
+                    Some(sink) => {
+                        let mut sink = sink.borrow_mut();
+                        sink.blends.push((*mode, children));
+                        marker(BLEND_TAG, sink.blends.len() - 1, img)
+                    }
+                    // `oxideav` nodes have no blend modes: source-over.
+                    None => Node::Group(Group {
+                        children,
+                        ..Group::new()
+                    }),
+                })
+            }
         }
     }
 

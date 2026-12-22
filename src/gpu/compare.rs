@@ -237,6 +237,46 @@ fn a_pixel_viewport_matches_the_software_renderer_without_uploads() {
     assert_eq!(uploads(), 0, "the low-resolution frame stays on the GPU");
 }
 
+/// Each blend mode against the software renderer's arithmetic, on every
+/// kind of primitive.
+#[test]
+fn blend_modes_match_the_software_renderer() {
+    let font = Font::system_default();
+    for (name, mode) in BLENDS {
+        let s = blends(mode, font.as_ref());
+        for scale in [1.0, 2.0, 1.5] {
+            if agree(&format!("{name}@{scale}"), &s, scale, 0.8, 0.01).is_none() {
+                return;
+            }
+        }
+    }
+    let s = blend_nesting();
+    agree("blend-nesting", &s, 1.0, 0.8, 0.01);
+    agree("blend-nesting@2", &s, 2.0, 0.8, 0.01);
+}
+
+/// The corpus tells the modes apart: a blend scope drawn source-over (what
+/// a renderer without blend modes would do) is far outside the tolerance
+/// the comparison holds them to.
+#[test]
+fn the_blend_cases_tell_the_modes_apart() {
+    for (name, mode) in BLENDS {
+        let render = |mode| {
+            SoftwareRenderer::new()
+                .background(BACKGROUND)
+                .render(blends(mode, None), ScaleFactor::new(1.0))
+        };
+        let d = diff(&render(mode), &render(crate::render::BlendMode::Normal));
+        assert!(d.mean > 8.0, "{name} against source-over: {d:?}");
+        for (other, m) in BLENDS {
+            if m != mode {
+                let d = diff(&render(mode), &render(m));
+                assert!(d.mean > 8.0, "{name} against {other}: {d:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn canvases_match_the_software_renderer() {
     let s = canvas();
@@ -309,6 +349,53 @@ fn a_canvas_texture_updated_in_place_matches_the_software_renderer() {
     let d = diff(&frame, &cpu);
     eprintln!("canvas-update: {d:?}");
     assert!(d.mean < 0.5 && d.bad < 0.005, "{d:?}");
+}
+
+/// A window's canvas is kept as a texture of its own pixels, which can't
+/// hold a blend scope's result (that depends on what is under the canvas):
+/// a canvas with one is drawn straight on the GPU, from its first frame,
+/// and its glows add to the scene under it as on the software renderer.
+#[test]
+fn a_window_canvas_with_a_blend_scope_blends_with_what_is_under_it() {
+    let scene = || {
+        let mut s = Scene::new(Size::new(160.0, 120.0));
+        s.fill_rect(
+            Rect::from_xywh(0.0, 0.0, 160.0, 60.0),
+            Color::rgb(40, 70, 110),
+        );
+        let paint: crate::render::CanvasPaint =
+            std::rc::Rc::new(|c: &mut crate::render::Canvas<'_>| {
+                c.push_blend(crate::render::BlendMode::Add);
+                for i in 0..5 {
+                    let r =
+                        Rect::from_xywh(6.0 + i as f64 * 22.0, 8.0 + i as f64 * 12.0, 50.0, 36.0);
+                    c.fill_round_rect(r, 12.0, Color::rgb(90, 50, 20));
+                }
+                c.pop_blend();
+            });
+        let bounds = Rect::from_xywh(10.0, 10.0, 140.0, 100.0);
+        s.draw_canvas_with_id(bounds, &paint, Some(crate::core::CanvasId(7)));
+        s
+    };
+    if gpu(&scene(), BACKGROUND, 1.0).is_none() {
+        return;
+    }
+    let cpu = SoftwareRenderer::new()
+        .background(BACKGROUND)
+        .render(scene(), ScaleFactor::IDENTITY);
+    let owner = u64::MAX - 2;
+    for (i, damage) in [None, Some(Vec::new())].into_iter().enumerate() {
+        let frame = with_default(|r| {
+            r.next_frame(owner, damage);
+            r.render(&scene(), BACKGROUND, ScaleFactor::IDENTITY)
+        })
+        .unwrap();
+        dump(&format!("canvas-blend-{i}"), "gpu", &frame);
+        let d = diff(&frame, &cpu);
+        eprintln!("canvas-blend, frame {i}: {d:?}");
+        assert!(d.mean < 0.5 && d.bad < 0.005, "frame {i}: {d:?}");
+    }
+    dump("canvas-blend", "cpu", &cpu);
 }
 
 /// The whole App path: `App::render_with` the GPU renderer, against the

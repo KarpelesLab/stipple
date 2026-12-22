@@ -566,7 +566,10 @@ impl VkExecutor {
                     return Err(());
                 }
             };
-            let pipeline = self.pipeline(Pipe::Quads, vs, fs, c.layout);
+            // Source-over only: a buffer drawn through its own conversion
+            // isn't blended with a scope's mode.
+            let mode = crate::render::BlendMode::Normal;
+            let pipeline = self.pipeline(Pipe::Quads, mode, vs, fs, c.layout);
             (self.vk.vkDestroyShaderModule)(d, vs, n);
             (self.vk.vkDestroyShaderModule)(d, fs, n);
             c.pipeline = pipeline.map_err(|_| ())?;

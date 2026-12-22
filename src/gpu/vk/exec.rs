@@ -43,10 +43,10 @@ use crate::geometry::{PhysicalSize, ScaleFactor};
 use crate::gpu::atlas::{AtlasPage, Upload};
 use crate::gpu::batch::QUAD_FLOATS;
 use crate::gpu::canvas::{TextureUpdate, rekey};
-use crate::gpu::ops::Plan;
+use crate::gpu::ops::{BLEND_MODES, Factor, Plan, blend_factors};
 use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::platform::GpuLayer;
-use crate::render::Pixmap;
+use crate::render::{BlendMode, Pixmap};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::{Arc, Weak};
@@ -235,7 +235,9 @@ pub(crate) struct VkExecutor {
     layout: VkPipelineLayout,
     linear: VkSampler,
     nearest: VkSampler,
-    pipes: HashMap<Pipe, VkPipeline>,
+    /// Each pipeline, by the blend mode it draws with (every one has a
+    /// `Normal`; those drawing into a frame or a layer one per mode).
+    pipes: HashMap<(Pipe, BlendMode), VkPipeline>,
     pool: VkCommandPool,
     cmd: VkCommandBuffer,
     fence: VkFence,
@@ -834,7 +836,7 @@ impl VkExecutor {
     unsafe fn pipelines(
         &self,
         m: [VkShaderModule; 7],
-    ) -> Result<HashMap<Pipe, VkPipeline>, GpuError> {
+    ) -> Result<HashMap<(Pipe, BlendMode), VkPipeline>, GpuError> {
         unsafe {
             let [
                 scene_vs,
@@ -854,15 +856,24 @@ impl VkExecutor {
                     Pipe::Resolve => (scene_vs, resolve),
                     _ => (scene_vs, flat),
                 };
-                match self.pipeline(pipe, vs, fs, self.layout) {
-                    Ok(p) => {
-                        pipes.insert(pipe, p);
-                    }
-                    Err(e) => {
-                        for (_, p) in pipes {
-                            (self.vk.vkDestroyPipeline)(self.device, p, std::ptr::null());
+                // A variant per blend mode for those that blend: the same
+                // shaders, another blend state.
+                let modes = if pipe.blends() {
+                    &BLEND_MODES[..]
+                } else {
+                    &BLEND_MODES[..1]
+                };
+                for &mode in modes {
+                    match self.pipeline(pipe, mode, vs, fs, self.layout) {
+                        Ok(p) => {
+                            pipes.insert((pipe, mode), p);
                         }
-                        return Err(e);
+                        Err(e) => {
+                            for (_, p) in pipes {
+                                (self.vk.vkDestroyPipeline)(self.device, p, std::ptr::null());
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -870,12 +881,13 @@ impl VkExecutor {
         }
     }
 
-    /// The pipeline for `pipe` on `layout`: its blend, color writes and
-    /// stencil state, with the viewport, scissor and stencil reference set
-    /// per draw.
+    /// The pipeline for `pipe` on `layout`, blending with `mode`: its
+    /// blend, color writes and stencil state, with the viewport, scissor
+    /// and stencil reference set per draw.
     unsafe fn pipeline(
         &self,
         pipe: Pipe,
+        mode: BlendMode,
         vs: VkShaderModule,
         fs: VkShaderModule,
         layout: VkPipelineLayout,
@@ -1024,13 +1036,21 @@ impl VkExecutor {
                 minDepthBounds: 0.0,
                 maxDepthBounds: 1.0,
             };
+            let factor = |f: Factor| match f {
+                Factor::One => BLEND_ONE,
+                Factor::DstColor => BLEND_DST_COLOR,
+                Factor::DstAlpha => BLEND_DST_ALPHA,
+                Factor::OneMinusSrcAlpha => BLEND_ONE_MINUS_SRC_ALPHA,
+                Factor::OneMinusSrcColor => BLEND_ONE_MINUS_SRC_COLOR,
+            };
+            let (src, dst) = blend_factors(mode);
             let att = VkPipelineColorBlendAttachmentState {
                 blendEnable: blend as u32,
-                srcColorBlendFactor: BLEND_ONE,
-                dstColorBlendFactor: BLEND_ONE_MINUS_SRC_ALPHA,
+                srcColorBlendFactor: factor(src),
+                dstColorBlendFactor: factor(dst),
                 colorBlendOp: BLEND_OP_ADD,
-                srcAlphaBlendFactor: BLEND_ONE,
-                dstAlphaBlendFactor: BLEND_ONE_MINUS_SRC_ALPHA,
+                srcAlphaBlendFactor: factor(src.alpha()),
+                dstAlphaBlendFactor: factor(dst.alpha()),
                 alphaBlendOp: BLEND_OP_ADD,
                 colorWriteMask: if write { COLOR_RGBA } else { 0 },
             };
@@ -2028,7 +2048,7 @@ impl VkExecutor {
         unsafe {
             let cmd = self.cmd;
             let mut open = false;
-            let mut bound: Option<Pipe> = None;
+            let mut bound: Option<(Pipe, BlendMode)> = None;
             // The frame's stencil starts cleared even when its colors are
             // kept (a partial frame).
             let mut fresh = true;
@@ -2158,7 +2178,7 @@ impl VkExecutor {
         &mut self,
         d: &Draw,
         sets: &HashMap<Texture, external::Set>,
-        bound: &mut Option<Pipe>,
+        bound: &mut Option<(Pipe, BlendMode)>,
     ) {
         unsafe {
             let cmd = self.cmd;
@@ -2190,9 +2210,18 @@ impl VkExecutor {
                 (self.vk.vkCmdBindPipeline)(cmd, BIND_POINT_GRAPHICS, own);
                 *bound = None;
                 layout = own_layout;
-            } else if *bound != Some(pipe) {
-                (self.vk.vkCmdBindPipeline)(cmd, BIND_POINT_GRAPHICS, self.pipes[&pipe]);
-                *bound = Some(pipe);
+            } else if *bound != Some((pipe, d.blend)) {
+                // Only the pipelines that blend have the other modes'.
+                let key = (pipe, d.blend);
+                let pipeline = self
+                    .pipes
+                    .get(&key)
+                    .or(self.pipes.get(&(pipe, BlendMode::Normal)));
+                let Some(&pipeline) = pipeline else {
+                    return;
+                };
+                (self.vk.vkCmdBindPipeline)(cmd, BIND_POINT_GRAPHICS, pipeline);
+                *bound = Some(key);
             }
             let s = d.scissor;
             let scissor = VkRect2D {

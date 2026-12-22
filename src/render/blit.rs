@@ -23,14 +23,29 @@
 //! are upright rect clips or plain transforms at full opacity; any other
 //! group is rasterized whole, its regions turned into plain image nodes.
 //!
+//! **Blend modes** ([`Scene::push_blend`]) are the compositor's too:
+//! `oxideav-raster` only draws source-over. Inside a scope with another mode
+//! every blit goes through that mode's arithmetic (`render::blend`), and
+//! each primitive the rasterizer draws is a run of its own, rasterized over
+//! nothing and blended in with the mode, so what overlaps adds up (or
+//! multiplies) primitive by primitive, as on a GPU. A translucent layer is
+//! one primitive: drawn on its own, then blended in once. One that holds a
+//! blend scope is drawn by a compositor of its own, and a clip that is not
+//! an upright rect around blended content is applied afterwards, from its
+//! coverage (see [`Compositor::isolated`] and [`Compositor::masked`]).
+//!
+//! [`Scene::push_blend`]: crate::render::Scene::push_blend
 //! [`Scene::draw_image_region`]: crate::render::Scene::draw_image_region
 
 use crate::geometry::Rect;
+use crate::render::blend::{Mix, with_mix};
 use crate::render::glyph_mask;
 use crate::render::glyphs::GlyphDraw;
-use crate::render::lower::{self, Blits, Bounds, glyphs_index, nearest_upscale, sprite_index};
+use crate::render::lower::{
+    self, Blits, Bounds, blend_index, glyphs_index, nearest_upscale, sprite_index,
+};
 use crate::render::sprite::{Filter, SpriteDraw};
-use crate::render::{Color, Pixmap};
+use crate::render::{BlendMode, Color, Pixmap};
 use oxideav_core::{Group, ImageRef, Node, Paint, PathNode, Transform2D};
 
 /// Rasterizes `nodes` (in device pixels) for the device rect `[x0, y0, x1,
@@ -49,6 +64,8 @@ pub(crate) struct Compositor<'a> {
     /// The box the run covers.
     pending_bounds: Option<Bounds>,
     target: [i32; 4],
+    /// The blend mode of what is being walked.
+    mode: BlendMode,
 }
 
 /// A group's clip, as the compositor takes it.
@@ -56,6 +73,10 @@ enum Inner {
     Clip([i32; 4]),
     Empty,
     Opaque,
+    /// A translucent group holding a blend scope: drawn on its own.
+    Isolated,
+    /// A clip that isn't an upright rect, around blended content.
+    Masked,
 }
 
 fn upright(t: &Transform2D) -> bool {
@@ -63,11 +84,22 @@ fn upright(t: &Transform2D) -> bool {
 }
 
 /// Whether `nodes` hold a marker of something the compositor draws itself:
-/// an image region, or a glyph run.
+/// an image region, a glyph run, or a blend scope.
 fn has_sprites(nodes: &[Node]) -> bool {
     nodes.iter().any(|n| match n {
-        Node::Image(img) => sprite_index(img).is_some() || glyphs_index(img).is_some(),
+        Node::Image(img) => {
+            sprite_index(img).is_some() || glyphs_index(img).is_some() || blend_index(img).is_some()
+        }
         Node::Group(g) => has_sprites(&g.children),
+        _ => false,
+    })
+}
+
+/// Whether `nodes` hold a blend scope.
+fn has_blends(nodes: &[Node]) -> bool {
+    nodes.iter().any(|n| match n {
+        Node::Image(img) => blend_index(img).is_some(),
+        Node::Group(g) => has_blends(&g.children),
         _ => false,
     })
 }
@@ -112,6 +144,7 @@ impl<'a> Compositor<'a> {
             pending: Vec::new(),
             pending_bounds: None,
             target: [0, 0, width as i32, height as i32],
+            mode: BlendMode::Normal,
         }
     }
 
@@ -144,11 +177,22 @@ impl<'a> Compositor<'a> {
         for node in nodes {
             match node {
                 Node::Image(img) => {
+                    if let Some(i) = blend_index(img) {
+                        if let Some((mode, children)) = self.blits.blends.get(i) {
+                            // What waits was drawn before the scope.
+                            self.flush();
+                            let outer = std::mem::replace(&mut self.mode, *mode);
+                            self.walk(children, t, clip);
+                            self.flush();
+                            self.mode = outer;
+                        }
+                        continue;
+                    }
                     if let Some(i) = sprite_index(img) {
                         self.flush();
                         if let Some(s) = self.blits.sprites.get(i) {
                             self.start();
-                            blit_sprite(&mut self.out, s, img, t, clip);
+                            blit_sprite(&mut self.out, s, img, t, clip, self.mode);
                         }
                         continue;
                     }
@@ -159,10 +203,19 @@ impl<'a> Compositor<'a> {
                         continue;
                     }
                 }
-                Node::Group(g) if has_sprites(&g.children) => {
+                // In a blend scope every group is walked, so each primitive
+                // in it is blended on its own.
+                Node::Group(g) if has_sprites(&g.children) || self.mode != BlendMode::Normal => {
                     let local = t.compose(&g.transform);
-                    let inner = if g.opacity < 1.0 || g.cache_key.is_some() {
+                    let blended = self.mode != BlendMode::Normal || has_blends(&g.children);
+                    let inner = if g.cache_key.is_some() {
                         Inner::Opaque
+                    } else if g.opacity < 1.0 {
+                        if has_blends(&g.children) {
+                            Inner::Isolated
+                        } else {
+                            Inner::Opaque
+                        }
                     } else {
                         match &g.clip {
                             None => Inner::Clip(clip),
@@ -182,12 +235,15 @@ impl<'a> Compositor<'a> {
                                     None => Inner::Empty,
                                 }
                             }
+                            Some(_) if blended => Inner::Masked,
                             Some(_) => Inner::Opaque,
                         }
                     };
                     match inner {
                         Inner::Clip(r) => self.walk(&g.children, &local, r),
                         Inner::Empty => {}
+                        Inner::Isolated => self.isolated(g, t, clip),
+                        Inner::Masked => self.masked(g, &local, clip),
                         Inner::Opaque => {
                             let plain = self.unmark(node, t);
                             self.push(plain, t, clip);
@@ -197,9 +253,120 @@ impl<'a> Compositor<'a> {
                 }
                 // A pixel-aligned solid rect is filled directly.
                 Node::Path(p) if self.fill(p, t, clip) => continue,
+                // Blended, a fill and its stroke are two primitives.
+                Node::Path(p)
+                    if self.mode != BlendMode::Normal && p.fill.is_some() && p.stroke.is_some() =>
+                {
+                    let (mut fill, mut stroke) = (p.clone(), p.clone());
+                    fill.stroke = None;
+                    stroke.fill = None;
+                    self.push(Node::Path(fill), t, clip);
+                    self.push(Node::Path(stroke), t, clip);
+                    continue;
+                }
                 _ => {}
             }
             self.push(node.clone(), t, clip);
+        }
+    }
+
+    /// Draw the translucent group `g` (through `t`, clipped to `clip`),
+    /// which holds a blend scope: its content on its own over nothing, by a
+    /// compositor of its own, then blended in once at the group's opacity.
+    fn isolated(&mut self, g: &Group, t: &Transform2D, clip: [i32; 4]) {
+        self.flush();
+        self.start();
+        let local = t.compose(&g.transform);
+        let area = match lower::subtree_bounds(&g.children) {
+            Some(b) => {
+                let b = lower::map_bounds(&local, b);
+                intersect(
+                    clip,
+                    [
+                        (b[0] - 2.0).floor() as i32,
+                        (b[1] - 2.0).floor() as i32,
+                        (b[2] + 2.0).ceil() as i32,
+                        (b[3] + 2.0).ceil() as i32,
+                    ],
+                )
+            }
+            None => clip,
+        };
+        if empty(area) {
+            return;
+        }
+        let (w, h) = (self.target[2] as u32, self.target[3] as u32);
+        let mut sub = Compositor::new(w, h, Color::TRANSPARENT, self.blits, self.raster);
+        let opaque = Node::Group(Group {
+            opacity: 1.0,
+            ..g.clone()
+        });
+        sub.walk(std::slice::from_ref(&opaque), t, area);
+        sub.flush();
+        let alpha = (g.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        with_mix!(
+            self.mode,
+            Over,
+            mix_area(&mut self.out, &sub.out, area, [0, 0], alpha)
+        );
+    }
+
+    /// Draw the group `g` (already composed into `local`), whose clip is
+    /// not an upright rect, with its content blended primitive by
+    /// primitive: unclipped into the frame, then the frame as it was put
+    /// back by the clip's coverage.
+    fn masked(&mut self, g: &Group, local: &Transform2D, clip: [i32; 4]) {
+        let Some(path) = &g.clip else {
+            return;
+        };
+        let Some(b) = lower::path_bounds(path) else {
+            return;
+        };
+        let b = lower::map_bounds(local, b);
+        let area = intersect(
+            clip,
+            [
+                b[0].floor() as i32,
+                b[1].floor() as i32,
+                b[2].ceil() as i32,
+                b[3].ceil() as i32,
+            ],
+        );
+        if empty(area) {
+            return;
+        }
+        self.flush();
+        self.start();
+        let (aw, ah) = ((area[2] - area[0]) as u32, (area[3] - area[1]) as u32);
+        let mut before = Pixmap::new(crate::geometry::PhysicalSize::new(aw, ah));
+        copy_area(&mut before, &self.out, area);
+        self.walk(&g.children, local, area);
+        self.flush();
+        let shape = Node::Group(Group {
+            transform: *local,
+            children: vec![Node::Path(
+                PathNode::new(path.clone()).with_fill(Paint::Solid(Color::WHITE.into())),
+            )],
+            ..Group::new()
+        });
+        let mask = (self.raster)(std::slice::from_ref(&shape), area, Color::TRANSPARENT);
+        // Outside the clip: as it was.
+        let (ss, ds) = (before.stride(), self.out.stride());
+        let (old, m) = (before.as_bytes(), mask.as_bytes());
+        let ms = mask.stride();
+        let dst = self.out.as_bytes_mut();
+        for y in 0..ah as usize {
+            let orow = old[y * ss..][..aw as usize * 4].as_chunks::<4>().0;
+            let mrow = m[y * ms..][..aw as usize * 4].as_chunks::<4>().0;
+            let drow =
+                &mut dst[(area[1] as usize + y) * ds + area[0] as usize * 4..][..aw as usize * 4];
+            for ((d, o), k) in drow.as_chunks_mut::<4>().0.iter_mut().zip(orow).zip(mrow) {
+                match k[3] {
+                    255 => {}
+                    0 => *d = *o,
+                    k => *d = lerp(o, d, k as u32),
+                }
+            }
         }
     }
 
@@ -208,6 +375,14 @@ impl<'a> Compositor<'a> {
     fn unmark(&self, node: &Node, t: &Transform2D) -> Node {
         match node {
             Node::Image(img) => {
+                // A blend scope the rasterizer is left with: source-over.
+                if let Some((_, children)) = blend_index(img).and_then(|i| self.blits.blends.get(i))
+                {
+                    return Node::Group(Group {
+                        children: children.iter().map(|c| self.unmark(c, t)).collect(),
+                        ..Group::new()
+                    });
+                }
                 if let Some(run) = glyphs_index(img).and_then(|i| self.blits.glyphs.get(i)) {
                     return Node::Group(Group {
                         transform: img.transform,
@@ -258,11 +433,14 @@ impl<'a> Compositor<'a> {
         }
         let stride = self.out.stride();
         let px = [c.r, c.g, c.b, c.a];
+        let mode = self.mode;
         let buf = self.out.as_bytes_mut();
         for y in r[1]..r[3] {
             let row =
                 &mut buf[y as usize * stride + r[0] as usize * 4..][..(r[2] - r[0]) as usize * 4];
-            if c.a == 255 {
+            if mode != BlendMode::Normal {
+                with_mix!(mode, Over, fill_row(row, px));
+            } else if c.a == 255 {
                 for d in row.as_chunks_mut::<4>().0 {
                     d.copy_from_slice(&px);
                 }
@@ -315,14 +493,11 @@ impl<'a> Compositor<'a> {
             let stride = self.out.stride();
             let buf = self.out.as_bytes_mut();
             let (w, cols) = (mask.w as usize, (r[0] - ox) as usize..(r[2] - ox) as usize);
+            let mode = self.mode;
             for y in r[1]..r[3] {
                 let m = &mask.coverage[(y - oy) as usize * w..][cols.clone()];
                 let row = &mut buf[y as usize * stride + r[0] as usize * 4..][..m.len() * 4];
-                for (d, &k) in row.as_chunks_mut::<4>().0.iter_mut().zip(m) {
-                    if k != 0 {
-                        blend(d, cr, cg, cb, (k as u32 * ca + 127) / 255);
-                    }
-                }
+                with_mix!(mode, Over, mask_row(row, m, [cr, cg, cb, ca]));
             }
         }
     }
@@ -379,6 +554,10 @@ impl<'a> Compositor<'a> {
             });
         }
         self.pending.push(wrapped);
+        // Blended, each primitive is a run of its own.
+        if self.mode != BlendMode::Normal {
+            self.flush();
+        }
     }
 
     /// Rasterize the run and composite it over the frame.
@@ -390,11 +569,12 @@ impl<'a> Compositor<'a> {
         let Some(b) = self.pending_bounds.take() else {
             return;
         };
-        if self.fresh {
+        if self.fresh && self.mode == BlendMode::Normal {
             self.fresh = false;
             self.out = (self.raster)(&nodes, self.target, self.background);
             return;
         }
+        self.start();
         let r = intersect(
             [
                 b[0].floor() as i32,
@@ -408,8 +588,113 @@ impl<'a> Compositor<'a> {
             return;
         }
         let run = (self.raster)(&nodes, r, Color::TRANSPARENT);
-        over(&mut self.out, &run, r[0] as usize, r[1] as usize);
+        if self.mode == BlendMode::Normal {
+            over(&mut self.out, &run, r[0] as usize, r[1] as usize);
+        } else {
+            let at = [r[0], r[1]];
+            with_mix!(self.mode, Over, mix_area(&mut self.out, &run, r, at, 255));
+        }
     }
+}
+
+/// [`BlendMode::Normal`]: source-over, with its shortcuts.
+pub(crate) struct Over;
+
+impl Mix for Over {
+    #[inline(always)]
+    fn premul(d: &mut [u8; 4], sr: u32, sg: u32, sb: u32, sa: u32) {
+        blend_premul(d, sr, sg, sb, sa);
+    }
+
+    #[inline(always)]
+    fn px(d: &mut [u8; 4], r: u32, g: u32, b: u32, sa: u32) {
+        blend(d, r, g, b, sa);
+    }
+
+    #[inline(always)]
+    fn row(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+        blend_row(dst, src);
+    }
+}
+
+/// Blend the color `px` onto every pixel of `row`.
+fn fill_row<M: Mix>(row: &mut [u8], px: [u8; 4]) {
+    let [r, g, b, a] = px.map(|v| v as u32);
+    for d in row.as_chunks_mut::<4>().0 {
+        M::px(d, r, g, b, a);
+    }
+}
+
+/// Blend the color `c` (`[r, g, b, a]`) onto `row` through the coverage
+/// mask `m`.
+#[inline(always)]
+fn mask_row<M: Mix>(row: &mut [u8], m: &[u8], c: [u32; 4]) {
+    for (d, &k) in row.as_chunks_mut::<4>().0.iter_mut().zip(m) {
+        if k != 0 {
+            M::px(d, c[0], c[1], c[2], (k as u32 * c[3] + 127) / 255);
+        }
+    }
+}
+
+/// Blend the device rect `area` of the straight-alpha `src`, whose top-left
+/// is the device pixel `at`, onto `dst` (a whole frame) at `alpha`
+/// (`0..=255`).
+fn mix_area<M: Mix>(dst: &mut Pixmap, src: &Pixmap, area: [i32; 4], at: [i32; 2], alpha: u32) {
+    let (dw, dh) = (dst.size().width as i32, dst.size().height as i32);
+    let (sw, sh) = (src.size().width as i32, src.size().height as i32);
+    let area = intersect(
+        intersect(area, [0, 0, dw, dh]),
+        [at[0], at[1], at[0] + sw, at[1] + sh],
+    );
+    if empty(area) || alpha == 0 {
+        return;
+    }
+    let (ss, ds) = (src.stride(), dst.stride());
+    let n = (area[2] - area[0]) as usize * 4;
+    let s = src.as_bytes();
+    let d = dst.as_bytes_mut();
+    for y in area[1]..area[3] {
+        let srow = s[(y - at[1]) as usize * ss + (area[0] - at[0]) as usize * 4..][..n]
+            .as_chunks::<4>()
+            .0;
+        let drow = d[y as usize * ds + area[0] as usize * 4..][..n]
+            .as_chunks_mut::<4>()
+            .0;
+        if alpha >= 255 {
+            M::row(drow, srow);
+        } else {
+            for (d, p) in drow.iter_mut().zip(srow) {
+                let a = (p[3] as u32 * alpha + 127) / 255;
+                M::px(d, p[0] as u32, p[1] as u32, p[2] as u32, a);
+            }
+        }
+    }
+}
+
+/// Copy the device rect `area` of the frame `src` into `dst` (of that
+/// rect's size).
+fn copy_area(dst: &mut Pixmap, src: &Pixmap, area: [i32; 4]) {
+    let (ss, ds) = (src.stride(), dst.stride());
+    let n = (area[2] - area[0]) as usize * 4;
+    let s = src.as_bytes();
+    let d = dst.as_bytes_mut();
+    for (row, y) in (area[1]..area[3]).enumerate() {
+        d[row * ds..][..n].copy_from_slice(&s[y as usize * ss + area[0] as usize * 4..][..n]);
+    }
+}
+
+/// `a` to `b` by `k` (`0..=255`), on premultiplied colors.
+fn lerp(a: &[u8; 4], b: &[u8; 4], k: u32) -> [u8; 4] {
+    let (pa, pb) = (premul(a), premul(b));
+    let mut o = [0u32; 4];
+    for i in 0..4 {
+        o[i] = (pa[i] * (255 - k) + pb[i] * k + 127) / 255;
+    }
+    if o[3] == 0 {
+        return [0; 4];
+    }
+    let un = |c: u32| ((c * 255 + o[3] / 2) / o[3]).min(255) as u8;
+    [un(o[0]), un(o[1]), un(o[2]), o[3] as u8]
 }
 
 /// Source-over a straight-alpha pixel `(r, g, b)` at alpha `sa` onto the
@@ -533,9 +818,9 @@ impl Modulate {
     }
 
     #[inline(always)]
-    fn put(self, d: &mut [u8; 4], p: &[u8; 4]) {
+    fn put<M: Mix>(self, d: &mut [u8; 4], p: &[u8; 4]) {
         let a = (p[3] as u32 * self.a + 127) / 255;
-        blend(
+        M::px(
             d,
             (p[0] as u32 * self.r + 127) / 255,
             (p[1] as u32 * self.g + 127) / 255,
@@ -546,8 +831,20 @@ impl Modulate {
 }
 
 /// Blit region `s`, whose placeholder is `img`, drawn through `t` (to device
-/// pixels) and clipped to `clip`, into `out`.
+/// pixels) and clipped to `clip`, into `out`, blended with `mode`.
 pub(crate) fn blit_sprite(
+    out: &mut Pixmap,
+    s: &SpriteDraw,
+    img: &ImageRef,
+    t: &Transform2D,
+    clip: [i32; 4],
+    mode: BlendMode,
+) {
+    with_mix!(mode, Over, blit_sprite_with(out, s, img, t, clip));
+}
+
+/// [`blit_sprite`] with the blend mode `M`.
+fn blit_sprite_with<M: Mix>(
     out: &mut Pixmap,
     s: &SpriteDraw,
     img: &ImageRef,
@@ -619,12 +916,12 @@ pub(crate) fn blit_sprite(
             && whole(m[4])
             && whole(m[5]);
         if s.filter == Filter::Nearest || unscaled {
-            blit_table(out, s, &m, area, md);
+            blit_table::<M>(out, s, &m, area, md);
         } else {
-            blit_bilinear_axis(out, s, &m, area, md);
+            blit_bilinear_axis::<M>(out, s, &m, area, md);
         }
     } else {
-        blit_general(out, s, &m, area, md);
+        blit_general::<M>(out, s, &m, area, md);
     }
 }
 
@@ -647,7 +944,13 @@ fn axis_table(lo: i32, hi: i32, scale: f64, offset: f64, first: u32, n: u32) -> 
 /// An upright region drawn nearest-neighbor, or unscaled at whole pixels:
 /// every device pixel takes the source pixel under its center, found through
 /// a per-column and a per-row table.
-fn blit_table(out: &mut Pixmap, s: &SpriteDraw, m: &[f64; 6], area: [i32; 4], md: Modulate) {
+fn blit_table<M: Mix>(
+    out: &mut Pixmap,
+    s: &SpriteDraw,
+    m: &[f64; 6],
+    area: [i32; 4],
+    md: Modulate,
+) {
     let cols = axis_table(area[0], area[2], m[0], m[4], s.src[0], s.width());
     let rows = axis_table(area[1], area[3], m[3], m[5], s.src[1], s.height());
     // Trim the columns no source pixel lands on.
@@ -673,23 +976,23 @@ fn blit_table(out: &mut Pixmap, s: &SpriteDraw, m: &[f64; 6], area: [i32; 4], md
         if contiguous {
             let srow = &srow[cols[0] as usize..][..cols.len()];
             if plain {
-                blend_row(drow.as_chunks_mut::<4>().0, srow);
+                M::row(drow.as_chunks_mut::<4>().0, srow);
             } else {
                 for (d, p) in drow.as_chunks_mut::<4>().0.iter_mut().zip(srow) {
-                    md.put(d, p);
+                    md.put::<M>(d, p);
                 }
             }
         } else if plain {
             for (d, &sx) in drow.as_chunks_mut::<4>().0.iter_mut().zip(cols) {
                 if sx != NONE {
                     let p = &srow[sx as usize];
-                    blend(d, p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32);
+                    M::px(d, p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32);
                 }
             }
         } else {
             for (d, &sx) in drow.as_chunks_mut::<4>().0.iter_mut().zip(cols) {
                 if sx != NONE {
-                    md.put(d, &srow[sx as usize]);
+                    md.put::<M>(d, &srow[sx as usize]);
                 }
             }
         }
@@ -744,7 +1047,7 @@ fn premul(p: &[u8; 4]) -> [u32; 4] {
 /// Write a premultiplied sample `c` at coverage `cov` (`0..=65536`) with
 /// the region's tint and opacity.
 #[inline(always)]
-fn put_premul(d: &mut [u8; 4], c: [u32; 4], cov: u32, md: Modulate) {
+fn put_premul<M: Mix>(d: &mut [u8; 4], c: [u32; 4], cov: u32, md: Modulate) {
     // Coverage and opacity as one factor, 0..=255.
     let k = ((cov as u64 * md.a as u64 + 32768) >> 16) as u32;
     if k == 0 || c[3] == 0 {
@@ -752,11 +1055,11 @@ fn put_premul(d: &mut [u8; 4], c: [u32; 4], cov: u32, md: Modulate) {
     }
     let sa = (c[3] * k + 127) / 255;
     let ch = |v: u32, t: u32| ((v * t + 127) / 255 * k + 127) / 255;
-    blend_premul(d, ch(c[0], md.r), ch(c[1], md.g), ch(c[2], md.b), sa);
+    M::premul(d, ch(c[0], md.r), ch(c[1], md.g), ch(c[2], md.b), sa);
 }
 
 /// An upright region drawn bilinear at any scale and position.
-fn blit_bilinear_axis(
+fn blit_bilinear_axis<M: Mix>(
     out: &mut Pixmap,
     s: &SpriteDraw,
     m: &[f64; 6],
@@ -795,14 +1098,20 @@ fn blit_bilinear_axis(
             for k in 0..4 {
                 c[k] = (p00[k] * w00 + p01[k] * w01 + p10[k] * w10 + p11[k] * w11 + 32768) >> 16;
             }
-            put_premul(d, c, cov, md);
+            put_premul::<M>(d, c, cov, md);
         }
     }
 }
 
 /// A rotated (or sheared) region: every device pixel in its box is mapped
 /// back into the source.
-fn blit_general(out: &mut Pixmap, s: &SpriteDraw, m: &[f64; 6], area: [i32; 4], md: Modulate) {
+fn blit_general<M: Mix>(
+    out: &mut Pixmap,
+    s: &SpriteDraw,
+    m: &[f64; 6],
+    area: [i32; 4],
+    md: Modulate,
+) {
     let det = m[0] * m[3] - m[1] * m[2];
     if det.abs() < 1e-12 {
         return;
@@ -844,9 +1153,9 @@ fn blit_general(out: &mut Pixmap, s: &SpriteDraw, m: &[f64; 6], area: [i32; 4], 
                 }
                 let p = texel(u as i64, v as i64);
                 if s.plain() {
-                    blend(d, p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32);
+                    M::px(d, p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32);
                 } else {
-                    md.put(d, p);
+                    md.put::<M>(d, p);
                 }
                 continue;
             }
@@ -873,7 +1182,7 @@ fn blit_general(out: &mut Pixmap, s: &SpriteDraw, m: &[f64; 6], area: [i32; 4], 
             for k in 0..4 {
                 c[k] = (p00[k] * w00 + p01[k] * w01 + p10[k] * w10 + p11[k] * w11 + 32768) >> 16;
             }
-            put_premul(d, c, cov, md);
+            put_premul::<M>(d, c, cov, md);
         }
     }
 }

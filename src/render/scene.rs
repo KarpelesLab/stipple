@@ -11,7 +11,7 @@ use crate::render::canvas::CanvasPaint;
 use crate::render::convert::{to_ox_point, to_transform2d};
 use crate::render::lower::{Deferred, Lower, Offscreen, placeholder};
 use crate::render::sprite::{ExternalDraw, SpriteDraw};
-use crate::render::{Color, ImageOptions, Pixmap};
+use crate::render::{BlendMode, Color, ImageOptions, Pixmap};
 use oxideav_core::{
     Group, Node, Paint, Path, PathNode, Point as OxPoint, Rgba, Stroke, Transform2D, VectorFrame,
     ViewBox,
@@ -93,6 +93,8 @@ struct ClipFrame {
     layer: bool,
     transform: Transform2D,
     opacity: f32,
+    /// `Some` for a [`Scene::push_blend`] frame.
+    blend: Option<BlendMode>,
     nodes: Vec<Node>,
 }
 
@@ -103,8 +105,14 @@ impl ClipFrame {
             layer: false,
             transform: Transform2D::identity(),
             opacity: 1.0,
+            blend: None,
             nodes: Vec::new(),
         }
+    }
+
+    /// A clip frame (not a layer, not a blend scope), or the base.
+    fn is_clip(&self) -> bool {
+        !self.layer && self.blend.is_none()
     }
 }
 
@@ -398,9 +406,9 @@ impl Scene {
 
     /// End the innermost clip region opened by [`push_clip`](Scene::push_clip),
     /// folding its primitives into a clipped group. A no-op if none is open
-    /// (or the innermost open region is a layer).
+    /// (or the innermost open region is a layer or a blend scope).
     pub fn pop_clip(&mut self) {
-        if self.stack.len() <= 1 || self.stack.last().is_some_and(|f| f.layer) {
+        if self.stack.len() <= 1 || self.stack.last().is_some_and(|f| !f.is_clip()) {
             return; // unbalanced pop — ignore rather than drop the base frame
         }
         self.close_frame();
@@ -432,7 +440,8 @@ impl Scene {
     }
 
     /// End the innermost layer opened by [`push_layer`](Scene::push_layer). A
-    /// no-op if none is open (or the innermost open region is a clip).
+    /// no-op if none is open (or the innermost open region is a clip or a
+    /// blend scope).
     pub fn pop_layer(&mut self) {
         if self.stack.len() <= 1 || self.stack.last().is_some_and(|f| !f.layer) {
             return;
@@ -441,10 +450,70 @@ impl Scene {
         self.commands.push(DrawCmd::PopLayer);
     }
 
+    /// Begin a blend scope: until the matching [`pop_blend`](Scene::pop_blend),
+    /// each primitive drawn (a rect, a path, a bitmap or a region of one, a
+    /// glyph) is combined with what is under it by `mode` instead of being
+    /// drawn over it (see [`BlendMode`] for what each mode computes, and how
+    /// it treats alpha).
+    ///
+    /// The primitives blend one by one, so those that overlap add up (or
+    /// multiply) with each other as well as with what was drawn before the
+    /// scope: a hundred additive sparks brighten where they cross. To blend
+    /// several things **as one** (a shadow made of overlapping shapes that
+    /// must not darken twice where they overlap), draw them in a translucent
+    /// layer inside the scope: a [layer](Scene::push_layer) with an opacity
+    /// below 1 is drawn on its own, source-over, and blended in once with
+    /// the scope's mode.
+    ///
+    /// Scopes nest with clips and layers; an inner scope replaces the outer
+    /// one's mode until it ends (`BlendMode::Normal` draws normally inside a
+    /// blended scope). What a translucent layer or
+    /// [`draw_offscreen`](Scene::draw_offscreen) holds starts at
+    /// `BlendMode::Normal` again, since it is drawn on its own first.
+    ///
+    /// Both the software renderer and the GPU renderers draw it, with the
+    /// same result. Backends that draw from [`DrawCmd`]s are told to fall
+    /// back ([`has_effects`](Scene::has_effects)), and
+    /// [`into_vector_frame`](Scene::into_vector_frame) lowers the scope's
+    /// content source-over: `oxideav` nodes carry no blend mode.
+    ///
+    /// ```
+    /// use stipple::geometry::{Rect, ScaleFactor, Size};
+    /// use stipple::render::{BlendMode, Color, Scene, SoftwareRenderer};
+    ///
+    /// let mut scene = Scene::new(Size::new(4.0, 4.0));
+    /// let all = Rect::from_xywh(0.0, 0.0, 4.0, 4.0);
+    /// scene.fill_rect(all, Color::rgb(100, 100, 100));
+    /// // Two glows: each adds its light to what is there.
+    /// scene.push_blend(BlendMode::Add);
+    /// scene.fill_rect(all, Color::rgb(50, 0, 0));
+    /// scene.fill_rect(all, Color::rgb(50, 200, 0));
+    /// scene.pop_blend();
+    /// let out = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+    /// assert_eq!(out.pixel(1, 1), Some([200, 255, 100, 255]));
+    /// ```
+    pub fn push_blend(&mut self, mode: BlendMode) {
+        self.stack.push(ClipFrame {
+            blend: Some(mode),
+            ..ClipFrame::base()
+        });
+    }
+
+    /// End the innermost blend scope opened by
+    /// [`push_blend`](Scene::push_blend). A no-op if none is open (or the
+    /// innermost open region is a clip or a layer).
+    pub fn pop_blend(&mut self) {
+        if self.stack.len() <= 1 || self.stack.last().is_some_and(|f| f.blend.is_none()) {
+            return;
+        }
+        self.close_frame();
+    }
+
     /// Whether any layer pushed so far moves things or makes them translucent
     /// (a [`DrawCmd::PushLayer`] with a non-identity transform or an opacity
     /// below 1), or the scene holds something the [`DrawCmd`]s don't describe
-    /// (a [path](Scene::fill_path), a [canvas](Scene::draw_canvas)). Backends
+    /// (a [path](Scene::fill_path), a [canvas](Scene::draw_canvas), a
+    /// [blend scope](Scene::push_blend)). Backends
     /// that draw from the commands fall back on this. (`stipple::gpu`'s scene
     /// renderer walks the scene's nodes instead, and draws all of these.)
     pub fn has_effects(&self) -> bool {
@@ -459,6 +528,29 @@ impl Scene {
     /// clip, transform and opacity, into the frame below.
     fn close_frame(&mut self) {
         let frame = self.stack.pop().unwrap();
+        if let Some(mode) = frame.blend {
+            if frame.nodes.is_empty() {
+                return;
+            }
+            // The box around the scope's content, for culling; one that
+            // holds everything when some of it has no known bound.
+            const FAR: f32 = 1.0e9;
+            let b = crate::render::lower::subtree_bounds(&frame.nodes)
+                .unwrap_or([-FAR, -FAR, FAR, FAR]);
+            let bounds = Rect::from_xywh(
+                b[0] as f64,
+                b[1] as f64,
+                (b[2] - b[0]) as f64,
+                (b[3] - b[1]) as f64,
+            );
+            let index = self.deferred.len();
+            self.deferred.push(Deferred::Blend {
+                mode,
+                nodes: std::rc::Rc::new(frame.nodes),
+            });
+            self.emit_uncommanded(placeholder(index, bounds));
+            return;
+        }
         let group = Group {
             children: frame.nodes,
             clip: frame.clip,
@@ -591,10 +683,10 @@ impl Scene {
     /// Close any clips or layers the caller left open.
     fn close_all(&mut self) {
         while self.stack.len() > 1 {
-            if self.stack.last().is_some_and(|f| f.layer) {
-                self.pop_layer();
-            } else {
-                self.pop_clip();
+            match self.stack.last() {
+                Some(f) if f.layer => self.pop_layer(),
+                Some(f) if f.blend.is_some() => self.pop_blend(),
+                _ => self.pop_clip(),
             }
         }
     }

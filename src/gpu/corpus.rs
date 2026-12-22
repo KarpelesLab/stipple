@@ -3,7 +3,7 @@
 //! WebGPU and WebGL2), with the tolerances each is held to.
 
 use crate::geometry::{Affine, PhysicalSize, Point, Rect, Size, Vec2};
-use crate::render::{Color, Font, Path as SPath, Pixmap, Scene, StrokeStyle};
+use crate::render::{BlendMode, Color, Font, Path as SPath, Pixmap, Scene, StrokeStyle};
 use std::sync::Arc;
 
 /// A scene, the scale it's drawn at, and how close the two frames must be:
@@ -55,6 +55,10 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
     add("canvas", canvas(), &[1.0], 0.5, 0.005);
     add("sprite-field", sprite_field(), &[1.0, 2.0], 1.5, 0.02);
     add("pixel-viewport", pixel_viewport(), &[1.0, 2.0], 0.8, 0.01);
+    for (name, mode) in BLENDS {
+        add(name, blends(mode, font), &[1.0, 2.0, 1.5], 0.8, 0.01);
+    }
+    add("blend-nesting", blend_nesting(), &[1.0, 2.0], 0.8, 0.01);
     if let Some(font) = font {
         add("text", text(font), &[1.0, 2.0], 1.0, 0.01);
         add("text-effects", text_effects(font), &[1.0, 2.0], 1.5, 0.02);
@@ -72,6 +76,13 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
     });
     out
 }
+
+/// The blend modes other than source-over, with their case's name.
+pub(crate) const BLENDS: [(&str, BlendMode); 3] = [
+    ("blend-add", BlendMode::Add),
+    ("blend-multiply", BlendMode::Multiply),
+    ("blend-screen", BlendMode::Screen),
+];
 
 /// The partial-redraw case: a frame drawn whole (`before`), then the next
 /// one (`after`) redrawn only in `region` (logical pixels) over it, as a
@@ -654,5 +665,215 @@ pub(crate) fn pixel_viewport_with(sheet: &Arc<Pixmap>) -> Scene {
         low,
         Filter::Nearest,
     );
+    s
+}
+
+/// What a [blend scope](Scene::push_blend) of `mode` does to every kind of
+/// primitive, over bands from dark to light (and the bare background): boxes
+/// on and off the pixel grid, overlapping (they blend one by one), a path
+/// and a stroke, an image with translucent texels, regions (rotated,
+/// tinted and faded, as hard pixels), a translucent layer (blended once, as
+/// a group), a rotated clip around blended boxes, an inner source-over
+/// scope, and text with a `font`. Most of the frame is under something
+/// blended, so a mode drawn as another one is far outside the tolerance.
+pub(crate) fn blends(mode: BlendMode, font: Option<&Font>) -> Scene {
+    use crate::render::ImageOptions;
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    for (i, c) in [
+        Color::rgb(20, 24, 40),
+        Color::rgb(70, 110, 160),
+        Color::rgb(150, 150, 150),
+        Color::rgb(230, 220, 190),
+        Color::rgba(200, 60, 60, 140),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.fill_rect(Rect::from_xywh(8.0 + i as f64 * 28.0, 0.0, 28.0, 120.0), c);
+    }
+    let sheet = ramp();
+    s.push_blend(mode);
+    // Bars across every band, overlapping each other.
+    s.fill_rect(
+        Rect::from_xywh(0.0, 6.0, 160.0, 16.0),
+        Color::rgb(200, 120, 40),
+    );
+    s.fill_rect(
+        Rect::from_xywh(0.0, 14.0, 160.0, 14.0),
+        Color::rgba(60, 200, 220, 150),
+    );
+    s.fill_round_rect(
+        Rect::from_xywh(3.4, 31.6, 150.3, 14.5),
+        6.0,
+        Color::rgb(90, 90, 200),
+    );
+    s.stroke_round_rect(
+        Rect::from_xywh(6.0, 34.0, 146.0, 20.0),
+        5.0,
+        Color::rgba(255, 255, 255, 120),
+        3.0,
+    );
+    let mut wedge = SPath::new();
+    wedge
+        .move_to(Point::new(4.0, 50.0))
+        .line_to(Point::new(156.0, 58.0))
+        .line_to(Point::new(30.0, 78.0))
+        .close();
+    s.fill_path(&wedge, Color::rgb(60, 160, 90));
+    s.draw_line(
+        Point::new(2.0, 80.0),
+        Point::new(158.0, 48.0),
+        Color::rgba(240, 240, 120, 200),
+        5.0,
+    );
+    // Bitmaps: translucent texels, a rotated region, a tinted faded one.
+    s.draw_image(Rect::from_xywh(10.0, 62.0, 44.0, 30.0), sheet.clone());
+    let all = Rect::from_xywh(0.0, 0.0, 16.0, 16.0);
+    let turned = ImageOptions::new().rotate(0.5);
+    s.draw_image_region(
+        all,
+        Rect::from_xywh(60.0, 62.0, 30.0, 30.0),
+        &sheet,
+        &turned,
+    );
+    let tinted = ImageOptions::new()
+        .nearest()
+        .tint(Color::rgb(255, 170, 80))
+        .opacity(0.7);
+    let quarter = Rect::from_xywh(8.0, 8.0, 8.0, 8.0);
+    s.draw_image_region(
+        quarter,
+        Rect::from_xywh(98.0, 60.0, 56.0, 32.0),
+        &sheet,
+        &tinted,
+    );
+    // A translucent layer: its two boxes are blended in once, together.
+    s.push_layer(Affine::IDENTITY, 0.6);
+    s.fill_rect(
+        Rect::from_xywh(6.0, 96.0, 60.0, 14.0),
+        Color::rgb(220, 80, 160),
+    );
+    s.fill_round_rect(
+        Rect::from_xywh(40.0, 100.0, 60.0, 16.0),
+        5.0,
+        Color::rgb(80, 200, 120),
+    );
+    s.pop_layer();
+    // A clip that is no upright rect, around two blended boxes.
+    s.push_layer(rotate_about(0.4, Point::new(128.0, 104.0)), 1.0);
+    s.push_clip(Rect::from_xywh(110.0, 94.0, 36.0, 20.0));
+    s.fill_rect(
+        Rect::from_xywh(100.0, 90.0, 40.0, 30.0),
+        Color::rgb(180, 180, 60),
+    );
+    s.fill_rect(
+        Rect::from_xywh(120.0, 86.0, 40.0, 30.0),
+        Color::rgb(60, 120, 200),
+    );
+    s.pop_clip();
+    s.pop_layer();
+    // Source-over again inside the scope.
+    s.push_blend(BlendMode::Normal);
+    s.fill_rect(
+        Rect::from_xywh(70.0, 2.0, 20.0, 8.0),
+        Color::rgba(250, 250, 250, 160),
+    );
+    s.pop_blend();
+    if let Some(font) = font {
+        s.fill_text(
+            "Blend",
+            Point::new(12.3, 4.0),
+            &crate::render::TextPaint::new(font, 30.0, Color::rgb(140, 200, 255)),
+        );
+    }
+    s.pop_blend();
+    s
+}
+
+/// Blend scopes where they meet what is drawn on its own: a scope inside a
+/// translucent layer blends with the layer's content only; a frame drawn at
+/// a low resolution ([`Scene::draw_offscreen`]) blends within itself, and
+/// in a scope is blended in whole; a canvas's scope blends with what is
+/// under the canvas.
+pub(crate) fn blend_nesting() -> Scene {
+    use crate::render::Filter;
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.fill_rect(
+        Rect::from_xywh(0.0, 0.0, 160.0, 60.0),
+        Color::rgb(40, 70, 110),
+    );
+    s.fill_rect(
+        Rect::from_xywh(0.0, 60.0, 160.0, 60.0),
+        Color::rgb(190, 180, 150),
+    );
+    // A scope in a translucent layer.
+    s.push_layer(Affine::IDENTITY, 0.7);
+    s.fill_rect(
+        Rect::from_xywh(6.0, 6.0, 44.0, 40.0),
+        Color::rgb(120, 40, 40),
+    );
+    s.push_blend(BlendMode::Add);
+    s.fill_round_rect(
+        Rect::from_xywh(16.0, 14.0, 50.0, 40.0),
+        8.0,
+        Color::rgb(40, 110, 60),
+    );
+    s.fill_rect(
+        Rect::from_xywh(30.0, 30.0, 30.0, 40.0),
+        Color::rgb(60, 60, 90),
+    );
+    s.pop_blend();
+    s.pop_layer();
+    // A low-resolution frame with a scope of its own, blended in whole.
+    let low = || {
+        let mut low = Scene::new(Size::new(20.0, 16.0));
+        low.fill_rect(
+            Rect::from_xywh(2.0, 2.0, 12.0, 10.0),
+            Color::rgb(90, 90, 90),
+        );
+        low.push_blend(BlendMode::Multiply);
+        low.fill_rect(
+            Rect::from_xywh(6.0, 4.0, 12.0, 10.0),
+            Color::rgb(255, 120, 60),
+        );
+        low.pop_blend();
+        low
+    };
+    let pixels = PhysicalSize::new(20, 16);
+    s.draw_offscreen(
+        Rect::from_xywh(74.0, 6.0, 40.0, 32.0),
+        pixels,
+        low(),
+        Filter::Nearest,
+    );
+    s.push_blend(BlendMode::Screen);
+    s.draw_offscreen(
+        Rect::from_xywh(110.0, 40.0, 40.0, 32.0),
+        pixels,
+        low(),
+        Filter::Nearest,
+    );
+    s.pop_blend();
+    // A canvas whose glows add to the scene under it.
+    let paint: crate::render::CanvasPaint =
+        std::rc::Rc::new(|c: &mut crate::render::Canvas<'_>| {
+            c.push_blend(BlendMode::Add);
+            for i in 0..6 {
+                let x = 4.0 + i as f64 * 11.0;
+                c.fill_round_rect(
+                    Rect::from_xywh(x, 6.0 + i as f64 * 3.0, 26.0, 22.0),
+                    11.0,
+                    Color::rgba(255, 140, 40, 110),
+                );
+            }
+            c.pop_blend();
+            c.push_blend(BlendMode::Multiply);
+            c.fill_rect(
+                Rect::from_xywh(0.0, 34.0, 90.0, 10.0),
+                Color::rgb(120, 160, 255),
+            );
+            c.pop_blend();
+        });
+    s.draw_canvas(Rect::from_xywh(8.0, 64.0, 90.0, 48.0), &paint);
     s
 }

@@ -120,6 +120,8 @@ const OP_POP_LAYER: u32 = 8;
 const OP_QUADS: u32 = 9;
 const OP_RESAMPLED: u32 = 10;
 const OP_QUADS_EXTERNAL: u32 = 11;
+/// Followed by the blend mode's number (`ops::blend_index`).
+const OP_BLEND: u32 = 12;
 
 /// Header flag: a partial frame, drawn over the last one.
 const FLAG_PARTIAL: u32 = 1;
@@ -400,6 +402,10 @@ impl WebExecutor {
                     buf.push(u32::from(r.nearest));
                 }
                 Op::PopLayer => buf.push(OP_POP_LAYER),
+                Op::Blend(mode) => {
+                    buf.push(OP_BLEND);
+                    buf.push(crate::gpu::ops::blend_index(*mode) as u32);
+                }
             }
         }
         self.buf = buf;
@@ -554,7 +560,7 @@ mod tests {
                 OP_CLIP_RECT => (4, 0),
                 OP_CLIP_POLY => (0, 4),
                 OP_POP_CLIP | OP_POP_LAYER => (0, 0),
-                OP_LAYER => (1, 0),
+                OP_LAYER | OP_BLEND => (1, 0),
                 OP_RESAMPLED => (7, 0),
                 OP_QUADS | OP_QUADS_EXTERNAL => (2, QUAD_FLOATS),
                 _ => panic!("unknown op {op} at {}", p - 1),
