@@ -7,6 +7,8 @@
 //!   follow and shake, and [`PixelViewport`] for a fixed low resolution scaled
 //!   by whole numbers and letterboxed. They draw through
 //!   [`Scene::draw_image_region`](crate::render::Scene::draw_image_region).
+//! - Particles: a [`ParticleEmitter`] describes them and a [`ParticleSystem`]
+//!   steps and draws them, repeatably from a seed.
 //! - Saving: [`save`] keeps settings and save slots, written atomically.
 
 mod actions;
@@ -14,6 +16,7 @@ mod camera;
 mod fixed_step;
 mod game_loop;
 mod input;
+mod particles;
 mod pixel;
 pub mod save;
 mod sprite;
@@ -34,6 +37,7 @@ pub use fixed_step::FixedStep;
 pub(crate) use game_loop::Runtime;
 pub use game_loop::{Frame, GameLoop, LoopStats, PausedFn, UpdateFn};
 pub use input::{InputDevice, InputState, TouchPoint};
+pub use particles::{EmitShape, Particle, ParticleEmitter, ParticleLook, ParticleSystem};
 pub use pixel::{PixelLayout, PixelViewport};
 pub use sprite::{Playback, SpriteAnimation, SpriteGrid, SpriteSheet};
 pub use tilemap::Tilemap;
