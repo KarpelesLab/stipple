@@ -828,7 +828,8 @@ With `VK_GOOGLE_display_timing`, a new swapchain's refresh
   Without libxcb, frames are read back.
 - **Android** (`VK_KHR_android_surface`) on the activity's `ANativeWindow`,
   sized to the whole window, the app drawn at its content rectangle and the
-  rest filled with the background. When the window goes away the backend has
+  rest filled with the color the backend takes from the frame's corner (as
+  the system bars are, see [android.md](platforms/android.md)). When the window goes away the backend has
   the swapchain destroyed before it hands the window back.
 - **Wayland**: as `dma-buf`s, see [below](#wayland).
 - **macOS**, for working on the executor: `vk` also builds there and runs on

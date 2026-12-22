@@ -3693,16 +3693,28 @@ game needs on top:
   Android examples), `--selftest` passes there as an executable over
   `adb` (the same score, 3805), and the game was played with `adb`'s
   touches: Play tapped, the stick held right and up (Wick walks), the
-  pause button, a volume set in the settings, a game over (Flare was
-  tapped, its effect not checked); the
+  pause button, a volume set in the settings, a game over, and Flare (a
+  tap spends 18 of the light and the ring of sparks shows; with less
+  light than that it only fizzles, a sound); the
   settings and the best score were in the app's files and read back after
   a restart; drawn on the CPU, and with Vulkan and GLES (SwiftShader)
   straight to the window. It found the frame clock left suspended when
   Android recreates the activity in its process (the game froze after
-  Play; fixed). Compiled for Windows, Linux and iOS but not run there, and
-  its gamepad and touch input not yet played on a real pad or phone (the
-  same paths `gameloop` and `gamepaddemo` use); no sound was heard on the
-  emulator (run without audio).*
+  Play; fixed, with a unit test, and checked again there: a font scale
+  change recreates the activity and the game plays on, on the CPU and
+  with Vulkan), and that a GPU build left the system bars and the window
+  around the content in the theme's background, and edge to edge the
+  bars' icons light whatever was under them (fixed: the three builds now
+  show the same pixels there, see
+  [docs/platforms/android.md](docs/platforms/android.md)). Its sound
+  plays through AAudio there (the emulator's audio device with no host
+  backend, so nothing was heard: a minute of play with the track active
+  and no underrun in `dumpsys media.audio_flinger`). Compiled for
+  Windows, Linux and iOS but not run there; not yet run on a real phone
+  (its touch input was `adb`'s, its sound unheard, its GPU SwiftShader)
+  or with a real gamepad (the same paths `gameloop` and `gamepaddemo`
+  use). `examples/videoplayer` has no Android wrapper, so the video's
+  sound path hasn't run there.*
 
 ---
 

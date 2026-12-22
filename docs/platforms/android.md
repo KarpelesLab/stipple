@@ -56,8 +56,21 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
   (`getRootWindowInsets`: `getInsets(systemBars() | displayCutout())` on
   Android 11 and later, the system window and display cutout insets
   before) come off it. The rest of the window, and the status and
-  navigation bars, take the app's background color, with dark or light bar
-  icons to match.
+  navigation bars, take the app's background color (the frame's top-left
+  pixel), with dark or light bar icons to match. A GPU renderer
+  (`Renderer::Gpu` with the `vk` or `gl` feature) presents to the same
+  window, a swapchain or EGL surface of its whole size with the frame at
+  the content rectangle; its frames aren't read back, so the pixels the
+  bars and the rest of the window are colored from are drawn on the CPU,
+  each alone, when a frame changes a left corner (`Window::gpu_frame`;
+  about 0.02 ms for a widget window and 0.15 ms for Lampwick's canvas on
+  the emulator's host, per frame that does). Checked on the emulator
+  (API 34, December 2026): `gamedemo_android` and `androiddemo` built for
+  the CPU, GLES and Vulkan show the same pixels under the status and
+  navigation bars. The backend logs what it tells the bars
+  (`Stipple Android: bars #rrggbb`, or edge to edge
+  `Stipple Android: bars over light content: status true navigation
+  true`); `test-renderer.sh` waits for it on the GPU builds.
 - **Edge to edge.** With `App::edge_to_edge(true)` the app draws the whole
   window, under the bars (`setDecorFitsSystemWindows(false)` on Android 11
   and later, the `SYSTEM_UI_FLAG_LAYOUT_*` flags before) and into the display
@@ -621,6 +634,13 @@ Nothing is needed in the manifest. `adb logcat -s stipple` shows each step
 (`audio focus granted (Game)`, `audio focus change -2 (transient loss)`,
 `audio session: output stopped`), and `adb shell dumpsys audio` the focus
 stack and the AAudio player's state.
+Lampwick (`gamedemo_android`) was played for a minute on the emulator
+(API 34, December 2026; started with `-audio none`, which leaves the guest
+its output device and sends nothing to the host, so nothing was heard): the
+stream opened and started (`AAudioStream_requestStart` returned 0, the
+focus granted as `Game`), and `adb shell dumpsys media.audio_flinger`
+showed its track active at 48 kHz stereo with no underrun (the track's
+count and the mixer's both 0). Not yet listened to on a phone.
 `examples/audiodemo/test-on-device.sh audiodemo.apk` checks them on an
 emulator with an incoming call (`adb emu gsm call`); build the APK with
 `STIPPLE_APK_EXAMPLE=audiodemo_android
