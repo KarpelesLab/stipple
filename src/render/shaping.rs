@@ -35,12 +35,16 @@
 
 use super::emoji_seq;
 use intl::unicode::script::Script;
+use joining::Form;
 use oxideav_scribe::bidi::{BidiClass, bidi_class};
 use oxideav_scribe::script::{ot_script_tags, script_runs};
 use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
 use oxideav_ttf::{Direction, RunGlyph, ShapeFeature, ShapeOptions, SharedFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+#[path = "joining.rs"]
+mod joining;
 
 /// The default-on substitution features applied to the whole of a run,
 /// stage by stage, each stage's lookups (of whatever type) in the font's
@@ -640,6 +644,12 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             out.append(&mut run);
             continue;
         }
+        if joining::joins(run.script)
+            && let Some(mut run) = shape_joining(chain, piece, run.script, size_px)
+        {
+            out.append(&mut run);
+            continue;
+        }
         let split = match run.script {
             Script::Thai | Script::Lao => {
                 split_sara_am(piece, |am, parts| has_parts(chain, am, &parts))
@@ -1063,6 +1073,302 @@ fn shape_syllables(
     let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
     let run = position(font, &shaped, LAST, &tables, kind, scale, face_idx);
     run.into_iter().map(|(glyph, _)| glyph).collect()
+}
+
+/// A glyph of a run whose characters are mapped to glyphs here (the
+/// joining scripts), with what shaping it needs to know
+/// through the substitutions: a glyph a lookup puts in has the fields of
+/// the glyph it comes from (a ligature, its first part's) but its id.
+#[derive(Clone, Copy, Debug)]
+struct Glyph {
+    gid: u16,
+    /// The features that act on it (see `RunGlyph::mask`).
+    mask: u32,
+    /// The index of the character it comes from.
+    from: u32,
+}
+
+/// `glyphs` after the lookups of `features`, each with its mask (0 for the
+/// whole run, else the glyphs whose mask shares a bit with it), under
+/// `script`, through `oxideav-ttf`'s lookup engine.
+fn substitute_glyphs(
+    font: &oxideav_ttf::Font<'_>,
+    glyphs: &[Glyph],
+    script: [u8; 4],
+    features: &[([u8; 4], u32)],
+) -> Vec<Glyph> {
+    let run: Vec<RunGlyph> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, g)| RunGlyph::new(g.gid, i as u32).with_mask(g.mask))
+        .collect();
+    let options = features
+        .iter()
+        .fold(ShapeOptions::new(script), |options, &(tag, mask)| {
+            if mask == 0 {
+                options.with_feature(tag)
+            } else {
+                options.with_masked_feature(tag, mask)
+            }
+        });
+    font.shape_glyphs(&run, &options)
+        .iter()
+        .map(|s| Glyph {
+            gid: s.glyph_id,
+            ..glyphs[s.cluster as usize]
+        })
+        .collect()
+}
+
+/// `glyphs` after each of `stages` in turn whose features the font lists
+/// for the run's script.
+fn apply_stages(
+    font: &oxideav_ttf::Font<'_>,
+    tables: &Tables,
+    mut glyphs: Vec<Glyph>,
+    stages: &[&[([u8; 4], u32)]],
+) -> Vec<Glyph> {
+    let Some((script, listed)) = &tables.gsub else {
+        return glyphs;
+    };
+    for stage in stages {
+        if stage.iter().any(|(f, _)| listed.contains(f)) {
+            glyphs = substitute_glyphs(font, &glyphs, *script, stage);
+        }
+    }
+    glyphs
+}
+
+/// The faces of a chain, each's shaping data asked for once.
+struct Faces<'a> {
+    chain: &'a FaceChain,
+    info: Vec<Option<Arc<FaceShaping>>>,
+}
+
+impl<'a> Faces<'a> {
+    fn new(chain: &'a FaceChain) -> Self {
+        Faces {
+            chain,
+            info: vec![None; chain.len()],
+        }
+    }
+
+    fn info(&mut self, idx: u16) -> Arc<FaceShaping> {
+        let chain = self.chain;
+        self.info[usize::from(idx)]
+            .get_or_insert_with(|| face_shaping(chain.face(idx)))
+            .clone()
+    }
+
+    /// Face `idx`'s glyph for `c`, if it has one.
+    fn glyph(&mut self, idx: u16, c: char) -> Option<u16> {
+        let info = self.info(idx);
+        info.with_font(self.chain.face(idx), |font| font.glyph_index(c))
+            .flatten()
+            .filter(|&gid| gid != 0)
+    }
+
+    /// The first face that has `c`, and its glyph.
+    fn first_with(&mut self, c: char) -> Option<(u16, u16)> {
+        (0..self.chain.len() as u16).find_map(|idx| Some((idx, self.glyph(idx, c)?)))
+    }
+}
+
+/// Whether `c` has no glyph of its own to show (a joiner, a selector, a
+/// direction mark): hidden after shaping, as HarfBuzz hides it.
+fn is_ignorable(c: char) -> bool {
+    intl::unicode::is_default_ignorable(c)
+}
+
+/// Each of `chars` mapped to a face of the chain and its glyph there: the
+/// first face that has it, but a mark, joiner or other character that
+/// goes with the one before from the face of that one where it has it. A
+/// joiner no face has stays in the face of the character before, with no
+/// glyph (see [`finish`]).
+fn map_chars(faces: &mut Faces<'_>, chars: &[char]) -> Vec<(u16, u16)> {
+    let mut out: Vec<(u16, u16)> = Vec::with_capacity(chars.len());
+    for &c in chars {
+        let prev = out.last().map(|&(idx, _)| idx);
+        let attached = intl::unicode::is_mark(c)
+            || is_ignorable(c)
+            || intl::unicode::joining_type(c) == intl::unicode::JoiningType::Transparent;
+        let found = prev
+            .filter(|_| attached)
+            .and_then(|idx| Some((idx, faces.glyph(idx, c)?)))
+            .or_else(|| faces.first_with(c));
+        out.push(found.unwrap_or_else(|| {
+            let idx = prev.filter(|_| is_ignorable(c)).unwrap_or(0);
+            (idx, 0)
+        }));
+    }
+    out
+}
+
+/// A run whose characters were mapped here, after all but its last stage
+/// of substitutions (`glyphs`, from `chars`, which `mapped` mapped to
+/// glyphs): its last stage, `last`, and its positioning
+/// ([`position`]), and the characters that show
+/// nothing (joiners, selectors) drawn as the font's space with no advance
+/// where no lookup changed their glyph: what HarfBuzz draws for them
+/// (`hb_ot_hide_default_ignorables`).
+#[allow(clippy::too_many_arguments)]
+fn finish(
+    font: &oxideav_ttf::Font<'_>,
+    glyphs: &[Glyph],
+    last: &[([u8; 4], u32)],
+    tables: &Tables,
+    chars: &[char],
+    mapped: &[(u16, u16)],
+    kind: RunKind,
+    size_px: f32,
+    face_idx: u16,
+) -> Vec<PositionedGlyph> {
+    let scale = size_px / font.units_per_em().max(1) as f32;
+    let input: Vec<(u16, u32)> = glyphs.iter().map(|g| (g.gid, g.mask)).collect();
+    let run = position(font, &input, last, tables, kind, scale, face_idx);
+    let space = font.glyph_index(' ').filter(|&g| g != 0);
+    run.into_iter()
+        .map(|(mut out, at)| {
+            let i = glyphs[at].from as usize;
+            if is_ignorable(chars[i]) && out.glyph_id == mapped[i].1 {
+                out.glyph_id = space.unwrap_or(out.glyph_id);
+                out.x_advance = 0.0;
+                out.x_offset = 0.0;
+                out.y_offset = 0.0;
+            }
+            out
+        })
+        .collect()
+}
+
+/// The stages of HarfBuzz's Arabic shaper (Arabic, Syriac): each joining
+/// form's feature on its own, `rlig` before `calt` in Arabic.
+const ARABIC_STAGES: &[&[([u8; 4], u32)]] = &[
+    &[(*b"ccmp", 0), (*b"locl", 0)],
+    &[(*b"isol", Form::Isol.mask())],
+    &[(*b"fina", Form::Fina.mask())],
+    &[(*b"fin2", Form::Fin2.mask())],
+    &[(*b"fin3", Form::Fin3.mask())],
+    &[(*b"medi", Form::Medi.mask())],
+    &[(*b"med2", Form::Med2.mask())],
+    &[(*b"init", Form::Init.mask())],
+    &[(*b"rlig", 0)],
+    &[(*b"calt", 0)],
+    &[(*b"rclt", 0), (*b"liga", 0), (*b"clig", 0), (*b"mset", 0)],
+];
+
+/// [`ARABIC_STAGES`] for Syriac: `rlig` and `calt` together.
+const SYRIAC_STAGES: &[&[([u8; 4], u32)]] = &[
+    ARABIC_STAGES[0],
+    ARABIC_STAGES[1],
+    ARABIC_STAGES[2],
+    ARABIC_STAGES[3],
+    ARABIC_STAGES[4],
+    ARABIC_STAGES[5],
+    ARABIC_STAGES[6],
+    ARABIC_STAGES[7],
+    &[(*b"rlig", 0), (*b"calt", 0)],
+    ARABIC_STAGES[10],
+];
+
+/// The stages of HarfBuzz's Universal Shaping Engine, for the other
+/// joining scripts (N'Ko, Mongolian, Adlam …): the joining forms together,
+/// after the syllables' own features.
+const USE_STAGES: &[&[([u8; 4], u32)]] = &[
+    &[(*b"locl", 0), (*b"ccmp", 0), (*b"nukt", 0), (*b"akhn", 0)],
+    &[
+        (*b"rkrf", 0),
+        (*b"abvf", 0),
+        (*b"blwf", 0),
+        (*b"half", 0),
+        (*b"pstf", 0),
+        (*b"vatu", 0),
+        (*b"cjct", 0),
+    ],
+    &[
+        (*b"isol", Form::Isol.mask()),
+        (*b"init", Form::Init.mask()),
+        (*b"medi", Form::Medi.mask()),
+        (*b"fina", Form::Fina.mask()),
+    ],
+    &[
+        (*b"abvs", 0),
+        (*b"blws", 0),
+        (*b"haln", 0),
+        (*b"pres", 0),
+        (*b"psts", 0),
+        (*b"rlig", 0),
+        (*b"calt", 0),
+        (*b"liga", 0),
+        (*b"clig", 0),
+        (*b"rclt", 0),
+    ],
+];
+
+/// A run of a joining script (Arabic, Syriac, N'Ko, Mongolian …), its
+/// characters mapped to glyphs here, each letter's joining form worked out
+/// from its `Joining_Type` ([`joining::forms`]), and the font's `isol`,
+/// `init`, `medi` and `fina` (and Syriac's `fin2`, `fin3`, `med2`) applied
+/// each to the letters of that form, in HarfBuzz's stages.
+///
+/// `None` (the chain joins it, through Unicode's Arabic presentation
+/// forms, as HarfBuzz does) for Arabic in a font with none of those
+/// features, and for a font with Apple's `morx` and no `GSUB` (Geeza Pro),
+/// which joins through those forms as it did: its own joining isn't read
+/// right yet.
+fn shape_joining(
+    chain: &FaceChain,
+    piece: &str,
+    script: Script,
+    size_px: f32,
+) -> Option<Vec<PositionedGlyph>> {
+    let chars: Vec<char> = piece.chars().collect();
+    let forms = joining::forms(&chars, script);
+    let mut faces = Faces::new(chain);
+    let mapped = map_chars(&mut faces, &chars);
+    let kind = RunKind::of(script, piece);
+    let stages = match script {
+        Script::Arabic => ARABIC_STAGES,
+        Script::Syriac => SYRIAC_STAGES,
+        _ => USE_STAGES,
+    };
+    let mut out = Vec::with_capacity(chars.len());
+    let mut start = 0;
+    while start < mapped.len() {
+        let face_idx = mapped[start].0;
+        let end = mapped[start..]
+            .iter()
+            .position(|g| g.0 != face_idx)
+            .map_or(mapped.len(), |n| start + n);
+        let glyphs: Vec<Glyph> = (start..end)
+            .map(|i| Glyph {
+                gid: mapped[i].1,
+                mask: forms[i].map_or(0, Form::mask),
+                from: i as u32,
+            })
+            .collect();
+        let info = faces.info(face_idx);
+        let run = info.with_font(chain.face(face_idx), |font| {
+            let tables = Tables::of(font, kind);
+            if info.morx.is_some() {
+                // The chain's presentation forms, then the font's `morx`.
+                return None;
+            }
+            let listed = tables.gsub.as_ref().map_or(&[][..], |(_, l)| &l[..]);
+            if script == Script::Arabic && !Form::ALL.iter().any(|f| listed.contains(&f.feature()))
+            {
+                return None;
+            }
+            let (last, stages) = stages.split_last()?;
+            let shaped = apply_stages(font, &tables, glyphs, stages);
+            Some(finish(
+                font, &shaped, last, &tables, &chars, &mapped, kind, size_px, face_idx,
+            ))
+        })??;
+        out.extend(run);
+        start = end;
+    }
+    Some(out)
 }
 
 struct Sequence {

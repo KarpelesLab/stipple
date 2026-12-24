@@ -20,37 +20,6 @@ NotoSans-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two gly
 NotoSerif-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
 LiberationSans-Regular.ttf latin-stacked positions the acute over x̄ is moved (-249,-10); HarfBuzz finds no anchor for it there and leaves it
 
-# Arabic-script joining goes through Presentation Forms-B, not the font's
-# init/medi/fina, so other forms are picked, and letters with no form there
-# (Farsi yeh, peh, keheh: Presentation Forms-A) don't join.
-DejaVuSans.ttf ar-digits glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-DejaVuSans.ttf ar-harakat glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-DejaVuSans.ttf ar-lam-alef glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-DejaVuSans.ttf ar-salam glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoKufiArabic-Regular.ttf ar-digits glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoKufiArabic-Regular.ttf ar-harakat glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoKufiArabic-Regular.ttf ar-hello glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoKufiArabic-Regular.ttf ar-lam-alef glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoKufiArabic-Regular.ttf ar-salam glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoSansArabic-Regular.ttf ar-digits glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoSansArabic-Regular.ttf ar-harakat glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoSansArabic-Regular.ttf ar-lam-alef glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoSansArabic-Regular.ttf ar-salam glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoNaskhArabic-Regular.ttf fa-farsi glyphs Farsi yeh has no Presentation Forms-B form, so it doesn't join
-NotoNaskhArabic-Regular.ttf fa-hello glyphs Farsi yeh has no Presentation Forms-B form, so it doesn't join
-NotoNaskhArabic-Regular.ttf fa-zwnj glyphs Farsi yeh doesn't join; U+200C draws as the font's glyph for it, HarfBuzz's as the space glyph with no advance
-NotoSansArabic-Regular.ttf fa-farsi glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; Farsi yeh doesn't join
-NotoSansArabic-Regular.ttf fa-hello glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; Farsi yeh doesn't join
-NotoSansArabic-Regular.ttf fa-zwnj glyphs Farsi yeh doesn't join, other joining forms; U+200C draws as the font's glyph for it, HarfBuzz's as the space glyph
-NotoNaskhArabic-Regular.ttf ur-pakistan glyphs peh and keheh have no Presentation Forms-B forms, so they don't join
-NotoNaskhArabic-Regular.ttf ur-welcome glyphs Farsi yeh has no Presentation Forms-B form, so it doesn't join
-NotoSansArabic-Regular.ttf ur-pakistan glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; peh and keheh don't join
-NotoSansArabic-Regular.ttf ur-urdu glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
-NotoSansArabic-Regular.ttf ur-welcome glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; Farsi yeh doesn't join
-NotoNastaliqUrdu-Regular.ttf ur-pakistan glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
-NotoNastaliqUrdu-Regular.ttf ur-urdu glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
-NotoNastaliqUrdu-Regular.ttf ur-welcome glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
-
 # Hebrew points stay in the text's order (HarfBuzz reorders them by its own
 # classes) and aren't composed into the font's presentation forms (U+FB2A
 # and the like), which DejaVu and Liberation draw with.

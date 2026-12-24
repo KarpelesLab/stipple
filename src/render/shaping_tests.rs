@@ -558,6 +558,52 @@ fn a_myanmar_kinzi_is_drawn_over_its_consonant() {
     assert_eq!(glyphs[2].x_advance, 0.0, "the kinzi takes no room");
 }
 
+/// Single substitution: `from` becomes `to`.
+fn single_subst(from: u16, to: u16) -> Vec<u8> {
+    words(&[2, 8, 1, to, 1, 1, from])
+}
+
+fn ids(font: &Font, text: &str) -> Vec<u16> {
+    font.shaped(text, 16.0).iter().map(|g| g.glyph_id).collect()
+}
+
+/// A Persian letter with no Presentation Forms-B character (FARSI YEH)
+/// takes the forms the font's `init` and `fina` give, as every joining
+/// letter does; a ZWNJ keeps two letters apart.
+#[test]
+fn letters_take_their_joining_forms_from_the_font() {
+    // YEH: glyph 1, its initial form glyph 2. KEHEH: glyph 2, its final
+    // form glyph 1.
+    let gsub = layout_table(
+        b"arab",
+        &[
+            (b"fina", 1, 0, single_subst(2, 1)),
+            (b"init", 1, 0, single_subst(1, 2)),
+        ],
+    );
+    let font = font(['\u{6CC}', '\u{6A9}'], vec![(b"GSUB", gsub)]);
+    assert_eq!(ids(&font, "\u{6CC}\u{6A9}"), [2, 1], "joined");
+    assert_eq!(ids(&font, "\u{6CC}"), [1], "isolated");
+    let apart = font.shaped("\u{6CC}\u{200C}\u{6A9}", 16.0);
+    let apart_ids: Vec<u16> = apart.iter().map(|g| g.glyph_id).collect();
+    assert_eq!((apart_ids[0], apart_ids[2]), (1, 2), "ZWNJ: both isolated");
+    assert_eq!(apart[1].x_advance, 0.0, "the ZWNJ takes no room");
+}
+
+/// Syriac's ALAPH after another ALAPH takes its second final form
+/// (`fin2`), which no Arabic letter has.
+#[test]
+fn syriac_alaph_takes_its_own_final_form() {
+    let gsub = layout_table(b"syrc", &[(b"fin2", 1, 0, single_subst(1, 2))]);
+    let font = font(['\u{710}', '\u{712}'], vec![(b"GSUB", gsub)]);
+    assert_eq!(ids(&font, "\u{710}\u{710}"), [1, 2]);
+    assert_eq!(
+        ids(&font, "\u{712}\u{710}"),
+        [2, 1],
+        "after BETH: fina, not fin2"
+    );
+}
+
 /// Ligature substitution: `first` and `second` become `ligature`.
 fn ligature(first: u16, second: u16, ligature: u16) -> Vec<u8> {
     words(&[1, 18, 1, 8, 1, 4, ligature, 2, second, 1, 1, first])
