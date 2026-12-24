@@ -2,247 +2,46 @@
 //! caret steps over, a selection ends at, Delete removes and an ellipsis
 //! cuts at (UAX #29's extended grapheme clusters).
 //!
-//! A letter with its combining marks, a Hangul syllable written as jamo, an
-//! Indic conjunct, `\r\n`, and every emoji sequence: a pictograph with its
-//! selector, skin tone and tag characters, pictographs joined by zero-width
-//! joiners (a family, a profession, the rainbow flag), a pair of regional
-//! indicators (a flag), a keycap.
+//! A letter with its combining marks (a spacing vowel sign too, and the AM
+//! of Thai and Lao), a Hangul syllable written as jamo, a conjunct of the
+//! scripts whose virama stacks consonants (Devanagari, Bengali, Gujarati,
+//! Oriya, Telugu and Malayalam; Myanmar, Khmer, Balinese, Javanese and the
+//! others Unicode 17 lists), a prepended mark with the letter it precedes,
+//! `\r\n`, and every emoji sequence: a pictograph with its selector, skin
+//! tone and tag characters, pictographs joined by zero-width joiners (a
+//! family, a profession, the rainbow flag), a pair of regional indicators
+//! (a flag), a keycap.
 //!
-//! The classes come from oxideav-scribe's general categories (the marks),
-//! from [`emoji_seq`](super::emoji_seq)'s ranges (the pictographs) and from
-//! a few ranges here (Hangul jamo, the consonants and viramas of the Indic
-//! scripts that form conjuncts, format controls), not from Unicode's
-//! `GraphemeBreakProperty.txt`: a spacing mark counts as any other mark,
-//! and the rarer prepended marks are a short list.
+//! The clusters are the `intl` crate's (`intl::unicode::segment::graphemes`),
+//! found from Unicode's own tables (`GraphemeBreakProperty.txt`, the emoji
+//! data, the Indic conjunct property), the ones line breaking links in
+//! already. They are the standard's, with nothing taken out or added: its
+//! test file's cases are among the tests below. What this module adds is
+//! the way in from a byte offset (the boundary before, after, at or around
+//! one, found from the nearest place a cluster surely starts and not from
+//! the start of the text), and plain ASCII answered without the tables.
+//!
+//! One thing here is a convention of editing and not the standard's:
+//! [`backspace_start`]. Backspace takes an emoji sequence whole and, from
+//! any other cluster, its last character alone.
 
-use super::emoji_seq::{is_modifier, is_pictographic, is_regional_indicator};
-use oxideav_scribe::shaping::cluster::{ClusterCategory, cluster_category};
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Class {
-    Cr,
-    Lf,
-    Control,
-    /// Marks, selectors, skin tones, tag characters, the non-joiner.
-    Extend,
-    Zwj,
-    RegionalIndicator,
-    Prepend,
-    /// Hangul jamo and syllables.
-    L,
-    V,
-    T,
-    Lv,
-    Lvt,
-    Pictographic,
-    Other,
-}
-
-fn class(c: char) -> Class {
-    let u = c as u32;
-    if u < 0x300 {
-        return match c {
-            '\r' => Class::Cr,
-            '\n' => Class::Lf,
-            '\u{A9}' | '\u{AE}' => Class::Pictographic,
-            '\u{AD}' => Class::Control,
-            _ if c.is_control() => Class::Control,
-            _ => Class::Other,
-        };
-    }
-    match u {
-        0x200D => return Class::Zwj,
-        0x1100..=0x115F | 0xA960..=0xA97C => return Class::L,
-        0x1160..=0x11A7 | 0xD7B0..=0xD7C6 => return Class::V,
-        0x11A8..=0x11FF | 0xD7CB..=0xD7FB => return Class::T,
-        0xAC00..=0xD7A3 => {
-            return if (u - 0xAC00).is_multiple_of(28) {
-                Class::Lv
-            } else {
-                Class::Lvt
-            };
-        }
-        // The non-joiner, halfwidth voiced marks, tag characters.
-        0x200C | 0xFF9E | 0xFF9F | 0xE0020..=0xE007F => return Class::Extend,
-        0x0600..=0x0605
-        | 0x06DD
-        | 0x070F
-        | 0x0890
-        | 0x0891
-        | 0x08E2
-        | 0x0D4E
-        | 0x110BD
-        | 0x110CD
-        | 0x111C2
-        | 0x111C3 => return Class::Prepend,
-        0x061C
-        | 0x180E
-        | 0x200B
-        | 0x200E
-        | 0x200F
-        | 0x2028..=0x202E
-        | 0x2060..=0x206F
-        | 0xFEFF
-        | 0xFFF0..=0xFFFB
-        | 0xE0000..=0xE001F => return Class::Control,
-        _ => {}
-    }
-    if is_regional_indicator(c) {
-        Class::RegionalIndicator
-    } else if is_modifier(c) || cluster_category(c) == ClusterCategory::Mark {
-        Class::Extend
-    } else if is_pictographic(c) {
-        Class::Pictographic
-    } else {
-        Class::Other
-    }
-}
-
-/// A virama that joins two consonants into a conjunct (UAX #29's
-/// `InCB=Linker`): Devanagari, Bengali, Gujarati, Oriya, Telugu, Malayalam.
-fn is_linker(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x094D | 0x09CD | 0x0ACD | 0x0B4D | 0x0C4D | 0x0D4D
-    )
-}
-
-/// A consonant of those scripts (`InCB=Consonant`).
-fn is_conjunct_consonant(c: char) -> bool {
-    matches!(c as u32,
-        0x0915..=0x0939 | 0x0958..=0x095F | 0x0978..=0x097F
-        | 0x0995..=0x09A8 | 0x09AA..=0x09B0 | 0x09B2 | 0x09B6..=0x09B9
-        | 0x09DC..=0x09DF | 0x09F0..=0x09F1
-        | 0x0A95..=0x0AA8 | 0x0AAA..=0x0AB0 | 0x0AB2..=0x0AB3 | 0x0AB5..=0x0AB9 | 0x0AF9
-        | 0x0B15..=0x0B28 | 0x0B2A..=0x0B30 | 0x0B32..=0x0B33 | 0x0B35..=0x0B39
-        | 0x0B5C..=0x0B5F | 0x0B71
-        | 0x0C15..=0x0C28 | 0x0C2A..=0x0C39 | 0x0C58..=0x0C5A
-        | 0x0D15..=0x0D3A)
-}
-
-/// Where the emoji rule (GB11) stands: after a pictograph and its marks,
-/// or after the joiner that follows them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Emoji {
-    None,
-    Pictograph,
-    Joined,
-}
-
-/// Where the conjunct rule (GB9c) stands: after a consonant and its marks,
-/// or once a virama is among them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Conjunct {
-    None,
-    Consonant,
-    Linked,
-}
-
-/// What the rules need to know of the cluster so far.
-#[derive(Clone, Copy)]
-struct State {
-    prev: Class,
-    /// Regional indicators in a row, ending with the previous character.
-    indicators: u32,
-    emoji: Emoji,
-    conjunct: Conjunct,
-}
-
-impl State {
-    fn start(c: char) -> Self {
-        let mut st = State {
-            prev: Class::Other,
-            indicators: 0,
-            emoji: Emoji::None,
-            conjunct: Conjunct::None,
-        };
-        st.advance(c, class(c));
-        st
-    }
-
-    /// Whether a cluster ends before `c` (of class `cur`).
-    fn breaks_before(&self, c: char, cur: Class) -> bool {
-        use Class::*;
-        let prev = self.prev;
-        // GB3 to GB5: `\r\n` is one; controls stand alone.
-        if prev == Cr && cur == Lf {
-            return false;
-        }
-        if matches!(prev, Cr | Lf | Control) || matches!(cur, Cr | Lf | Control) {
-            return true;
-        }
-        // GB6 to GB8: Hangul syllables.
-        match (prev, cur) {
-            (L, L | V | Lv | Lvt) | (Lv | V, V | T) | (Lvt | T, T) => return false,
-            _ => {}
-        }
-        // GB9, GB9a, GB9b: marks and joiners stay with what is before
-        // them, a prepended mark with what follows.
-        if matches!(cur, Extend | Zwj) || prev == Prepend {
-            return false;
-        }
-        // GB9c: a conjunct.
-        if self.conjunct == Conjunct::Linked && is_conjunct_consonant(c) {
-            return false;
-        }
-        // GB11: pictographs joined by a zero-width joiner.
-        if self.emoji == Emoji::Joined && cur == Pictographic {
-            return false;
-        }
-        // GB12, GB13: regional indicators pair up.
-        if prev == RegionalIndicator && cur == RegionalIndicator && self.indicators % 2 == 1 {
-            return false;
-        }
-        true
-    }
-
-    fn advance(&mut self, c: char, cur: Class) {
-        self.indicators = if cur == Class::RegionalIndicator {
-            self.indicators + 1
-        } else {
-            0
-        };
-        self.emoji = match (cur, self.emoji) {
-            (Class::Pictographic, _) => Emoji::Pictograph,
-            (Class::Extend, Emoji::Pictograph) => Emoji::Pictograph,
-            (Class::Zwj, Emoji::Pictograph) => Emoji::Joined,
-            _ => Emoji::None,
-        };
-        self.conjunct = if is_conjunct_consonant(c) {
-            Conjunct::Consonant
-        } else if self.conjunct != Conjunct::None && is_linker(c) {
-            Conjunct::Linked
-        } else if self.conjunct != Conjunct::None && matches!(cur, Class::Extend | Class::Zwj) {
-            self.conjunct
-        } else {
-            Conjunct::None
-        };
-        self.prev = cur;
-    }
-}
+use super::emoji_seq::{is_pictographic, is_regional_indicator};
+use intl::unicode::segment::graphemes;
 
 /// The end of the cluster starting at byte `start` of `text` (a cluster
 /// boundary); `text.len()` at the end.
 fn cluster_end(text: &str, start: usize) -> usize {
     let rest = &text[start..];
-    let mut chars = rest.char_indices();
-    let Some((_, first)) = chars.next() else {
-        return text.len();
-    };
-    // Most text: an ASCII character followed by another is a cluster.
-    let bytes = rest.as_bytes();
-    if first != '\r' && bytes.len() > 1 && bytes[0] < 0x80 && bytes[1] < 0x80 {
+    // Most text: an ASCII character followed by another is a cluster
+    // (all but `\r\n`), with no table to read.
+    if let [a, b, ..] = rest.as_bytes()
+        && *a < 0x80
+        && *b < 0x80
+        && *a != b'\r'
+    {
         return start + 1;
     }
-    let mut st = State::start(first);
-    for (i, c) in chars {
-        let cur = class(c);
-        if st.breaks_before(c, cur) {
-            return start + i;
-        }
-        st.advance(c, cur);
-    }
-    text.len()
+    start + graphemes(rest).next().map_or(0, str::len)
 }
 
 /// A byte index at or before `i` where a cluster surely starts whatever
@@ -547,5 +346,203 @@ mod tests {
         assert_eq!(backspace_start("ab", 0), 0);
         // In the middle of a character: from the character's start.
         assert_eq!(backspace_start("a\u{3042}", 2), 0);
+    }
+
+    /// Every way in from a byte offset agrees with `all`, `text`'s
+    /// boundaries.
+    fn stepping_agrees(text: &str, all: &[usize]) {
+        assert_eq!(count(text), all.len().saturating_sub(1), "{text:?}");
+        for i in 0..=text.len() {
+            let on = all.contains(&i);
+            let prev = all.iter().rev().find(|&&b| b < i).copied().unwrap_or(0);
+            let next = all.iter().find(|&&b| b > i).copied().unwrap_or(text.len());
+            let floor = all.iter().rev().find(|&&b| b <= i).copied().unwrap_or(0);
+            let ceil = all.iter().find(|&&b| b >= i).copied().unwrap_or(text.len());
+            assert_eq!(is_boundary(text, i), on, "is_boundary({text:?}, {i})");
+            assert_eq!(prev_boundary(text, i), prev, "prev({text:?}, {i})");
+            assert_eq!(next_boundary(text, i), next, "next({text:?}, {i})");
+            assert_eq!(floor_boundary(text, i), floor, "floor({text:?}, {i})");
+            assert_eq!(ceil_boundary(text, i), ceil, "ceil({text:?}, {i})");
+        }
+    }
+
+    /// A case in the notation of Unicode's `GraphemeBreakTest.txt`: code
+    /// points in hexadecimal, `÷` where a cluster ends and `×` where none
+    /// does. The text and its boundaries.
+    fn case(line: &str) -> (String, Vec<usize>) {
+        let mut text = String::new();
+        let mut edges = Vec::new();
+        for token in line.split_whitespace() {
+            match token {
+                "÷" => edges.push(text.len()),
+                "×" => {}
+                hex => text.push(char::from_u32(u32::from_str_radix(hex, 16).unwrap()).unwrap()),
+            }
+        }
+        (text, edges)
+    }
+
+    #[test]
+    fn the_standards_own_cases() {
+        // The cases Unicode 17's GraphemeBreakTest.txt ends with (the ones
+        // written by hand, after those it generates from the property
+        // table): line ends, marks, joiners, jamo, flags, skin tones,
+        // emoji joined and not, and the conjuncts of Devanagari, Gujarati,
+        // Myanmar, Balinese and Khmer.
+        for line in [
+            "÷ 000D × 000A ÷ 0061 ÷ 000A ÷ 0308 ÷",
+            "÷ 0061 × 0308 ÷",
+            "÷ 0020 × 200D ÷ 0646 ÷",
+            "÷ 0646 × 200D ÷ 0020 ÷",
+            "÷ 1100 × 1100 ÷",
+            "÷ AC00 × 11A8 ÷ 1100 ÷",
+            "÷ AC01 × 11A8 ÷ 1100 ÷",
+            "÷ 1F1E6 × 1F1E7 ÷ 1F1E8 ÷ 0062 ÷",
+            "÷ 0061 ÷ 1F1E6 × 1F1E7 ÷ 1F1E8 ÷ 0062 ÷",
+            "÷ 0061 ÷ 1F1E6 × 1F1E7 × 200D ÷ 1F1E8 ÷ 0062 ÷",
+            "÷ 0061 ÷ 1F1E6 × 200D ÷ 1F1E7 × 1F1E8 ÷ 0062 ÷",
+            "÷ 0061 ÷ 1F1E6 × 1F1E7 ÷ 1F1E8 × 1F1E9 ÷ 0062 ÷",
+            "÷ 0061 × 200D ÷",
+            "÷ 0061 × 0308 ÷ 0062 ÷",
+            "÷ 0061 × 0903 ÷ 0062 ÷",
+            "÷ 0061 ÷ 0600 × 0062 ÷",
+            "÷ 1F476 × 1F3FF ÷ 1F476 ÷",
+            "÷ 0061 × 1F3FF ÷ 1F476 ÷",
+            "÷ 0061 × 1F3FF ÷ 1F476 × 200D × 1F6D1 ÷",
+            "÷ 1F476 × 1F3FF × 0308 × 200D × 1F476 × 1F3FF ÷",
+            "÷ 1F6D1 × 200D × 1F6D1 ÷",
+            "÷ 0061 × 200D ÷ 1F6D1 ÷",
+            "÷ 2701 × 200D ÷ 2701 ÷",
+            "÷ 0061 × 200D ÷ 2701 ÷",
+            "÷ 0915 ÷ 0924 ÷",
+            "÷ 0915 × 094D × 0924 ÷",
+            "÷ 0915 × 094D × 094D × 0924 ÷",
+            "÷ 0915 × 094D × 200D × 0924 ÷",
+            "÷ 0915 × 093C × 200D × 094D × 0924 ÷",
+            "÷ 0915 × 093C × 094D × 200D × 0924 ÷",
+            "÷ 0915 × 094D × 0924 × 094D × 092F ÷",
+            "÷ 0915 × 094D ÷ 0061 ÷",
+            "÷ 0061 × 094D ÷ 0924 ÷",
+            "÷ 003F × 094D ÷ 0924 ÷",
+            "÷ 0AB8 × 0AFB × 0ACD × 0AB8 × 0AFB ÷",
+            "÷ 1019 × 1039 × 1018 ÷ 102C × 1037 ÷",
+            "÷ 1004 × 103A × 1039 × 1011 × 1039 × 1011 ÷",
+            "÷ 1B12 × 1B01 ÷ 1B32 × 1B44 × 1B2F ÷ 1B32 × 1B44 × 1B22 × 1B44 × 1B2C ÷ 1B32 × 1B44 × 1B22 × 1B38 ÷",
+            "÷ 179F × 17D2 × 178F × 17D2 × 179A × 17B8 ÷",
+            "÷ 1B26 ÷ 1B17 × 1B44 × 1B13 ÷",
+            "÷ 1B27 ÷ 1B13 × 1B44 × 1B0B ÷ 1B0B × 1B04 ÷",
+            "÷ 1795 × 17D2 × 17AF ÷ 1798 ÷",
+            "÷ 17A0 × 17D2 × 17AB ÷ 1791 × 17D0 ÷ 1799 ÷",
+        ] {
+            let (text, edges) = case(line);
+            assert_eq!(boundaries(&text), edges, "{line}");
+            stepping_agrees(&text, &edges);
+        }
+    }
+
+    #[test]
+    fn what_the_tables_know_and_a_list_of_ranges_did_not() {
+        // Thai and Lao: the vowel AM is a letter to Unicode's categories and
+        // a spacing mark to its clusters. It stays with its consonant (and
+        // the tone mark between them).
+        assert_eq!(
+            clusters("\u{0E19}\u{0E49}\u{0E33}\u{0E01}\u{0E33}"),
+            ["\u{0E19}\u{0E49}\u{0E33}", "\u{0E01}\u{0E33}"]
+        );
+        assert_eq!(
+            clusters("\u{0E99}\u{0EC9}\u{0EB3}"),
+            ["\u{0E99}\u{0EC9}\u{0EB3}"]
+        );
+        // Khmer: the consonants the coeng sign puts under the first one are
+        // one cluster with it (the caret used to land between them).
+        assert_eq!(
+            clusters("\u{1781}\u{17D2}\u{1798}\u{17C2}\u{179A}"),
+            ["\u{1781}\u{17D2}\u{1798}\u{17C2}", "\u{179A}"]
+        );
+        // Myanmar's stacked consonants, and Javanese's with its pangkon.
+        assert_eq!(
+            clusters("\u{1000}\u{1039}\u{1000}\u{1000}"),
+            ["\u{1000}\u{1039}\u{1000}", "\u{1000}"]
+        );
+        assert_eq!(
+            clusters("\u{A98F}\u{A9C0}\u{A98F}"),
+            ["\u{A98F}\u{A9C0}\u{A98F}"]
+        );
+        // Myanmar's vowel sign AA is a spacing mark the standard leaves out
+        // of the cluster.
+        assert_eq!(clusters("\u{1019}\u{102C}"), ["\u{1019}", "\u{102C}"]);
+        // A non-joiner after the virama keeps the two consonants apart (the
+        // first drawn with its virama): two clusters. A joiner doesn't.
+        assert_eq!(
+            clusters("\u{0915}\u{094D}\u{200C}\u{0937}"),
+            ["\u{0915}\u{094D}\u{200C}", "\u{0937}"]
+        );
+        assert_eq!(
+            clusters("\u{0915}\u{094D}\u{200D}\u{0937}"),
+            ["\u{0915}\u{094D}\u{200D}\u{0937}"]
+        );
+        // The scripts whose virama doesn't stack (Tamil) have none.
+        assert_eq!(
+            clusters("\u{0B95}\u{0BCD}\u{0BB7}"),
+            ["\u{0B95}\u{0BCD}", "\u{0BB7}"]
+        );
+        // A prepended mark the short list didn't have: Masaram Gondi's
+        // repha, with the letter after it.
+        assert_eq!(clusters("a\u{11D46}\u{11D0C}"), ["a", "\u{11D46}\u{11D0C}"]);
+        // A format control stands alone, whatever follows it: the ones of
+        // Egyptian hieroglyphs and of musical notation too.
+        assert_eq!(
+            clusters("\u{13000}\u{13430}\u{301}\u{1D173}\u{301}"),
+            ["\u{13000}", "\u{13430}", "\u{301}", "\u{1D173}", "\u{301}"]
+        );
+        // A symbol that is no emoji (a black star) isn't joined by a
+        // joiner; two that are (hearts) are.
+        assert_eq!(
+            clusters("\u{2605}\u{200D}\u{2605}"),
+            ["\u{2605}\u{200D}", "\u{2605}"]
+        );
+        assert_eq!(
+            clusters("\u{2764}\u{200D}\u{2764}"),
+            ["\u{2764}\u{200D}\u{2764}"]
+        );
+    }
+
+    #[test]
+    fn every_short_text_is_cut_as_intl_cuts_it() {
+        // One of each kind of character the rules tell apart, next to each
+        // other and to ASCII, in every order: the whole scan is `intl`'s
+        // (the ASCII answered here included), and every way in from a
+        // byte offset agrees with it.
+        let kinds = [
+            'a',
+            '\r',
+            '\n',
+            '\u{301}',
+            '\u{200D}',
+            '\u{1F600}',
+            '\u{1F1EF}',
+            '\u{0915}',
+            '\u{094D}',
+            '\u{0600}',
+            '\u{1100}',
+            '\u{1161}',
+            '\u{3042}',
+        ];
+        let mut texts = 0;
+        for len in 0..=4u32 {
+            for n in 0..kinds.len().pow(len) {
+                let text: String = (0..len)
+                    .map(|i| kinds[n / kinds.len().pow(i) % kinds.len()])
+                    .collect();
+                let mut edges = vec![0];
+                for cluster in graphemes(&text) {
+                    edges.push(edges.last().unwrap() + cluster.len());
+                }
+                assert_eq!(boundaries(&text), edges, "{text:?}");
+                stepping_agrees(&text, &edges);
+                texts += 1;
+            }
+        }
+        assert!(texts > 30_000, "{texts}");
     }
 }

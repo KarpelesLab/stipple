@@ -679,7 +679,7 @@ the buffer onto the screen, and the declarative UI toolkit itself.
 | SVG (icons) | `oxideav-svg` |
 | Pixel conversion / blit prep | `oxideav-pixfmt` |
 | Loading system libraries at run time | `dlsym` (first-party; dldota underneath on fullrust) |
-| Unicode data and algorithms (line breaking) | `intl` (first-party, pure Rust; the copy `oxideav-scribe` uses) |
+| Unicode data and algorithms (line breaking, grapheme clusters) | `intl` (first-party, pure Rust; the copy `oxideav-scribe` uses) |
 | Windowing, input, IME, clipboard | **Stipple, hand-written per OS** |
 | Layout, reactivity, widgets, theming, animation | **Stipple** |
 
@@ -899,8 +899,10 @@ abstraction is frozen at the end of Phase 2.
   Noto Color Emoji, Segoe UI Emoji and Apple Color Emoji
   (`fontdemo --emoji`). A sequence is one character to edit too: the
   caret, clicks, selection, Delete and the ellipsis go by grapheme cluster
-  (UAX #29: emoji sequences, combining marks, Hangul jamo, Indic
-  conjuncts), in text fields, the rich editor and `TextLayout`; so do
+  (UAX #29, from the `intl` crate's Unicode 17 tables: emoji sequences,
+  combining and spacing marks, Hangul jamo, the conjuncts of the Indic and
+  Southeast Asian scripts), in text fields, the rich editor and
+  `TextLayout`; so do
   `TextView`'s selection and find matches, a password field's bullets,
   word motion, `max_length`'s cut, inline completion, and the character
   AT-SPI (`TEXT_BOUNDARY_CHAR`, `GetStringAtOffset`) and UIA

@@ -83,7 +83,8 @@ oxideav-bmp = "0.1.9"
 # Not used directly: a version floor. oxideav-image 0.0.5 asks for any pixfmt 0.1
 # but needs APIs added in 0.1.11, so an older lockfile would fail to build.
 oxideav-pixfmt = "0.1.13"
-# Where a line of text may break (UAX #14), from the Unicode tables scribe
+# Where a line of text may break (UAX #14) and what one character is to the
+# caret (UAX #29's grapheme clusters), from the Unicode tables scribe
 # already brings in: the same `intl` as scribe's (0.4), so there is one copy
 # of it, with its segmentation tables added. First-party, pure Rust, no_std.
 intl = { version = "0.4", default-features = false, features = ["full", "segmentation"] }

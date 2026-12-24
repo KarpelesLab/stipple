@@ -343,10 +343,18 @@ it: text is segmented into grapheme clusters (UAX #29, in
 click lands beside, a selection covers, Delete removes and an ellipsis cuts
 around. A cluster is an emoji sequence (a pictograph with its selector,
 skin tone and tag characters; pictographs joined by zero-width joiners; a
-pair of regional indicators; a keycap), a letter with its combining marks,
-a Hangul syllable written as jamo, an Indic conjunct, or `\r\n`. This holds
-in `EditBuffer` (text fields, the text area), the rich editor, and
-`TextLayout`'s `index_at`, `caret_position` and `selection_rects`.
+pair of regional indicators; a keycap), a letter with its combining marks
+(Thai and Lao's vowel AM among them), a Hangul syllable written as jamo, a
+conjunct of the scripts whose virama stacks consonants (Devanagari and the
+other five of India that do, and Myanmar, Khmer, Balinese, Javanese and the
+rest of Unicode 17's list), or `\r\n`. The clusters are those of the
+[`intl`](https://crates.io/crates/intl) crate, from Unicode's property
+tables, not a list of ranges kept here: the cases Unicode's
+`GraphemeBreakTest.txt` ends with are unit tests, and the whole file (766
+cases of Unicode 17) passed through `grapheme.rs`, from every byte offset,
+when it moved to `intl`. This holds in `EditBuffer` (text fields, the text
+area), the rich editor, and `TextLayout`'s `index_at`, `caret_position`
+and `selection_rects`.
 Backspace takes an emoji sequence whole, and from any other cluster only
 its last character, so an accent or a vowel sign just typed goes without
 its letter. Lines never break inside a cluster.
@@ -428,9 +436,10 @@ Emoji 17.0.
   style.
 - `morx` insertion subtables aren't applied, nor features other than a
   chain's defaults; `kerx` (AAT kerning) isn't read. Which characters are
-  emoji is approximated with ranges, not Unicode's full property tables;
-  grapheme clusters take any mark for an extending one and know a short
-  list of prepended marks.
+  emoji is approximated with ranges where shaping picks the color font for
+  a sequence and where Backspace takes a cluster whole (`intl` 0.4 has
+  Unicode's emoji properties but keeps them to itself); the clusters
+  themselves are exact.
 - In a `COLR` version 1 glyph, sweep gradients draw as one color and
   composite modes other than source-over approximately.
 - OpenType features can't be chosen per text yet (`tnum`, `liga` off for
