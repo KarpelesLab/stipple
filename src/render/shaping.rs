@@ -5,7 +5,7 @@
 //! lookup in the font, whatever feature it belongs to, so Roboto's
 //! discretionary `dlig` "st" and the historical `hlig` forms showed up in
 //! running text. Here the chain still picks each character's face (and does
-//! the reordering of Sinhala and the other scripts not shaped here), but each face's
+//! the reordering of the scripts not shaped here), but each face's
 //! run then gets the default-on substitution features alone ([`STAGES`]:
 //! `ccmp`, `liga`, `clig`, `rlig`, `calt`, `rclt`, the presentation forms of
 //! the Indic scripts, Khmer and Myanmar) and the ligatures of the
@@ -43,6 +43,10 @@
 //!   consonant it is drawn over (Devanagari's), and gave no `init` form.
 //! - Khmer, reordered as HarfBuzz's Khmer shaper reorders it ([`khmer`]):
 //!   a subscript RO before its consonant.
+//! - The scripts of HarfBuzz's Universal Shaping Engine (Tibetan, Sinhala,
+//!   Balinese, Javanese, Cham, Brahmi, Kaithi, N'Ko, Mongolian …), cut
+//!   into syllables and reordered as it reorders them ([`universal`]): a
+//!   repha after its base, a vowel sign drawn before the base before it.
 //! - Myanmar, put in the order it is drawn ([`shape_myanmar`]).
 //!
 //! Before any of that, each run is normalized for the fonts that draw it
@@ -86,6 +90,8 @@ mod khmer;
 mod marks;
 #[path = "normalize.rs"]
 mod normalize;
+#[path = "universal.rs"]
+mod universal;
 
 /// The default-on substitution features applied to the whole of a run,
 /// stage by stage, each stage's lookups (of whatever type) in the font's
@@ -613,11 +619,7 @@ impl RunKind {
                 }
                 // The joining scripts but Arabic and Syriac are the
                 // Universal Shaping Engine's.
-                _ if joining::joins(script)
-                    && !matches!(script, Script::Arabic | Script::Syriac) =>
-                {
-                    FallbackMarks::WithoutScript
-                }
+                _ if universal::shapes(script) => FallbackMarks::WithoutScript,
                 _ => FallbackMarks::Yes,
             },
         }
@@ -1098,6 +1100,12 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         }
         if run.script == Script::Myanmar
             && let Some(mut run) = shape_myanmar(chain, piece, size_px)
+        {
+            out.append(&mut run);
+            continue;
+        }
+        if universal::shapes(run.script)
+            && let Some(mut run) = universal::shape(chain, piece, run.script, size_px)
         {
             out.append(&mut run);
             continue;
@@ -1649,7 +1657,9 @@ struct Glyph {
     /// Its syllable (Telugu, Kannada): a number, shifted 4 bits, and the
     /// syllable's kind.
     syllable: u32,
-    /// Its category and position in its syllable (see [`indic`]).
+    /// Its category and position in its syllable (see [`indic`]; for
+    /// [`universal`], `pos` is whether it is a later part of a glyph a
+    /// lookup split).
     cat: u8,
     pos: u8,
     /// Whether it is a ligature: it took the place of the glyphs after it.
@@ -1901,9 +1911,11 @@ const SYRIAC_STAGES: &[&[([u8; 4], u32)]] = &[
     ARABIC_STAGES[10],
 ];
 
-/// The stages of HarfBuzz's Universal Shaping Engine, for the other
-/// joining scripts (N'Ko, Mongolian, Adlam …): the joining forms together,
-/// after the syllables' own features.
+/// The stages of HarfBuzz's Universal Shaping Engine ([`universal`],
+/// which applies the first two to each syllable on its own, `rphf` and
+/// `pref` between them), and for the other joining scripts (N'Ko,
+/// Mongolian, Adlam …) in a font it leaves to the caller: the joining
+/// forms together, after the syllables' own features.
 const USE_STAGES: &[&[([u8; 4], u32)]] = &[
     &[(*b"locl", 0), (*b"ccmp", 0), (*b"nukt", 0), (*b"akhn", 0)],
     &[

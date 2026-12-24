@@ -162,3 +162,78 @@ emoji-keycap: 1\u{FE0F}\u{20E3}
 emoji-heart: \u{2764}\u{FE0F}
 emoji-england: \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}
 emoji-technologist: \u{1F9D1}\u{1F3FB}\u{200D}\u{1F4BB}
+
+# The scripts of HarfBuzz's Universal Shaping Engine: a repha moved after
+# its base, vowel signs and modifiers drawn before the base moved before
+# it, `pref` forms, a dotted circle in a syllable with no base, numbers.
+# A broken syllable isn't put after a space: HarfBuzz 8.3 takes the space
+# for its base.
+[NotoSansBalinese-Regular.ttf NotoSerifBalinese-Regular.ttf]
+bali-aksara: ᬅᬓ᭄ᬲᬭᬩᬲᬶ
+bali-e: ᬓᬾ
+bali-o: ᬓᭀ
+bali-stack: ᬓ᭄ᬯ᭄ᬭᬾ
+bali-broken: ᬾᬓ
+bali-after-virama: ᬓ᭄ᬶ
+bali-zwj: ᬓ\u{200D}ᬾ
+[NotoSansJavanese-Regular.ttf]
+java-aksara: ꦲꦏ꧀ꦱꦫꦗꦮ
+java-o: ꦏꦺꦴ
+java-cakra-e: ꦏꦿꦺ
+java-pasangan-e: ꦏ꧀ꦠꦺ
+java-broken: ꦺꦏ
+[NotoSansSundanese-Regular.ttf]
+sund-aksara: ᮃᮊ᮪ᮞᮛ ᮞᮥᮔ᮪ᮓ
+sund-medial-e: ᮊᮢᮦ
+[NotoSansBuginese-Regular.ttf]
+bugi-word: ᨅᨔ ᨕᨘᨁᨗ
+bugi-e: ᨀᨙ
+[NotoSansCham-Regular.ttf]
+cham-ra-o: ꨆꨴꨯ
+cham-broken: ꨯꨆ
+[NotoSansChakma-Regular.ttf]
+cakm-sentence: 𑄌𑄋𑄴𑄟𑄳𑄦 𑄃𑄧𑄏𑄛𑄖𑄴
+cakm-conjunct-e: 𑄇𑄳𑄖𑄬
+[NotoSansLepcha-Regular.ttf]
+lepc-rong: ᰛᰩᰵ
+lepc-i-nyindo: ᰀᰧᰴ
+[NotoSansLimbu-Regular.ttf]
+limb-subjoined: ᤁᤩᤣ
+[NotoSansKaithi-Regular.ttf]
+kthi-reph: 𑂍𑂩𑂹𑂧
+kthi-reph-i: 𑂩𑂹𑂧𑂱
+kthi-half-i: 𑂍𑂹𑂭𑂱
+[NotoSansNewa-Regular.ttf]
+newa-word: 𑐣𑐵𑐎𑑂𑐩𑐶
+newa-reph-pref-i: 𑐬𑑂𑐎𑑂𑐬𑐶
+[NotoSansBrahmi-Regular.ttf]
+brah-brahmi: 𑀩𑁆𑀭𑀸𑀳𑁆𑀫𑀻
+brah-numbers: 𑁜𑁿𑁒 𑁒𑁿𑁓𑁿
+[NotoSansGrantha-Regular.ttf NotoSerifGrantha-Regular.ttf]
+gran-reph-e: 𑌰𑍍𑌮𑍇
+gran-o: 𑌕𑍋
+[NotoSansTirhuta-Regular.ttf]
+tirh-reph-i: 𑒩𑓂𑒦𑒱
+[NotoSansModi-Regular.ttf]
+modi-reph: 𑘎𑘨𑘿𑘦
+[NotoSansKhojki-Regular.ttf NotoSerifKhojki-Regular.ttf]
+khoj-conjunct: 𑈈𑈵𑈩𑈭
+[NotoSansSinhala-Regular.ttf NotoSerifSinhala-Regular.ttf]
+si-karya: කාර්\u{200D}ය
+si-kombuva: ක්\u{200D}රෙ කො
+si-broken: ෙක
+[NotoSerifTibetan-Regular.ttf]
+bo-bsgrubs: བསྒྲུབས
+bo-broken: ུཀ
+# A font that lists its features under the default script alone:
+# HarfBuzz's default shaper, which leaves the vowel sign E after its
+# consonant.
+[NotoSansTaiTham-Regular.ttf]
+lana-e: ᨠᩮ
+# The joining scripts it shapes.
+[NotoSansNKo-Regular.ttf]
+nko-marks: ߊ߫ߓߊ߲
+[NotoSansMongolian-Regular.ttf]
+mong-word: ᠮᠣᠩᠭᠣᠯ
+[NotoSansAdlam-Regular.ttf]
+adlm-word: 𞤀𞤣𞤞𞤤

@@ -463,9 +463,9 @@ NFD and NFC, and brings its compatibility mappings along.
 
 The substitutions are applied in HarfBuzz's order, every lookup of a feature
 whatever its type, under the run's script (`src/render/shaping.rs`): `ccmp`
-and `locl`; the ligatures of the positional features of Myanmar, Sinhala
-and Hangul jamo (`half`, `blwf`, `rphf` …, which the chain's own pass
-applies at their positions); the presentation forms (`pres`,
+and `locl`; the ligatures of the positional features of Myanmar and
+Hangul jamo (`half`, `blwf`, `rphf` …, which the chain's own pass applies
+at their positions); the presentation forms (`pres`,
 `abvs`, `blws`, `psts`, `haln`); then `rlig`, `rclt`, `calt`, `liga`, `clig`
 and Arabic's `mset`, in the same call to the lookup engine as the
 positioning, so that a mark between the parts of a ligature formed there
@@ -530,8 +530,30 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   a kinzi after the consonant it is written before; and a positional
   ligature doesn't join two syllables, so a kinzi's virama doesn't stack
   the next syllable's consonant.
-- In Sinhala, the chain moves the part of a two-part vowel sign drawn
-  first before the consonant.
+- The scripts of HarfBuzz's Universal Shaping Engine (Tibetan, Sinhala,
+  Balinese, Javanese, Sundanese, Buginese, Batak, Cham, Chakma, Lepcha,
+  Limbu, Brahmi, Kaithi, Khojki, Newa, Modi, Grantha, Tirhuta and the
+  other Brahmic scripts of its list, and the joining scripts above but
+  Arabic and Syriac) are mapped to glyphs by stipple and shaped as that
+  engine shapes them (`src/render/universal.rs`): cut into syllables by
+  its grammar over each character's category (HarfBuzz's table, kept as
+  843 ranges), a dotted circle put in a syllable with no base; `locl`,
+  `ccmp`, `nukt`, `akhn`, then `rphf` on a syllable's first glyphs,
+  `pref`, and the other basic features, each syllable on its own; then
+  the repha `rphf` formed moved after the base (Kaithi's 𑂩𑂹𑂧), what is
+  drawn before the base (Balinese `ᬓᬾ`'s vowel sign, Lepcha's NYIN-DO,
+  `pref`'s forms) moved to the syllable's start or after a virama left
+  visible, and the joining forms and presentation forms applied. A font
+  that lists the script's features under the default script or Latin
+  alone (Noto Sans Tai Tham) is shaped as HarfBuzz's default shaper
+  shapes it, nothing reordered. Not done: the Indic scripts in a font
+  with HarfBuzz's `dev3`-style tags, which it sends to this engine; and
+  two things of the lookup engine, `oxideav-ttf`: it doesn't skip a ZWJ or
+  ZWNJ in a lookup's context or between a mark and its base, as HarfBuzz
+  does, and keeps a mark's advance at zero where a `GPOS` lookup widens it
+  (HarfBuzz zeroes these scripts' marks before positioning, and keeps the
+  lookup's advance). HarfBuzz 8.3 shaped the scripts new in Unicode 16 and
+  17 with its default shaper, and took a space for a syllable's base.
 - A font with Apple's `morx` table is shaped with it and not its `GSUB`,
   whatever else it has, as HarfBuzz and Core Text shape it
   (`src/render/morx.rs`): its characters are mapped to glyphs as they come,
