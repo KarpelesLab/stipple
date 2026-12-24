@@ -1,0 +1,356 @@
+//! Shaping: which of a font's positioning and substitution features apply,
+//! and where marks land. Fonts built by hand for what must hold everywhere,
+//! the system's CJK and Thai fonts where there are any.
+
+use super::*;
+use crate::geometry::{Point, Rect, ScaleFactor, Size};
+use crate::render::font::cff_tests::ttf_with;
+use crate::render::{Color, Font, FontStyle, Scene, SoftwareRenderer, TextPaint};
+
+fn words(v: &[u16]) -> Vec<u8> {
+    v.iter().flat_map(|w| w.to_be_bytes()).collect()
+}
+
+/// A `GPOS` or `GSUB` table: `script`'s default language system with
+/// `features` (in tag order), each a lookup of one subtable, given as its
+/// type and flag.
+fn layout_table(script: &[u8; 4], features: &[(&[u8; 4], u16, u16, Vec<u8>)]) -> Vec<u8> {
+    let n = features.len() as u16;
+    let mut scripts = words(&[1]);
+    scripts.extend_from_slice(script);
+    scripts.extend(words(&[8, 4, 0])); // the script, its default language
+    scripts.extend(words(&[0, 0xFFFF, n])); // no required feature
+    scripts.extend(words(&(0..n).collect::<Vec<_>>()));
+    let mut list = words(&[n]);
+    for (i, (tag, ..)) in features.iter().enumerate() {
+        list.extend_from_slice(*tag);
+        list.extend(words(&[2 + 6 * n + 6 * i as u16]));
+    }
+    for i in 0..n {
+        list.extend(words(&[0, 1, i])); // feature i: lookup i
+    }
+    let mut lookups = words(&[n]);
+    let mut tables = Vec::new();
+    for (_, kind, flag, subtable) in features {
+        lookups.extend(words(&[2 + 2 * n + tables.len() as u16]));
+        tables.extend(words(&[*kind, *flag, 1, 8]));
+        tables.extend_from_slice(subtable);
+    }
+    lookups.extend(tables);
+    let at = 10 + scripts.len();
+    let mut out = words(&[1, 0, 10, at as u16, (at + list.len()) as u16]);
+    out.extend(scripts);
+    out.extend(list);
+    out.extend(lookups);
+    out
+}
+
+/// Single adjustment: `glyph` moved and widened by so many font units.
+fn single(glyph: u16, placement: i16, advance: i16) -> Vec<u8> {
+    words(&[1, 10, 0x0005, placement as u16, advance as u16, 1, 1, glyph])
+}
+
+/// Pair adjustment: `first` before `second` widened by `advance`.
+fn pair(first: u16, second: u16, advance: i16) -> Vec<u8> {
+    let pairs = [1, second, advance as u16];
+    words(&[&[1, 18, 0x0004, 0, 1, 12][..], &pairs, &[1, 1, first]].concat())
+}
+
+/// Mark-to-base attachment: `mark`'s anchor on `base`'s.
+fn mark_to_base(base: u16, mark: u16, on_base: (i16, i16), on_mark: (i16, i16)) -> Vec<u8> {
+    let coverage = [1, 1, mark, 1, 1, base];
+    let marks = [1, 0, 6, 1, on_mark.0 as u16, on_mark.1 as u16];
+    let bases = [1, 4, 1, on_base.0 as u16, on_base.1 as u16];
+    words(&[&[1, 12, 18, 1, 24, 36][..], &coverage, &marks, &bases].concat())
+}
+
+/// `GDEF`: glyph 1 a base, glyph 2 a mark.
+fn gdef() -> Vec<u8> {
+    words(&[1, 0, 12, 0, 0, 0, 2, 2, 1, 1, 1, 2, 2, 3])
+}
+
+/// A font of two glyphs, each 800 of its 1000 units wide: `chars[0]`
+/// glyph 1 and `chars[1]` glyph 2, with `tables` added.
+fn font(chars: [char; 2], tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Font {
+    // Faces are cached by their size and leading bytes: a name of its own
+    // length for each font.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Font::from_bytes(ttf_with(
+        &format!("Shaping {}", "x".repeat(n)),
+        chars,
+        tables,
+    ))
+    .unwrap()
+}
+
+/// What a CJK font does to its full-width punctuation: the alternate
+/// widths are features an app asks for, the kerning is on by default.
+#[test]
+fn only_the_default_positioning_features_apply() {
+    let gpos = layout_table(
+        b"DFLT",
+        &[
+            (b"halt", 1, 0, single(1, -400, -400)),
+            (b"kern", 2, 0, pair(1, 2, -100)),
+            (b"palt", 1, 0, single(1, -150, -300)),
+            (b"vkrn", 2, 0, pair(1, 2, -200)),
+        ],
+    );
+    let font = font(['X', 'Y'], vec![(b"GPOS", gpos)]);
+    // 100 px: a font unit is a tenth of a pixel.
+    let alone = font.shaped("X", 100.0);
+    assert_eq!((alone[0].x_advance, alone[0].x_offset), (80.0, 0.0));
+    assert_eq!(font.measure("X", 100.0).width, 80.0);
+    let kerned = font.shaped("XY", 100.0);
+    let advances: Vec<f32> = kerned.iter().map(|g| g.x_advance).collect();
+    assert_eq!(advances, [70.0, 80.0], "kern, and not vkrn");
+    assert!(kerned.iter().all(|g| g.x_offset == 0.0), "{kerned:?}");
+    assert_eq!(font.shaped("YX", 100.0)[1].x_advance, 80.0);
+}
+
+/// The mark's anchor lands on the base's: 300 units right of the base's
+/// origin and 700 up, with the pen already past the base. (The base is
+/// widened first: as wide as the mark's own glyph, a mark placed without
+/// counting the base's advance would land in the same place.)
+#[test]
+fn a_mark_is_placed_on_the_base_before_it() {
+    let gpos = layout_table(
+        b"DFLT",
+        &[
+            (b"kern", 1, 0, single(1, 0, 200)),
+            (b"mark", 4, 0, mark_to_base(1, 2, (400, 700), (100, 0))),
+        ],
+    );
+    let font = font(['X', 'Y'], vec![(b"GDEF", gdef()), (b"GPOS", gpos)]);
+    let run = font.shaped("XYY", 100.0);
+    assert_eq!(run.len(), 3);
+    assert_eq!((run[0].x_advance, run[0].x_offset), (100.0, 0.0));
+    for mark in &run[1..] {
+        assert_eq!(mark.x_advance, 0.0, "a mark takes no room");
+        assert_eq!((mark.x_offset, mark.y_offset), (30.0 - 100.0, -70.0));
+    }
+    assert_eq!(font.measure("XY", 100.0).width, 100.0);
+}
+
+/// A right-to-left run comes back in logical order, for the caller to draw
+/// reversed: the mark is drawn first, where the base is drawn after it.
+#[test]
+fn a_right_to_left_mark_is_placed_for_the_reversed_run() {
+    let gpos = layout_table(
+        b"DFLT",
+        &[(b"mark", 4, 0, mark_to_base(1, 2, (400, 700), (100, 0)))],
+    );
+    // ALEF and the vowel point QAMATS.
+    let font = font(
+        ['\u{5D0}', '\u{5B8}'],
+        vec![(b"GDEF", gdef()), (b"GPOS", gpos)],
+    );
+    let run = font.shaped("\u{5D0}\u{5B8}", 100.0);
+    let ids: Vec<u16> = run.iter().map(|g| g.glyph_id).collect();
+    assert_eq!(ids, [1, 2]);
+    assert_eq!((run[0].x_advance, run[0].x_offset), (80.0, 0.0));
+    assert_eq!((run[1].x_advance, run[1].x_offset), (0.0, 30.0));
+    assert_eq!(run[1].y_offset, -70.0);
+}
+
+/// A font lists its features per script: what it has for Thai applies to
+/// Thai text, and to no other.
+#[test]
+fn substitutions_are_the_runs_scripts() {
+    // `ccmp`: glyph 1 becomes glyph 2.
+    let gsub = || layout_table(b"thai", &[(b"ccmp", 1, 0, words(&[2, 8, 1, 2, 1, 1, 1]))]);
+    let ids = |font: &Font, text: &str| -> Vec<u16> {
+        let run = font.shaped(text, 16.0);
+        run.iter().map(|g| g.glyph_id).collect()
+    };
+    let thai = font(['ก', 'ข'], vec![(b"GSUB", gsub())]);
+    assert_eq!(ids(&thai, "กข"), [2, 2]);
+    let latin = font(['X', 'Y'], vec![(b"GSUB", gsub())]);
+    assert_eq!(ids(&latin, "XY"), [1, 2]);
+}
+
+/// SARA AM is its ring and SARA AA, the ring before the marks above the
+/// consonant, which then stack on it.
+#[test]
+fn sara_am_is_split_and_its_ring_moved_before_the_tone_mark() {
+    let whole = |_: char, _: [char; 2]| true;
+    let split = |text: &str| split_sara_am(text, whole);
+    assert_eq!(split("น้ำ").as_deref(), Some("น\u{E4D}\u{E49}\u{E32}"));
+    assert_eq!(split("กำ").as_deref(), Some("ก\u{E4D}\u{E32}"));
+    assert_eq!(
+        split("ນ້ຳ").as_deref(),
+        Some("ນ\u{ECD}\u{EC9}\u{EB2}"),
+        "Lao"
+    );
+    assert_eq!(split("ที่"), None, "no SARA AM");
+    // The parts asked for are the vowel's own, and it stays whole without.
+    let asked = std::cell::Cell::new(None);
+    let lacking = |am: char, parts: [char; 2]| {
+        asked.set(Some((am, parts)));
+        false
+    };
+    assert_eq!(split_sara_am("น้ำ", lacking).as_deref(), Some("น้ำ"));
+    assert_eq!(asked.get(), Some(('\u{E33}', ['\u{E4D}', '\u{E32}'])));
+}
+
+/// What shaping keeps of a font is enough to shape with: the kept tables
+/// give what the whole font does, and are less of it.
+#[test]
+fn the_kept_layout_tables_shape_as_the_whole_font_does() {
+    let Some(font) = Font::system_default() else {
+        eprintln!("skipping: no system font found");
+        return;
+    };
+    let chain = font.chain();
+    let face = chain.face(0);
+    let info = face_shaping(face);
+    let kept = info.font.as_ref().expect("the default font's tables");
+    assert!(kept.data().len() < face.raw_bytes().len());
+    let text = "AVATAR To. office fi x\u{301}";
+    let gids: Vec<u16> = text
+        .chars()
+        .filter_map(|c| kept.font().glyph_index(c))
+        .collect();
+    let run = |font: &oxideav_ttf::Font<'_>| {
+        let run = shape_run(font, &gids, 16.0, 0, &info, RunKind::LATIN);
+        run.iter()
+            .map(|g| (g.glyph_id, g.x_offset, g.y_offset, g.x_advance))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(Some(run(kept.font())), face.with_font(run).ok());
+}
+
+/// Where `text` leaves ink when drawn at `size`: left, top, right and
+/// bottom, in pixels from where it was drawn.
+fn ink(font: &Font, text: &str, size: f64) -> Option<(f64, f64, f64, f64)> {
+    let pad = (size * 2.0).ceil();
+    let canvas = Size::new(
+        (font.measure(text, size).width + 2.0 * pad).ceil(),
+        size + 2.0 * pad,
+    );
+    let mut scene = Scene::new(canvas);
+    scene.fill_rect(Rect::new(Point::ORIGIN, canvas), Color::WHITE);
+    scene.fill_text(
+        text,
+        Point::new(pad, pad),
+        &TextPaint::new(font, size, Color::BLACK),
+    );
+    let pm = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+    let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    for y in 0..pm.size().height {
+        for x in 0..pm.size().width {
+            if pm.pixel(x, y).is_some_and(|[r, ..]| r < 128) {
+                let (l, t, r, b) = bounds.unwrap_or((x, y, x, y));
+                bounds = Some((l.min(x), t.min(y), r.max(x + 1), b.max(y + 1)));
+            }
+        }
+    }
+    bounds.map(|(l, t, r, b)| {
+        (
+            f64::from(l) - pad,
+            f64::from(t) - pad,
+            f64::from(r) - pad,
+            f64::from(b) - pad,
+        )
+    })
+}
+
+/// Full-width punctuation takes its room next to kana and ideographs, and
+/// an opening bracket is drawn in it (issue #108: each measured 0, and the
+/// bracket was drawn an em to the left, with fonts that have the
+/// half-width and proportional alternates).
+#[test]
+fn cjk_punctuation_keeps_its_width() {
+    let Ok(cjk) = Font::from_family("cjk", FontStyle::NORMAL) else {
+        eprintln!("skipping: no system CJK font");
+        return;
+    };
+    if !cjk.has_glyph('日') {
+        eprintln!("skipping: the system's CJK family has no CJK glyphs");
+        return;
+    }
+    eprintln!("cjk family: {:?}", cjk.family_name());
+    let width = |text: &str| cjk.measure(text, 16.0).width;
+    let em = width("日");
+    for mark in ["。", "、", "「", "」", "：", "（", "）"] {
+        let w = width(mark);
+        assert!(w > em * 0.75 && w < em + 0.5, "{mark} is {w} wide of {em}");
+    }
+    assert!(width("、、") > em * 1.5 && width("。。。") > em * 2.5);
+    // The text of the issue: nothing narrower with punctuation after it.
+    for (text, without) in [("す。", "す"), ("す。シ", "すシ"), ("時」と", "時と")] {
+        let (w, shorter) = (width(text), width(without));
+        assert!(w > shorter + em * 0.5, "{text} {w}, {without} {shorter}");
+    }
+    assert!(width("の「常") > em * 2.5);
+    for text in ["「", "（", "の「常"] {
+        let (left, ..) = ink(&cjk, text, 16.0).unwrap();
+        assert!(left > -1.0, "{text} is drawn {left} left of its origin");
+    }
+}
+
+/// An installed Thai font, or `None` (and a note) without one: the
+/// families this was checked with, which are what Linux and Android have.
+/// Windows' and macOS's own (Leelawadee UI, Thonburi) are not among them,
+/// not having been tried.
+fn thai() -> Option<Font> {
+    const FAMILIES: [&str; 6] = [
+        "Noto Sans Thai",
+        "Noto Serif Thai",
+        "Noto Sans Thai Looped",
+        "Loma",
+        "Garuda",
+        "Waree",
+    ];
+    let found = FAMILIES.iter().find_map(|family| {
+        let font = Font::from_family(family, FontStyle::NORMAL).ok()?;
+        // Its own glyph, not a fallback's.
+        let own = font.shaped("ท", 16.0);
+        (own.len() == 1 && own[0].face_idx == 0 && own[0].glyph_id != 0).then_some(font)
+    });
+    if found.is_none() {
+        eprintln!("skipping: no system Thai font");
+    }
+    found
+}
+
+/// A Thai vowel and tone mark are drawn over their consonant, the tone
+/// above the vowel, and take no room (issue #110: they were drawn after
+/// it, over the next letter).
+#[test]
+fn thai_marks_sit_on_their_consonant() {
+    let Some(font) = thai() else { return };
+    eprintln!("thai family: {:?}", font.family_name());
+    let size = 64.0;
+    for (consonant, vowel, tone) in [("ท", "ที", "ที่"), ("ช", "ชื", "ชื่"), ("น", "นี", "นี่")]
+    {
+        let width = font.measure(consonant, size).width;
+        for marked in [vowel, tone] {
+            let w = font.measure(marked, size).width;
+            assert!((w - width).abs() < 0.5, "{marked} is {w} wide, not {width}");
+        }
+        let (_, top, right, _) = ink(&font, consonant, size).unwrap();
+        let (_, vowel_top, vowel_right, _) = ink(&font, vowel, size).unwrap();
+        let (_, tone_top, tone_right, _) = ink(&font, tone, size).unwrap();
+        for (marked, r) in [(vowel, vowel_right), (tone, tone_right)] {
+            assert!(
+                r < right + size * 0.15,
+                "{marked} reaches {r}, past {right}"
+            );
+        }
+        assert!(vowel_top < top - size * 0.1, "{vowel}: {vowel_top}, {top}");
+        assert!(
+            tone_top < vowel_top - size * 0.1,
+            "{tone}: {tone_top}, not above {vowel_top}"
+        );
+    }
+    // SARA AM's ring sits on the consonant, the tone mark above the ring:
+    // nothing reaches left of the consonant, and the tone is on top.
+    let (left, top, ..) = ink(&font, "นา", size).unwrap();
+    let (am_left, am_top, ..) = ink(&font, "นำ", size).unwrap();
+    let (tone_left, tone_top, ..) = ink(&font, "น้ำ", size).unwrap();
+    assert!(am_left > left - 1.5 && tone_left > left - 1.5);
+    assert!(am_top < top - size * 0.05, "ring {am_top}, letters {top}");
+    assert!(tone_top < am_top - size * 0.05, "{tone_top} over {am_top}");
+}

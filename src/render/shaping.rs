@@ -5,10 +5,23 @@
 //! lookup in the font, whatever feature it belongs to, so Roboto's
 //! discretionary `dlig` "st" and the historical `hlig` forms showed up in
 //! running text. Here the chain still picks each character's face (and does
-//! its Arabic joining and Indic reordering), but each face's run goes through
-//! the same pipeline as scribe's (`ccmp`, ligatures, `calt`, GPOS) with only
-//! the ligature lookups of the default-on features: `liga`, `clig`, `rlig`,
-//! `ccmp`, and the substitution features complex scripts require.
+//! its Arabic joining and Indic reordering), but each face's run then gets
+//! `ccmp`, the ligature lookups of the default-on features alone (`liga`,
+//! `clig`, `rlig`, `ccmp`, and the substitution features complex scripts
+//! require) and `calt`.
+//!
+//! `ccmp`, `calt` and positioning go through `oxideav-ttf`'s lookup engine
+//! (`Font::shape_glyphs`), a run of one script at a time, with that script's
+//! features: the default-on positioning ones ([`POSITION_FEATURES`]) and no
+//! others. Scribe's own passes did neither. Its positioning applied every
+//! single and pair adjustment in the font, whatever feature listed it: a CJK
+//! font's half-width, proportional and vertical alternates (`halt`, `palt`,
+//! `vhal`, `vpal`) all landed on its full-width punctuation at once and left
+//! it no advance. It placed a mark one base's advance to the right in
+//! left-to-right text. And it looked for `ccmp` and `calt` under the Latin,
+//! Cyrillic, Greek and default scripts only, so a Thai font's choice of tone
+//! mark (lower over a consonant alone, narrower beside a tall one) was never
+//! made.
 //!
 //! Emoji sequences (skin tones, flags, keycaps, ZWJ sequences) are shaped
 //! each on its own, whole, in the color font that has them, so that font's
@@ -17,9 +30,11 @@
 //! ([`super::morx`]).
 
 use super::emoji_seq;
-use oxideav_scribe::shaper::position_run_with_font;
-use oxideav_scribe::shaping::{apply_calt, apply_ccmp};
-use oxideav_scribe::{FaceChain, PositionedGlyph};
+use intl::unicode::script::Script;
+use oxideav_scribe::bidi::{BidiClass, bidi_class};
+use oxideav_scribe::script::{ot_script_tags, script_runs};
+use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
+use oxideav_ttf::{Direction, RunGlyph, ShapeOptions, SharedFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -58,58 +73,241 @@ struct FaceShaping {
     morx: Option<Vec<u8>>,
     /// Whether its glyphs draw in color (`COLR`, `sbix` or `CBDT`).
     color: bool,
-    /// GPOS single adjustments that only contextual lookups use: scribe's
-    /// positioning applies every single adjustment to every glyph it
-    /// covers, and these again in their context, so their global pass is
-    /// undone (Segoe UI Emoji's `dist` takes the advance off the first
-    /// two layers of its couples that way; applied twice, they went
-    /// backwards).
-    nested_single_pos: Vec<u16>,
+    /// Its [layout tables](LAYOUT_TABLES), kept parsed (see
+    /// [`layout_font`]); `None` for a face they can't be had from, which is
+    /// shaped from its own bytes instead.
+    font: Option<SharedFont>,
 }
 
-/// GPOS LookupType 1, single adjustment.
-const SINGLE_POS: u16 = 1;
-
-/// The single adjustment lookups of `font` no feature lists itself.
-fn nested_single_pos(font: &oxideav_ttf::Font<'_>) -> Vec<u16> {
-    let single: Vec<u16> = font
-        .gpos_lookup_list()
-        .into_iter()
-        .filter(|&(_, kind, _)| kind == SINGLE_POS)
-        .map(|(i, _, _)| i)
-        .collect();
-    if single.is_empty() {
-        return single;
-    }
-    let mut listed = std::collections::HashSet::new();
-    for &script in SCRIPTS {
-        for feature in font.gpos_features_for_script(script, None) {
-            listed.extend(feature.lookup_indices);
+impl FaceShaping {
+    /// `f` with `face`'s font: the kept one, which has what shaping reads
+    /// and remembers what it worked out for the run before.
+    fn with_font<R>(&self, face: &Face, f: impl FnOnce(&oxideav_ttf::Font<'_>) -> R) -> Option<R> {
+        match &self.font {
+            Some(kept) => Some(f(kept.font())),
+            None => face.with_font(f).ok(),
         }
     }
-    single.into_iter().filter(|i| !listed.contains(i)).collect()
 }
 
-/// Positions for `glyphs`, as scribe gives them less the global pass of
-/// the nested-only single adjustments (see
-/// [`FaceShaping::nested_single_pos`]).
+/// The tables shaping reads, and the ones `oxideav-ttf` opens no font
+/// without, in the order a font lists them. Not the outlines, bitmaps and
+/// color tables, which are most of a font's bytes.
+const LAYOUT_TABLES: [&[u8; 4]; 10] = [
+    b"GDEF", b"GPOS", b"GSUB", b"cmap", b"head", b"hhea", b"hmtx", b"kern", b"maxp", b"name",
+];
+
+/// A font of `face`'s [layout tables](LAYOUT_TABLES) alone, parsed once
+/// and kept.
+///
+/// A scribe face parses its font anew for each call, so `oxideav-ttf`'s
+/// lookup engine would work out again for every word which lookups a
+/// script's features come to and what glyphs each covers: 103 ms for a
+/// paragraph of 1200 Japanese characters in Noto Sans CJK JP, against 5 ms
+/// with the font kept. Keeping one takes a copy of its bytes, which is why
+/// it is these tables and not the whole font: 0.75 MB of Noto Sans CJK JP's
+/// 16, 0.07 MB of Noto Color Emoji's 10.7.
+///
+/// `None` for a face with variation coordinates set, whose advances the
+/// tables left out would change (no face has any today).
+fn layout_font(face: &Face) -> Option<SharedFont> {
+    if !face.variation_coords().is_empty() {
+        return None;
+    }
+    let bytes = face.raw_bytes();
+    let header = super::morx::face_header(bytes, face.subfont_index());
+    let tables: Vec<(&[u8; 4], &[u8])> = LAYOUT_TABLES
+        .iter()
+        .filter_map(|&tag| Some((tag, super::morx::find_table(bytes, header, tag)?)))
+        .collect();
+    let mut out = Vec::new();
+    out.extend_from_slice(bytes.get(header..header + 4)?); // the kind of font
+    out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    out.extend_from_slice(&[0; 6]); // binary search hints, which nothing reads
+    let mut at = 12 + 16 * tables.len();
+    for (tag, table) in &tables {
+        out.extend_from_slice(*tag);
+        out.extend_from_slice(&[0; 4]); // checksum, which nothing checks
+        out.extend_from_slice(&u32::try_from(at).ok()?.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(table.len()).ok()?.to_be_bytes());
+        at += table.len().next_multiple_of(4);
+    }
+    for (_, table) in &tables {
+        out.extend_from_slice(table);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    SharedFont::from_bytes(out).ok()
+}
+
+/// The positioning features applied: the ones the OpenType feature registry
+/// has on by default for horizontal text, which is what HarfBuzz, DirectWrite
+/// and CoreText apply. Not `palt`, `halt`, `vhal`, `vpal`, `vkrn`, `cpsp` or
+/// the like, which are for an app (or a vertical layout) to ask for.
+const POSITION_FEATURES: &[[u8; 4]] = &[
+    *b"kern", *b"mark", *b"mkmk", *b"curs", *b"dist", *b"abvm", *b"blwm",
+];
+
+/// What a run of one script is positioned as.
+#[derive(Clone, Copy)]
+struct RunKind {
+    /// The OpenType tags its script goes by, newest first.
+    tags: &'static [[u8; 4]],
+    /// Whether it is drawn right to left: the caller reverses the glyphs
+    /// of such a run (see [`shape`]), so its marks are placed for that
+    /// order.
+    rtl: bool,
+    /// Whether the script's marks can take room (the spacing vowel signs
+    /// of the Indic scripts, Khmer and Hangul jamo, which some fonts class
+    /// as marks): elsewhere a mark has no advance, whatever the font's
+    /// metrics say.
+    spacing_marks: bool,
+}
+
+impl RunKind {
+    /// Latin, or text of no script (digits, punctuation, symbols).
+    const LATIN: RunKind = RunKind {
+        tags: &[*b"latn"],
+        rtl: false,
+        spacing_marks: false,
+    };
+
+    /// An emoji sequence: no script.
+    const EMOJI: RunKind = RunKind {
+        tags: &[*b"DFLT"],
+        rtl: false,
+        spacing_marks: false,
+    };
+
+    /// `piece`, a run of `script`.
+    fn of(script: Script, piece: &str) -> RunKind {
+        RunKind {
+            tags: ot_script_tags(script),
+            rtl: piece
+                .chars()
+                .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL)),
+            spacing_marks: matches!(
+                script,
+                Script::Devanagari
+                    | Script::Bengali
+                    | Script::Gurmukhi
+                    | Script::Gujarati
+                    | Script::Oriya
+                    | Script::Tamil
+                    | Script::Telugu
+                    | Script::Kannada
+                    | Script::Malayalam
+                    | Script::Sinhala
+                    | Script::Khmer
+                    | Script::Hangul
+            ),
+        }
+    }
+}
+
+/// What a face's layout tables have for a run's script.
+struct Tables {
+    /// The script tag its substitutions go by, if `ccmp` is among them.
+    ccmp: Option<[u8; 4]>,
+    /// The same for `calt`.
+    calt: Option<[u8; 4]>,
+    /// The script tag its positioning goes by.
+    gpos: [u8; 4],
+}
+
+impl Tables {
+    /// A font lists its features per script: the run's own (by one of its
+    /// tags), else the default script's, else Latin's (what fonts made
+    /// before `DFLT` list everything under). Each table is asked on its
+    /// own: a font can have a script in one and not the other.
+    fn of(font: &oxideav_ttf::Font<'_>, kind: RunKind) -> Tables {
+        const LAST: &[[u8; 4]] = &[*b"DFLT", *b"dflt", *b"latn"];
+        let candidates = || kind.tags.iter().chain(LAST).copied();
+        let gsub = candidates()
+            .map(|tag| (tag, font.gsub_features_for_script(tag, None)))
+            .find(|(_, features)| !features.is_empty());
+        let listed = |feature: &[u8; 4]| {
+            gsub.as_ref()
+                .filter(|(_, features)| features.iter().any(|f| &f.tag == feature))
+                .map(|&(tag, _)| tag)
+        };
+        Tables {
+            ccmp: listed(b"ccmp"),
+            calt: listed(b"calt"),
+            gpos: candidates()
+                .find(|&tag| !font.gpos_features_for_script(tag, None).is_empty())
+                .unwrap_or(*b"DFLT"),
+        }
+    }
+}
+
+/// `glyphs` after the lookups of substitution `feature` under `script`,
+/// through `oxideav-ttf`'s lookup engine: each lookup over the whole run
+/// in the font's order, skipping what its flags say to skip (the marks
+/// between a consonant and the tone mark a Thai font swaps for a smaller
+/// one, say).
+fn substitute(
+    font: &oxideav_ttf::Font<'_>,
+    glyphs: &[u16],
+    script: [u8; 4],
+    feature: [u8; 4],
+) -> Vec<u16> {
+    let run: Vec<RunGlyph> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, &gid)| RunGlyph::new(gid, i as u32))
+        .collect();
+    font.shape_glyphs(&run, &ShapeOptions::new(script).with_feature(feature))
+        .iter()
+        .map(|g| g.glyph_id)
+        .collect()
+}
+
+/// `glyphs` (substituted already, in logical order) with their advances
+/// and offsets in pixels: the font's metrics, then its [default
+/// positioning features](POSITION_FEATURES) for the run's script, lookup
+/// by lookup in the font's order (kerning from the `kern` table where
+/// `GPOS` has none). Marks are attached to their base, and to each other,
+/// against final positions.
+///
+/// The glyphs come back in logical order too. In a right-to-left run they
+/// are positioned for being drawn in reverse, which is what the caller
+/// does with them.
 fn position(
     font: &oxideav_ttf::Font<'_>,
     glyphs: &[u16],
-    components: &[u16],
+    script: [u8; 4],
+    kind: RunKind,
     scale: f32,
     face_idx: u16,
-    info: &FaceShaping,
 ) -> Vec<PositionedGlyph> {
-    let mut out = position_run_with_font(font, glyphs, components, scale, face_idx);
-    for g in out.iter_mut() {
-        for &lookup in &info.nested_single_pos {
-            if let Some(v) = font.gpos_apply_lookup_type_1(lookup, g.glyph_id) {
-                g.x_offset -= f32::from(v.x_placement) * scale;
-                g.y_offset += f32::from(v.y_placement) * scale;
-                g.x_advance -= f32::from(v.x_advance) * scale;
-            }
-        }
+    let mut options = ShapeOptions::new(script).with_zero_mark_advances(!kind.spacing_marks);
+    if kind.rtl {
+        options = options.with_direction(Direction::RightToLeft);
+    }
+    for &feature in POSITION_FEATURES {
+        options = options.with_feature(feature);
+    }
+    let run: Vec<RunGlyph> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, &gid)| RunGlyph::new(gid, i as u32))
+        .collect();
+    let px = |units: i32| units as f32 * scale;
+    let mut out: Vec<PositionedGlyph> = font
+        .shape_glyphs(&run, &options)
+        .iter()
+        .map(|g| PositionedGlyph {
+            glyph_id: g.glyph_id,
+            x_offset: px(g.x_offset),
+            // Font units go up, pixels down.
+            y_offset: 0.0 - px(g.y_offset),
+            x_advance: px(g.x_advance),
+            face_idx,
+        })
+        .collect();
+    if kind.rtl {
+        // The engine hands a right-to-left run back in drawing order.
+        out.reverse();
     }
     out
 }
@@ -139,7 +337,7 @@ fn default_ligatures(font: &oxideav_ttf::Font<'_>) -> Vec<u16> {
     ligatures.into_iter().filter(|i| on.contains(i)).collect()
 }
 
-fn face_shaping(face: &oxideav_scribe::Face) -> Arc<FaceShaping> {
+fn face_shaping(face: &Face) -> Arc<FaceShaping> {
     let id = crate::render::font::stable_id(face);
     let mut cache = FACES.lock().unwrap_or_else(|e| e.into_inner());
     let map = cache.get_or_insert_with(HashMap::new);
@@ -152,13 +350,13 @@ fn face_shaping(face: &oxideav_scribe::Face) -> Arc<FaceShaping> {
             let header = super::morx::face_header(face.raw_bytes(), face.subfont_index());
             FaceShaping {
                 ligatures: default_ligatures(font),
-                nested_single_pos: nested_single_pos(font),
                 morx: if gsub {
                     None
                 } else {
                     super::morx::find_table(face.raw_bytes(), header, b"morx").map(<[u8]>::to_vec)
                 },
                 color: font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps(),
+                font: layout_font(face),
             }
         })
         .unwrap_or_default();
@@ -169,6 +367,10 @@ fn face_shaping(face: &oxideav_scribe::Face) -> Arc<FaceShaping> {
 
 /// `text` shaped through `chain` at `size_px`, with the default features
 /// only. Also reports whether any emoji sequence still needs a fallback.
+///
+/// The glyphs are in the text's order. Those of right-to-left text (Arabic
+/// or Hebrew letters) are placed for being drawn last to first, which is
+/// what layout does with a right-to-left run: the caller reverses them.
 pub(crate) fn shape(chain: &FaceChain, text: &str, size_px: f32) -> (Vec<PositionedGlyph>, bool) {
     if text.is_empty() || size_px <= 0.0 {
         return (Vec::new(), false);
@@ -248,19 +450,108 @@ fn shape_text(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyp
     out
 }
 
-/// [`shape_text`] for text with no break control in it.
+/// [`shape_text`] for text with no break control in it: cut into runs of
+/// one script, since a font lists its features per script (punctuation,
+/// digits and spaces go with the letters before them), each run mapped to
+/// glyphs through the chain. Kerning stops at a run's end, as it does at
+/// a change of font.
 fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyph> {
-    // Each character's face and glyph, one entry per glyph.
-    let mapped: Vec<(u16, u16)> = match simple_mapping(chain, text) {
-        Some(m) => m,
+    // Latin and what has no script: one run, mapped without the chain.
+    if let Some(mapped) = simple_mapping(chain, text) {
+        return shape_mapped(chain, &mapped, RunKind::LATIN, size_px)
+            .unwrap_or_else(|| chain.shape(text, size_px).unwrap_or_default());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut at = 0;
+    for run in script_runs(&chars) {
+        let len: usize = chars[run.start..run.end].iter().map(|c| c.len_utf8()).sum();
+        let piece = &text[at..at + len];
+        at += len;
+        let split = matches!(run.script, Script::Thai | Script::Lao)
+            .then(|| split_sara_am(piece, |am, parts| has_parts(chain, am, parts)))
+            .flatten();
+        let piece = split.as_deref().unwrap_or(piece);
         // The chain's own mapping, after its Arabic joining, Indic
         // reordering and keeping marks with their base. It positions the
         // glyphs too, which is thrown away: so only for text that needs it.
-        None => match chain.shape_with_features(text, size_px, &[]) {
-            Ok(glyphs) => glyphs.iter().map(|g| (g.face_idx, g.glyph_id)).collect(),
-            Err(_) => return Vec::new(),
-        },
+        let Ok(glyphs) = chain.shape_with_features(piece, size_px, &[]) else {
+            continue;
+        };
+        let mapped: Vec<(u16, u16)> = glyphs.iter().map(|g| (g.face_idx, g.glyph_id)).collect();
+        match shape_mapped(chain, &mapped, RunKind::of(run.script, piece), size_px) {
+            Some(mut run) => out.append(&mut run),
+            None => out.append(&mut chain.shape(piece, size_px).unwrap_or_default()),
+        }
+    }
+    out
+}
+
+/// Thai SARA AM (U+0E33) and Lao AM (U+0EB3) as the two signs each stands
+/// for, the ring (NIKHAHIT) then SARA AA, with the ring moved before the
+/// marks written above the consonant ahead of it: a font can then put the
+/// ring on the consonant and the tone mark over the ring, which it can't
+/// with the ring drawn as part of the vowel. What HarfBuzz and Uniscribe do
+/// before they look at the font.
+///
+/// `None` when `piece` has no such vowel. One is left whole unless
+/// `has_parts` says, of the vowel and its two parts, that they can be
+/// drawn.
+fn split_sara_am(piece: &str, has_parts: impl Fn(char, [char; 2]) -> bool) -> Option<String> {
+    const SARA_AM: [char; 2] = ['\u{0E33}', '\u{0EB3}'];
+    if !piece.contains(SARA_AM) {
+        return None;
+    }
+    // The marks drawn above a consonant (Lao's are Thai's, 0x80 further).
+    let above = |c: char| {
+        matches!(
+            c as u32 & !0x80,
+            0x0E31 | 0x0E34..=0x0E37 | 0x0E3B | 0x0E47..=0x0E4E
+        )
     };
+    let mut out: Vec<char> = Vec::with_capacity(piece.len());
+    for c in piece.chars() {
+        let parts = SARA_AM
+            .contains(&c)
+            .then(|| char::from_u32(c as u32 + 0x1A).zip(char::from_u32(c as u32 - 1)))
+            .flatten()
+            .filter(|&(ring, aa)| has_parts(c, [ring, aa]));
+        let Some((ring, aa)) = parts else {
+            out.push(c);
+            continue;
+        };
+        let mut at = out.len();
+        while at > 0 && above(out[at - 1]) {
+            at -= 1;
+        }
+        out.insert(at, ring);
+        out.push(aa);
+    }
+    Some(out.into_iter().collect())
+}
+
+/// Whether the face of `chain` that draws `whole` has both `parts` too: a
+/// vowel is split only if the same font draws what it is split into.
+fn has_parts(chain: &FaceChain, whole: char, parts: [char; 2]) -> bool {
+    (0..chain.len() as u16)
+        .map(|idx| chain.face(idx))
+        .find(|face| has_glyph(face, whole))
+        .is_some_and(|face| parts.iter().all(|&c| has_glyph(face, c)))
+}
+
+/// Whether `face` has a glyph for `c`.
+fn has_glyph(face: &Face, c: char) -> bool {
+    matches!(face.with_font(|font| font.glyph_index(c)), Ok(Some(gid)) if gid != 0)
+}
+
+/// A run of one script, given as each glyph's face and id: every stretch
+/// one face draws is shaped in that face. `None` if a face can't be read.
+fn shape_mapped(
+    chain: &FaceChain,
+    mapped: &[(u16, u16)],
+    kind: RunKind,
+    size_px: f32,
+) -> Option<Vec<PositionedGlyph>> {
     let mut out = Vec::with_capacity(mapped.len());
     let mut start = 0;
     while start < mapped.len() {
@@ -272,13 +563,13 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         let gids: Vec<u16> = mapped[start..end].iter().map(|g| g.1).collect();
         let face = chain.face(face_idx);
         let info = face_shaping(face);
-        match face.with_font(|font| shape_run(font, &gids, size_px, face_idx, &info)) {
-            Ok(mut run) => out.append(&mut run),
-            Err(_) => return chain.shape(text, size_px).unwrap_or_default(),
-        }
+        let mut run = info.with_font(face, |font| {
+            shape_run(font, &gids, size_px, face_idx, &info, kind)
+        })?;
+        out.append(&mut run);
         start = end;
     }
-    out
+    Some(out)
 }
 
 /// Whether the chain maps `c` on its own, from the first face that has it:
@@ -322,32 +613,36 @@ fn simple_mapping(chain: &FaceChain, text: &str) -> Option<Vec<(u16, u16)>> {
     Some(out)
 }
 
-/// One face's run: `ccmp`, the face's default ligatures (lookup by lookup),
-/// `calt`, then GPOS positioning, as
-/// `oxideav_scribe::shaper::shape_run_with_font` does with every ligature
-/// lookup. A face with a `morx` table and no `GSUB` goes through its `morx`
-/// instead.
+/// One face's run: `ccmp`, the face's default ligatures (lookup by lookup)
+/// and `calt`, then [positioning](position). A face with a `morx` table
+/// and no `GSUB` goes through its `morx` instead.
+///
+/// `ccmp` and `calt` are the run's script's: a Thai font lists under
+/// `thai` alone the `ccmp` that picks a tone mark's form over an upper
+/// vowel or beside a tall consonant.
 fn shape_run(
     font: &oxideav_ttf::Font<'_>,
     gids: &[u16],
     size_px: f32,
     face_idx: u16,
     info: &FaceShaping,
+    kind: RunKind,
 ) -> Vec<PositionedGlyph> {
     let scale = size_px / font.units_per_em().max(1) as f32;
+    let tables = Tables::of(font, kind);
     if let Some(morx) = &info.morx {
-        let (shaped, components) = super::morx::apply(morx, font.glyph_count(), gids);
-        return position(font, &shaped, &components, scale, face_idx, info);
+        let (shaped, _) = super::morx::apply(morx, font.glyph_count(), gids);
+        return position(font, &shaped, tables.gpos, kind, scale, face_idx);
     }
-    let lookups = &info.ligatures;
-    let mut shaped = apply_ccmp(font, gids);
-    let mut components: Vec<u16> = vec![1; shaped.len()];
+    let mut shaped = match tables.ccmp {
+        Some(script) => substitute(font, gids, script, *b"ccmp"),
+        None => gids.to_vec(),
+    };
     // Each lookup over the whole run in turn, as OpenType applies them: a
     // later lookup sees an earlier one's ligatures (Segoe UI Emoji forms
     // the emoji heart of U+2764 U+FE0F before the couple it is part of).
-    for &lookup in lookups.iter() {
+    for &lookup in info.ligatures.iter() {
         let mut out = Vec::with_capacity(shaped.len());
-        let mut counts = Vec::with_capacity(shaped.len());
         let mut i = 0;
         while i < shaped.len() {
             if let Some((glyph, count)) = font.gsub_apply_lookup_type_4(lookup, &shaped[i..])
@@ -355,27 +650,18 @@ fn shape_run(
                 && i + count <= shaped.len()
             {
                 out.push(glyph);
-                counts.push(
-                    components[i..i + count]
-                        .iter()
-                        .fold(0u16, |a, &c| a.saturating_add(c)),
-                );
                 i += count;
             } else {
                 out.push(shaped[i]);
-                counts.push(components[i]);
                 i += 1;
             }
         }
         shaped = out;
-        components = counts;
     }
-    let before = shaped.len();
-    let shaped = apply_calt(font, &shaped);
-    if shaped.len() != before {
-        components = vec![1; shaped.len()];
+    if let Some(script) = tables.calt {
+        shaped = substitute(font, &shaped, script, *b"calt");
     }
-    position(font, &shaped, &components, scale, face_idx, info)
+    position(font, &shaped, tables.gpos, kind, scale, face_idx)
 }
 
 struct Sequence {
@@ -418,7 +704,7 @@ fn sequence_in_face(chain: &FaceChain, face_idx: u16, seq: &str, size_px: f32) -
     if !info.color {
         return None;
     }
-    face.with_font(|font| {
+    info.with_font(face, |font| {
         let base = font
             .glyph_index(seq.chars().next()?)
             .filter(|&gid| gid != 0)?;
@@ -478,7 +764,7 @@ fn sequence_in_face(chain: &FaceChain, face_idx: u16, seq: &str, size_px: f32) -
                     .filter(|&&(c, ..)| keep_selectors || !selector(c))
                     .map(|&(_, g, v)| if use_variant { v } else { g })
                     .collect();
-                let run = shape_run(font, &gids, size_px, face_idx, &info);
+                let run = shape_run(font, &gids, size_px, face_idx, &info, RunKind::EMOJI);
                 if best.as_ref().is_none_or(|b| rank(&run) < rank(b)) {
                     best = Some(run);
                 }
@@ -496,6 +782,9 @@ fn sequence_in_face(chain: &FaceChain, face_idx: u16, seq: &str, size_px: f32) -
             joined,
         })
     })
-    .ok()
     .flatten()
 }
+
+#[cfg(test)]
+#[path = "shaping_tests.rs"]
+mod tests;

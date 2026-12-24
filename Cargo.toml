@@ -5,7 +5,7 @@ description = "Stipple: a cross-platform, self-drawn UI toolkit in Rust."
 version = "0.0.11"
 edition = "2024"
 # Floor is set by the oxideav stack: its current releases (oxideav-raster
-# 0.1.5, oxideav-ttf 0.1.9, the image and audio decoders) need rustc 1.95.
+# 0.1.5, oxideav-ttf 0.1.11, the image and audio decoders) need rustc 1.95.
 rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/KarpelesLab/stipple"
@@ -66,10 +66,10 @@ video = [
 oxideav-core = "0.1.43"
 oxideav-raster = "0.1.5"
 oxideav-scribe = "0.1.10"
-# Not used directly: a version floor. CFF and CFF2 outlines (`.otf`, and the
-# CJK collections Android, macOS and Linux ship) arrived in 0.1.8; scribe asks
-# for any 0.1.
-oxideav-ttf = "0.1.9"
+# Scribe asks for any 0.1; this is the floor. CFF and CFF2 outlines (`.otf`,
+# and the CJK collections Android, macOS and Linux ship) arrived in 0.1.8,
+# the lookup engine text is positioned with (`Font::shape_glyphs`) in 0.1.10.
+oxideav-ttf = "0.1.11"
 oxideav-svg = "0.2.0"
 # Image decode for `Pixmap::decode`: the oxideav-image gateway over a format
 # registry the codec crates register into. Pinned below the releases that need
