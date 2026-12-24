@@ -1,7 +1,8 @@
 //! Color glyphs that `oxideav-scribe` doesn't draw: `COLR`/`CPAL` layers
 //! (version 0's flat stacks and version 1's paint graphs, as Segoe UI Emoji
-//! and Twemoji ship) and `sbix` bitmaps (Apple Color Emoji). Scribe draws
-//! `CBDT` bitmaps (Noto Color Emoji) itself.
+//! and Twemoji ship) and `sbix` bitmaps (Apple Color Emoji: PNGs on macOS,
+//! Apple's own `emjc` on iOS). Scribe draws `CBDT` bitmaps (Noto Color
+//! Emoji) itself.
 //!
 //! `oxideav-ttf` parses the tables; this turns them into what a scene draws:
 //! a vector glyph becomes `oxideav-core` paths in their own paints, a bitmap
@@ -17,6 +18,11 @@ use oxideav_core::{
 use oxideav_ttf::{ColorLine, CompositeMode, Extend, Paint as ColrPaint, PaintRef};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+
+// Only Apple's systems have a font with `emjc` bitmaps (iOS's Apple Color
+// Emoji); the tests run everywhere.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+pub(crate) mod emjc;
 
 /// A glyph drawn in its own colors.
 #[derive(Clone, Debug)]
@@ -170,10 +176,12 @@ fn sbix(font: &oxideav_ttf::Font<'_>, glyph: u16, size: f64, ppem: f64) -> Optio
         .find(|&p| p as f64 >= ppem)
         .or(strikes.last().copied())?;
     let g = font.sbix_glyph_resolved(glyph, strike)?;
-    if !matches!(&g.graphic_type, b"png " | b"jpg ") {
-        return None;
-    }
-    let pm = Pixmap::decode(g.bytes).ok()?;
+    let pm = match &g.graphic_type {
+        b"png " | b"jpg " => Pixmap::decode(g.bytes).ok()?,
+        #[cfg(any(target_os = "macos", target_os = "ios", test))]
+        b"emjc" => emjc::decode(g.bytes)?,
+        _ => return None,
+    };
     let (w, h) = (pm.size().width as f64, pm.size().height as f64);
     if w == 0.0 || h == 0.0 {
         return None;

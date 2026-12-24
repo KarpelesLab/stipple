@@ -37,9 +37,15 @@ fn colr_v0() -> Vec<(&'static [u8; 4], Vec<u8>)> {
 fn sbix() -> Vec<(&'static [u8; 4], Vec<u8>)> {
     let png = oxideav_png::encode_rgba8(10, 10, &[0, 200, 0, 255].repeat(100), &Default::default())
         .unwrap();
+    sbix_of(b"png ", &png)
+}
+
+/// An `sbix` table with one strike at 10 ppem holding `bitmap` of type
+/// `kind` for glyph 2, its bottom-left corner on the pen.
+fn sbix_of(kind: &[u8; 4], bitmap: &[u8]) -> Vec<(&'static [u8; 4], Vec<u8>)> {
     let mut data = words(&[0, 0]); // origin offsets
-    data.extend_from_slice(b"png ");
-    data.extend_from_slice(&png);
+    data.extend_from_slice(kind);
+    data.extend_from_slice(bitmap);
     // Strike: ppem, ppi, then 4 offsets (3 glyphs + end) from its start.
     let head = 4 + 4 * 4;
     let mut strike = words(&[10, 72]);
@@ -122,6 +128,26 @@ fn sbix_bitmaps_fill_their_box() {
     // Glyph 1 has no bitmap: the square outline.
     let (px, base) = render(&font, "X", Color::rgb(0, 0, 255), 1.0);
     assert!(near(px.pixel(15, (base - 65.0) as u32), [0, 0, 255]));
+}
+
+/// An `emjc` bitmap (iOS's Apple Color Emoji keeps all its emoji so)
+/// draws as a PNG one does, the right way up.
+#[test]
+fn emjc_bitmaps_fill_their_box() {
+    // Green, its bottom row red, each row's filter another.
+    let mut rgba = [0, 200, 0, 255].repeat(100);
+    rgba[360..].copy_from_slice(&[200, 0, 0, 255].repeat(10));
+    let emjc = crate::render::color_glyph::emjc::encode(10, 10, &rgba, |y| (y % 5) as u8);
+    let tables = sbix_of(b"emjc", &emjc);
+    let font = Font::from_bytes(ttf_with("Emjc Test", ['X', 'Y'], tables)).unwrap();
+    for scale in [1.0, 2.0] {
+        let (px, base) = render(&font, "Y", Color::BLACK, scale);
+        let at = |x: f64, y: f64| px.pixel((x * scale) as u32, (y * scale) as u32);
+        for (y, rgb) in [(50.0, [0, 200, 0]), (5.0, [200, 0, 0]), (15.0, [0, 200, 0])] {
+            let p = at(50.0, base - y);
+            assert!(near(p, rgb), "{y} px over the baseline at {scale}x: {p:?}");
+        }
+    }
 }
 
 /// A `GSUB` with a `dlig` ligature (glyphs 1 2 → 2) and a `liga` one
