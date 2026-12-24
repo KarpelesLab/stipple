@@ -171,6 +171,11 @@ struct FaceShaping {
     /// What decides whether its marks take room and where they go where
     /// no table of it places them (see [`marks`]).
     marks: MarkPlan,
+    /// Its layout tables without its marks' advances (see
+    /// [`without_mark_advances`]), made the first time a run whose marks
+    /// lose them before positioning is shaped in it: `None` where its marks
+    /// have none.
+    early: std::sync::OnceLock<Option<SharedFont>>,
 }
 
 /// Which of a face's tables position its glyphs, as HarfBuzz decides it
@@ -295,6 +300,16 @@ impl FaceShaping {
             Some(kept) => Some(f(kept.font())),
             None => face.with_font(f).ok(),
         }
+    }
+
+    /// The font a run whose marks lose their advance before positioning is
+    /// positioned with (see [`zeroes_marks_early`]): the kept one without
+    /// its marks' advances, or as it is where they have none. `None` without
+    /// a kept one.
+    fn early_font(&self) -> Option<&oxideav_ttf::Font<'_>> {
+        let kept = self.font.as_ref()?;
+        let early = self.early.get_or_init(|| without_mark_advances(kept));
+        Some(early.as_ref().unwrap_or(kept).font())
     }
 
     /// The tracking a run at `size_px` takes, in font units: none without a
@@ -462,30 +477,95 @@ fn layout_font(face: &Face, classes: Option<&marks::Glyphs>, outlines: bool) -> 
         (Some(classes), Some(_)) => classes.class(gid) == marks::MARK,
         _ => gdef.is_some_and(|gdef| marks::gdef_class(gdef, gid) == u16::from(marks::MARK)),
     };
+    let mut gpos = None;
+    if let Some(&(_, table)) = tables.iter().find(|(tag, _)| *tag == b"GPOS") {
+        let mut table = table.to_vec();
+        mark_to_mark_stops_at_bases(&mut table);
+        if classed {
+            marks::mark_to_mark_on_marks_only(&mut table, is_mark);
+        }
+        gpos = Some(table);
+    }
+    if let (Some(table), Some(at)) = (&gpos, tables.iter().position(|(tag, _)| *tag == b"GPOS")) {
+        tables[at].1 = table;
+    }
+    SharedFont::from_bytes(font_file(bytes.get(header..header + 4)?, &tables)?).ok()
+}
+
+/// A font file of `tables` (in tag order), its header's first four bytes
+/// `kind` (the kind of font).
+fn font_file(kind: &[u8], tables: &[(&[u8; 4], &[u8])]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    out.extend_from_slice(bytes.get(header..header + 4)?); // the kind of font
-    out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(&u16::try_from(tables.len()).ok()?.to_be_bytes());
     out.extend_from_slice(&[0; 6]); // binary search hints, which nothing reads
     let mut at = 12 + 16 * tables.len();
-    for (tag, table) in &tables {
+    for (tag, table) in tables {
         out.extend_from_slice(*tag);
         out.extend_from_slice(&[0; 4]); // checksum, which nothing checks
         out.extend_from_slice(&u32::try_from(at).ok()?.to_be_bytes());
         out.extend_from_slice(&u32::try_from(table.len()).ok()?.to_be_bytes());
         at += table.len().next_multiple_of(4);
     }
-    for (tag, table) in &tables {
-        let start = out.len();
+    for (_, table) in tables {
         out.extend_from_slice(table);
-        if *tag == b"GPOS" {
-            mark_to_mark_stops_at_bases(&mut out[start..]);
-            if classed {
-                marks::mark_to_mark_on_marks_only(&mut out[start..], is_mark);
-            }
-        }
         out.resize(out.len().next_multiple_of(4), 0);
     }
-    SharedFont::from_bytes(out).ok()
+    Some(out)
+}
+
+/// `kept`, a face's [layout tables](layout_font), with no advance for its
+/// marks in `hmtx` (each glyph given a metric of its own): for the shapers
+/// whose marks lose their advance before positioning, which can give one
+/// back (see [`zeroes_marks_early`]). `None` where no mark has an advance,
+/// or the tables can't be read.
+fn without_mark_advances(kept: &SharedFont) -> Option<SharedFont> {
+    let font = kept.font();
+    let n = font.glyph_count();
+    let mark = |g: u16| font.is_mark_glyph(g) && font.glyph_advance(g) != 0;
+    if !(0..n).any(mark) {
+        return None;
+    }
+    let data = kept.data();
+    let be16 = |b: &[u8], at: usize| b.get(at..at + 2).map(|w| u16::from_be_bytes([w[0], w[1]]));
+    let be32 = |at: usize| {
+        data.get(at..at + 4)
+            .map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]) as usize)
+    };
+    let mut tables: Vec<(&[u8; 4], &[u8])> = Vec::new();
+    for i in 0..usize::from(be16(data, 4)?) {
+        let rec = 12 + 16 * i;
+        let tag: &[u8; 4] = data.get(rec..rec + 4)?.try_into().ok()?;
+        let (at, len) = (be32(rec + 8)?, be32(rec + 12)?);
+        tables.push((tag, data.get(at..at.checked_add(len)?)?));
+    }
+    let table = |tag: &[u8; 4]| tables.iter().find(|t| t.0 == tag).map(|t| t.1);
+    let (hhea, hmtx) = (table(b"hhea")?, table(b"hmtx")?);
+    let metrics = usize::from(be16(hhea, 34)?).max(1);
+    let mut widths = Vec::with_capacity(4 * usize::from(n));
+    for g in 0..n {
+        let at = usize::from(g);
+        let (advance, lsb) = match at < metrics {
+            true => (be16(hmtx, 4 * at), be16(hmtx, 4 * at + 2)),
+            false => (
+                be16(hmtx, 4 * (metrics - 1)),
+                be16(hmtx, 4 * metrics + 2 * (at - metrics)),
+            ),
+        };
+        let advance = if mark(g) { 0 } else { advance.unwrap_or(0) };
+        widths.extend(advance.to_be_bytes());
+        widths.extend(lsb.unwrap_or(0).to_be_bytes());
+    }
+    let mut header = hhea.to_vec();
+    header.get_mut(34..36)?.copy_from_slice(&n.to_be_bytes());
+    for (tag, table) in &mut tables {
+        match *tag {
+            b"hhea" => *table = &header,
+            b"hmtx" => *table = &widths,
+            _ => {}
+        }
+    }
+    SharedFont::from_bytes(font_file(data.get(..4)?, &tables)?).ok()
 }
 
 /// Clear `IgnoreBaseGlyphs` and `IgnoreLigatures` from the flags of each
@@ -747,6 +827,17 @@ impl Ignorable {
     }
 }
 
+/// Whether HarfBuzz's shaper for a run of `kind` positioned with `tables`
+/// takes its marks' advances away before positioning
+/// (`HB_OT_SHAPE_ZERO_WIDTH_MARKS_BY_GDEF_EARLY`, `hb_ot_position_plan`):
+/// the Universal Shaping Engine's and Myanmar's, which a lookup can then
+/// give a mark an advance after. The default shaper and those of Arabic,
+/// Hebrew and Thai take them after (`…_LATE`), and the Indic, Khmer and
+/// Hangul shapers leave them (see [`RunKind::spacing_marks`]).
+fn zeroes_marks_early(kind: RunKind, tables: &Tables) -> bool {
+    kind.fallback_marks == FallbackMarks::WithoutScript && !kind.falls_back(tables)
+}
+
 /// A glyph of a [positioned](position) run: the index in what [`position`]
 /// was given of the glyph it comes from, and whether it is a
 /// default-ignorable character's, drawn as the font's space with no
@@ -856,6 +947,59 @@ fn position(
     info: &FaceShaping,
     ignorable: &[Ignorable],
 ) -> Vec<Placed> {
+    let gpos_kern = || {
+        font.gpos_features_for_script(tables.gpos, None)
+            .iter()
+            .any(|f| f.tag == *b"kern")
+    };
+    let zero_marks = !kind.spacing_marks && info.marks.zeroes_marks(gpos_kern);
+    // Marks whose advance goes before positioning, which can give one back,
+    // are positioned in a copy of the font where they have none.
+    let early = zero_marks && info.marks.gpos && zeroes_marks_early(kind, tables);
+    let run = Run {
+        glyphs,
+        last,
+        tables,
+        kind,
+        scale,
+        face_idx,
+        info,
+        ignorable,
+        zero_marks,
+    };
+    match early.then(|| info.early_font()).flatten() {
+        Some(early) => position_in(early, &run, false),
+        None => position_in(font, &run, zero_marks),
+    }
+}
+
+/// What [`position`] positions, and whether its marks lose their advance.
+struct Run<'a> {
+    glyphs: &'a [(u16, u32)],
+    last: &'a [([u8; 4], u32)],
+    tables: &'a Tables,
+    kind: RunKind,
+    scale: f32,
+    face_idx: u16,
+    info: &'a FaceShaping,
+    ignorable: &'a [Ignorable],
+    zero_marks: bool,
+}
+
+/// [`position`] in `font`, the lookup engine giving every mark no advance
+/// before positioning and keeping it so (`zero_advances`) or not.
+fn position_in(font: &oxideav_ttf::Font<'_>, run: &Run<'_>, zero_advances: bool) -> Vec<Placed> {
+    let Run {
+        glyphs,
+        last,
+        tables,
+        kind,
+        scale,
+        face_idx,
+        info,
+        ignorable,
+        zero_marks,
+    } = *run;
     // A glyph `morx` deleted (a ligature's other parts) is none to the
     // lookup engine; `kerx` and Apple's `kern` see where it was.
     let deleted: Vec<u32> = (0..glyphs.len() as u32)
@@ -868,13 +1012,7 @@ fn position(
         .map(|(i, &(gid, mask))| RunGlyph::new(gid, i as u32).with_mask(mask))
         .collect();
     let plan = &info.marks;
-    let gpos_kern = || {
-        font.gpos_features_for_script(tables.gpos, None)
-            .iter()
-            .any(|f| f.tag == *b"kern")
-    };
-    let zero_marks = !kind.spacing_marks && plan.zeroes_marks(gpos_kern);
-    let mut options = ShapeOptions::new(tables.gpos).with_zero_mark_advances(zero_marks);
+    let mut options = ShapeOptions::new(tables.gpos).with_zero_mark_advances(zero_advances);
     if kind.rtl {
         options = options.with_direction(Direction::RightToLeft);
     }
@@ -998,14 +1136,18 @@ fn position(
             Some(script) if script == tables.gpos => {
                 // In the call that positions, where they form without the
                 // ignorable glyphs what they formed with them.
+                // A glyph the substitutions take apart has the bits any of
+                // its parts has.
                 let both = MARK_FEATURE | MKMK_FEATURE;
                 let without: Vec<RunGlyph> = run
                     .iter()
                     .filter(|g| !left_out.contains(&g.cluster))
                     .map(|g| {
-                        let bits = match zwj {
-                            true => bits.iter().find(|b| b.0 == g.cluster).map_or(both, |b| b.1),
-                            false => 0,
+                        let mut of = bits.iter().filter(|b| b.0 == g.cluster).peekable();
+                        let bits = match (zwj, of.peek()) {
+                            (false, _) => 0,
+                            (true, None) => both,
+                            (true, Some(_)) => of.fold(0, |all, b| all | b.1),
                         };
                         g.with_mask(g.mask | bits)
                     })
@@ -1278,6 +1420,7 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                     }),
                 would: Mutex::default(),
                 marks: plan,
+                early: Default::default(),
             }
         })
         .unwrap_or_default();

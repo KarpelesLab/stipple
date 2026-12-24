@@ -70,6 +70,16 @@ ignorable-balinese: ᬓ\u{200C}\u{1B00} ᬝ\u{200C}\u{1B00}\u{1B42}
 ignorable-javanese: ꦏ\u{200C}\u{A981}
 [NotoSerifTibetan-Regular.ttf]
 ignorable-tibetan: ཀ\u{200C}\u{F72}
+# The marks of the Universal Shaping Engine's scripts lose their advance
+# before positioning, which can give them one back.
+[NotoSansCham-Regular.ttf]
+use-mark-advance: ꨛꨭꨮꨴ ꨀꨮꨴꨶ
+[NotoSansSiddham-Regular.ttf]
+use-mark-advance: 𑖠𑖳
+[NotoSansMarchen-Regular.ttf]
+use-mark-advance: 𑲌𑲠𑲲𑲩
+[NotoSerifTibetan-Regular.ttf]
+use-mark-advance: ཪྩ ཚྫྷཹ
 
 # Greek and Cyrillic.
 [DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]

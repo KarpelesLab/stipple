@@ -1213,3 +1213,30 @@ fn a_default_ignorable_character_is_drawn_as_a_space_with_no_advance() {
         ]
     );
 }
+
+/// The Universal Shaping Engine's and Myanmar's marks lose their advance
+/// before positioning, as HarfBuzz takes it
+/// (`HB_OT_SHAPE_ZERO_WIDTH_MARKS_BY_GDEF_EARLY`): a lookup can give a mark
+/// one back. Elsewhere a mark has none after positioning, whatever a lookup
+/// gives it (`…_LATE`).
+#[test]
+fn a_lookup_gives_a_mark_of_the_universal_engine_an_advance() {
+    let gpos = |script| layout_table(script, &[(b"dist", 1, 0, single(2, 50, 200))]);
+    // Balinese KA and its vowel sign ULU.
+    let balinese = font(
+        ['\u{1B13}', '\u{1B36}'],
+        vec![(b"GDEF", gdef()), (b"GPOS", gpos(b"bali"))],
+    );
+    assert_eq!(
+        units(&balinese, "\u{1B13}\u{1B36}"),
+        [(1, 0.0, 0.0, 800.0), (2, 50.0, 0.0, 200.0)]
+    );
+    let latin = font(
+        ['x', '\u{301}'],
+        vec![(b"GDEF", gdef()), (b"GPOS", gpos(b"DFLT"))],
+    );
+    assert_eq!(
+        units(&latin, "x\u{301}"),
+        [(1, 0.0, 0.0, 800.0), (2, 50.0, 0.0, 0.0)]
+    );
+}
