@@ -291,11 +291,13 @@ fn cjk_punctuation_keeps_its_width() {
 }
 
 /// An installed Thai font, or `None` (and a note) without one: the
-/// families this was checked with, which are what Linux and Android have.
-/// Windows' and macOS's own (Leelawadee UI, Thonburi) are not among them,
-/// not having been tried.
+/// families this was checked with, which are what Linux and Android have,
+/// and the one Core Text falls back to on macOS and iOS (`.ThonburiUI`,
+/// shaped as HarfBuzz shapes it). Windows' own (Leelawadee UI) is not among
+/// them, not having been tried.
 fn thai() -> Option<Font> {
-    const FAMILIES: [&str; 6] = [
+    const FAMILIES: [&str; 7] = [
+        ".ThonburiUI",
         "Noto Sans Thai",
         "Noto Serif Thai",
         "Noto Sans Thai Looped",
@@ -385,4 +387,173 @@ fn a_mark_stacks_on_the_marks_of_its_own_base_only() {
         (on_base.0, on_base.1 - 30.0),
         "{stacked:?}"
     );
+}
+
+/// Every lookup of a default-on feature applies, whatever its type: Apple's
+/// Khmer, Lao and Sinhala fonts pick a vowel sign's form on its consonant
+/// with single and contextual lookups under `clig`. A discretionary
+/// feature's don't.
+#[test]
+fn a_default_features_lookups_apply_whatever_their_type() {
+    // A single substitution, glyph 1 → glyph 2, under `feature`.
+    let font_with = |feature: &'static [u8; 4]| {
+        let gsub = layout_table(b"DFLT", &[(feature, 1, 0, words(&[2, 8, 1, 2, 1, 1, 1]))]);
+        font(['X', 'Y'], vec![(b"GSUB", gsub)])
+    };
+    let ids =
+        |font: &Font| -> Vec<u16> { font.shaped("XY", 16.0).iter().map(|g| g.glyph_id).collect() };
+    for feature in [b"clig", b"liga", b"rlig", b"calt", b"rclt", b"ccmp"] {
+        assert_eq!(
+            ids(&font_with(feature)),
+            [2, 2],
+            "{}",
+            String::from_utf8_lossy(feature)
+        );
+    }
+    for feature in [b"dlig", b"salt", b"ss01", b"palt"] {
+        assert_eq!(
+            ids(&font_with(feature)),
+            [1, 2],
+            "{}",
+            String::from_utf8_lossy(feature)
+        );
+    }
+}
+
+/// Myanmar's syllables in the order they are drawn: the vowel sign E and the
+/// medial RA before their consonant, a kinzi after the consonant it is
+/// written before.
+#[test]
+fn myanmar_syllables_are_put_in_drawing_order() {
+    let syllables = |text: &str| -> Vec<String> {
+        myanmar_syllables(text)
+            .into_iter()
+            .map(|s| s.into_iter().collect())
+            .collect()
+    };
+    // မင်္ဂလာပါ: the kinzi (NGA ASAT VIRAMA) goes after GA.
+    assert_eq!(
+        syllables("မင်္ဂလာပါ"),
+        ["မ", "ဂ\u{1004}\u{103A}\u{1039}", "လာ", "ပါ"]
+    );
+    // နေ: E before its consonant; ပြော: E, then the medial RA, then PA.
+    assert_eq!(syllables("နေကော"), ["\u{1031}န", "\u{1031}ကာ"]);
+    assert_eq!(syllables("ပြော"), ["\u{1031}\u{103C}ပာ"]);
+    // A stacked consonant stays in its syllable; a space and digits are
+    // their own.
+    assert_eq!(syllables("ကမ္ဘာ ၁"), ["က", "မ\u{1039}ဘာ", " ", "၁"]);
+}
+
+/// Two-part vowel signs as their parts, where the font has them (Sinhala's
+/// O drawn as KOMBUVA, AELA-PILLA and AL-LAKUNA).
+#[test]
+fn two_part_vowel_signs_are_split() {
+    let all = |_: char, _: &[char]| true;
+    assert_eq!(
+        split_vowels("බෝ", all).as_deref(),
+        Some("බ\u{0DD9}\u{0DCF}\u{0DCA}")
+    );
+    assert_eq!(
+        split_vowels("பொ", all).as_deref(),
+        Some("ப\u{0BC6}\u{0BBE}")
+    );
+    assert_eq!(
+        split_vowels("বো", all).as_deref(),
+        Some("ব\u{09C7}\u{09BE}")
+    );
+    assert_eq!(split_vowels("ବା", all), None, "no two-part sign");
+    // Whole, where the font lacks a part.
+    assert_eq!(split_vowels("බෝ", |_, _| false).as_deref(), Some("බෝ"));
+}
+
+/// An installed font file, or `None` (and a note) without it.
+fn system_file(path: &str) -> Option<Font> {
+    let found = Font::from_file(path).ok();
+    if found.is_none() {
+        eprintln!("skipping: no {path}");
+    }
+    found
+}
+
+/// The glyph `font` maps `c` to, before shaping.
+fn nominal(font: &Font, c: char) -> u16 {
+    let chain = font.chain();
+    chain
+        .face(0)
+        .with_font(|f| f.glyph_index(c))
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
+/// Khmer and Lao vowel signs take their form on the consonant, with no room
+/// of their own, in the fonts Core Text falls back to for them on macOS and
+/// iOS: the glyph `cmap` maps them to is drawn on a dotted circle, for a
+/// sign standing alone.
+#[test]
+fn apples_khmer_and_lao_signs_sit_on_their_consonant() {
+    for (path, text, signs) in [
+        (
+            "/System/Library/Fonts/Supplemental/Khmer Sangam MN.ttf",
+            "សួស្តី",
+            &['\u{17BD}', '\u{17B8}'][..],
+        ),
+        (
+            "/System/Library/Fonts/Supplemental/Lao Sangam MN.ttf",
+            "ສະບາຍດີ",
+            &['\u{0EB5}'][..],
+        ),
+    ] {
+        let Some(font) = system_file(path) else {
+            continue;
+        };
+        let glyphs = font.shaped(text, 32.0);
+        for &sign in signs {
+            let standalone = nominal(&font, sign);
+            assert!(standalone != 0);
+            assert!(
+                glyphs.iter().all(|g| g.glyph_id != standalone),
+                "{text}: {sign:?} drawn on its dotted circle: {glyphs:?}"
+            );
+        }
+        let width = font.measure(text, 32.0).width;
+        let bases: String = text.chars().filter(|c| !signs.contains(c)).collect();
+        assert!(
+            (width - font.measure(&bases, 32.0).width).abs() < 1.0,
+            "{text}: the signs take room"
+        );
+    }
+}
+
+/// Sinhala's two-part vowel O is drawn in its parts, its KOMBUVA before the
+/// consonant, not as one glyph on a dotted circle.
+#[test]
+fn apples_sinhala_vowel_o_is_drawn_around_its_consonant() {
+    let path = "/System/Library/Fonts/Supplemental/Sinhala Sangam MN.ttc";
+    let Some(font) = system_file(path) else {
+        return;
+    };
+    let glyphs = font.shaped("බෝ", 32.0);
+    let ids: Vec<u16> = glyphs.iter().map(|g| g.glyph_id).collect();
+    assert_eq!(ids[0], nominal(&font, '\u{0DD9}'), "{ids:?}");
+    assert_eq!(ids[1], nominal(&font, 'බ'), "{ids:?}");
+    assert!(!ids.contains(&nominal(&font, '\u{0DDD}')));
+}
+
+/// A Myanmar kinzi is formed above the consonant after it, which isn't
+/// stacked under the kinzi's NGA (Noto Sans Myanmar, Core Text's fallback
+/// for Myanmar on macOS and iOS).
+#[test]
+fn a_myanmar_kinzi_is_drawn_over_its_consonant() {
+    let Some(font) = system_file("/System/Library/Fonts/NotoSansMyanmar.ttc") else {
+        return;
+    };
+    let glyphs = font.shaped("မင်္ဂလာပါ", 32.0);
+    let ids: Vec<u16> = glyphs.iter().map(|g| g.glyph_id).collect();
+    // MA, GA, the kinzi, LA, AA, PA, AA: no NGA, LA where it is written.
+    assert_eq!(ids.len(), 7, "{ids:?}");
+    assert_eq!(&ids[..2], [nominal(&font, 'မ'), nominal(&font, 'ဂ')]);
+    assert!(!ids.contains(&nominal(&font, 'င')), "{ids:?}");
+    assert_eq!(ids[3], nominal(&font, 'လ'), "{ids:?}");
+    assert_eq!(glyphs[2].x_advance, 0.0, "the kinzi takes no room");
 }

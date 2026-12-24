@@ -6,14 +6,18 @@
 //! discretionary `dlig` "st" and the historical `hlig` forms showed up in
 //! running text. Here the chain still picks each character's face (and does
 //! its Arabic joining and Indic reordering), but each face's run then gets
-//! `ccmp`, the ligature lookups of the default-on features alone (`liga`,
-//! `clig`, `rlig`, `ccmp`, and the substitution features complex scripts
-//! require) and `calt`.
+//! the default-on substitution features alone ([`STAGES`]: `ccmp`, `liga`,
+//! `clig`, `rlig`, `calt`, `rclt`, the presentation forms of the Indic
+//! scripts, Khmer and Myanmar) and the ligatures of the positional features
+//! those scripts need ([`POSITIONAL_FEATURES`]).
 //!
-//! `ccmp`, `calt` and positioning go through `oxideav-ttf`'s lookup engine
-//! (`Font::shape_glyphs`), a run of one script at a time, with that script's
-//! features: the default-on positioning ones ([`POSITION_FEATURES`]) and no
-//! others. Scribe's own passes did neither. Its positioning applied every
+//! The substitutions and positioning go through `oxideav-ttf`'s lookup
+//! engine (`Font::shape_glyphs`), a run of one script at a time, with that
+//! script's features: every lookup of a default-on feature, whatever its
+//! type (a font may pick a vowel's form with a contextual lookup under
+//! `clig`, as Apple's Khmer, Lao and Sinhala fonts do), and the default-on
+//! positioning features ([`POSITION_FEATURES`]) and no others. Scribe's own
+//! passes did neither. Its positioning applied every
 //! single and pair adjustment in the font, whatever feature listed it: a CJK
 //! font's half-width, proportional and vertical alternates (`halt`, `palt`,
 //! `vhal`, `vpal`) all landed on its full-width punctuation at once and left
@@ -38,16 +42,36 @@ use oxideav_ttf::{Direction, RunGlyph, ShapeOptions, SharedFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Features whose ligature lookups are applied: the default-on Latin ones
-/// and the substitutions complex scripts need (Indic, Khmer, Myanmar,
-/// Hangul jamo, Arabic's required ligatures). Never `dlig`, `hlig`, `salt`,
+/// The default-on substitution features applied to the whole of a run,
+/// stage by stage, each stage's lookups (of whatever type) in the font's
+/// order under the run's script: what HarfBuzz, DirectWrite and Core Text
+/// apply to every run, in their order. Never `dlig`, `hlig`, `salt`,
 /// `swsh`, stylistic sets or the like, which are for an app to ask for.
-const DEFAULT_FEATURES: &[[u8; 4]] = &[
-    *b"ccmp", *b"locl", *b"rlig", *b"liga", *b"clig", // Latin and general
+///
+/// The ligatures of the [positional features](POSITIONAL_FEATURES) are
+/// formed between the first stage and the second.
+const STAGES: [&[[u8; 4]]; 3] = [
+    &[*b"ccmp", *b"locl"],
+    // The presentation forms of the Indic scripts, Khmer and Myanmar.
+    &[*b"pres", *b"abvs", *b"blws", *b"psts", *b"haln"],
+    // `mset`: Arabic mark placement.
+    &[*b"rlig", *b"rclt", *b"calt", *b"liga", *b"clig", *b"mset"],
+];
+
+/// Khmer's positional features, which act on every glyph of a syllable but
+/// its first: applied in a stage of their own between the first of
+/// [`STAGES`] and the second, as the whole run's. What their lookups
+/// substitute (a subscript consonant after its coeng, the form a vowel
+/// takes on its consonant) never begins a syllable.
+const KHMER_FEATURES: &[[u8; 4]] = &[*b"pref", *b"blwf", *b"abvf", *b"pstf", *b"cfar"];
+
+/// Features that act on some positions of a syllable alone (Indic, Khmer,
+/// Myanmar, Hangul jamo), which the chain's own Indic pass applies where it
+/// can: their ligature lookups alone are applied here, across the run.
+const POSITIONAL_FEATURES: &[[u8; 4]] = &[
     *b"nukt", *b"akhn", *b"rphf", *b"rkrf", *b"pref", *b"blwf", *b"abvf", *b"half", *b"pstf",
-    *b"vatu", *b"cjct", *b"cfar", *b"pres", *b"abvs", *b"blws", *b"psts", *b"haln", // Indic
+    *b"vatu", *b"cjct", *b"cfar", // Indic, Khmer, Myanmar
     *b"ljmo", *b"vjmo", *b"tjmo", // Hangul
-    *b"mset", // Arabic mark placement
 ];
 
 /// The script tags whose default language systems are searched for those
@@ -66,7 +90,8 @@ const LIGATURE: u16 = 4;
 /// What shaping needs to know of a face, read once per face.
 #[derive(Default)]
 struct FaceShaping {
-    /// The ligature lookups to apply, in lookup order.
+    /// The ligature lookups of the [positional
+    /// features](POSITIONAL_FEATURES), in lookup order.
     ligatures: Vec<u16>,
     /// Its `morx` table, for a font that has no `GSUB` substitutions
     /// (Apple Color Emoji and other AAT-only fonts).
@@ -215,6 +240,20 @@ struct RunKind {
     /// as marks): elsewhere a mark has no advance, whatever the font's
     /// metrics say.
     spacing_marks: bool,
+    /// Khmer takes its substitutions in an order of its own (see
+    /// [`shape_run`]).
+    order: Order,
+}
+
+/// The order a run's substitutions are made in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// [`STAGES`], the ligatures of the [positional
+    /// features](POSITIONAL_FEATURES) after the first.
+    Common,
+    /// Khmer: its [positional features](KHMER_FEATURES), whole, after the
+    /// first stage.
+    Khmer,
 }
 
 impl RunKind {
@@ -223,6 +262,7 @@ impl RunKind {
         tags: &[*b"latn"],
         rtl: false,
         spacing_marks: false,
+        order: Order::Common,
     };
 
     /// An emoji sequence: no script.
@@ -230,6 +270,7 @@ impl RunKind {
         tags: &[*b"DFLT"],
         rtl: false,
         spacing_marks: false,
+        order: Order::Common,
     };
 
     /// `piece`, a run of `script`.
@@ -254,16 +295,20 @@ impl RunKind {
                     | Script::Khmer
                     | Script::Hangul
             ),
+            order: if script == Script::Khmer {
+                Order::Khmer
+            } else {
+                Order::Common
+            },
         }
     }
 }
 
 /// What a face's layout tables have for a run's script.
 struct Tables {
-    /// The script tag its substitutions go by, if `ccmp` is among them.
-    ccmp: Option<[u8; 4]>,
-    /// The same for `calt`.
-    calt: Option<[u8; 4]>,
+    /// The script tag its substitutions go by, and the features listed
+    /// there.
+    gsub: Option<([u8; 4], Vec<[u8; 4]>)>,
     /// The script tag its positioning goes by.
     gpos: [u8; 4],
 }
@@ -278,15 +323,10 @@ impl Tables {
         let candidates = || kind.tags.iter().chain(LAST).copied();
         let gsub = candidates()
             .map(|tag| (tag, font.gsub_features_for_script(tag, None)))
-            .find(|(_, features)| !features.is_empty());
-        let listed = |feature: &[u8; 4]| {
-            gsub.as_ref()
-                .filter(|(_, features)| features.iter().any(|f| &f.tag == feature))
-                .map(|&(tag, _)| tag)
-        };
+            .find(|(_, features)| !features.is_empty())
+            .map(|(tag, features)| (tag, features.iter().map(|f| f.tag).collect()));
         Tables {
-            ccmp: listed(b"ccmp"),
-            calt: listed(b"calt"),
+            gsub,
             gpos: candidates()
                 .find(|&tag| !font.gpos_features_for_script(tag, None).is_empty())
                 .unwrap_or(*b"DFLT"),
@@ -294,25 +334,44 @@ impl Tables {
     }
 }
 
-/// `glyphs` after the lookups of substitution `feature` under `script`,
-/// through `oxideav-ttf`'s lookup engine: each lookup over the whole run
-/// in the font's order, skipping what its flags say to skip (the marks
-/// between a consonant and the tone mark a Thai font swaps for a smaller
-/// one, say).
+/// `glyphs` after the lookups of the substitution `features` under
+/// `script`, through `oxideav-ttf`'s lookup engine: each lookup over the
+/// whole run in the font's order, whatever its type, skipping what its
+/// flags say to skip (the marks between a consonant and the tone mark a
+/// Thai font swaps for a smaller one, say).
 fn substitute(
     font: &oxideav_ttf::Font<'_>,
     glyphs: &[u16],
     script: [u8; 4],
-    feature: [u8; 4],
+    features: &[[u8; 4]],
 ) -> Vec<u16> {
+    substitute_traced(font, glyphs, script, features)
+        .into_iter()
+        .map(|(gid, _)| gid)
+        .collect()
+}
+
+/// [`substitute`], each glyph with the index in `glyphs` of the one it
+/// comes from (a ligature's first).
+fn substitute_traced(
+    font: &oxideav_ttf::Font<'_>,
+    glyphs: &[u16],
+    script: [u8; 4],
+    features: &[[u8; 4]],
+) -> Vec<(u16, usize)> {
     let run: Vec<RunGlyph> = glyphs
         .iter()
         .enumerate()
         .map(|(i, &gid)| RunGlyph::new(gid, i as u32))
         .collect();
-    font.shape_glyphs(&run, &ShapeOptions::new(script).with_feature(feature))
+    let options = features
         .iter()
-        .map(|g| g.glyph_id)
+        .fold(ShapeOptions::new(script), |options, &feature| {
+            options.with_feature(feature)
+        });
+    font.shape_glyphs(&run, &options)
+        .iter()
+        .map(|g| (g.glyph_id, g.cluster as usize))
         .collect()
 }
 
@@ -369,8 +428,9 @@ fn position(
 /// Per face, by its stable id.
 static FACES: Mutex<Option<HashMap<u64, Arc<FaceShaping>>>> = Mutex::new(None);
 
-/// The ligature lookups of `font` that belong to a default-on feature.
-fn default_ligatures(font: &oxideav_ttf::Font<'_>) -> Vec<u16> {
+/// The ligature lookups of `font` that belong to a [positional
+/// feature](POSITIONAL_FEATURES), under any script.
+fn positional_ligatures(font: &oxideav_ttf::Font<'_>) -> Vec<u16> {
     let ligatures: Vec<u16> = font
         .gsub_lookup_list()
         .into_iter()
@@ -383,7 +443,7 @@ fn default_ligatures(font: &oxideav_ttf::Font<'_>) -> Vec<u16> {
     let mut on = std::collections::HashSet::new();
     for &script in SCRIPTS {
         for feature in font.gsub_features_for_script(script, None) {
-            if DEFAULT_FEATURES.contains(&feature.tag) {
+            if POSITIONAL_FEATURES.contains(&feature.tag) {
                 on.extend(feature.lookup_indices);
             }
         }
@@ -403,7 +463,7 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
             let gsub = !font.gsub_lookup_list().is_empty();
             let header = super::morx::face_header(face.raw_bytes(), face.subfont_index());
             FaceShaping {
-                ligatures: default_ligatures(font),
+                ligatures: positional_ligatures(font),
                 morx: if gsub {
                     None
                 } else {
@@ -522,9 +582,25 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         let len: usize = chars[run.start..run.end].iter().map(|c| c.len_utf8()).sum();
         let piece = &text[at..at + len];
         at += len;
-        let split = matches!(run.script, Script::Thai | Script::Lao)
-            .then(|| split_sara_am(piece, |am, parts| has_parts(chain, am, parts)))
-            .flatten();
+        if run.script == Script::Myanmar
+            && let Some(mut run) = shape_myanmar(chain, piece, size_px)
+        {
+            out.append(&mut run);
+            continue;
+        }
+        let split = match run.script {
+            Script::Thai | Script::Lao => {
+                split_sara_am(piece, |am, parts| has_parts(chain, am, &parts))
+            }
+            // Not Telugu's and Kannada's, whose first part (drawn above the
+            // consonant) the chain would move before it.
+            Script::Bengali
+            | Script::Oriya
+            | Script::Tamil
+            | Script::Malayalam
+            | Script::Sinhala => split_vowels(piece, |whole, parts| has_parts(chain, whole, parts)),
+            _ => None,
+        };
         let piece = split.as_deref().unwrap_or(piece);
         // The chain's own mapping, after its Arabic joining, Indic
         // reordering and keeping marks with their base. It positions the
@@ -584,13 +660,171 @@ fn split_sara_am(piece: &str, has_parts: impl Fn(char, [char; 2]) -> bool) -> Op
     Some(out.into_iter().collect())
 }
 
+/// A run of Myanmar, each syllable in the order it is drawn
+/// ([`myanmar_syllables`]), its characters mapped to glyphs here rather
+/// than by the chain (whose own reordering would move the vowel sign E
+/// again). `None` if a face can't be read.
+///
+/// The ligatures of the positional features are formed within a syllable,
+/// as HarfBuzz forms them: a kinzi's VIRAMA is not the stacking of the next
+/// syllable's consonant under it.
+fn shape_myanmar(chain: &FaceChain, piece: &str, size_px: f32) -> Option<Vec<PositionedGlyph>> {
+    let kind = RunKind::of(Script::Myanmar, piece);
+    let mut mapped = Vec::with_capacity(piece.len());
+    let mut syllables = Vec::with_capacity(piece.len());
+    for (n, syllable) in myanmar_syllables(piece).into_iter().enumerate() {
+        // The first face that has the syllable's first character, for each
+        // character it has: a mark stays with its consonant.
+        let face_of = |c: char| (0..chain.len() as u16).find(|&idx| has_glyph(chain.face(idx), c));
+        let main = face_of(syllable[0]);
+        for &c in &syllable {
+            let idx = main
+                .filter(|&idx| has_glyph(chain.face(idx), c))
+                .or_else(|| face_of(c));
+            let gid = match idx {
+                Some(idx) => chain.face(idx).with_font(|font| font.glyph_index(c)).ok()?,
+                None => Some(0),
+            };
+            mapped.push((idx.unwrap_or(0), gid.unwrap_or(0)));
+            syllables.push(n as u32);
+        }
+    }
+    shape_mapped_syllables(chain, &mapped, &syllables, kind, size_px)
+}
+
+/// `piece` of Myanmar cut into its syllables, each in the order HarfBuzz
+/// and Uniscribe put it in before they look at the font: the vowel sign E
+/// (U+1031) and the medial RA (U+103C), written after their consonant,
+/// before it, in that order; a kinzi (NGA, or RA or MON NGA, with ASAT and
+/// VIRAMA), written before its consonant, after it, where the font forms it
+/// (`rphf`, or `abvs`). What is no syllable (a space, a digit) is one of
+/// its own.
+fn myanmar_syllables(piece: &str) -> Vec<Vec<char>> {
+    const E: char = '\u{1031}';
+    const MEDIAL_RA: char = '\u{103C}';
+    const ASAT: char = '\u{103A}';
+    const VIRAMA: char = '\u{1039}';
+    // Consonants, and the independent vowels that take signs too.
+    let base = |c: char| {
+        matches!(c,
+            '\u{1000}'..='\u{102A}'
+            | '\u{103F}'
+            | '\u{104E}'
+            | '\u{1050}'..='\u{1055}'
+            | '\u{105A}'..='\u{105D}'
+            | '\u{1061}'
+            | '\u{1065}'..='\u{1066}'
+            | '\u{106E}'..='\u{1070}'
+            | '\u{1075}'..='\u{1081}'
+            | '\u{108E}'
+            | '\u{25CC}')
+    };
+    // The signs, medials and marks that go with a consonant.
+    let dependent = |c: char| {
+        matches!(c,
+            '\u{102B}'..='\u{103E}'
+            | '\u{1056}'..='\u{1059}'
+            | '\u{105E}'..='\u{1060}'
+            | '\u{1062}'..='\u{1064}'
+            | '\u{1067}'..='\u{106D}'
+            | '\u{1071}'..='\u{1074}'
+            | '\u{1082}'..='\u{108D}'
+            | '\u{108F}'
+            | '\u{109A}'..='\u{109D}'
+            | '\u{FE00}'
+            | '\u{200C}'..='\u{200D}')
+    };
+    let chars: Vec<char> = piece.chars().collect();
+    let kinzi = |at: usize| {
+        chars.len() > at + 3
+            && matches!(chars[at], '\u{1004}' | '\u{101B}' | '\u{105A}')
+            && chars[at + 1] == ASAT
+            && chars[at + 2] == VIRAMA
+            && base(chars[at + 3])
+    };
+    let mut out: Vec<Vec<char>> = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let lead = if kinzi(at) { 3 } else { 0 };
+        let first = at + lead;
+        if !base(chars[first]) {
+            out.push(vec![chars[at]]);
+            at += 1;
+            continue;
+        }
+        // What goes with the consonant: its signs, and a consonant stacked
+        // under it after a virama.
+        let mut end = first + 1;
+        while end < chars.len()
+            && (dependent(chars[end]) || (chars[end - 1] == VIRAMA && base(chars[end])))
+        {
+            end += 1;
+        }
+        let rest = &chars[first + 1..end];
+        let mut syllable: Vec<char> = Vec::with_capacity(end - at);
+        syllable.extend(rest.iter().filter(|&&c| c == E));
+        syllable.extend(rest.iter().filter(|&&c| c == MEDIAL_RA));
+        syllable.push(chars[first]);
+        syllable.extend(&chars[at..first]);
+        syllable.extend(rest.iter().filter(|&&c| c != E && c != MEDIAL_RA));
+        out.push(syllable);
+        at = end;
+    }
+    out
+}
+
 /// Whether the face of `chain` that draws `whole` has both `parts` too: a
 /// vowel is split only if the same font draws what it is split into.
-fn has_parts(chain: &FaceChain, whole: char, parts: [char; 2]) -> bool {
-    (0..chain.len() as u16)
-        .map(|idx| chain.face(idx))
+fn has_parts(chain: &FaceChain, whole: char, parts: &[char]) -> bool {
+    let faces = || (0..chain.len() as u16).map(|idx| chain.face(idx));
+    faces()
         .find(|face| has_glyph(face, whole))
+        .or_else(|| faces().find(|face| parts.first().is_some_and(|&c| has_glyph(face, c))))
         .is_some_and(|face| parts.iter().all(|&c| has_glyph(face, c)))
+}
+
+/// The vowel signs of Bengali, Oriya, Tamil, Malayalam and Sinhala written
+/// in two or three parts, as Unicode decomposes them: the
+/// part drawn before the consonant (Sinhala's KOMBUVA U+0DD9) is then moved
+/// there by the chain's reordering, and the font joins the others to the
+/// consonant. What HarfBuzz and Uniscribe do before they look at the font;
+/// whole, the sign is a glyph of its own, often drawn on a dotted circle.
+fn vowel_parts(c: char) -> Option<&'static [char]> {
+    Some(match c {
+        '\u{09CB}' => &['\u{09C7}', '\u{09BE}'],
+        '\u{09CC}' => &['\u{09C7}', '\u{09D7}'],
+        '\u{0B48}' => &['\u{0B47}', '\u{0B56}'],
+        '\u{0B4B}' => &['\u{0B47}', '\u{0B3E}'],
+        '\u{0B4C}' => &['\u{0B47}', '\u{0B57}'],
+        '\u{0BCA}' => &['\u{0BC6}', '\u{0BBE}'],
+        '\u{0BCB}' => &['\u{0BC7}', '\u{0BBE}'],
+        '\u{0BCC}' => &['\u{0BC6}', '\u{0BD7}'],
+        '\u{0D4A}' => &['\u{0D46}', '\u{0D3E}'],
+        '\u{0D4B}' => &['\u{0D47}', '\u{0D3E}'],
+        '\u{0D4C}' => &['\u{0D46}', '\u{0D57}'],
+        '\u{0DDA}' => &['\u{0DD9}', '\u{0DCA}'],
+        '\u{0DDC}' => &['\u{0DD9}', '\u{0DCF}'],
+        '\u{0DDD}' => &['\u{0DD9}', '\u{0DCF}', '\u{0DCA}'],
+        '\u{0DDE}' => &['\u{0DD9}', '\u{0DDF}'],
+        _ => return None,
+    })
+}
+
+/// `piece` with its [two-part vowel signs](vowel_parts) as their parts,
+/// each where `has_parts` says, of the sign and its parts, that the font
+/// drawing it has them. `None` when it has no such sign.
+fn split_vowels(piece: &str, has_parts: impl Fn(char, &[char]) -> bool) -> Option<String> {
+    if !piece.chars().any(|c| vowel_parts(c).is_some()) {
+        return None;
+    }
+    let mut out = String::with_capacity(piece.len() + 8);
+    for c in piece.chars() {
+        match vowel_parts(c) {
+            Some(parts) if has_parts(c, parts) => out.extend(parts),
+            _ => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// Whether `face` has a glyph for `c`.
@@ -606,6 +840,17 @@ fn shape_mapped(
     kind: RunKind,
     size_px: f32,
 ) -> Option<Vec<PositionedGlyph>> {
+    shape_mapped_syllables(chain, mapped, &[], kind, size_px)
+}
+
+/// [`shape_mapped`] with each glyph's syllable (see [`shape_syllables`]).
+fn shape_mapped_syllables(
+    chain: &FaceChain,
+    mapped: &[(u16, u16)],
+    syllables: &[u32],
+    kind: RunKind,
+    size_px: f32,
+) -> Option<Vec<PositionedGlyph>> {
     let mut out = Vec::with_capacity(mapped.len());
     let mut start = 0;
     while start < mapped.len() {
@@ -617,8 +862,9 @@ fn shape_mapped(
         let gids: Vec<u16> = mapped[start..end].iter().map(|g| g.1).collect();
         let face = chain.face(face_idx);
         let info = face_shaping(face);
+        let syllables = syllables.get(start..end).unwrap_or_default();
         let mut run = info.with_font(face, |font| {
-            shape_run(font, &gids, size_px, face_idx, &info, kind)
+            shape_syllables(font, &gids, syllables, size_px, face_idx, &info, kind)
         })?;
         out.append(&mut run);
         start = end;
@@ -667,16 +913,32 @@ fn simple_mapping(chain: &FaceChain, text: &str) -> Option<Vec<(u16, u16)>> {
     Some(out)
 }
 
-/// One face's run: `ccmp`, the face's default ligatures (lookup by lookup)
-/// and `calt`, then [positioning](position). A face with a `morx` table
-/// and no `GSUB` goes through its `morx` instead.
+/// One face's run: the default-on substitutions ([`STAGES`], and the
+/// ligatures of the positional features after the first), then
+/// [positioning](position). A face with a `morx` table and no `GSUB` goes
+/// through its `morx` instead.
 ///
-/// `ccmp` and `calt` are the run's script's: a Thai font lists under
+/// The substitutions are the run's script's: a Thai font lists under
 /// `thai` alone the `ccmp` that picks a tone mark's form over an upper
 /// vowel or beside a tall consonant.
 fn shape_run(
     font: &oxideav_ttf::Font<'_>,
     gids: &[u16],
+    size_px: f32,
+    face_idx: u16,
+    info: &FaceShaping,
+    kind: RunKind,
+) -> Vec<PositionedGlyph> {
+    shape_syllables(font, gids, &[], size_px, face_idx, info, kind)
+}
+
+/// [`shape_run`] with each glyph's syllable (`syllables`, one per glyph, or
+/// empty for no syllables): the ligatures of the positional features are
+/// formed within a syllable, as HarfBuzz forms them.
+fn shape_syllables(
+    font: &oxideav_ttf::Font<'_>,
+    gids: &[u16],
+    syllables: &[u32],
     size_px: f32,
     face_idx: u16,
     info: &FaceShaping,
@@ -688,32 +950,63 @@ fn shape_run(
         let (shaped, _) = super::morx::apply(morx, font.glyph_count(), gids);
         return position(font, &shaped, tables.gpos, kind, scale, face_idx);
     }
-    let mut shaped = match tables.ccmp {
-        Some(script) => substitute(font, gids, script, *b"ccmp"),
-        None => gids.to_vec(),
+    // A stage of features, if the font lists any of them for the script.
+    let stage = |features: &[[u8; 4]], glyphs: Vec<u16>| match &tables.gsub {
+        Some((script, listed)) if features.iter().any(|f| listed.contains(f)) => {
+            substitute(font, &glyphs, *script, features)
+        }
+        _ => glyphs,
     };
+    let (mut shaped, mut syllables) = match &tables.gsub {
+        // Each glyph keeps the syllable of the one it comes from.
+        Some((script, listed))
+            if !syllables.is_empty() && STAGES[0].iter().any(|f| listed.contains(f)) =>
+        {
+            substitute_traced(font, gids, *script, STAGES[0])
+                .into_iter()
+                .map(|(gid, from)| (gid, syllables.get(from).copied().unwrap_or(0)))
+                .unzip()
+        }
+        _ => (stage(STAGES[0], gids.to_vec()), syllables.to_vec()),
+    };
+    if kind.order == Order::Khmer {
+        shaped = stage(KHMER_FEATURES, shaped);
+    }
     // Each lookup over the whole run in turn, as OpenType applies them: a
-    // later lookup sees an earlier one's ligatures (Segoe UI Emoji forms
-    // the emoji heart of U+2764 U+FE0F before the couple it is part of).
+    // later lookup sees an earlier one's ligatures. A ligature doesn't take
+    // glyphs of two syllables.
+    let one_syllable = |syllables: &[u32], at: usize, count: usize| {
+        syllables
+            .get(at..at + count)
+            .is_none_or(|of| of.iter().all(|&s| s == of[0]))
+    };
     for &lookup in info.ligatures.iter() {
         let mut out = Vec::with_capacity(shaped.len());
+        let mut kept = Vec::with_capacity(syllables.len());
         let mut i = 0;
         while i < shaped.len() {
             if let Some((glyph, count)) = font.gsub_apply_lookup_type_4(lookup, &shaped[i..])
                 && count >= 2
                 && i + count <= shaped.len()
+                && one_syllable(&syllables, i, count)
             {
                 out.push(glyph);
+                kept.extend(syllables.get(i));
                 i += count;
             } else {
                 out.push(shaped[i]);
+                kept.extend(syllables.get(i));
                 i += 1;
             }
         }
         shaped = out;
+        syllables = kept;
     }
-    if let Some(script) = tables.calt {
-        shaped = substitute(font, &shaped, script, *b"calt");
+    // The engine applies a stage's lookups the same way: Segoe UI Emoji
+    // forms the emoji heart of U+2764 U+FE0F before the couple it is part
+    // of.
+    for features in &STAGES[1..] {
+        shaped = stage(features, shaped);
     }
     position(font, &shaped, tables.gpos, kind, scale, face_idx)
 }
