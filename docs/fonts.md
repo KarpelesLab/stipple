@@ -441,11 +441,48 @@ and `locl`; the ligatures of the positional features of the Indic scripts,
 Khmer, Myanmar and Hangul jamo (`half`, `blwf`, `rphf` …, which the chain's
 own Indic pass applies at their positions); the presentation forms (`pres`,
 `abvs`, `blws`, `psts`, `haln`); then `rlig`, `rclt`, `calt`, `liga`, `clig`
-and Arabic's `mset`. Apple's Khmer, Lao and Sinhala fonts pick the form a
+and Arabic's `mset`, in the same call to the lookup engine as the
+positioning, so that a mark between the parts of a ligature formed there
+goes on the part it follows (the shadda of اللَّه in Noto Naskh Arabic, whose
+ligature is `liga`'s). Apple's Khmer, Lao and Sinhala fonts pick the form a
 vowel sign takes on its consonant with contextual lookups under `clig` and
 `liga` (their `cmap` glyph for the sign is drawn on a dotted circle), and
 `.SF Arabic` places its dots that way. Some scripts get more:
 
+- The joining scripts (those HarfBuzz joins: Arabic, Syriac, N'Ko,
+  Mongolian, Phags-pa, Mandaic, Manichaean, Psalter Pahlavi, Adlam, Hanifi
+  Rohingya, Sogdian, Old Uyghur, Chorasmian) are mapped to glyphs by
+  stipple, not the chain. Each letter's form comes from its Unicode
+  `Joining_Type` and `Joining_Group` (Unicode 17's, through `intl`), worked
+  out with HarfBuzz's state machine (`src/render/joining.rs`): marks skipped,
+  a ZWJ joining on both sides, a ZWNJ on neither, Syriac's ALAPH taking
+  `fin2`, `fin3` and `med2`, Mongolian's variation selectors their letter's
+  form. The font's `isol`, `fina`, `fin2`, `fin3`, `medi`, `med2` and `init`
+  then act each on the glyphs of its form alone, in HarfBuzz's stages: for
+  Arabic and Syriac each form on its own after `ccmp` and `locl`, then
+  `rlig`, then `calt` (with `rlig` for Syriac), then the rest; for the
+  others the four forms together. Persian and Urdu letters with no
+  Presentation Forms-B character (`ی` `پ` `چ` `گ` `ک` `ہ` `ے` …) join like
+  any other. A joiner or other default-ignorable character no lookup changed
+  is drawn as the font's space with no advance, as HarfBuzz draws it. Arabic
+  in a font with none of those features is joined through the Presentation
+  Forms-B characters, as HarfBuzz falls back to, and so is a font with
+  Apple's `morx` and no `GSUB` (Geeza Pro).
+- Telugu and Kannada are mapped to glyphs by stipple too, and shaped as
+  HarfBuzz's Indic shaper shapes them (`src/render/indic.rs`): two-part
+  vowel signs split where the font has the parts (`ై`, `ೈ`, `ೊ`, `ೋ`), a
+  dotted circle before a vowel sign with no consonant, the text cut into
+  syllables by HarfBuzz's grammar with each character's category and
+  position (from Unicode's Indic syllabic and positional categories), the
+  base consonant found from the end (one the font gives a below- or
+  post-base form, asked of its `blwf`, `vatu`, `pstf` and `pref`, is not
+  one), the vowel signs put after the base and before the consonants under
+  it (none of these scripts' vowel signs is drawn before its consonant), the
+  reph (Kannada's RA VIRAMA, Telugu's with a ZWJ) masked for `rphf` and
+  moved to the end of its syllable once formed, `half`, `blwf`, `abvf`,
+  `pstf` and `pref` masked to their positions and applied one at a time,
+  and the presentation forms and default ligatures last (not `liga`, which
+  HarfBuzz leaves off for Indic scripts).
 - Khmer's positional features (`pref`, `blwf`, `abvf`, `pstf`, `cfar`) are
   applied whole, to the run, after `ccmp`: what they substitute (a
   subscript after its coeng, a vowel's form) never begins a syllable.
@@ -456,9 +493,7 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   the next syllable's consonant.
 - Two-part vowel signs of Bengali, Oriya, Tamil, Malayalam and Sinhala are
   split into their parts where the font has them (`ෝ` as `ෙ` `ා` `්`), and
-  the chain moves the part drawn first before the consonant. Telugu's and
-  Kannada's are left whole: the chain would move their first part, drawn
-  above the consonant, before it.
+  the chain moves the part drawn first before the consonant.
 
 Glyphs are positioned a run of one script at a time, with that script's
 `kern`, `mark`, `mkmk`, `curs`, `dist`, `abvm` and `blwm` lookups, through
@@ -479,10 +514,21 @@ has none):
   beside a tall consonant, are chosen. Thai SARA AM (`ำ`) and Lao AM are
   shaped as the ring and the vowel they stand for, the ring before the tone
   mark, so the tone mark stacks on the ring.
+- A font with Apple's `trak` table and a `STAT` table (the SF fonts, New
+  York) is tracked as Core Text and HarfBuzz track it: each grapheme's
+  first glyph is widened by the table's tracking at the text's size, taken
+  in points (a layout pixel is a point on macOS and iOS), at the normal
+  track and interpolated between the sizes the table lists (SF NS: +82
+  units of 2048 at 6 pt, 0 at 12, -52 at 17). A mark is part of its
+  letter's grapheme, and moves with a widened base in left-to-right text,
+  as HarfBuzz places it. HarfBuzz leaves a font without `STAT` untracked
+  (Hiragino's interface faces, Hoefler Text, Apple Color Emoji), and so
+  does stipple.
 
-Checked on Linux against HarfBuzz (`hb-shape`), string by string in font
-units: where both pick the same glyphs the positions are the same, in 94 of
-116 strings over 22 fonts (Latin, Greek, Cyrillic, Hebrew without points,
+When positioning moved to `oxideav-ttf`'s engine it was checked on Linux
+against HarfBuzz (`hb-shape`), string by string in font units: where both
+pick the same glyphs the positions are the same, in 94 of 116 strings over
+22 fonts (Latin, Greek, Cyrillic, Hebrew without points,
 Thai, Lao, Khmer, Bengali, Japanese, Korean, emoji; DejaVu, Liberation,
 Noto, Noto Sans CJK JP, the TLWG Thai fonts). The other 22 differ in which
 glyphs are picked, not where they go: a letter and its accent aren't
@@ -492,22 +538,37 @@ Unit tests build fonts with these tables by hand, and measure the system's
 CJK and Thai fonts where there are any. Not run on Windows, beyond those
 unit tests on the CI that has them.
 
-On macOS 26, against `hb-shape` in font units, in the font Core Text falls
-back to for each script: of 33 strings (#110's greetings, a Thai sentence
-and 22 more scripts and languages), the glyphs are HarfBuzz's in 27, and so
-are the positions but in the SF fonts that have a `trak` table (the SF India
-faces), whose size-dependent tracking HarfBuzz and Core Text apply and this
-doesn't. The six that differ are Kannada (the chain moves its vowel signs
-before the consonant), and Syriac, Mongolian, N'Ko, Persian and Urdu, which
-the chain doesn't join (see [Limits](#limits)). Burmese words in Noto Sans
-Myanmar (23 of 23), Sinhala in Sinhala Sangam MN and Sinhala MN (8 of 8),
-Tamil and Malayalam two-part vowels in the SF faces are HarfBuzz's;
-Myanmar Sangam MN differs in 5 of 23 (a medial's width variant). Hiragino
-Sans' and Apple SD Gothic Neo's punctuation and kerning are HarfBuzz's
-(`す` is 900 units before `。` in Hiragino Sans: its kerning). Tibetan
-in Kokonor, a `morx`-only font, is HarfBuzz's as well. Unit tests check
-Apple's Khmer, Lao, Sinhala and Myanmar fonts where they are installed,
-and the Thai mark test runs with `.ThonburiUI`.
+On macOS 26, against `hb-shape` 15.2 in font units at 17 pt (`--font-ptem`,
+so that both track the SF fonts alike), 94 strings in 22 scripts and
+languages (#110's greetings and more words of each: Latin with kerning,
+Arabic with harakat and LAM ALEF, Persian with a ZWNJ, Urdu, Syriac, N'Ko,
+Mongolian, Adlam, Hanifi Rohingya, Manichaean, Telugu and Kannada vowel
+signs, conjuncts and reph, Hebrew with points, Thai, Lao, Khmer,
+Devanagari, Bengali, Tamil, Sinhala, Myanmar, Japanese): in the families
+Core Text falls back to for each script (and Apple's other Telugu and
+Kannada fonts), 152 of 175 shapings are HarfBuzz's, 32 before these
+changes; in the Noto fonts of the Android 15 emulator (35 files, the UI
+faces among them, pulled from a read-only instance), 197 of 198, 72 before.
+What still differs: Helvetica Neue's kerning, which is in `kerx` (3);
+Kannada Sangam MN and Kannada MN (9 each), Lao Sangam MN and Khmer Sangam
+MN (1 each), which have both `morx` and `GSUB`: HarfBuzz shapes them with
+`morx`, stipple with `GSUB`, and the two give different glyphs (an empty
+glyph after a Kannada vowel sign, a vowel's variant); and in Noto Sans
+Hebrew a point not composed. The SF fonts with a `trak` table (SF NS, New
+York, SF Hebrew, Armenian, Georgian, the SF India faces) were also checked
+at 11, 12, 13, 17, 22 and 40 pt: 162 of 168 shapings are HarfBuzz's, the
+six others an accent written apart that HarfBuzz composes. Burmese words
+in Noto Sans Myanmar (23 of 23), Sinhala in Sinhala Sangam MN and Sinhala
+MN (8 of 8), Tamil and Malayalam two-part vowels in the SF faces were
+checked as HarfBuzz's at d02b25f, and so was Tibetan in Kokonor, a
+`morx`-only font; Myanmar Sangam MN differed in 5 of 23 (a medial's width
+variant). Geeza Pro, `morx`-only too, doesn't join Arabic as HarfBuzz does
+(0 of 4; see [Limits](#limits)).
+Unit tests build fonts by hand for the joining forms (FARSI YEH and KEHEH,
+a ZWNJ, Syriac's ALAPH), a mark inside a ligature, tracking, and Telugu and
+Kannada vowel signs; they check Apple's Khmer, Lao, Sinhala, Myanmar,
+Kannada (Noto Sans Kannada) and Telugu (Kohinoor Telugu) fonts where they
+are installed, and the Thai mark test runs with `.ThonburiUI`.
 
 On Android: drawn on the API 33 emulator, a Thai mark was stacked on the
 marks of the letter before it (in ที่นี่ the vowel and tone mark of นี่ sat
@@ -538,15 +599,16 @@ DejaVu, Liberation), compares each with `hb-shape` glyph by glyph in font
 units, positions to within one unit, and fails on a difference not listed,
 with its reason, in `examples/shapecheck/known-differences.txt`, or on one
 listed there that is gone. Run on macOS against hb-shape 15.2.0 with the
-font files of Ubuntu 24.04's packages, 180 of its 250 strings (in 57 fonts)
-match. The 70 listed differ in: accents not composed into the font's glyph
-for both (Latin, Hebrew's presentation forms in DejaVu and Liberation),
-Arabic-script joining (see [Limits](#limits); Nastaliq too), Hebrew
-points' order, Telugu and Kannada vowel signs and conjuncts, a few
-clusters (Devanagari's reph, Bengali's `init` form, a Khmer subscript RO,
-a Malayalam conjunct), conjoining Hangul jamo, and two places where only
-positions differ (the shadda on Noto Naskh Arabic's ligature for اللّه,
-an accent stacked over x̄ in Liberation Sans). CI runs it on Ubuntu 24.04 with
+font files of Ubuntu 24.04's packages, 220 of its 250 strings (in 57 fonts)
+match, 180 before Arabic-script joining, Telugu and Kannada were shaped
+here (all of Noto Sans, Naskh, Kufi Arabic and Nastaliq Urdu's 30, and
+Noto Sans and Serif Telugu and Kannada's 12, match now). The 30 listed
+differ in: accents not composed into the font's glyph for both (Latin,
+Hebrew's presentation forms in DejaVu and Liberation), Hebrew points'
+order, a few clusters (Devanagari's reph and a conjunct, Bengali's `init`
+form, a Khmer subscript RO, a Malayalam conjunct), conjoining Hangul jamo,
+and an accent stacked over x̄ in Liberation Sans, where only its position
+differs. CI runs it on Ubuntu 24.04 with
 `libharfbuzz-bin`'s hb-shape (the CI workflow's `shapecheck` job), not
 blocking until it has passed once.
 
@@ -780,32 +842,31 @@ Emoji 17.0.
   used, so fonts a system update installed under `/data/fonts` and a
   vendor's `fonts_customization.xml` aren't seen.
 - Kerning stops where the script changes, as it does at a change of font.
-  A mark after a ligature goes on its last part. Text of a right-to-left
-  script forced left to right has its marks placed for right to left.
+  A mark inside a ligature formed before the last stage of substitutions
+  (by `ccmp`, a positional feature or a presentation form) goes on its last
+  part. Text of a right-to-left script forced left to right has its marks
+  placed for right to left.
 - `morx` insertion subtables aren't applied, nor features other than a
-  chain's defaults; `kerx` (AAT kerning) isn't read. Which characters are
+  chain's defaults; `kerx` (AAT kerning) isn't read, so Helvetica Neue
+  (`sans-serif` on macOS) isn't kerned. A font with both `morx` and `GSUB`
+  is shaped with its `GSUB`, where HarfBuzz and Core Text use its `morx`:
+  Apple's Kannada Sangam MN and Kannada MN then leave out an empty glyph
+  after a vowel sign that `morx` gives (Core Text falls back to `.SF
+  Kannada`, which has `GSUB` alone). Which characters are
   emoji is approximated with ranges where shaping picks the color font for
   a sequence and where Backspace takes a cluster whole (`intl` 0.4 has
   Unicode's emoji properties but keeps them to itself); the clusters
   themselves are exact.
 - In a `COLR` version 1 glyph, sweep gradients draw as one color and
   composite modes other than source-over approximately.
-- Arabic letters are joined through their Presentation Forms-B characters
-  (oxideav-scribe's joining), not through the font's `init`, `medi` and
-  `fina`: letters with no such form don't join, which leaves Persian and
-  Urdu text partly unjoined (`ی`, `ہ`, `پ`, `چ`, `گ`, `ک` …), and Syriac,
-  N'Ko and Mongolian, which have none, unjoined. A font with Apple's `morx`
-  alone (Geeza Pro) joins Arabic but draws no LAM ALEF ligature; Core
-  Text's fallback for Arabic (`.SF Arabic`) has OpenType tables.
-- The chain's Indic pass takes Telugu's vowel signs E, EE and AI and
-  Kannada's I, E, EE and AI for signs drawn before the consonant and moves
-  them there (they are drawn above it), so such syllables, and a Kannada
-  conjunct with a vowel sign after it (`ಸ್ಕಾ`), don't come out as
-  HarfBuzz shapes them (oxideav-scribe 0.1.10).
-- `trak`, the size-dependent tracking of Apple's SF fonts, isn't applied:
-  their letters are spaced as the font's advances say, a fraction of a
-  pixel a letter apart from what Core Text draws at interface sizes (in
-  the SF India faces, 20 units of 1000 at 17 pt).
+- A font with Apple's `morx` alone (Geeza Pro) has Arabic joined through
+  the Presentation Forms-B characters and then its `morx`, and draws no LAM
+  ALEF ligature; Core Text's fallback for Arabic (`.SF Arabic`) has
+  OpenType tables.
+- The Indic scripts other than Telugu and Kannada go through the chain's
+  Indic pass (oxideav-scribe 0.1.10), which doesn't move Devanagari's reph
+  after the consonant it is drawn over, nor give Bengali's vowel sign E
+  its `init` form at the start of a word.
 - Glyphs in Apple's `hvgl` table aren't drawn (PingFang in `PingFangUI.ttc`
   on macOS 26 and iOS 26: such faces aren't indexed).
 - An `sbix` glyph that the strike for its size lacks is drawn from the
