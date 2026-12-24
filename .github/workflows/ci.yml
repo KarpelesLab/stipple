@@ -114,11 +114,10 @@ jobs:
   # packages install, compared glyph by glyph with hb-shape in font units.
   # It fails on a difference not in examples/shapecheck/known-differences.txt,
   # or on one listed there that is gone. Ubuntu 24.04, not -latest: that list
-  # is of these fonts' versions. Non-blocking until its first green run.
+  # is of these fonts' versions.
   shapecheck:
     name: Shaping matches HarfBuzz (Noto, DejaVu, Liberation)
     runs-on: ubuntu-24.04
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable

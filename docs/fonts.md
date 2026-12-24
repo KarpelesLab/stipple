@@ -666,8 +666,9 @@ order, a few clusters (Devanagari's reph and a conjunct, Bengali's `init`
 form, a Khmer subscript RO, a Malayalam conjunct), conjoining Hangul jamo,
 and an accent stacked over x̄ in Liberation Sans, where only its position
 differs. CI runs it on Ubuntu 24.04 with
-`libharfbuzz-bin`'s hb-shape (the CI workflow's `shapecheck` job), not
-blocking until it has passed once.
+`libharfbuzz-bin`'s hb-shape (HarfBuzz 8.3; the CI workflow's
+`shapecheck` job, which blocks the build), and it gives the same answers
+as HarfBuzz 15.2 does.
 
 Emoji and other color glyphs draw in their own colors in every format the
 system fonts use: `sbix` bitmaps (Apple Color Emoji: PNGs on macOS, Apple's
