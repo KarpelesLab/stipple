@@ -262,8 +262,8 @@ byte value, reads it back, replaces it and removes it). On Android,
   `__TEXT,__entitlements` section (and `__TEXT,__ents_der`), as Xcode links
   a simulator build, where the simulator reads them.
 
-The Windows, macOS and iOS checks run on CI only. The Linux, Windows and
-macOS steps pass in CI and are required. On macOS the keychain is chosen
+The Windows, macOS and iOS checks run on CI only. The Linux, Windows,
+macOS and Android steps pass in CI and are required. On macOS the keychain is chosen
 up front from the process's signature: the unsigned example is refused
 the data protection keychain and uses the login keychain, where a fresh
 process that only reads finds the item another stored. The iOS simulator's round

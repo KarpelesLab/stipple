@@ -267,7 +267,7 @@ installed` and `network callback registered`:
   notifications). Its orientation and keep-awake checks don't find their
   lines in Android 7's `dumpsys`, which prints the window's flags as a
   number (`fl=#81810180`, `FLAG_KEEP_SCREEN_ON` among them); they aren't
-  fatal.
+  fatal there (no `STIPPLE_ANDROID_SCREEN_STRICT`).
 - Typing, by the full script's steps run by hand: the input connection is
   created, its self-test leaves `Stipple日本!` in the field, and the barcode
   field's Done key submits it.
@@ -315,8 +315,8 @@ merged in as Gradle would); see
 [`examples/androidservice`](../../examples/androidservice) has a `Service`,
 a `BroadcastReceiver` and an app widget calling into Rust, and
 `examples/androidservice/test-on-device.sh` checks them on an emulator
-(passed on a local API 34 one and in CI trial runs on API 34; CI packages
-it (required) and runs it there without blocking); `package-libraries.sh` packages it with
+(passed on a local API 34 one; CI packages it (required), runs it on API 34
+without blocking and requires it on API 30); `package-libraries.sh` packages it with
 androidx.startup's AAR, whose provider runs an initializer of the app's
 (passed on a local API 34 emulator; CI packages it so, required, and runs
 it without blocking).
@@ -764,7 +764,7 @@ device blurs across windows. `examples/glass/android.rs` (`glass_android`)
 is the glass example as an APK; `examples/glass/test-android.sh` compares
 its CPU and GPU frames on a device. Run by hand on the emulator (API 34):
 the same background over the wallpaper on the CPU, with Vulkan and with
-OpenGL ES; CI's run of it is non-blocking. The blur wasn't checked (the
+OpenGL ES; CI's run of it is required. The blur wasn't checked (the
 emulator has no cross-window blur).
 
 ## Share sheet and haptics
@@ -976,8 +976,8 @@ nothing handles is answered `RESULT_CANCELED`; the consent dialog backed out
 of is 0; the dialog agreed to after the font scale changed under it (which
 recreates the activity, as its manifest leaves `fontScale` out of
 `configChanges`) is -1, heard by the callback through the new activity; and
-`prepare` returns `null` afterwards. CI runs it on the API 34, 33 and 30
-emulators, not blocking yet; it also passed on local API 24 and 25 emulators
+`prepare` returns `null` afterwards. CI requires it on the API 34, 33 and
+30 emulators; it also passed on local API 24 and 25 emulators
 (see [Android 7](#android-7)).
 
 ## Building
@@ -1140,6 +1140,9 @@ count must come back.
   off (`cmd overlay enable ...navbar.gestural`) and skips the swipe, with the
   reason, when SystemUI's edge handler is still off;
   `STIPPLE_ANDROID_STRICT=1` fails instead.
+- **The screen checks** (a non-zero safe area, the requested orientation
+  and `FLAG_KEEP_SCREEN_ON` in `dumpsys`) are reported;
+  `STIPPLE_ANDROID_SCREEN_STRICT=1` makes them fatal. CI sets both.
 - **`STIPPLE_ANDROID_QUICK=1`** runs only what differs between releases:
   the tap and the pinch, the accessibility nodes, Back (handled, the edge
   swipe, a cancelled one, declined), and the lifecycle.
@@ -1154,8 +1157,8 @@ holding its bytes; then a file another app's way, a `MediaStore` `content:`
 URI (`android::drag_file_self_test`, Android 10 and later). Then a `uinput`
 keyboard types Alt+E, E, Alt+U, U into the field, which must end in `éü`.
 The drops passed on local API 34 and 30 emulators and in CI on API 34, 33
-and 30, and the dead keys on API 34 (Android 11 has no `uinput`, so they are skipped there); CI runs it
-without blocking.
+and 30, and the dead keys on API 34 (Android 11 has no `uinput`, so they are skipped there); CI
+requires it.
 
 `examples/androiddemo/test-drag-apps.sh clipprobe.apk` drags between two
 apps: androiddemo and the probe's drop target (`org.stipple.clip.Drop`, an
@@ -1179,8 +1182,7 @@ A long press lifts androiddemo's greeting into the probe, which must log the
 text; then its heading, whose file the probe must read through its own
 `ContentResolver` (display name, type and bytes) with the drag's URI
 permission. It passed on local API 34, 33 and 30 emulators (several runs
-each) and in CI on API 34, 33 and 30 (three times in a row on each in a
-trial run). CI runs it without blocking.
+each) and in CI on API 34, 33 and 30, where it is required.
 
 `examples/androiddemo/test-services.sh clipprobe.apk` then drives the
 system's services with `adb shell input` touches: the one-second
@@ -1201,10 +1203,8 @@ in `dumpsys activity`, which the check used to read) is also switched off
 for the part (`/data/local/tmp/chrome-command-line` with `--disable-fre
 --no-first-run`, Chrome made the debug app with `am set-debug-app
 --persistent`; both undone afterwards), so the page loads. It passed on
-local API 34, 33 and 30 emulators (several runs each) and in a CI trial
-run on each (three times in a row); CI runs it after
-`test-input.sh` on each emulator, without blocking until it has passed
-there for longer.
+local API 34, 33 and 30 emulators (several runs each); CI runs it after
+`test-input.sh` on each emulator and requires it.
 
 CI runs it on x86_64 emulators (the `visual-android` job): everything on
 API 34, and the quick checks on API 33 (`OnBackInvokedCallback` without

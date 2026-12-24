@@ -903,7 +903,7 @@ URLs that open the app: on the Android emulators,
 `examples/androiddemo/test-open-url.sh` starts `VIEW` intents of androiddemo's
 `stipple-demo` scheme with the app stopped, in front and in the background,
 and reads `on_open_url`'s log back (passed locally on API 34 and 30, plus a
-verified-by-hand App Link with a path prefix on API 34; non-blocking in CI).
+verified-by-hand App Link with a path prefix on API 34; required in CI).
 On the iOS simulator, touchdemo's bundle claims the scheme and an XCUITest
 (`StippleOpenURLTests`) opens two URLs through the system, one launching
 it (`simctl openurl` never started the app there); CI requires it. macOS's `application:openURLs:` is build-checked; the desktops'

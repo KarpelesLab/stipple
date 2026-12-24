@@ -438,7 +438,7 @@ software decoder, Metal and the software renderer). CI runs the MPEG-2 tests
 and the self-test on Linux; on its Windows runner (required, the
 `visual-windows` job) Media Foundation decodes the H.264 clip in software
 (the runner has only WARP) and Direct3D 11 on WARP draws its shared
-textures; on the API 34 emulator (non-blocking, `gpu-android`, through
+textures; on the API 34 emulator (required, `gpu-android`, through
 `tools/gpu-mobile.sh android video gl`) `MediaCodec`'s software decoder
 renders into the image reader, GLES draws the hardware buffers, and the
 `ByteBuffer` fallback decodes the clip too. VA-API's H.264 ran on an NVIDIA

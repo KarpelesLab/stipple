@@ -38,7 +38,7 @@
 #    stipple-saved.txt with the app's bytes; and the process killed under the
 #    picker comes back cleanly (the results fragment isn't restored); Dir
 #    picks a folder (ACTION_OPEN_DOCUMENT_TREE) and the app lists, reads and
-#    writes it through the document tree (not blocking yet);
+#    writes it through the document tree;
 # 10. a Back the app doesn't handle leaves it to the system: with predictive
 #    back (Android 13 and later, the manifest's enableOnBackInvokedCallback),
 #    Back reaches the app through its OnBackInvokedCallback while it would go
@@ -57,8 +57,8 @@
 # 13. screenshots of each state land in the screenshot directory;
 # 14. the screen: drawn edge to edge, the app reports a non-zero safe area,
 #    and dumpsys shows its requested portrait orientation and the window's
-#    FLAG_KEEP_SCREEN_ON (reported, not fatal unless
-#    STIPPLE_ANDROID_SCREEN_STRICT=1);
+#    FLAG_KEEP_SCREEN_ON (reported, fatal with
+#    STIPPLE_ANDROID_SCREEN_STRICT=1, as CI sets);
 # 15. text in every script: the app's self-test of the default font's
 #    system fallbacks (Thai, Arabic, Hebrew, Devanagari, Bengali, Tamil,
 #    Japanese, emoji: each letter a glyph, Thai marks on their consonant,
@@ -170,12 +170,13 @@ wait_for "androiddemo: tick 3 " 60
 # platform::dirs from the activity (getFilesDir, getCacheDir), created.
 wait_for "androiddemo: app id=$pkg name=\"Stipple\" version=1\.2\.3 build=7" 5
 # Japanese through the default font's system fallback (Noto Sans CJK, CFF
-# outlines in a .ttc). Reported, not yet required.
+# outlines in a .ttc).
 if log | grep -qE "androiddemo: cjk .* glyphs=true ink=[0-9]{3,}"; then
   log | grep "androiddemo: cjk"
 else
-  echo "::warning::android: Japanese didn't draw from the system CJK font"
-  log | grep "androiddemo: cjk" || echo "android: no CJK line in the log"
+  echo "android: Japanese didn't draw from the system CJK font:" >&2
+  log | grep "androiddemo: cjk" >&2 || echo "android: no CJK line in the log" >&2
+  exit 1
 fi
 # Text in every script through the default font, each script's letters
 # from the family the system has for it (fonts.xml), which differ between
@@ -214,8 +215,8 @@ adb exec-out screencap -p > "$shots/android.png"
 # The screen: drawn edge to edge, the app reads the status bar's height as
 # its safe area's top (Android 6 and later, which have getRootWindowInsets);
 # it asked to stand upright (setRequestedOrientation) and to keep the screen
-# on (FLAG_KEEP_SCREEN_ON). Reported, and only fatal with
-# STIPPLE_ANDROID_SCREEN_STRICT=1, until they have passed on every emulator.
+# on (FLAG_KEEP_SCREEN_ON). Reported, and fatal with
+# STIPPLE_ANDROID_SCREEN_STRICT=1 (CI sets it).
 screen_failed=""
 if ! wait_for "androiddemo: safe area [1-9][0-9.]* [0-9.]+ [0-9.]+ [0-9.]+ Portrait" 10; then
   screen_failed="$screen_failed safe-area"
@@ -812,7 +813,7 @@ esac
 # A folder (ACTION_OPEN_DOCUMENT_TREE, through dialog::pick_folder_then):
 # Documents/stipple-folder, chosen in DocumentsUI and allowed; the app lists
 # it, reads in.txt, writes out.txt twice and a file in a subfolder it makes,
-# all through the document tree. Back cancels another. Not blocking yet.
+# all through the document tree. Back cancels another.
 folder_check() {
   adb shell rm -rf /sdcard/Documents/stipple-folder
   adb shell mkdir -p /sdcard/Documents/stipple-folder
@@ -861,13 +862,9 @@ adb shell pm clear com.google.android.documentsui >/dev/null 2>&1 || true
 if [ "$folder_ok" = 1 ]; then
   echo "android: a folder picked in DocumentsUI was listed, read and written through its document tree"
 else
-  echo "::warning::the folder picker check didn't pass"
-  log | grep -E "androiddemo: folder|stipple: (folder|document)" | tail -10 || true
-  for _ in 1 2 3 4 5 6; do
-    wait_top "$pkg" 1 >/dev/null 2>&1 && break
-    adb shell input keyevent KEYCODE_BACK || true
-    sleep 2
-  done
+  echo "android: the folder picker check failed" >&2
+  log | grep -E "androiddemo: folder|stipple: (folder|document)" | tail -10 >&2 || true
+  exit 1
 fi
 
 # The share sheet (ACTION_SEND through the chooser), with a text, a URL and a

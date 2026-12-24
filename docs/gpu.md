@@ -101,8 +101,8 @@ over the background's color at full alpha, as the CPU's frame shows there.
 CI compares the frames of OpenGL ES and Vulkan on X11 (under `xcompmgr`
 and with no compositing manager) and under sway, and of Direct3D 11 on
 WARP, with the CPU's, and requires them; under KWin and mutter it checks
-the frames go as `dma-buf`s with alpha. Both renderers on Android's
-emulator were checked against the CPU's frame. See
+the frames go as `dma-buf`s with alpha; on Android's emulator it compares
+both renderers' frames with the CPU's (required too). See
 [windows-and-cursors.md](windows-and-cursors.md#translucent-windows) and
 [what was checked](windows-and-cursors.md#what-ci-checks).
 
@@ -1198,7 +1198,7 @@ answers `EGL_BAD_MATCH`), the context is current on a 1×1 pbuffer instead
 whenever it draws to no window, and the window config is one that makes
 pbuffers too; everything is still drawn into framebuffer objects. CI's API
 34 emulator starts `androiddemo` built with `gl` and checks it presents with
-GLES (not blocking yet; it passes locally with `-gpu swiftshader_indirect`).
+GLES (required; it passes locally with `-gpu swiftshader_indirect` too).
 
 ## How close it is to the software renderer
 
@@ -1252,8 +1252,8 @@ GLES, and to a Wayland window (sway on `vkms`, and headless Weston with
 client-side decorations) through `dma-buf`s; the
 Android emulator run (API 34) starts the demo built with `vk`, then with
 `gl`, and checks it presents with each, and the camera job runs
-`cameraview` with each, its preview drawing the camera's buffers (those
-not blocking yet); `gpu-android` runs the corpus itself on that
+`cameraview` with each, its preview drawing the camera's buffers (both
+required); `gpu-android` runs the corpus itself on that
 emulator with GLES and Vulkan, and `gpu-ios-sim` with Metal in the iOS
 simulator, each as a test executable (`tools/gpu-mobile.sh`; required); the macOS visual
 job runs the corpus on the runner's Metal device, prints the frame times, and
@@ -1280,7 +1280,7 @@ stands (November 2026):
 
 | Criterion | macOS | iOS | Windows | Linux, X11 | Linux, Wayland | Android | Web |
 |---|---|---|---|---|---|---|---|
-| Presents straight to the window | **met**: Metal into a `CAMetalLayer`; CI screenshots `widgetsdemo` on the runner's (paravirtual) Metal, blocking; run on an M5 Max | **unverified**: the window's Metal layer is compile-checked only, never presented to on a device or the simulator (the executor itself runs there: see below) | **met on WARP only**: CI screenshots `widgetsdemo` on Direct3D 11 and paces it (both required); never run on a hardware GPU | **met**: CI presents with Vulkan (lavapipe) and GLES (llvmpipe) on Xvfb, required; run locally with Vulkan and GLES on an RTX 5080 (Xvfb, 60 presents a second), and on a real X server with Vulkan on it (Xorg 21.1.24, NVIDIA 595.99.02; below) | **partly**: `dma-buf`s for every window (under a title bar Stipple draws, in a subsurface), explicit sync where the compositor has `linux-drm-syncobj`; CI under sway on `vkms` and headless Weston (client-side decorations), required, and under headless Mutter (Stipple's title bar, the GPU's frames in a subsurface under it) and KWin (server-side decorations), Vulkan and GLES each presenting `dma-buf`s at 60 frames a second, required; never on a hardware GPU there; locally under sway 1.11 on an RTX 5080 with explicit sync (Vulkan and GLES), which no CI compositor can offer (no runner DRM driver does timeline syncobjs) | **met on the emulator only**: Vulkan and GLES on API 34, non-blocking | **met**: WebGPU or WebGL2 into the canvas |
+| Presents straight to the window | **met**: Metal into a `CAMetalLayer`; CI screenshots `widgetsdemo` on the runner's (paravirtual) Metal, blocking; run on an M5 Max | **unverified**: the window's Metal layer is compile-checked only, never presented to on a device or the simulator (the executor itself runs there: see below) | **met on WARP only**: CI screenshots `widgetsdemo` on Direct3D 11 and paces it (both required); never run on a hardware GPU | **met**: CI presents with Vulkan (lavapipe) and GLES (llvmpipe) on Xvfb, required; run locally with Vulkan and GLES on an RTX 5080 (Xvfb, 60 presents a second), and on a real X server with Vulkan on it (Xorg 21.1.24, NVIDIA 595.99.02; below) | **partly**: `dma-buf`s for every window (under a title bar Stipple draws, in a subsurface), explicit sync where the compositor has `linux-drm-syncobj`; CI under sway on `vkms` and headless Weston (client-side decorations), required, and under headless Mutter (Stipple's title bar, the GPU's frames in a subsurface under it) and KWin (server-side decorations), Vulkan and GLES each presenting `dma-buf`s at 60 frames a second, required; never on a hardware GPU there; locally under sway 1.11 on an RTX 5080 with explicit sync (Vulkan and GLES), which no CI compositor can offer (no runner DRM driver does timeline syncobjs) | **met on the emulator only**: Vulkan and GLES on API 34, required | **met**: WebGPU or WebGL2 into the canvas |
 | Matches the CPU on the corpus in CI | **met**: `visual-macos`, Metal, blocking | **met on the simulator**: `gpu-ios-sim` spawns the corpus in CI's simulator (required); passed locally in the iOS 27 simulator, whose Metal is the Mac's GPU (an M5 Max; 107 tests, every comparison within tolerance, none fixed for it); never on an iPhone | **met on WARP**: `visual-windows`, required (93 tests) | **met**: `visual-gpu`, GLES on llvmpipe and Vulkan on lavapipe, blocking; also run locally on the RTX 5080 (123 and 124 tests with the app's; 47 comparisons each, mean at most 0.56) | **met** (the same executors as X11) | **met on the emulator**: `gpu-android` runs it with GLES and Vulkan on API 34 (SwiftShader, required); passed locally on an API 35 arm64 emulator with both, on SwiftShader and on the host's GPU (an M5 Max through the emulator's gfxstream and MoltenVK; 106 tests each); never on a phone | **met, non-blocking**: `gpucompare.html` in headless Chrome (SwiftShader, flaky) |
 | Benchmarks meet their targets on a hardware GPU | **met** on an M5 Max: 0.76 ms, 2.6 ms, 3.5 ms (locally; CI's runner has no hardware GPU) | **unverified** on an iPhone; in the simulator on an M5 Max: 0.96 ms, 3.1 ms, p95 5.6 ms (locally, `tools/gpu-mobile.sh ios-sim bench`; within the targets, but the simulator's Metal is a desktop GPU) | **unverified**: no hardware GPU run | **met with Vulkan** on an RTX 5080: 0.33 ms, 1.07 ms, p95 2.9 ms; **not with GLES**: 5.7 ms, 7.7 ms (p95 3.2 ms) (locally) | as X11 (the same offscreen benchmark) | **unverified** on a phone; on an emulator over an M5 Max: Vulkan 1.6 ms, 5.2 ms, p95 6.7 ms; GLES 13 ms, 17 ms, p95 8.4 ms (locally, `tools/gpu-mobile.sh android bench`; through the emulator's translation, not a phone's GPU) | **unverified** for the benchmark (it runs on the CPU in the module); a 2560×1600 widget frame takes 2.8 ms on WebGPU on an M5 Max |
 | Device loss and a missing GPU fall back in tests | **met**: `compare.rs` loses the runner's Metal device (blocking); the App's fallback on a stand-in | **met in the simulator**: `compare.rs` loses the Metal device there (locally; `gpu-ios-sim`, required); the App's fallback on a stand-in | **met on WARP** (`visual-windows`, required) | **met**: on lavapipe (blocking) and the RTX 5080 (locally) | **met** (the same executors) | **met on the emulator**: `compare.rs` loses the GLES and the Vulkan device (locally; `gpu-android`, required); the App's fallback on a stand-in | **met, non-blocking**: two lost devices in headless Chrome |

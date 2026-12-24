@@ -137,8 +137,7 @@ each row's among its parent's children (the rows not built counted too).
 App tests (`src/a11y_relations_tests.rs`, `src/widgets/virtual_list_tests.rs`)
 check a tree's items, a radio group, a tab bar and a virtualized list's row
 5000 of 10000; unit tests cover the counting and the AT-SPI, UIA and ARIA
-encodings. CI requires the Linux, Windows and web position checks; the
-Android probe reports its list's positions without failing.
+encodings. CI requires all four position checks.
 
 - The X11 AT-SPI client found "PNG" first of three format chips and
   "Music" second of three folders in the media browser.

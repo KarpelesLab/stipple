@@ -460,7 +460,7 @@ file there can't be scripted, hands each picker's delegate a file
 or the export's success. `open_file` and friends still return `None`.
 `pick_folder_then` hands over a `Folder` read and written by name: a
 document tree (`ACTION_OPEN_DOCUMENT_TREE`) on Android, which the emulator
-picked in DocumentsUI and wrote to in API 34 CI, and a security-scoped
+picks in DocumentsUI and writes to in API 34 CI (required), and a security-scoped
 directory on iOS. The iOS self-test lists, reads and writes files inside
 the app sandbox (required). Scoped access outside it remains untested. See
 [ios.md](platforms/ios.md#file-pickers) and [android.md](platforms/android.md#file-pickers).
@@ -658,9 +658,9 @@ back as "Copied by touchdemo"), and `open_url` brings Safari to the
 foreground. Not tried on a physical device. See
 [platforms/ios.md](platforms/ios.md#real-touches-from-xcuitest).
 ⁸² `examples/androiddemo/test-services.sh` passed on API 34, 33 and 30
-emulators locally and in CI. The script checks the clipboard both ways
-with another app and the `ACTION_VIEW` intent that opens a URL in Chrome.
-These checks are non-blocking. See
+emulators locally, and CI requires it on each. The script checks the
+clipboard both ways with another app and the `ACTION_VIEW` intent that
+opens a URL in Chrome. See
 [platforms/android.md](platforms/android.md#running-on-an-emulator).
 ⁸³ Where the GPU path has met Phase 6's exit criteria (presenting straight
 to the window, matching the CPU on the corpus in CI, the benchmarks' targets
@@ -702,8 +702,8 @@ an `NSString`, or a file representation per file) and Android's
 `FileProvider`, which the manifest declares). On Android a text and a file
 dragged into another app (a probe app in a freeform window, or split
 screen on API 33) passed on local API 34, 33 and 30 emulators, and onto the
-app itself on local API 34 and 30 ones; in CI both on API 34, 33 and 30;
-not blocking.
+app itself on local API 34 and 30 ones; CI requires both on API 34, 33
+and 30.
 On iOS the simulator self-test asks the drag delegate for the items and
 drops them on the app, and an XCUITest lifts and drops with a real touch
 inside the app. Both passed in CI. The XCUITest lift reports a warning
@@ -714,11 +714,12 @@ the Java main thread, and `start_activity_for_result`, whose callback survives
 the activity being recreated meanwhile. `examples/intentresult` asks for VPN
 consent (`VpnService.prepare`), cancels it, then agrees after a font-scale
 change recreated the activity under the dialog: passed on local API 34 and 30
-emulators; CI runs it on API 34, 33 and 30, not blocking yet. In a process
+emulators; CI requires it on API 34, 33 and 30. In a process
 started without the activity (a service, a receiver), the app hands over the
 `JavaVM` from its `JNI_OnLoad` (`set_java_vm`), which Stipple can't find by
 itself there before Android 12; `examples/androidservice` then uses the secure
-store from its service (passed on a local API 30 emulator). See
+store from its service (passed on a local API 30 emulator; required in CI
+there). See
 [platforms/android.md](platforms/android.md#calling-android-apis-yourself).
 ⁸⁸ Custom schemes, universal links (iOS) and verified App Links (Android),
 claimed with cargo-stipple's `url-schemes` and `associated-domains`. iOS
@@ -726,7 +727,7 @@ hears them in the scene delegate (and the connection options at launch);
 Android through Stipple's `Link` activity, a windowless trampoline in its APK
 dex, as `NativeActivity` doesn't pass `onNewIntent` on: passed on local API
 34 and 30 emulators cold, warm and from the background
-(`examples/androiddemo/test-open-url.sh`), non-blocking in CI. On the iOS
+(`examples/androiddemo/test-open-url.sh`; required in CI). On the iOS
 simulator, an XCUITest (required) opens both URLs through the system,
 cold and warm, and `touchdemo` logs each once. macOS uses
 `application:openURLs:` (build-checked); Windows and Linux take the URL a
@@ -787,9 +788,9 @@ access group shared with an app extension; on Android, files in
 when there is one); Windows Credential Manager; the Secret Service over
 D-Bus on Linux, unlocking through its prompt, and an error rather than a
 plain file without one. CI runs the Linux checks against GNOME Keyring in a
-private session. Linux, Windows and macOS (the login keychain self-test
-and cross-process read) are required. The non-blocking
-Android check passed on API 34, 33 and 30. The iOS simulator's
+private session. Linux, Windows, macOS (the login keychain self-test
+and cross-process read) and Android (API 34, 33 and 30) are required. The
+iOS simulator's
 round trip passes and is required, with the app's entitlements
 linked into its executable's `__TEXT,__entitlements` section as Xcode does
 for the simulator (`cargo stipple ios --simulator` does the same). See
@@ -838,7 +839,7 @@ whatever the browser plays, in a `<video>` the GPU renderer imports. No
 sound yet. Run on macOS (VideoToolbox, Metal, the software decoder), on
 Linux with NVIDIA's VA-API driver, on CI's Windows runner (Media
 Foundation in software, Direct3D 11 on WARP drawing the frames) and the API
-34 emulator (MediaCodec, GLES drawing the buffers; non-blocking); CI runs
+34 emulator (MediaCodec, GLES drawing the buffers; required); CI runs
 the MPEG-2 tests on Linux; iOS and the web glue are compile-checked. See
 [video.md](video.md).
 
@@ -933,8 +934,8 @@ its siblings. Linux: the `posinset` / `setsize` attributes; Windows: UIA's
 `PositionInSet` / `SizeOfSet`; Android: a list's `CollectionInfo` and its
 items' `CollectionItemInfo`; web: `aria-posinset` / `aria-setsize`. macOS
 and iOS have no such attribute (VoiceOver counts the rows itself; a macOS
-tree item's level is its `AXDisclosureLevel`). CI requires the Linux,
-Windows and web position checks; Android's is reported. See
+tree item's level is its `AXDisclosureLevel`). CI requires all four
+position checks. See
 [accessibility.md](accessibility.md#positions-in-a-set).
 
 ¹⁰⁴ `AccessNode::text_runs()` returns a rich text's runs. Each run has a byte

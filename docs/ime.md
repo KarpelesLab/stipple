@@ -332,8 +332,8 @@ stand-in table are unit-tested on every host
 shell's `uinput` command (Android 12 and later; its keys go through the
 kernel and InputReader with the Generic key map) and types Alt+E, E, Alt+U,
 U into the focused field, which must show the accent as a preedit and end in
-`éü`. It passed on a local API 34 emulator; CI runs it without blocking until
-it has passed there. `touchdemo`'s iOS self-test sends the view what UIKit
+`éü`. It passed on a local API 34 emulator, and CI requires it there.
+`touchdemo`'s iOS self-test sends the view what UIKit
 sends for a dead key (the accent as marked text, then `insertText:` of the
 composed letter, or the letter marked and then `unmarkText`), required in
 CI. Neither is a person typing on a real keyboard, and a real
