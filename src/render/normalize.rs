@@ -50,8 +50,8 @@ pub(super) trait Fonts {
     /// Whether `font`'s `GPOS` places Hebrew marks (has a `mark` feature
     /// for the script).
     fn places_hebrew_marks(&mut self, font: u16) -> bool;
-    /// Whether `font` is shaped with Apple's `morx` table, having no
-    /// `GSUB`: HarfBuzz then normalizes it as it does Latin, whatever the
+    /// Whether `font` is shaped with Apple's `morx` table, whatever else it
+    /// has: HarfBuzz then normalizes it as it does Latin, whatever the
     /// script (its `_hb_ot_shaper_dumber`).
     fn shaped_by_morx(&mut self, font: u16) -> bool;
     /// Whether `font` has a glyph for `c` with no advance (HarfBuzz's
@@ -280,15 +280,12 @@ struct Normalizer<'a, F: Fonts> {
 
 impl<F: Fonts> Normalizer<'_, F> {
     /// The shaper text in `font` is normalized by: the script's, but the
-    /// default one for a font shaped with `morx` alone, as HarfBuzz's. Not
-    /// for Hebrew: HarfBuzz draws a pointed letter in such a font (Raanana,
-    /// New Peninim, Corsiva Hebrew, Lucida Grande) with the font's `morx`
-    /// ligature, which stipple's `morx` doesn't form, and the presentation
-    /// form the letter is composed into is that glyph.
+    /// default one for a font shaped with `morx`, as HarfBuzz's (Hebrew
+    /// too: a pointed letter in Raanana, New Peninim, Corsiva Hebrew or
+    /// Lucida Grande is the font's `morx` ligature, not a presentation
+    /// form it is composed into).
     fn shaper(&mut self, font: u16) -> Shaper {
-        if !matches!(self.script, Shaper::Default | Shaper::Hebrew)
-            && self.fonts.shaped_by_morx(font)
-        {
+        if self.script != Shaper::Default && self.fonts.shaped_by_morx(font) {
             Shaper::Default
         } else {
             self.script
@@ -872,15 +869,15 @@ mod tests {
         assert_eq!(norm("\u{1F18}", Script::Greek, both), "\u{1F18}");
     }
 
-    /// A font shaped by `morx` alone is normalized as Latin is: no jamo
-    /// composed, no vowel sign split; Hebrew still composed into the
-    /// presentation forms (the glyphs the font's ligatures give).
+    /// A font shaped by `morx` is normalized as Latin is: no jamo composed,
+    /// no vowel sign split, no Hebrew presentation form (its `morx`
+    /// ligature draws the pointed letter).
     #[test]
     fn a_morx_font_is_normalized_as_harfbuzz_normalizes_it() {
         let morx = |s| Have(vec![(s, false)], true);
         let shin = "\u{5E9}\u{5C1}";
         let forms = morx("\u{5E9}\u{5C1}\u{FB2A}");
-        assert_eq!(normalized(shin, Script::Hebrew, forms), "\u{FB2A}");
+        assert_eq!(normalized(shin, Script::Hebrew, forms), shin);
         let o = "\u{995}\u{9CB}";
         let bengali = morx("\u{995}\u{9C7}\u{9BE}\u{9CB}");
         assert_eq!(normalized(o, Script::Bengali, bengali), o);

@@ -462,10 +462,10 @@ are put in order and composed with nothing. Each letter is
 normalized for the face of the chain that draws it: a precomposed letter
 with no mark after it is drawn whole by the first face that has it, and
 decomposed only where no face has it but one has its parts (`ř` in Noto
-Sans CJK, as `r` and a caron). A font shaped
-with `morx` is normalized as HarfBuzz normalizes it, as Latin (no jamo
-composed, no vowel sign split), but for its Hebrew presentation forms,
-which are the glyphs its `morx` ligatures give. Unicode 17's canonical
+Sans CJK, as `r` and a caron). A font shaped with `morx` is normalized as
+HarfBuzz normalizes it, as Latin, whatever the script (no jamo composed, no
+vowel sign split, no Hebrew presentation form): its `morx` forms the rest,
+a pointed Hebrew letter among it. Unicode 17's canonical
 mappings and combining classes are tables of stipple's own
 (`src/render/normalize_tables.rs`), checked against `intl`'s in a unit
 test: `intl`'s normalization keeps its pairwise mappings to whole-string
