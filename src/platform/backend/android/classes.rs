@@ -128,12 +128,11 @@ fn function(class: &str, name: &str) -> Option<*const c_void> {
 }
 
 /// A class loader for the dex file `bytes` ([`dex::build`]'s), with
-/// `activity`'s own behind it. `name` is the file's, where it has to be one:
-/// Android 8 and later load the bytes as they are
-/// (`InMemoryDexClassLoader`); Android 7 only loads a file
-/// (`DexClassLoader`), kept in the app's code cache with the runtime's
-/// output for it in a directory of its own (see [`dex_file`] for why). Logs
-/// why when there is none.
+/// `activity`'s own behind it. Android 8 and later load the bytes as they
+/// are (`InMemoryDexClassLoader`). Android 7 only loads a file
+/// (`DexClassLoader`): `<name>.dex` in the app's code cache, with the
+/// runtime's output for it in a directory of its own (see [`dex_file`] for
+/// why). Logs why when there is none.
 pub(super) fn loader(
     jni: &Jni,
     activity: &ANativeActivity,
