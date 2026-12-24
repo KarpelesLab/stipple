@@ -557,3 +557,52 @@ fn a_myanmar_kinzi_is_drawn_over_its_consonant() {
     assert_eq!(ids[3], nominal(&font, 'လ'), "{ids:?}");
     assert_eq!(glyphs[2].x_advance, 0.0, "the kinzi takes no room");
 }
+
+/// Ligature substitution: `first` and `second` become `ligature`.
+fn ligature(first: u16, second: u16, ligature: u16) -> Vec<u8> {
+    words(&[1, 18, 1, 8, 1, 4, ligature, 2, second, 1, 1, first])
+}
+
+/// Mark-to-ligature attachment: `mark`'s anchor on component 1 or 2 of
+/// `ligature`.
+fn mark_to_ligature(ligature: u16, mark: u16, components: [(i16, i16); 2]) -> Vec<u8> {
+    let [(x1, y1), (x2, y2)] = components;
+    #[rustfmt::skip]
+    let table = [
+        1, 12, 18, 1, 24, 36,
+        1, 1, mark,
+        1, 1, ligature,
+        1, 0, 6, 1, 100, 0,
+        1, 4,
+        2, 6, 12, 1, x1 as u16, y1 as u16, 1, x2 as u16, y2 as u16,
+    ];
+    words(&table)
+}
+
+/// A mark between the two parts of a ligature goes on the first part, the
+/// one it follows: the ligature (`liga`, which skips marks) is formed in
+/// the same call to the lookup engine as the positioning, which then knows
+/// what it stands for (the shadda of اللّه in Noto Naskh Arabic).
+#[test]
+fn a_mark_in_a_ligature_goes_on_the_part_it_follows() {
+    let gsub = layout_table(b"DFLT", &[(b"liga", 4, 0x0008, ligature(1, 1, 1))]);
+    let gpos = layout_table(
+        b"DFLT",
+        &[(
+            b"mark",
+            5,
+            0,
+            mark_to_ligature(1, 2, [(200, 700), (600, 700)]),
+        )],
+    );
+    let font = font(
+        ['X', '\u{301}'],
+        vec![(b"GDEF", gdef()), (b"GSUB", gsub), (b"GPOS", gpos)],
+    );
+    let run = font.shaped("X\u{301}X", 100.0);
+    let ids: Vec<u16> = run.iter().map(|g| g.glyph_id).collect();
+    assert_eq!(ids, [1, 2], "the ligature, then the mark");
+    // On the first part: 200 units right of the ligature's origin, the
+    // mark's own anchor 100 in, the pen 800 past.
+    assert_eq!((run[1].x_offset, run[1].y_offset), (10.0 - 80.0, -70.0));
+}

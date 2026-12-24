@@ -50,9 +50,6 @@ NotoSansArabic-Regular.ttf ur-welcome glyphs Arabic joined through Presentation 
 NotoNastaliqUrdu-Regular.ttf ur-pakistan glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
 NotoNastaliqUrdu-Regular.ttf ur-urdu glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
 NotoNastaliqUrdu-Regular.ttf ur-welcome glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
-# The ligature of اللّه forms, but the shadda on it isn't put on the
-# component HarfBuzz puts it on.
-NotoNaskhArabic-Regular.ttf ar-harakat positions the shadda on the ligature of اللّه is at dx 171, HarfBuzz's at 497: another component
 
 # Hebrew points stay in the text's order (HarfBuzz reorders them by its own
 # classes) and aren't composed into the font's presentation forms (U+FB2A

@@ -38,7 +38,7 @@ use intl::unicode::script::Script;
 use oxideav_scribe::bidi::{BidiClass, bidi_class};
 use oxideav_scribe::script::{ot_script_tags, script_runs};
 use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
-use oxideav_ttf::{Direction, RunGlyph, ShapeOptions, SharedFont};
+use oxideav_ttf::{Direction, RunGlyph, ShapeFeature, ShapeOptions, SharedFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -49,13 +49,23 @@ use std::sync::{Arc, Mutex};
 /// `swsh`, stylistic sets or the like, which are for an app to ask for.
 ///
 /// The ligatures of the [positional features](POSITIONAL_FEATURES) are
-/// formed between the first stage and the second.
-const STAGES: [&[[u8; 4]]; 3] = [
+/// formed between the first stage and the second; the last stage,
+/// [`LAST`], comes after these.
+const STAGES: [&[[u8; 4]]; 2] = [
     &[*b"ccmp", *b"locl"],
     // The presentation forms of the Indic scripts, Khmer and Myanmar.
     &[*b"pres", *b"abvs", *b"blws", *b"psts", *b"haln"],
-    // `mset`: Arabic mark placement.
-    &[*b"rlig", *b"rclt", *b"calt", *b"liga", *b"clig", *b"mset"],
+];
+
+/// The last stage of the default-on substitutions, applied with the
+/// positioning (see [`position`]). `mset`: Arabic mark placement.
+const LAST: &[([u8; 4], u32)] = &[
+    (*b"rlig", 0),
+    (*b"rclt", 0),
+    (*b"calt", 0),
+    (*b"liga", 0),
+    (*b"clig", 0),
+    (*b"mset", 0),
 ];
 
 /// Khmer's positional features, which act on every glyph of a syllable but
@@ -375,47 +385,89 @@ fn substitute_traced(
         .collect()
 }
 
-/// `glyphs` (substituted already, in logical order) with their advances
-/// and offsets in pixels: the font's metrics, then its [default
-/// positioning features](POSITION_FEATURES) for the run's script, lookup
-/// by lookup in the font's order (kerning from the `kern` table where
-/// `GPOS` has none). Marks are attached to their base, and to each other,
-/// against final positions.
+/// `glyphs` (each its id and feature mask, in logical order) after the
+/// last stage of their substitutions (`last`, each feature with its mask,
+/// see [`substitute_glyphs`]), with their advances and offsets in pixels:
+/// the font's metrics, then its [default positioning
+/// features](POSITION_FEATURES) for the run's script, lookup by lookup in
+/// the font's order (kerning from the `kern` table where `GPOS` has none).
+/// Marks are attached to their base, and to each other, against final
+/// positions.
 ///
-/// The glyphs come back in logical order too. In a right-to-left run they
-/// are positioned for being drawn in reverse, which is what the caller
-/// does with them.
+/// The last substitutions and the positioning are one call to
+/// `oxideav-ttf`'s lookup engine, which then knows which part of a
+/// ligature formed there a mark comes after, and puts the mark on that
+/// part (the shadda of اللّه in Noto Naskh Arabic, whose ligature is
+/// `liga`'s): what it is told of the glyphs (ids, masks) says nothing of
+/// the ligatures of the calls before. Unless the font lists the run's
+/// substitutions and positioning under different scripts, which one call
+/// can't do.
+///
+/// The glyphs come back in logical order too, each with the index in
+/// `glyphs` of the glyph it comes from. In a right-to-left run they are
+/// positioned for being drawn in reverse, which is what the caller does
+/// with them.
+#[allow(clippy::too_many_arguments)]
 fn position(
     font: &oxideav_ttf::Font<'_>,
-    glyphs: &[u16],
-    script: [u8; 4],
+    glyphs: &[(u16, u32)],
+    last: &[([u8; 4], u32)],
+    tables: &Tables,
     kind: RunKind,
     scale: f32,
     face_idx: u16,
-) -> Vec<PositionedGlyph> {
-    let mut options = ShapeOptions::new(script).with_zero_mark_advances(!kind.spacing_marks);
+) -> Vec<(PositionedGlyph, usize)> {
+    let mut run: Vec<RunGlyph> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, &(gid, mask))| RunGlyph::new(gid, i as u32).with_mask(mask))
+        .collect();
+    let mut options = ShapeOptions::new(tables.gpos).with_zero_mark_advances(!kind.spacing_marks);
+    // Where each glyph of `run` comes from in `glyphs`.
+    let mut from: Option<Vec<usize>> = None;
+    match &tables.gsub {
+        Some((script, listed)) if last.iter().any(|(f, _)| listed.contains(f)) => {
+            if *script == tables.gpos {
+                for &(tag, mask) in last {
+                    options = options.with_shape_feature(ShapeFeature::new(tag).with_mask(mask));
+                }
+            } else {
+                let mut options = ShapeOptions::new(*script);
+                for &(tag, mask) in last {
+                    options = options.with_shape_feature(ShapeFeature::new(tag).with_mask(mask));
+                }
+                let shaped = font.shape_glyphs(&run, &options);
+                from = Some(shaped.iter().map(|g| g.cluster as usize).collect());
+                run = shaped
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| RunGlyph::new(g.glyph_id, i as u32))
+                    .collect();
+            }
+        }
+        _ => {}
+    }
     if kind.rtl {
         options = options.with_direction(Direction::RightToLeft);
     }
     for &feature in POSITION_FEATURES {
         options = options.with_feature(feature);
     }
-    let run: Vec<RunGlyph> = glyphs
-        .iter()
-        .enumerate()
-        .map(|(i, &gid)| RunGlyph::new(gid, i as u32))
-        .collect();
     let px = |units: i32| units as f32 * scale;
-    let mut out: Vec<PositionedGlyph> = font
+    let mut out: Vec<(PositionedGlyph, usize)> = font
         .shape_glyphs(&run, &options)
         .iter()
-        .map(|g| PositionedGlyph {
-            glyph_id: g.glyph_id,
-            x_offset: px(g.x_offset),
-            // Font units go up, pixels down.
-            y_offset: 0.0 - px(g.y_offset),
-            x_advance: px(g.x_advance),
-            face_idx,
+        .map(|g| {
+            let at = g.cluster as usize;
+            let glyph = PositionedGlyph {
+                glyph_id: g.glyph_id,
+                x_offset: px(g.x_offset),
+                // Font units go up, pixels down.
+                y_offset: 0.0 - px(g.y_offset),
+                x_advance: px(g.x_advance),
+                face_idx,
+            };
+            (glyph, from.as_ref().map_or(at, |from| from[at]))
         })
         .collect();
     if kind.rtl {
@@ -948,7 +1000,9 @@ fn shape_syllables(
     let tables = Tables::of(font, kind);
     if let Some(morx) = &info.morx {
         let (shaped, _) = super::morx::apply(morx, font.glyph_count(), gids);
-        return position(font, &shaped, tables.gpos, kind, scale, face_idx);
+        let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
+        let run = position(font, &shaped, &[], &tables, kind, scale, face_idx);
+        return run.into_iter().map(|(glyph, _)| glyph).collect();
     }
     // A stage of features, if the font lists any of them for the script.
     let stage = |features: &[[u8; 4]], glyphs: Vec<u16>| match &tables.gsub {
@@ -1005,10 +1059,10 @@ fn shape_syllables(
     // The engine applies a stage's lookups the same way: Segoe UI Emoji
     // forms the emoji heart of U+2764 U+FE0F before the couple it is part
     // of.
-    for features in &STAGES[1..] {
-        shaped = stage(features, shaped);
-    }
-    position(font, &shaped, tables.gpos, kind, scale, face_idx)
+    shaped = stage(STAGES[1], shaped);
+    let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
+    let run = position(font, &shaped, LAST, &tables, kind, scale, face_idx);
+    run.into_iter().map(|(glyph, _)| glyph).collect()
 }
 
 struct Sequence {
