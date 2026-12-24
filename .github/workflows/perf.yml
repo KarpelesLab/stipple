@@ -7,8 +7,10 @@ name: Perf
 # (perf/budgets.json). The tables land in the run's summary; the JSON
 # reports are uploaded as artifacts (perf-<runner>).
 #
-# Blocking: the software renderer on Linux. Everything else reports
-# without failing the run until its numbers have proved steady.
+# Blocking: the Linux job, on its software comparison and on a GPU
+# benchmark run that doesn't finish. The other jobs, and the GPU
+# comparisons, report without failing the run until their numbers have
+# proved steady.
 #
 # To make a run's numbers the new baselines, run this workflow by hand
 # with `update_baseline` ticked (it commits them), or locally
@@ -91,7 +93,6 @@ jobs:
 
       - name: GPU renderer (${{ matrix.gpu }})
         if: ${{ !cancelled() }}
-        continue-on-error: true
         run: |
           "$BENCH" --renderer ${{ matrix.gpu }} --runner ${{ matrix.runner }} --json perf-out/${{ matrix.runner }}-${{ matrix.gpu }}.json
 

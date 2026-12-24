@@ -86,8 +86,10 @@ Each comparison (`tools/bench/compare.py`) writes a table to the run's
 (the baseline scaled by the two runs' calibration loops), now, delta, budget.
 A scenario that regresses past its threshold or breaks a budget is measured
 again, and fails only if it does both times. The JSON reports are the run's
-artifacts. Only the Linux software renderer fails the run; the rest report
-(their jobs are `continue-on-error`) until their numbers prove steady. A
+artifacts. Only the Linux job fails the run: on its software comparison,
+or a GPU benchmark run that doesn't finish. The rest report (the other
+jobs, and the GPU comparisons, are `continue-on-error`) until their
+numbers prove steady. A
 job GitHub cancels because no runner took it ("The job was not acquired by
 Runner of type hosted", as the macOS one is when arm64 runners are short)
 fails the run all the same, whatever its `continue-on-error`: look at which
