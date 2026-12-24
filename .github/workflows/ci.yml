@@ -169,8 +169,9 @@ jobs:
   # Static Linux binaries (docs/platforms/linux.md#static-builds). fullrust
   # (x86_64-unknown-linux-fullrust, no C library at all): the backends' libc
   # calls are raw syscalls and libraries load through the system's ld.so, so
-  # audio plays through the runner's libasound (ALSA's dummy driver) and the
-  # X11 and Wayland backends run under Xvfb and headless sway. A static musl
+  # audio plays through the runner's libasound (ALSA's dummy driver where the
+  # kernel has it, else PipeWire's ALSA plugin) and the X11 and Wayland
+  # backends run under Xvfb and headless sway. A static musl
   # build can't load libraries: null audio, still a window. Not blocking yet.
   static-linux:
     name: Static Linux (fullrust, static musl)

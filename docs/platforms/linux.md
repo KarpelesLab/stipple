@@ -157,9 +157,10 @@ What isn't there in a fullrust build:
   rest); with no system loader at all, times are UTC.
 
 CI builds the examples for fullrust and runs `audiodemo --selftest`
-(through ALSA's dummy driver), the todo selftest and the X11 window
-checks under Xvfb, and a static musl build of the same (see
-[ci.md](../ci.md)).
+(through the system's libasound: ALSA's dummy driver where the runner's
+kernel has it, else PipeWire's ALSA plugin, which is what the runners
+have), the todo selftest and the X11 window checks under Xvfb, and a
+static musl build of the same (see [ci.md](../ci.md)).
 
 ## Debugging
 
