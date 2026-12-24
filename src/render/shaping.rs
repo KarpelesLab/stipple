@@ -44,7 +44,9 @@
 //!
 //! A font with Apple's `trak` table and a `STAT` table (the SF fonts) spaces
 //! its letters by the tracking the table gives for the text's size
-//! ([`Tracking`]), as HarfBuzz and Core Text do.
+//! ([`Tracking`]), as HarfBuzz and Core Text do. A font whose kerning is in
+//! Apple's `kerx` table (Helvetica Neue's bold and italic faces, Helvetica
+//! Light) is kerned from it ([`super::kerx`]).
 //!
 //! Emoji sequences (skin tones, flags, keycaps, ZWJ sequences) are shaped
 //! each on its own, whole, in the color font that has them, so that font's
@@ -140,6 +142,9 @@ struct FaceShaping {
     /// Its `trak` table's tracking, for a font that has one and a `STAT`
     /// table (see [`Tracking`]).
     tracking: Option<Tracking>,
+    /// Its `kerx` table (Apple's kerning), for a font that has one with
+    /// subtables stipple reads (see [`super::kerx`]).
+    kerx: Option<super::kerx::Kerx>,
     /// Whether a feature's lookups would substitute a short sequence of
     /// glyphs, as asked by the Indic shaping ([`indic`]): by script tag,
     /// feature tag and glyphs.
@@ -536,9 +541,10 @@ fn substitute_traced(
 /// see [`substitute_glyphs`]), with their advances and offsets in pixels:
 /// the font's metrics, then its [default positioning
 /// features](POSITION_FEATURES) for the run's script, lookup by lookup in
-/// the font's order (kerning from the `kern` table where `GPOS` has none).
-/// Marks are attached to their base, and to each other, against final
-/// positions.
+/// the font's order (kerning from the `kern` table where `GPOS` has none),
+/// and the kerning of its `kerx` table (`kerx`) where HarfBuzz would kern
+/// from that (see [`super::kerx`]). Marks are attached to their base, and
+/// to each other, against final positions.
 ///
 /// The last substitutions and the positioning are one call to
 /// `oxideav-ttf`'s lookup engine, which then knows which part of a
@@ -562,6 +568,7 @@ fn position(
     kind: RunKind,
     scale: f32,
     face_idx: u16,
+    kerx: Option<&super::kerx::Kerx>,
 ) -> Vec<(PositionedGlyph, usize)> {
     let mut run: Vec<RunGlyph> = glyphs
         .iter()
@@ -596,12 +603,18 @@ fn position(
     if kind.rtl {
         options = options.with_direction(Direction::RightToLeft);
     }
+    let kerx = kerx.filter(|kerx| kerx.applies(font, tables.gpos));
     for &feature in POSITION_FEATURES {
-        options = options.with_feature(feature);
+        if kerx.is_none_or(|kerx| kerx.keeps(feature)) {
+            options = options.with_feature(feature);
+        }
     }
     let px = |units: i32| units as f32 * scale;
-    let mut out: Vec<(PositionedGlyph, usize)> = font
-        .shape_glyphs(&run, &options)
+    let mut shaped = font.shape_glyphs(&run, &options);
+    if let Some(kerx) = kerx {
+        kerx.kern(font, &mut shaped, kind.rtl);
+    }
+    let mut out: Vec<(PositionedGlyph, usize)> = shaped
         .iter()
         .map(|g| {
             let at = g.cluster as usize;
@@ -700,6 +713,14 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                 color: font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps(),
                 font: layout_font(face),
                 tracking: table(b"STAT").and(table(b"trak")).and_then(Tracking::parse),
+                kerx: table(b"kerx").and_then(|kerx| {
+                    let layout = super::kerx::Layout {
+                        gsub,
+                        gpos: table(b"GPOS").is_some(),
+                        morx: table(b"morx").is_some(),
+                    };
+                    super::kerx::Kerx::parse(kerx, font.glyph_count(), layout)
+                }),
                 would: Mutex::default(),
             }
         })
@@ -1247,7 +1268,8 @@ fn shape_syllables(
     if let Some(morx) = &info.morx {
         let (shaped, _) = super::morx::apply(morx, font.glyph_count(), gids);
         let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-        let mut run = position(font, &shaped, &[], &tables, kind, scale, face_idx);
+        let kerx = info.kerx.as_ref();
+        let mut run = position(font, &shaped, &[], &tables, kind, scale, face_idx, kerx);
         track(&mut run, |_| false, tracking * scale, kind.rtl);
         return run.into_iter().map(|(glyph, _)| glyph).collect();
     }
@@ -1304,7 +1326,8 @@ fn shape_syllables(
     // of.
     (shaped, tags) = stage(STAGES[1], shaped, tags);
     let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-    let mut run = position(font, &shaped, LAST, &tables, kind, scale, face_idx);
+    let kerx = info.kerx.as_ref();
+    let mut run = position(font, &shaped, LAST, &tables, kind, scale, face_idx, kerx);
     let continues = |from: usize| tags.get(from).is_some_and(|&t| t & CONTINUES != 0);
     track(&mut run, continues, tracking * scale, kind.rtl);
     run.into_iter().map(|(glyph, _)| glyph).collect()
@@ -1488,7 +1511,8 @@ fn finish(
 ) -> Vec<PositionedGlyph> {
     let scale = size_px / font.units_per_em().max(1) as f32;
     let input: Vec<(u16, u32)> = glyphs.iter().map(|g| (g.gid, g.mask)).collect();
-    let mut run = position(font, &input, last, tables, kind, scale, face_idx);
+    let kerx = info.kerx.as_ref();
+    let mut run = position(font, &input, last, tables, kind, scale, face_idx, kerx);
     let continues = |at: usize| continues(chars[glyphs[at].from as usize]);
     track(
         &mut run,
