@@ -112,10 +112,22 @@ impl ParagraphLevels {
         let classes: Vec<BidiClass> = chars.iter().copied().map(bidi_class).collect();
         let carrier =
             process_paragraph_classes_with_brackets(&classes, &chars, direction.base_level());
+        let mut levels = carrier.levels;
+        // A character the algorithm ignores (class BN: a soft hyphen, a
+        // zero-width space, joiner or non-joiner, a word joiner) comes back
+        // at the level of what encloses it. It takes the level of the
+        // character before it instead (UAX #9, section 5.2): a word with
+        // one inside, in a paragraph of the other direction, would be two
+        // runs otherwise, drawn in the wrong order.
+        for i in 1..levels.len() {
+            if classes[i] == BidiClass::BN {
+                levels[i] = levels[i - 1];
+            }
+        }
         Self {
             base: carrier.paragraph_level & 1,
             classes: carrier.classes,
-            levels: carrier.levels,
+            levels,
         }
     }
 
@@ -308,6 +320,39 @@ mod tests {
         // keeps its own left-to-right order.
         assert_eq!(visual("אבג 123 def", TextDirection::Auto), "def 123 גבא");
         assert_eq!(visual("abc", TextDirection::Rtl), "abc");
+    }
+
+    /// A character that takes no room and has no direction (a soft hyphen,
+    /// a zero-width non-joiner or space, a word joiner) inside a word
+    /// doesn't cut the word in two where the paragraph runs the other way.
+    #[test]
+    fn an_ignored_character_stays_in_its_word() {
+        for mark in ['\u{AD}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}'] {
+            assert_eq!(
+                visual(&format!("abc אב{mark}גד def"), TextDirection::Auto),
+                format!("abc דג{mark}בא def"),
+                "{mark:?}"
+            );
+            assert_eq!(
+                levels(&format!("abc אב{mark}גד def"), TextDirection::Auto),
+                [0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0],
+                "{mark:?}"
+            );
+            // A Latin word in a Hebrew paragraph.
+            assert_eq!(
+                visual(&format!("אבג hy{mark}phen"), TextDirection::Auto),
+                format!("hy{mark}phen גבא"),
+                "{mark:?}"
+            );
+            // Where nothing runs against the paragraph, nothing changes.
+            assert_eq!(levels(&format!("אב{mark}גד"), TextDirection::Auto), [1; 5]);
+            assert_eq!(levels(&format!("{mark}אב"), TextDirection::Ltr), [0, 1, 1]);
+        }
+        // Persian, whose words have the non-joiner inside, in English.
+        assert_eq!(
+            visual("a می\u{200C}خواهم b", TextDirection::Auto),
+            "a مهاوخ\u{200C}یم b"
+        );
     }
 
     #[test]

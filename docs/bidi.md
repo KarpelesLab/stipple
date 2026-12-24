@@ -48,7 +48,11 @@ in logical order, so Arabic letters take their joining forms and ligatures form
 as usual, then the runs are placed left to right in visual order (rule L2).
 Brackets and other mirrored characters in right-to-left runs are drawn
 mirrored (rule L4). Numbers keep their left-to-right digit order inside
-right-to-left text.
+right-to-left text. A character with no direction and no width of its own (a
+zero-width non-joiner or joiner, a soft hyphen, a zero-width space, a word
+joiner) goes with the character before it, so a Persian word with a
+non-joiner inside is one run in an English paragraph too, not two halves
+drawn in the wrong order.
 
 Wrapping picks breaks on the logical text, exactly as for left-to-right
 text (see [where lines break](fonts.md#where-lines-break)); each wrapped
