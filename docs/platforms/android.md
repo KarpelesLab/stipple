@@ -429,8 +429,9 @@ suggestions and autocorrect work as in any Android app:
   (`Event::EditAction`). Logged as `stipple: edit menu shown: ...`,
   `picked ...` and `closed`. Before Android 8 the App draws its own menu.
   CI's emulator script (API 34) long-presses the name field and clicks the
-  menu's Copy, and another app then reads the selected word ("Stipple日本")
-  from the clipboard; required. The toolbar is a window of its own, which
+  menu's Copy, and another app then reads the selected word from the
+  clipboard ("Stipple": a Latin word ends where the Han text after it
+  begins); required. The toolbar is a window of its own, which
   `uiautomator dump` doesn't read (it reads the active window only), so the
   click comes from an accessibility service of the probe's APK
   (`.github/a11y/android/src/org/stipple/a11yprobe/Menu.java`): it asks for

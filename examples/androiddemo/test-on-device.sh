@@ -641,9 +641,10 @@ menu_off() {
   adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
   adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
 }
-# The word the long press selects in "Stipple日本!" (Latin and Han letters
-# with no break between them make one word).
-edit_menu_word="Stipple日本"
+# The word the long press selects in "Stipple日本!": a Latin word ends
+# where the Han text after it begins (UAX #29), so the press, on the Latin
+# letters, selects "Stipple".
+edit_menu_word="Stipple"
 edit_menu_check() {
   local b x1 y1 x2 y2
   if [ -n "$a11y_probe" ]; then
@@ -660,7 +661,7 @@ edit_menu_check() {
     | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p' || true)"
   [ -n "$b" ] || { echo "no text field node" >&2; return 1; }
   read -r x1 y1 x2 y2 <<< "$b"
-  # A quarter of the way in, on "Stipple日本".
+  # A quarter of the way in, on "Stipple".
   local x=$((x1 + (x2 - x1) / 4)) y=$(((y1 + y2) / 2))
   adb shell input swipe "$x" "$y" "$x" "$y" 800
   wait_quiet "stipple: edit menu shown: Cut,Copy,Paste" 15 || { echo "no edit menu shown" >&2; return 1; }
