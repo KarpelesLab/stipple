@@ -661,10 +661,14 @@ fn substitute_run(
             gl = glyphs(stage(&gl, USE_STAGES[0]));
         }
         if has(REPHA) {
-            gl = taken(stage(&gl, REPHA), RPHF, R);
+            let mut shaped = stage(&gl, REPHA);
+            kept_by(font, *script, b"rphf", RPHF, &mut shaped);
+            gl = taken(shaped, RPHF, R);
         }
         if has(PREF) {
-            gl = taken(stage(&gl, PREF), 0, VPRE);
+            let mut shaped = stage(&gl, PREF);
+            kept_by(font, *script, b"pref", 0, &mut shaped);
+            gl = taken(shaped, 0, VPRE);
         }
         if has(USE_STAGES[1]) {
             gl = glyphs(stage(&gl, USE_STAGES[1]));
@@ -713,6 +717,39 @@ fn taken(mut shaped: Vec<(Glyph, bool)>, within: u32, cat: u8) -> Vec<Glyph> {
 
 fn glyphs(shaped: Vec<(Glyph, bool)>) -> Vec<Glyph> {
     shaped.into_iter().map(|(g, _)| g).collect()
+}
+
+/// The glyphs of `shaped` (those whose mask shares a bit with `within`,
+/// or all for 0) a single substitution of `feature` under `script` gives
+/// back unchanged, counted as substituted, as HarfBuzz counts them: Noto
+/// Sans Soyombo's `pref` maps its initial RA to itself so that the RA is
+/// taken for a glyph drawn before the base.
+fn kept_by(
+    font: &oxideav_ttf::Font<'_>,
+    script: [u8; 4],
+    feature: &[u8; 4],
+    within: u32,
+    shaped: &mut [(Glyph, bool)],
+) {
+    let lookups: Vec<u16> = font
+        .gsub_features_for_script(script, None)
+        .into_iter()
+        .filter(|f| &f.tag == feature)
+        .flat_map(|f| f.lookup_indices)
+        .collect();
+    let unchanged = |(g, substituted): &&mut (Glyph, bool)| {
+        !*substituted && (within == 0 || g.mask & within != 0)
+    };
+    for (g, substituted) in shaped.iter_mut().filter(unchanged) {
+        *substituted = lookups.iter().any(|&lookup| {
+            font.gsub_apply_lookup_type_1(lookup, g.gid) == Some(g.gid)
+                && !font.lookup_skips_glyph(
+                    font.gsub_lookup_flags(lookup),
+                    font.gsub_lookup_mark_filtering_set(lookup),
+                    g.gid,
+                )
+        });
+    }
 }
 
 /// `glyphs` after the lookups of `features` (each with its mask, see

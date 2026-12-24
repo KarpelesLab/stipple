@@ -206,6 +206,9 @@ kthi-half-i: 𑂍𑂹𑂭𑂱
 [NotoSansNewa-Regular.ttf]
 newa-word: 𑐣𑐵𑐎𑑂𑐩𑐶
 newa-reph-pref-i: 𑐬𑑂𑐎𑑂𑐬𑐶
+[NotoSansSoyombo-Regular.ttf]
+soyo-repha-vowel: 𑪆𑩜𑩑
+soyo-broken-repha: 𑪆𑩑
 [NotoSansBrahmi-Regular.ttf]
 brah-brahmi: 𑀩𑁆𑀭𑀸𑀳𑁆𑀫𑀻
 brah-numbers: 𑁜𑁿𑁒 𑁒𑁿𑁓𑁿
