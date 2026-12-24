@@ -31,8 +31,13 @@
 //! a letter with no mark after it is decomposed only where no font of the
 //! chain has it (HarfBuzz decomposes one its font lacks): the next font of
 //! the chain draws it whole. Text with no mark, no jamo and no such letter
-//! is left as it is. A font shaped with Apple's `morx` table alone is
-//! normalized as Latin is, whatever the script, as HarfBuzz does.
+//! is left as it is.
+//!
+//! Which shaper's normalization applies is decided per font, as HarfBuzz
+//! decides it ([`Shaper::of`]): the Indic scripts and Myanmar in a font
+//! that lists their substitutions under the default script or Latin, say,
+//! are normalized as Latin is, and a font shaped with Apple's `morx` table
+//! alone, whatever the script.
 
 use intl::unicode::is_mark;
 use intl::unicode::script::Script;
@@ -50,22 +55,24 @@ pub(super) trait Fonts {
     /// Whether `font`'s `GPOS` places Hebrew marks (has a `mark` feature
     /// for the script).
     fn places_hebrew_marks(&mut self, font: u16) -> bool;
-    /// Whether `font` is shaped with Apple's `morx` table, whatever else it
-    /// has: HarfBuzz then normalizes it as it does Latin, whatever the
-    /// script (its `_hb_ot_shaper_dumber`).
-    fn shaped_by_morx(&mut self, font: u16) -> bool;
+    /// The shaper HarfBuzz shapes a run of `script` in `font` with: as its
+    /// substitutions decide ([`Shaper::of`]), but the default one for a
+    /// font shaped with Apple's `morx` table, whatever else it has (its
+    /// `_hb_ot_shaper_dumber`, which normalizes as the default one does).
+    fn shaper(&mut self, font: u16, script: Script) -> Shaper;
     /// Whether `font` has a glyph for `c` with no advance (HarfBuzz's
     /// `is_zero_width_char`).
     fn zero_width(&mut self, font: u16, c: char) -> bool;
 }
 
-/// Which of HarfBuzz's shapers a script goes through, as far as its
-/// normalization differs.
+/// Which of HarfBuzz's shapers a run goes through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Shaper {
     Default,
     Arabic,
     Hebrew,
+    /// Thai and Lao.
+    Thai,
     /// The nine Indic scripts.
     Indic,
     Khmer,
@@ -76,10 +83,38 @@ pub(super) enum Shaper {
 }
 
 impl Shaper {
-    pub(super) fn of(script: Script) -> Shaper {
+    /// The shaper HarfBuzz shapes a horizontal run of `script` with, in a
+    /// font whose substitutions it finds under the script tag `gsub`
+    /// (`hb_ot_shaper_categorize`; `None` where the font's `GSUB` lists
+    /// neither the script, nor the default script, nor Latin, or it has
+    /// none):
+    ///
+    /// - an Indic script, Myanmar or a script of the Universal Shaping
+    ///   Engine goes through the default shaper in a font that lists it
+    ///   under the default script (`DFLT`) or Latin, as a font made for no
+    ///   script in particular;
+    /// - an Indic script goes through the Universal Shaping Engine in a
+    ///   font that lists it under Microsoft's tag for it (`dev3`, `bng3` …);
+    /// - Myanmar goes through the default shaper too in a font that lists
+    ///   it under the tag from before Myanmar's shaping was specified
+    ///   (`mymr`, not `mym2`);
+    /// - Syriac goes through the default shaper in a font that lists it
+    ///   under the default script; Arabic, Thai, Lao, Hebrew, Hangul and
+    ///   Khmer each through their own, whatever the font lists.
+    ///
+    /// HarfBuzz 8.3 does the same, but for the scripts new in Unicode 16
+    /// and 17, which it shapes with its default shaper (see
+    /// [`super::universal::shapes`]).
+    pub(super) fn of(script: Script, gsub: Option<[u8; 4]>) -> Shaper {
+        let generic = matches!(gsub, Some(tag) if matches!(&tag, b"DFLT" | b"latn"));
         match script {
-            Script::Arabic | Script::Syriac => Shaper::Arabic,
+            Script::Arabic => Shaper::Arabic,
+            Script::Syriac if gsub == Some(*b"DFLT") => Shaper::Default,
+            Script::Syriac => Shaper::Arabic,
+            Script::Thai | Script::Lao => Shaper::Thai,
             Script::Hebrew => Shaper::Hebrew,
+            Script::Hangul => Shaper::Hangul,
+            Script::Khmer => Shaper::Khmer,
             Script::Devanagari
             | Script::Bengali
             | Script::Gurmukhi
@@ -88,11 +123,14 @@ impl Shaper {
             | Script::Tamil
             | Script::Telugu
             | Script::Kannada
-            | Script::Malayalam => Shaper::Indic,
-            Script::Khmer => Shaper::Khmer,
+            | Script::Malayalam => match gsub {
+                _ if generic => Shaper::Default,
+                Some([.., b'3']) => Shaper::Use,
+                _ => Shaper::Indic,
+            },
+            Script::Myanmar if generic || gsub == Some(*b"mymr") => Shaper::Default,
             Script::Myanmar => Shaper::Myanmar,
-            Script::Hangul => Shaper::Hangul,
-            s if super::universal::shapes(s) => Shaper::Use,
+            s if super::universal::shapes(s) && !generic => Shaper::Use,
             _ => Shaper::Default,
         }
     }
@@ -272,23 +310,26 @@ struct Char {
 
 /// The normalization of one run of text in one script.
 struct Normalizer<'a, F: Fonts> {
-    /// The shaper of the run's script.
+    /// The run's script.
+    run: Script,
+    /// The script's own shaper, the one it goes through in a font made for
+    /// it.
     script: Shaper,
     fonts: &'a mut F,
     out: Vec<Char>,
 }
 
 impl<F: Fonts> Normalizer<'_, F> {
-    /// The shaper text in `font` is normalized by: the script's, but the
-    /// default one for a font shaped with `morx`, as HarfBuzz's (Hebrew
-    /// too: a pointed letter in Raanana, New Peninim, Corsiva Hebrew or
-    /// Lucida Grande is the font's `morx` ligature, not a presentation
-    /// form it is composed into).
+    /// The shaper text in `font` is normalized by (see
+    /// [`Fonts::shaper`]): the default one for a font shaped with `morx`,
+    /// as HarfBuzz's (Hebrew too: a pointed letter in Raanana, New Peninim,
+    /// Corsiva Hebrew or Lucida Grande is the font's `morx` ligature, not a
+    /// presentation form it is composed into).
     fn shaper(&mut self, font: u16) -> Shaper {
-        if self.script != Shaper::Default && self.fonts.shaped_by_morx(font) {
+        if self.script == Shaper::Default {
             Shaper::Default
         } else {
-            self.script
+            self.fonts.shaper(font, self.run)
         }
     }
 
@@ -386,25 +427,22 @@ impl<F: Fonts> Normalizer<'_, F> {
 
 /// `chars`, a run of one script, normalized for the fonts that draw it
 /// (see the module's documentation), or `None` where that changes nothing.
-pub(super) fn normalize<F: Fonts>(
-    chars: &[char],
-    script: Script,
-    fonts: &mut F,
-) -> Option<Vec<char>> {
-    let script = Shaper::of(script);
-    if script == Shaper::Hangul {
+pub(super) fn normalize<F: Fonts>(chars: &[char], run: Script, fonts: &mut F) -> Option<Vec<char>> {
+    if Shaper::of(run, None) == Shaper::Hangul {
         // The Hangul shaper's jamo and tone marks first, then its
         // normalization, which composes nothing.
         let prepared = prepare_hangul(chars, fonts);
         let text = prepared.as_deref().unwrap_or(chars);
-        return normalize_run(text, script, fonts).or(prepared);
+        return normalize_run(text, run, fonts).or(prepared);
     }
-    normalize_run(chars, script, fonts)
+    normalize_run(chars, run, fonts)
 }
 
-/// [`normalize`] for a run whose shaper is `script`'s.
-fn normalize_run<F: Fonts>(chars: &[char], script: Shaper, fonts: &mut F) -> Option<Vec<char>> {
+/// [`normalize`] for a run of `run`.
+fn normalize_run<F: Fonts>(chars: &[char], run: Script, fonts: &mut F) -> Option<Vec<char>> {
+    let script = Shaper::of(run, None);
     let mut n = Normalizer {
+        run,
         script,
         fonts,
         out: Vec::new(),
@@ -676,6 +714,12 @@ const DOTTED_CIRCLE: char = '\u{25CC}';
 ///   dotted circle, where its font has one: after it, or before it for a
 ///   glyph with no advance.
 ///
+/// Whether HarfBuzz shapes Hangul in `font` with its Hangul shaper (not in
+/// a font shaped with `morx`).
+fn by_hangul(fonts: &mut impl Fonts, font: u16) -> bool {
+    fonts.shaper(font, Script::Hangul) == Shaper::Hangul
+}
+
 /// Not in a font shaped with `morx` alone, which HarfBuzz doesn't shape as
 /// Hangul. `None` where nothing changes.
 fn prepare_hangul(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
@@ -701,7 +745,7 @@ fn prepare_hangul(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
                     true => drawn_by,
                     false => fonts.font_for(u).unwrap_or(drawn_by),
                 };
-                if !fonts.shaped_by_morx(drawn_by) && !fonts.zero_width(font, u) {
+                if by_hangul(fonts, drawn_by) && !fonts.zero_width(font, u) {
                     out.insert(start, u);
                     changed = true;
                 } else {
@@ -709,7 +753,7 @@ fn prepare_hangul(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
                 }
             } else {
                 let font = fonts.font_for(u).unwrap_or(0);
-                if !fonts.shaped_by_morx(font) && fonts.has(font, DOTTED_CIRCLE) {
+                if by_hangul(fonts, font) && fonts.has(font, DOTTED_CIRCLE) {
                     match fonts.zero_width(font, u) {
                         true => out.extend([DOTTED_CIRCLE, u]),
                         false => out.extend([u, DOTTED_CIRCLE]),
@@ -731,7 +775,7 @@ fn prepare_hangul(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
             let len = if t.is_some() { 3 } else { 2 };
             let font = fonts.font_for(u);
             drawn_by = font.unwrap_or(0);
-            let morx = fonts.shaped_by_morx(drawn_by);
+            let morx = !by_hangul(fonts, drawn_by);
             if combining(u, L_BASE, L_COUNT)
                 && combining(v, V_BASE, V_COUNT)
                 && t.is_none_or(combining_t)
@@ -764,7 +808,7 @@ fn prepare_hangul(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
                 s % T_COUNT,
             );
             let font = fonts.font_for(u);
-            if font.is_some_and(|font| fonts.shaped_by_morx(font)) {
+            if font.is_some_and(|font| !by_hangul(fonts, font)) {
                 out.push(u);
                 i += 1;
                 continue;
@@ -786,7 +830,7 @@ fn prepare_hangul(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
                 let parts = [jamo(L_BASE + l), jamo(V_BASE + v), jamo(T_BASE + t)];
                 let parts = &parts[..if t == 0 { 2 } else { 3 }];
                 let by = font.or_else(|| fonts.font_for(parts[0])).unwrap_or(0);
-                if !fonts.shaped_by_morx(by) && parts.iter().all(|&c| fonts.has(by, c)) {
+                if by_hangul(fonts, by) && parts.iter().all(|&c| fonts.has(by, c)) {
                     out.extend_from_slice(parts);
                     changed = true;
                     i += 1;
@@ -837,8 +881,12 @@ mod tests {
         fn places_hebrew_marks(&mut self, font: u16) -> bool {
             self.0[usize::from(font)].1
         }
-        fn shaped_by_morx(&mut self, _: u16) -> bool {
-            self.1
+        fn shaper(&mut self, _: u16, script: Script) -> Shaper {
+            if self.1 {
+                Shaper::Default
+            } else {
+                Shaper::of(script, None)
+            }
         }
         /// The combining marks of a font that has them have no advance
         /// (U+302F's, say), the rest have one (U+302E's).

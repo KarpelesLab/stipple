@@ -1269,3 +1269,80 @@ fn a_ligature_of_a_letter_and_marks_has_no_parts() {
     assert!(!shape([1, 1], &[1, 1, 2]), "two letters");
     assert!(!shape([1, 2], &[2, 1]), "no ligature");
 }
+
+/// Which shaper a run goes through is its font's to decide, from the
+/// script tags its `GSUB` lists, as HarfBuzz decides it: a font for no
+/// script in particular (its features under the default script or Latin)
+/// gets the default shaper, which puts nothing in another order; one that
+/// lists an Indic script under `dev3` the Universal Shaping Engine, which
+/// takes a mark's advance away where the Indic shaper keeps it; Myanmar
+/// under `mymr` the default shaper too; Khmer its own whatever it lists.
+#[test]
+fn the_fonts_script_tags_pick_the_shaper() {
+    let shaped = |chars: [char; 2], script: &[u8; 4]| {
+        let tables = vec![(b"GDEF", gdef()), (b"GSUB", layout_table(script, &[]))];
+        let run = font(chars, tables).shaped(&chars.iter().collect::<String>(), 100.0);
+        let ids: Vec<u16> = run.iter().map(|g| g.glyph_id).collect();
+        let advances: Vec<f32> = run.iter().map(|g| g.x_advance).collect();
+        (ids, advances)
+    };
+    // Devanagari KA and its vowel sign I (classed as a mark), which the
+    // Indic shaper and the Universal Shaping Engine draw first.
+    let ki = ['\u{915}', '\u{93F}'];
+    for tag in [b"dev2", b"deva", b"dflt"] {
+        assert_eq!(shaped(ki, tag), (vec![2, 1], vec![80.0, 80.0]), "{tag:?}");
+    }
+    assert_eq!(shaped(ki, b"dev3"), (vec![2, 1], vec![0.0, 80.0]));
+    assert_eq!(shaped(ki, b"DFLT").0, [1, 2]);
+    assert_eq!(shaped(ki, b"latn").0, [1, 2]);
+    // Myanmar KA and its vowel sign E, drawn first by its shaper.
+    let ke = ['\u{1000}', '\u{1031}'];
+    assert_eq!(shaped(ke, b"mym2").0, [2, 1]);
+    assert_eq!(shaped(ke, b"mymr").0, [1, 2]);
+    assert_eq!(shaped(ke, b"DFLT").0, [1, 2]);
+    // Khmer KA and its vowel sign E.
+    let khmer = ['\u{1780}', '\u{17C1}'];
+    assert_eq!(shaped(khmer, b"khmr").0, [2, 1]);
+    assert_eq!(shaped(khmer, b"DFLT").0, [2, 1]);
+    // Sinhala KA and its vowel sign KOMBUVA, by the Universal Shaping
+    // Engine but in a font for no script.
+    let ke = ['\u{D9A}', '\u{DD9}'];
+    assert_eq!(shaped(ke, b"sinh").0, [2, 1]);
+    assert_eq!(shaped(ke, b"latn").0, [1, 2]);
+}
+
+/// The script tags a `GSUB` lists are read from its script list, and
+/// HarfBuzz's picks the run's own first (an Indic script's `dev3` before
+/// its `dev2`), then the default script, then Latin.
+#[test]
+fn the_script_tag_is_picked_as_harfbuzz_picks_it() {
+    let gsub = layout_table(b"dev2", &[]);
+    assert_eq!(script_list_tags(&gsub), [*b"dev2"]);
+    assert_eq!(script_list_tags(&[]), Vec::<[u8; 4]>::new());
+    let face = |tags: &[&[u8; 4]]| FaceShaping {
+        gsub_scripts: tags.iter().map(|&&t| t).collect(),
+        ..FaceShaping::default()
+    };
+    let deva = script_tags(Script::Devanagari);
+    assert_eq!(
+        face(&[b"DFLT", b"dev2", b"dev3"]).gsub_script(deva),
+        Some(*b"dev3")
+    );
+    assert_eq!(face(&[b"DFLT", b"deva"]).gsub_script(deva), Some(*b"deva"));
+    assert_eq!(face(&[b"latn", b"cyrl"]).gsub_script(deva), Some(*b"latn"));
+    assert_eq!(face(&[b"cyrl"]).gsub_script(deva), None);
+    assert_eq!(face(&[b"cyrl"]).shaper(Script::Devanagari), Shaper::Indic);
+    assert_eq!(face(&[b"DFLT"]).shaper(Script::Devanagari), Shaper::Default);
+    assert_eq!(face(&[b"knd3"]).shaper(Script::Kannada), Shaper::Use);
+    assert_eq!(face(&[b"mymr"]).shaper(Script::Myanmar), Shaper::Default);
+    assert_eq!(
+        face(&[b"mym2", b"mymr"]).shaper(Script::Myanmar),
+        Shaper::Myanmar
+    );
+    assert_eq!(face(&[b"DFLT"]).shaper(Script::Khmer), Shaper::Khmer);
+    assert_eq!(face(&[b"DFLT"]).shaper(Script::Syriac), Shaper::Default);
+    assert_eq!(face(&[b"latn"]).shaper(Script::Syriac), Shaper::Arabic);
+    assert_eq!(face(&[b"DFLT"]).shaper(Script::Arabic), Shaper::Arabic);
+    assert_eq!(face(&[b"DFLT"]).shaper(Script::Balinese), Shaper::Default);
+    assert_eq!(face(&[]).shaper(Script::Balinese), Shaper::Use);
+}

@@ -49,6 +49,17 @@
 //!   repha after its base, a vowel sign drawn before the base before it.
 //! - Myanmar, put in the order it is drawn ([`shape_myanmar`]).
 //!
+//! Which of those a run of these scripts goes through is the font's to
+//! decide, as HarfBuzz decides it, from the script tags its `GSUB` lists
+//! ([`Shaper::of`]): a font that lists an Indic script, Myanmar or a
+//! script of the Universal Shaping Engine under the default script or
+//! Latin (Myanmar under `mymr` too) gets HarfBuzz's default shaper, no
+//! syllable reordered ([`shape_default`]); one that lists an Indic script
+//! under Microsoft's `dev3`, `bng3` … the Universal Shaping Engine. The
+//! Indic shaper and that engine first put a dotted circle before a vowel
+//! sign that would look like another vowel with the vowel before it
+//! ([`vowels`]).
+//!
 //! Before any of that, each run is normalized for the fonts that draw it
 //! ([`normalize`]): a letter and its accents written apart composed into the
 //! font's letter for both, marks put in HarfBuzz's order, two-part vowel
@@ -94,6 +105,8 @@ mod normalize;
 mod universal;
 #[path = "vowels.rs"]
 mod vowels;
+
+use normalize::Shaper;
 
 /// The default-on substitution features applied to the whole of a run,
 /// stage by stage, each stage's lookups (of whatever type) in the font's
@@ -178,6 +191,9 @@ struct FaceShaping {
     /// lose them before positioning is shaped in it: `None` where its marks
     /// have none.
     early: std::sync::OnceLock<Option<SharedFont>>,
+    /// The script tags its `GSUB` lists, which decide what HarfBuzz shapes
+    /// each script with in it (see [`FaceShaping::shaper`]).
+    gsub_scripts: Vec<[u8; 4]>,
 }
 
 /// Which of a face's tables position its glyphs, as HarfBuzz decides it
@@ -295,6 +311,24 @@ fn kern_kind(kern: &[u8]) -> (bool, bool, bool) {
 }
 
 impl FaceShaping {
+    /// The script tag HarfBuzz reads the substitutions of a run whose
+    /// script goes by `tags` under (`hb_ot_layout_table_select_script`):
+    /// the first of them the face's `GSUB` lists, else the default script,
+    /// else Latin. `None` where it lists none of them, or has no `GSUB`.
+    fn gsub_script(&self, tags: &[[u8; 4]]) -> Option<[u8; 4]> {
+        const LAST: &[[u8; 4]] = &[*b"DFLT", *b"dflt", *b"latn"];
+        tags.iter()
+            .chain(LAST)
+            .find(|tag| self.gsub_scripts.contains(tag))
+            .copied()
+    }
+
+    /// The shaper HarfBuzz shapes a run of `script` with in this face, as
+    /// the script tags of its `GSUB` decide ([`Shaper::of`]), `morx` aside.
+    fn shaper(&self, script: Script) -> Shaper {
+        Shaper::of(script, self.gsub_script(script_tags(script)))
+    }
+
     /// `f` with `face`'s font: the kept one, which has what shaping reads
     /// and remembers what it worked out for the run before.
     fn with_font<R>(&self, face: &Face, f: impl FnOnce(&oxideav_ttf::Font<'_>) -> R) -> Option<R> {
@@ -625,9 +659,49 @@ const POSITION_FEATURES: &[[u8; 4]] = &[
     *b"kern", *b"mark", *b"mkmk", *b"curs", *b"dist", *b"abvm", *b"blwm",
 ];
 
+/// The script tags of a `GSUB` or `GPOS` table's script list (none for a
+/// table that can't be read).
+fn script_list_tags(table: &[u8]) -> Vec<[u8; 4]> {
+    let be16 = |at: usize| {
+        table
+            .get(at..at + 2)
+            .map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+    };
+    let list = be16(4);
+    if list == 0 {
+        return Vec::new();
+    }
+    (0..be16(list))
+        .map_while(|i| {
+            let at = list + 2 + 6 * i;
+            table.get(at..at + 4)?.try_into().ok()
+        })
+        .collect()
+}
+
+/// The OpenType tags HarfBuzz looks a script's features up by, in order
+/// (`hb_ot_all_tags_from_script`): an Indic script's tag for Microsoft's
+/// Universal Shaping Engine (`dev3`, `bng3` …) before its own two.
+fn script_tags(script: Script) -> &'static [[u8; 4]] {
+    match script {
+        Script::Devanagari => const { &[*b"dev3", *b"dev2", *b"deva"] },
+        Script::Bengali => const { &[*b"bng3", *b"bng2", *b"beng"] },
+        Script::Gurmukhi => const { &[*b"gur3", *b"gur2", *b"guru"] },
+        Script::Gujarati => const { &[*b"gjr3", *b"gjr2", *b"gujr"] },
+        Script::Oriya => const { &[*b"ory3", *b"ory2", *b"orya"] },
+        Script::Tamil => const { &[*b"tml3", *b"tml2", *b"taml"] },
+        Script::Telugu => const { &[*b"tel3", *b"tel2", *b"telu"] },
+        Script::Kannada => const { &[*b"knd3", *b"knd2", *b"knda"] },
+        Script::Malayalam => const { &[*b"mlm3", *b"mlm2", *b"mlym"] },
+        _ => ot_script_tags(script),
+    }
+}
+
 /// What a run of one script is positioned as.
 #[derive(Clone, Copy)]
 struct RunKind {
+    /// Its script.
+    script: Script,
     /// The OpenType tags its script goes by, newest first.
     tags: &'static [[u8; 4]],
     /// Whether it is drawn right to left: the caller reverses the glyphs
@@ -661,6 +735,7 @@ enum FallbackMarks {
 impl RunKind {
     /// Latin, or text of no script (digits, punctuation, symbols).
     const LATIN: RunKind = RunKind {
+        script: Script::Latin,
         tags: &[*b"latn"],
         rtl: false,
         spacing_marks: false,
@@ -669,6 +744,7 @@ impl RunKind {
 
     /// An emoji sequence: no script.
     const EMOJI: RunKind = RunKind {
+        script: Script::Common,
         tags: &[*b"DFLT"],
         rtl: false,
         spacing_marks: false,
@@ -678,7 +754,8 @@ impl RunKind {
     /// `piece`, a run of `script`.
     fn of(script: Script, piece: &str) -> RunKind {
         RunKind {
-            tags: ot_script_tags(script),
+            script,
+            tags: script_tags(script),
             rtl: piece
                 .chars()
                 .any(|c| matches!(bidi_class(c), BidiClass::R | BidiClass::AL)),
@@ -697,14 +774,11 @@ impl RunKind {
                     | Script::Khmer
                     | Script::Hangul
             ),
-            fallback_marks: match normalize::Shaper::of(script) {
-                _ if matches!(script, Script::Thai | Script::Lao) => FallbackMarks::No,
-                normalize::Shaper::Khmer => FallbackMarks::No,
+            fallback_marks: match Shaper::of(script, None) {
+                Shaper::Thai | Shaper::Khmer => FallbackMarks::No,
                 // Hangul's since HarfBuzz 12.2 (8.3 placed none).
-                normalize::Shaper::Hangul => FallbackMarks::Yes,
-                normalize::Shaper::Indic | normalize::Shaper::Myanmar | normalize::Shaper::Use => {
-                    FallbackMarks::WithoutScript
-                }
+                Shaper::Hangul => FallbackMarks::Yes,
+                Shaper::Indic | Shaper::Myanmar | Shaper::Use => FallbackMarks::WithoutScript,
                 _ => FallbackMarks::Yes,
             },
         }
@@ -716,13 +790,9 @@ impl RunKind {
         match self.fallback_marks {
             FallbackMarks::Yes => true,
             FallbackMarks::No => false,
-            // The default shaper, which HarfBuzz takes where the script
-            // the font's substitutions are found under is the default or
-            // Latin.
-            FallbackMarks::WithoutScript => tables
-                .gsub
-                .as_ref()
-                .is_some_and(|(tag, _)| matches!(tag, b"DFLT" | b"latn" | b"mymr")),
+            // Where the font's script tags send the run through the
+            // default shaper.
+            FallbackMarks::WithoutScript => tables.shaper == Shaper::Default,
         }
     }
 }
@@ -730,26 +800,34 @@ impl RunKind {
 /// What a face's layout tables have for a run's script.
 struct Tables {
     /// The script tag its substitutions go by, and the features listed
-    /// there.
+    /// there; `None` where none are.
     gsub: Option<([u8; 4], Vec<[u8; 4]>)>,
     /// The script tag its positioning goes by.
     gpos: [u8; 4],
+    /// The shaper HarfBuzz shapes the run with in this face, as the script
+    /// tag of its substitutions decides ([`FaceShaping::shaper`]).
+    shaper: Shaper,
 }
 
 impl Tables {
     /// A font lists its features per script: the run's own (by one of its
     /// tags), else the default script's, else Latin's (what fonts made
-    /// before `DFLT` list everything under). Each table is asked on its
+    /// before `DFLT` list everything under). Its substitutions are those
+    /// listed under the first of these its `GSUB` has, as HarfBuzz picks
+    /// it ([`FaceShaping::gsub_script`]); its positioning those of the
+    /// first its `GPOS` lists features under. Each table is asked on its
     /// own: a font can have a script in one and not the other.
-    fn of(font: &oxideav_ttf::Font<'_>, kind: RunKind) -> Tables {
+    fn of(font: &oxideav_ttf::Font<'_>, info: &FaceShaping, kind: RunKind) -> Tables {
         const LAST: &[[u8; 4]] = &[*b"DFLT", *b"dflt", *b"latn"];
         let candidates = || kind.tags.iter().chain(LAST).copied();
-        let gsub = candidates()
+        let script = info.gsub_script(kind.tags);
+        let gsub = script
             .map(|tag| (tag, font.gsub_features_for_script(tag, None)))
-            .find(|(_, features)| !features.is_empty())
+            .filter(|(_, features)| !features.is_empty())
             .map(|(tag, features)| (tag, features.iter().map(|f| f.tag).collect()));
         Tables {
             gsub,
+            shaper: Shaper::of(kind.script, script),
             gpos: candidates()
                 .find(|&tag| !font.gpos_features_for_script(tag, None).is_empty())
                 .unwrap_or(*b"DFLT"),
@@ -1461,6 +1539,7 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                 would: Mutex::default(),
                 marks: plan,
                 early: Default::default(),
+                gsub_scripts: table(b"GSUB").map(script_list_tags).unwrap_or_default(),
             }
         })
         .unwrap_or_default();
@@ -1574,6 +1653,20 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         let len: usize = chars[run.start..run.end].iter().map(|c| c.len_utf8()).sum();
         let piece = &text[at..at + len];
         at += len;
+        if has_shaper(run.script) {
+            // Each stretch with the shaper its faces send it to.
+            let run_chars = &chars[run.start..run.end];
+            let mut before = run.start.checked_sub(1).map(|at| chars[at]);
+            let mut start = 0;
+            for (end, shaper) in shapers(&mut faces, run_chars, run.script) {
+                let part = &run_chars[start..end];
+                let args = (run.script, shaper, before, size_px);
+                out.append(&mut shape_complex(chain, &mut faces, part, args));
+                before = part.last().copied();
+                start = end;
+            }
+            continue;
+        }
         // Thai SARA AM split (not in a font shaped with `morx`, whose
         // own tables split it), then the run normalized for its fonts, as
         // HarfBuzz does before it looks at the font's lookups.
@@ -1581,7 +1674,7 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             Script::Thai | Script::Lao => split_sara_am(piece, |am, parts| {
                 has_parts(chain, am, &parts) && !drawn_by_morx(chain, am)
             }),
-            _ => constrained(chain, &chars[run.start..run.end], run.script),
+            _ => None,
         };
         let normalized = match &split {
             Some(split) => {
@@ -1595,27 +1688,8 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             out.append(&mut run);
             continue;
         }
-        if run.script == Script::Myanmar
-            && let Some(mut run) = shape_myanmar(chain, piece, size_px)
-        {
-            out.append(&mut run);
-            continue;
-        }
-        if universal::shapes(run.script)
-            && let Some(mut run) = universal::shape(chain, piece, run.script, size_px)
-        {
-            out.append(&mut run);
-            continue;
-        }
         if joining::joins(run.script)
             && let Some(mut run) = shape_joining(chain, piece, run.script, size_px)
-        {
-            out.append(&mut run);
-            continue;
-        }
-        let before = run.start.checked_sub(1).map(|at| chars[at]);
-        if (indic::shapes(run.script) || run.script == Script::Khmer)
-            && let Some(mut run) = shape_indic(chain, piece, run.script, size_px, before)
         {
             out.append(&mut run);
             continue;
@@ -1645,20 +1719,159 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
     out
 }
 
-/// `chars`, a run of `script`, with its vowels [constrained](vowels) as
-/// HarfBuzz's Indic shaper and its Universal Shaping Engine constrain them
-/// before they normalize the text, but in a font shaped with `morx`.
-/// `None` where nothing changes.
-fn constrained(chain: &FaceChain, chars: &[char], script: Script) -> Option<String> {
-    use normalize::Shaper;
-    if !matches!(normalize::Shaper::of(script), Shaper::Indic | Shaper::Use)
-        || chars.first().is_some_and(|&c| drawn_by_morx(chain, c))
-    {
-        return None;
+/// Whether `script` is shaped in syllables by a shaper of its own: the
+/// Indic scripts, Khmer, Myanmar and the scripts of the Universal Shaping
+/// Engine. Which of HarfBuzz's shapers a run of one goes through, each
+/// font decides ([`Faces::shaper`]).
+fn has_shaper(script: Script) -> bool {
+    indic::shapes(script)
+        || matches!(script, Script::Khmer | Script::Myanmar)
+        || universal::shapes(script)
+}
+
+/// The stretches of `chars`, a run of `script` (one that [has a
+/// shaper](has_shaper)), each with the shaper HarfBuzz would shape it with
+/// in the faces that draw it ([`Faces::shaper`]): each stretch's end and
+/// shaper. A stretch begins at a letter of the script whose face (the
+/// first that has it) has another shaper than the one before; what goes
+/// with a letter (a mark, a space, a digit) stays in its stretch, and so
+/// does a letter no face has. One stretch, of the script's own shaper,
+/// where no face has any of its letters.
+fn shapers(faces: &mut Faces<'_>, chars: &[char], script: Script) -> Vec<(usize, Shaper)> {
+    let mut out: Vec<(usize, Shaper)> = Vec::new();
+    let mut last: Option<(u16, Shaper)> = None;
+    for (i, &c) in chars.iter().enumerate() {
+        if intl::unicode::is_mark(c) || intl::unicode::script::script(c) != script {
+            continue;
+        }
+        let Some((idx, _)) = faces.first_with(c) else {
+            continue;
+        };
+        let shaper = match last {
+            Some((face, shaper)) if face == idx => shaper,
+            _ => faces.shaper(idx, script),
+        };
+        last = Some((idx, shaper));
+        match out.last_mut() {
+            Some((_, current)) if *current == shaper => {}
+            Some((end, _)) => {
+                *end = i;
+                out.push((chars.len(), shaper));
+            }
+            None => out.push((chars.len(), shaper)),
+        }
     }
-    let mut out = chars.to_vec();
-    vowels::constrain(&mut out, script);
-    (out.len() != chars.len()).then(|| out.into_iter().collect())
+    if out.is_empty() {
+        out.push((chars.len(), Shaper::of(script, None)));
+    }
+    out
+}
+
+/// A stretch of a run (see [`shapers`]), `chars`, shaped as HarfBuzz's
+/// `shaper` shapes it (`args`: the run's script, the shaper, the character
+/// before the stretch, if any, and the text size): its vowels
+/// [constrained](vowels) where the shaper does it (the Indic shaper's
+/// and the Universal Shaping Engine's), then normalized for its fonts
+/// ([`normalize`]), then, but where faces shaped with `morx` draw it
+/// ([`shape_aat`]), each syllable put in order ([`shape_myanmar`],
+/// [`universal::shape`], [`shape_indic`]), or, for the default shaper,
+/// not ([`shape_default`]).
+fn shape_complex(
+    chain: &FaceChain,
+    faces: &mut Faces<'_>,
+    chars: &[char],
+    (script, shaper, before, size_px): (Script, Shaper, Option<char>, f32),
+) -> Vec<PositionedGlyph> {
+    let mut chars = chars.to_vec();
+    if matches!(shaper, Shaper::Indic | Shaper::Use) {
+        vowels::constrain(&mut chars, script);
+    }
+    if let Some(normalized) = normalize::normalize(&chars, script, faces) {
+        chars = normalized;
+    }
+    let piece: String = chars.into_iter().collect();
+    if let Some(run) = shape_aat(chain, faces, &piece, script, size_px) {
+        return run;
+    }
+    let run = match shaper {
+        Shaper::Myanmar => shape_myanmar(chain, &piece, size_px),
+        Shaper::Use => universal::shape(chain, &piece, script, size_px),
+        Shaper::Indic | Shaper::Khmer => shape_indic(chain, &piece, script, size_px, before),
+        _ => shape_default(chain, &piece, script, size_px),
+    };
+    run.unwrap_or_else(|| chain.shape(&piece, size_px).unwrap_or_default())
+}
+
+/// The substitution features of HarfBuzz's default shaper, applied
+/// together with the positioning (see [`position`]).
+const DEFAULT_FEATURES: &[([u8; 4], u32)] = &[
+    (*b"ccmp", 0),
+    (*b"locl", 0),
+    (*b"rlig", 0),
+    (*b"calt", 0),
+    (*b"clig", 0),
+    (*b"liga", 0),
+    (*b"rclt", 0),
+];
+
+/// A run of a script with a shaper of its own that HarfBuzz shapes with
+/// its default shaper in the faces that draw it (see [`Shaper::of`]): an
+/// Indic script, Myanmar or a script of the Universal Shaping Engine in a
+/// font that lists it under the default script or Latin, Myanmar in one
+/// that lists it under `mymr`, any of them in a font shaped with `morx`.
+/// Its characters mapped to glyphs as they come ([`map_chars`]), with no
+/// syllable put in order nor dotted circle put in, and given the default
+/// shaper's features alone ([`DEFAULT_FEATURES`]), those of a face with
+/// `morx` its `morx`. `None` if a face can't be read.
+fn shape_default(
+    chain: &FaceChain,
+    piece: &str,
+    script: Script,
+    size_px: f32,
+) -> Option<Vec<PositionedGlyph>> {
+    let chars: Vec<char> = piece.chars().collect();
+    let mut faces = Faces::new(chain);
+    let mapped = map_chars(&mut faces, &chars);
+    let kind = RunKind::of(script, piece);
+    let mut out = Vec::with_capacity(chars.len());
+    let mut start = 0;
+    while start < mapped.len() {
+        let face_idx = mapped[start].0;
+        let end = mapped[start..]
+            .iter()
+            .position(|g| g.0 != face_idx)
+            .map_or(mapped.len(), |n| start + n);
+        let info = faces.info(face_idx);
+        let run = info.with_font(chain.face(face_idx), |font| {
+            if info.morx.is_some() {
+                // Through the font's `morx`, as `shape_aat` shapes it.
+                let gids: Vec<u16> = mapped[start..end].iter().map(|g| g.1).collect();
+                let tags = ignorable_tags_of(&chars[start..end]);
+                return shape_syllables(font, &gids, &tags, size_px, face_idx, &info, kind);
+            }
+            let tables = Tables::of(font, &info, kind);
+            let glyphs: Vec<Glyph> = (start..end)
+                .map(|i| Glyph {
+                    gid: mapped[i].1,
+                    from: i as u32,
+                    ..Glyph::default()
+                })
+                .collect();
+            // The default shaper takes away a mark's advance (an Indic
+            // script's spacing vowel signs' too, which its own shaper keeps).
+            let kind = RunKind {
+                spacing_marks: false,
+                ..kind
+            };
+            let last = DEFAULT_FEATURES;
+            finish(
+                font, &glyphs, last, &tables, &chars, &mapped, kind, size_px, face_idx, &info,
+            )
+        })?;
+        out.extend(run);
+        start = end;
+    }
+    Some(out)
 }
 
 /// Whether a character continues the grapheme of the one before, for
@@ -2109,7 +2322,7 @@ fn shape_syllables(
     kind: RunKind,
 ) -> Vec<PositionedGlyph> {
     let scale = size_px / font.units_per_em().max(1) as f32;
-    let tables = Tables::of(font, kind);
+    let tables = Tables::of(font, info, kind);
     let tracking = info.tracking_at(size_px);
     if let Some(morx) = &info.morx {
         let shaped = super::morx::apply(morx, font.glyph_count(), gids, kind.rtl);
@@ -2364,6 +2577,18 @@ impl<'a> Faces<'a> {
     fn first_with(&mut self, c: char) -> Option<(u16, u16)> {
         (0..self.chain.len() as u16).find_map(|idx| Some((idx, self.glyph(idx, c)?)))
     }
+
+    /// The shaper HarfBuzz shapes a run of `script` with in face `idx`: as
+    /// its script tags decide ([`FaceShaping::shaper`]), but the default
+    /// one for a face shaped with `morx` (HarfBuzz's `_hb_ot_shaper_dumber`,
+    /// which applies the default shaper's normalization and its `morx`).
+    fn shaper(&mut self, idx: u16, script: Script) -> Shaper {
+        let info = self.info(idx);
+        match info.morx {
+            Some(_) => Shaper::Default,
+            None => info.shaper(script),
+        }
+    }
 }
 
 impl normalize::Fonts for Faces<'_> {
@@ -2379,6 +2604,7 @@ impl normalize::Fonts for Faces<'_> {
     /// Hebrew by (HarfBuzz's `has_gpos_mark`).
     fn places_hebrew_marks(&mut self, font: u16) -> bool {
         const HEBREW: RunKind = RunKind {
+            script: Script::Hebrew,
             tags: &[*b"hebr"],
             rtl: true,
             spacing_marks: false,
@@ -2386,7 +2612,7 @@ impl normalize::Fonts for Faces<'_> {
         };
         let info = self.info(font);
         info.with_font(self.chain.face(font), |f| {
-            let script = Tables::of(f, HEBREW).gpos;
+            let script = Tables::of(f, &info, HEBREW).gpos;
             f.gpos_features_for_script(script, None)
                 .iter()
                 .any(|feature| feature.tag == *b"mark")
@@ -2394,8 +2620,8 @@ impl normalize::Fonts for Faces<'_> {
         .unwrap_or(false)
     }
 
-    fn shaped_by_morx(&mut self, font: u16) -> bool {
-        self.info(font).morx.is_some()
+    fn shaper(&mut self, font: u16, script: Script) -> Shaper {
+        Faces::shaper(self, font, script)
     }
 
     fn zero_width(&mut self, font: u16, c: char) -> bool {
@@ -2610,7 +2836,7 @@ fn shape_joining(
             .collect();
         let info = faces.info(face_idx);
         let run = info.with_font(chain.face(face_idx), |font| {
-            let tables = Tables::of(font, kind);
+            let tables = Tables::of(font, &info, kind);
             if info.morx.is_some() {
                 // Through the font's `morx`, as `shape_aat` shapes it.
                 let gids: Vec<u16> = glyphs.iter().map(|g| g.gid).collect();
@@ -2770,7 +2996,7 @@ fn shape_indic(
                 let tags = ignorable_tags_of(&of);
                 return shape_syllables(font, &gids, &tags, size_px, face_idx, &info, kind);
             }
-            let tables = Tables::of(font, kind);
+            let tables = Tables::of(font, &info, kind);
             let (shaped, last) = match khmer {
                 true => (khmer::shape(font, &tables, run), khmer::LAST),
                 false => (indic::shape(font, &tables, &info, run, script), indic::LAST),

@@ -3,8 +3,9 @@
 //! (`hb-ot-shaper-use-table.hh`, which its `gen-use-table.py` makes from
 //! Unicode's `IndicSyllabicCategory.txt` and `IndicPositionalCategory.txt`
 //! and Microsoft's overrides of them), for the characters of the scripts
-//! it shapes so ([`super::shapes`]) and of the Common and Inherited
-//! scripts. A character of any other script takes the category of the
+//! it shapes so ([`super::shapes`]), of the Indic scripts (which it shapes
+//! in a font made for it, see [`super::super::Shaper::of`]) and of the
+//! Common and Inherited scripts. A character of any other script takes the category of the
 //! range it falls in: no run of those scripts holds one.
 //!
 //! Made by printing `hb_use_get_category` for every code point (a C++
@@ -17,7 +18,7 @@ use super::*;
 /// The categories, a range each, in code point order: its first character
 /// and its category, `first << 8 | category`. A range ends where the next
 /// starts.
-pub(super) static RANGES: [u32; 843] = packed(&LIST);
+pub(super) static RANGES: [u32; 1019] = packed(&LIST);
 
 const fn packed<const N: usize>(list: &[(u32, u8); N]) -> [u32; N] {
     let mut out = [0; N];
@@ -30,13 +31,41 @@ const fn packed<const N: usize>(list: &[(u32, u8); N]) -> [u32; N] {
 }
 
 #[rustfmt::skip]
-const LIST: [(u32, u8); 843] = [
+const LIST: [(u32, u8); 1019] = [
     (0x0000, O), (0x0020, SP), (0x0021, O), (0x002D, GB), (0x002E, O), (0x0030, B), (0x003A, O),
     (0x005B, SB), (0x005C, O), (0x005D, SE), (0x005E, O), (0x007B, SB), (0x007C, O), (0x007D, SE),
     (0x007E, O), (0x00A0, GB), (0x00A1, O), (0x00AD, WJ), (0x00AE, O), (0x00B2, FMPST), (0x00B4, O),
     (0x00D7, GB), (0x00F7, O), (0x034F, CGJ), (0x0350, O), (0x0640, B), (0x064B, O), (0x07CA, B),
     (0x07EB, VMABV), (0x07F4, O), (0x07FA, B), (0x07FD, VMABV), (0x07FE, O), (0x0840, B),
-    (0x0859, CMBLW), (0x085E, O), (0x0951, VMABV), (0x0952, VMBLW), (0x0953, O), (0x0D81, VMABV),
+    (0x0859, CMBLW), (0x085E, O), (0x0900, VMABV), (0x0903, VMPST), (0x0904, B), (0x093A, VABV),
+    (0x093B, VPST), (0x093C, CMBLW), (0x093D, B), (0x093E, VPST), (0x093F, VPRE), (0x0940, VPST),
+    (0x0941, VBLW), (0x0945, VABV), (0x0949, VPST), (0x094D, H), (0x094E, VPRE), (0x094F, VPST),
+    (0x0950, O), (0x0951, VMABV), (0x0952, VMBLW), (0x0953, O), (0x0955, VABV), (0x0956, VBLW),
+    (0x0958, B), (0x0962, VBLW), (0x0964, O), (0x0966, B), (0x0970, O), (0x0972, B), (0x0980, GB),
+    (0x0981, VMABV), (0x0982, VMPST), (0x0985, B), (0x09BC, CMBLW), (0x09BD, B), (0x09BE, VPST),
+    (0x09BF, VPRE), (0x09C0, VPST), (0x09C1, VBLW), (0x09C7, VPRE), (0x09CD, H), (0x09CE, O),
+    (0x09D7, VPST), (0x09DC, B), (0x09E2, VBLW), (0x09E6, B), (0x09F2, O), (0x09FC, B), (0x09FD, O),
+    (0x09FE, FMABV), (0x0A01, VMABV), (0x0A03, VMPST), (0x0A05, B), (0x0A3C, CMBLW), (0x0A3E, VPST),
+    (0x0A3F, VPRE), (0x0A40, VPST), (0x0A41, VBLW), (0x0A47, VABV), (0x0A4D, H), (0x0A51, VMBLW),
+    (0x0A59, B), (0x0A70, VMABV), (0x0A71, CMABV), (0x0A72, GB), (0x0A74, O), (0x0A75, MBLW),
+    (0x0A76, O), (0x0A81, VMABV), (0x0A83, VMPST), (0x0A85, B), (0x0ABC, CMBLW), (0x0ABD, B),
+    (0x0ABE, VPST), (0x0ABF, VPRE), (0x0AC0, VPST), (0x0AC1, VBLW), (0x0AC5, VABV), (0x0ACB, VPST),
+    (0x0ACD, H), (0x0AD0, O), (0x0AE0, B), (0x0AE2, VBLW), (0x0AE6, B), (0x0AF0, O), (0x0AF9, B),
+    (0x0AFA, VMABV), (0x0AFB, CMABV), (0x0AFC, VMABV), (0x0AFD, CMABV), (0x0B01, VMABV),
+    (0x0B02, VMPST), (0x0B05, B), (0x0B3C, CMBLW), (0x0B3D, B), (0x0B3E, VPST), (0x0B3F, VABV),
+    (0x0B40, VPST), (0x0B41, VBLW), (0x0B47, VPRE), (0x0B4D, H), (0x0B55, VABV), (0x0B5C, B),
+    (0x0B62, VBLW), (0x0B66, B), (0x0B70, O), (0x0B71, B), (0x0B72, O), (0x0B82, VMABV),
+    (0x0B83, O), (0x0B85, B), (0x0BBE, VPST), (0x0BC0, VABV), (0x0BC1, VPST), (0x0BC6, VPRE),
+    (0x0BCD, H), (0x0BD0, O), (0x0BD7, VPST), (0x0BE6, B), (0x0BF0, O), (0x0C00, VMABV),
+    (0x0C01, VMPST), (0x0C04, VMABV), (0x0C05, B), (0x0C3C, CMBLW), (0x0C3D, B), (0x0C3E, VABV),
+    (0x0C41, VPST), (0x0C46, VABV), (0x0C4D, H), (0x0C55, VABV), (0x0C56, VBLW), (0x0C58, B),
+    (0x0C5C, O), (0x0C60, B), (0x0C62, VBLW), (0x0C66, B), (0x0C77, O), (0x0C80, B),
+    (0x0C81, VMABV), (0x0C82, VMPST), (0x0C84, O), (0x0C85, B), (0x0CBC, CMBLW), (0x0CBD, B),
+    (0x0CBE, VPST), (0x0CBF, VABV), (0x0CC1, VPST), (0x0CC6, VABV), (0x0CCD, H), (0x0CD5, VPST),
+    (0x0CDC, O), (0x0CDE, B), (0x0CE2, VBLW), (0x0CE6, B), (0x0CF1, CS), (0x0CF3, VMPST),
+    (0x0D00, VMABV), (0x0D02, VMPST), (0x0D04, B), (0x0D3B, VABV), (0x0D3D, B), (0x0D3E, VPST),
+    (0x0D41, VBLW), (0x0D46, VPRE), (0x0D4D, H), (0x0D4E, R), (0x0D4F, O), (0x0D57, VPST),
+    (0x0D58, O), (0x0D5F, B), (0x0D62, VBLW), (0x0D66, B), (0x0D70, O), (0x0D81, VMABV),
     (0x0D82, VMPST), (0x0D85, B), (0x0DCA, HVM), (0x0DCF, VPST), (0x0DD2, VABV), (0x0DD4, VBLW),
     (0x0DD8, VPST), (0x0DD9, VPRE), (0x0DDF, VPST), (0x0DE6, B), (0x0DF2, VPST), (0x0DF4, O),
     (0x0F00, B), (0x0F02, O), (0x0F04, B), (0x0F07, O), (0x0F18, VBLW), (0x0F1A, O), (0x0F20, B),
@@ -78,7 +107,8 @@ const LIST: [(u32, u8); 843] = [
     (0xA803, B), (0xA806, H), (0xA807, B), (0xA80B, VMABV), (0xA80C, B), (0xA823, VPST),
     (0xA825, VBLW), (0xA826, VABV), (0xA827, VPST), (0xA828, O), (0xA82C, VBLW), (0xA830, O),
     (0xA840, B), (0xA874, O), (0xA880, VMPST), (0xA882, B), (0xA8B4, MPST), (0xA8B5, VPST),
-    (0xA8C4, H), (0xA8C5, VMABV), (0xA8CE, O), (0xA8D0, B), (0xA926, VABV), (0xA92B, VMBLW),
+    (0xA8C4, H), (0xA8C5, VMABV), (0xA8CE, O), (0xA8D0, B), (0xA8E0, VMABV), (0xA8F2, B),
+    (0xA8F4, O), (0xA8FE, B), (0xA8FF, VABV), (0xA900, B), (0xA926, VABV), (0xA92B, VMBLW),
     (0xA92E, O), (0xA930, B), (0xA947, VBLW), (0xA94A, VABV), (0xA94B, VBLW), (0xA94F, FABV),
     (0xA952, FPST), (0xA953, VPST), (0xA95F, O), (0xA980, VMABV), (0xA982, FABV), (0xA983, VMPST),
     (0xA984, B), (0xA9B3, CMABV), (0xA9B4, VPST), (0xA9B6, VABV), (0xA9B8, VBLW), (0xA9BA, VPRE),
@@ -164,7 +194,7 @@ const LIST: [(u32, u8); 843] = [
     (0x11EE0, B), (0x11EF2, GB), (0x11EF3, VABV), (0x11EF4, VBLW), (0x11EF5, VPRE), (0x11EF6, VPST),
     (0x11EF7, O), (0x11F00, VMABV), (0x11F02, R), (0x11F03, VMPST), (0x11F04, B), (0x11F34, VPST),
     (0x11F36, VABV), (0x11F38, VBLW), (0x11F3E, VPRE), (0x11F40, VABV), (0x11F41, VPST),
-    (0x11F42, IS), (0x11F43, O), (0x11F50, B), (0x11F5A, CMABV), (0x12F90, O), (0x13000, G),
+    (0x11F42, IS), (0x11F43, O), (0x11F50, B), (0x11F5A, CMABV), (0x11FC0, O), (0x13000, G),
     (0x13430, J), (0x13437, SB), (0x13438, SE), (0x13439, J), (0x1343C, G), (0x13440, HR),
     (0x13441, G), (0x13447, HM), (0x13460, G), (0x16100, B), (0x1611E, VABV), (0x1612A, MPRE),
     (0x1612C, MPST), (0x1612D, VMABV), (0x1612E, MBLW), (0x1612F, VBLW), (0x16130, B), (0x16A70, O),

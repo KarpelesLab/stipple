@@ -31,9 +31,11 @@
 //! - last the presentation forms and the ligatures on by default, which
 //!   the caller applies with the positioning.
 //!
-//! A font that lists the script's substitutions under the default script
-//! or Latin is shaped as HarfBuzz shapes it then, with its default
-//! shaper: [`shape`] leaves it to the caller.
+//! The Indic scripts are shaped so too in a font that lists them under
+//! Microsoft's tags for this engine (`dev3`, `bng3` …). A font that lists
+//! the script's substitutions under the default script or Latin is shaped
+//! as HarfBuzz shapes it then, with its default shaper: the caller doesn't
+//! send it here (see [`super::Shaper::of`]).
 
 use super::joining::{self, Form};
 use super::{Faces, Glyph, RunKind, Tables, USE_STAGES, finish, shape_run};
@@ -507,18 +509,15 @@ fn topographical(cats: &[u8], cuts: &[(usize, u32)]) -> Vec<u32> {
 /// The dotted circle put in a syllable with no base.
 const DOTTED_CIRCLE: char = '\u{25CC}';
 
-/// A run of a USE script (its vowels [constrained](super::vowels) and
-/// normalized), shaped as HarfBuzz's Universal
-/// Shaping Engine shapes it: each syllable drawn by the first face that
-/// has its first character, a dotted circle put in a syllable that has no
-/// base where that face has one. A face with `morx` (Apple's Sinhala MN,
-/// whatever else it has) is shaped through its `morx`, as HarfBuzz shapes
-/// it (see [`super::FaceShaping::morx`]); a run such faces draw alone
-/// doesn't come here.
-///
-/// `None` where the face that draws the run's first letter lists the
-/// script's substitutions under the default script or Latin, which
-/// HarfBuzz shapes with its default shaper, as the caller does.
+/// A run of a USE script, or of an Indic script in a font made for this
+/// engine (its vowels [constrained](super::vowels) and normalized), shaped
+/// as HarfBuzz's Universal Shaping Engine shapes it: each syllable drawn
+/// by the first face that has its first character, a dotted circle put in
+/// a syllable that has no base where that face has one. A face with
+/// `morx` (Apple's Sinhala MN, whatever else it has) is shaped through its
+/// `morx`, as HarfBuzz shapes it (see [`super::FaceShaping::morx`]); a run
+/// such faces draw alone doesn't come here. `None` if a face can't be
+/// read.
 pub(super) fn shape(
     chain: &FaceChain,
     piece: &str,
@@ -528,21 +527,14 @@ pub(super) fn shape(
     let mut chars: Vec<char> = piece.chars().collect();
     let kind = RunKind::of(script, piece);
     let mut faces = Faces::new(chain);
+    // The face of a syllable no face has a character of: that of the one
+    // before, else that of the run's first letter.
     let letter = chars
         .iter()
         .copied()
         .find(|&c| intl::unicode::script::script(c) == script)
         .or(chars.first().copied())?;
-    let (idx, _) = faces.first_with(letter)?;
-    let info = faces.info(idx);
-    let default = info.with_font(chain.face(idx), |font| {
-        Tables::of(font, kind)
-            .gsub
-            .is_some_and(|(tag, _)| matches!(&tag, b"DFLT" | b"latn"))
-    })?;
-    if default {
-        return None;
-    }
+    let idx = faces.first_with(letter).map_or(0, |(idx, _)| idx);
     let count = chars.len();
     let cats: Vec<u8> = chars.iter().map(|&c| category(c)).collect();
     let marks: Vec<bool> = chars.iter().map(|&c| intl::unicode::is_mark(c)).collect();
@@ -627,8 +619,14 @@ pub(super) fn shape(
                 let gids: Vec<u16> = run.iter().map(|g| g.gid).collect();
                 return shape_run(font, &gids, size_px, face_idx, &info, kind);
             }
-            let tables = Tables::of(font, kind);
+            let tables = Tables::of(font, &info, kind);
             let shaped = substitute_run(font, &tables, run, count);
+            // The engine takes away a mark's advance (an Indic script's
+            // spacing vowel signs' too, which its own shaper keeps).
+            let kind = RunKind {
+                spacing_marks: false,
+                ..kind
+            };
             finish(
                 font,
                 &shaped,
