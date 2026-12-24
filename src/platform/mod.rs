@@ -93,6 +93,10 @@ mod event;
 // Images in another API's memory (dma-buf, IOSurface, DXGI shared handles,
 // AHardwareBuffer), drawn without a copy; public as `render::external`.
 pub(crate) mod external;
+/// The font the system's own text falls back to for a character (Core Text).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(unsafe_code)]
+pub(crate) mod font_match;
 pub mod frame;
 // Static, libc-free Linux (`x86_64-unknown-linux-fullrust`): the few C
 // library functions the Linux backends declare, as raw system calls.

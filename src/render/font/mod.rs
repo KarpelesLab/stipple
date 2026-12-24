@@ -9,6 +9,9 @@
 //! family has no such face.
 
 pub(crate) mod fontconfig;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod fontsxml;
+pub(crate) mod script;
 pub(crate) mod sfnt;
 pub(crate) mod system;
 pub(crate) mod warm;
@@ -17,6 +20,8 @@ pub(crate) mod warm;
 pub(crate) mod cff_tests;
 #[cfg(test)]
 mod color_tests;
+#[cfg(test)]
+mod script_tests;
 
 use crate::render::text::{Font, FontError, ShapeCache, Shaped};
 use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
@@ -238,8 +243,8 @@ pub(crate) struct Family {
     pub(crate) name: Option<String>,
     pub(crate) faces: Vec<Arc<FaceSource>>,
     pub(crate) fallbacks: Vec<Font>,
-    /// Whether the system's fallbacks (symbols, CJK, emoji) join the chain,
-    /// each loaded when text first needs it.
+    /// Whether the system's fallbacks (symbols, CJK, emoji, each script's
+    /// family) join the chain, each loaded when text first needs it.
     pub(crate) system_fallbacks: bool,
     variants: Mutex<HashMap<FontStyle, Arc<Variant>>>,
 }
@@ -322,7 +327,14 @@ impl Family {
             .ok_or_else(|| FontError::new("font family has no faces"))?;
         let mut chain = FaceChain::new(primary.parse()?);
         let mut synths = vec![synth];
-        let mut seen: Vec<*const FaceSource> = vec![Arc::as_ptr(primary)];
+        // The same face twice is the same source, or the same font loaded
+        // another way: the system's sans-serif found again by its family,
+        // when the font is that file already.
+        let mut seen: Vec<&FaceSource> = vec![&**primary];
+        let has = |seen: &[&FaceSource], source: &FaceSource| {
+            seen.iter()
+                .any(|s| std::ptr::eq(*s, source) || s.info == source.info)
+        };
         let extra: Vec<Arc<Family>> = system
             .iter()
             .filter_map(|g| system_family(g).ok())
@@ -341,10 +353,10 @@ impl Family {
             let family = queue[i];
             i += 1;
             if let Some((source, synth)) = family.pick(style)
-                && !seen.contains(&Arc::as_ptr(source))
+                && !has(&seen, &**source)
                 && let Ok(face) = source.parse()
             {
-                seen.push(Arc::as_ptr(source));
+                seen.push(&**source);
                 chain = chain.push_fallback(face);
                 synths.push(synth);
             }
@@ -468,11 +480,19 @@ pub(crate) fn system_family(name: &str) -> Result<Arc<Family>, FontError> {
 /// Which system fallback (a generic family) `c` would come from when the
 /// font lacks it, past those `tried`: `None` for characters a fallback
 /// isn't loaded for (ASCII, spaces, controls, joiners and selectors).
+///
+/// A character of a script comes from that script's family (`arabic`,
+/// `thai`, `devanagari` …: see [`script`]), Latin, Greek and Cyrillic from
+/// the system's `sans-serif`, and what no script owns (symbols, shared
+/// punctuation, combining marks) from `symbol`, which is also where a
+/// script's character goes when its own family lacks it.
 pub(crate) fn system_fallback_for(c: char, tried: &[&str]) -> Option<&'static str> {
+    use script::Writing;
     let u = c as u32;
     if u < 0x80 || c.is_whitespace() || c.is_control() {
         return None;
     }
+    let own: [&'static str; 2];
     let candidates: &[&'static str] = match u {
         // Zero-width joiners and marks, bidi controls, variation selectors.
         0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x206F | 0xFE00..=0xFE0F => return None,
@@ -489,7 +509,16 @@ pub(crate) fn system_fallback_for(c: char, tried: &[&str]) -> Option<&'static st
         | 0x20000..=0x3FFFF => &["cjk"],
         // Pictographs and emoji.
         0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF => &["emoji", "symbol"],
-        _ => &["symbol"],
+        _ => match script::of(c) {
+            Writing::Script(script) => {
+                own = [script.key, "symbol"];
+                &own
+            }
+            Writing::Lgc => &["sans-serif", "symbol"],
+            Writing::Cjk => &["cjk"],
+            Writing::Hangul => &["cjk", "korean"],
+            Writing::Shared => &["symbol"],
+        },
     };
     candidates.iter().copied().find(|g| !tried.contains(g))
 }
@@ -616,7 +645,9 @@ impl Font {
     /// The installed font family `name` in `style`: a family name such as
     /// `"JetBrains Mono"` (matched ignoring case and spaces), or a generic
     /// family — `"sans-serif"`, `"serif"`, `"monospace"`, `"system-ui"`,
-    /// `"emoji"` or `"cjk"` — resolved to what this system has.
+    /// `"emoji"`, `"cjk"`, `"symbol"`, or a script by its Unicode name
+    /// (`"arabic"`, `"hebrew"`, `"thai"`, `"devanagari"`) — resolved to
+    /// what this system has.
     ///
     /// The family's faces are all available to [`styled`](Self::styled): a
     /// bold request uses its bold face, and is synthesized only when it has
@@ -683,7 +714,8 @@ impl Font {
     }
 
     /// This font with the system's fallbacks for symbols, CJK (Japanese,
-    /// Chinese, Korean) and emoji consulted, after its own, for characters
+    /// Chinese, Korean), emoji and every other script (Arabic, Hebrew,
+    /// Thai, Devanagari …) consulted, after its own, for characters
     /// it has no glyph for: whichever of [`from_family`](Self::from_family)'s
     /// generic families this system has. Each is loaded the first time text
     /// needs it, so a font that never draws Japanese never loads a CJK font
@@ -711,7 +743,8 @@ impl Font {
     pub(crate) fn shaped_run(&self, text: &str, size_px: f64) -> Arc<Shaped> {
         let shapes = &self.variant.shapes;
         let mut shaped = shapes.shape(|| self.chain(), text, size_px);
-        // A few rounds: Hangul tries the CJK family, then a Korean one.
+        // A few rounds: Hangul tries the CJK family, then a Korean one; a
+        // script's letter its family, then the symbols'.
         for _ in 0..3 {
             if !self.family.system_fallbacks
                 || !(shaped.missing || shaped.missing_emoji)
@@ -758,6 +791,9 @@ impl Font {
                         .is_some_and(|g| g != 0)
                 });
                 if !covered {
+                    // A script's family is chosen for the first character
+                    // that needs it.
+                    system::note_sample(generic, c);
                     want.push(generic);
                 }
             }
@@ -967,6 +1003,40 @@ mod tests {
                 let face = chain.primary();
                 assert_eq!(stable_id(face), face.stable_id());
             }
+        }
+    }
+
+    #[test]
+    fn a_scripts_characters_fall_back_to_its_family() {
+        let pick = system_fallback_for;
+        assert_eq!(pick('ع', &[]), Some("arabic"));
+        assert_eq!(pick('ع', &["arabic"]), Some("symbol"));
+        assert_eq!(pick('ع', &["symbol", "arabic"]), None);
+        assert_eq!(pick('\u{FEFB}', &[]), Some("arabic"), "a presentation form");
+        assert_eq!(pick('א', &[]), Some("hebrew"));
+        assert_eq!(pick('ไ', &[]), Some("thai"));
+        assert_eq!(pick('\u{0E35}', &[]), Some("thai"), "a vowel sign above");
+        assert_eq!(pick('ह', &[]), Some("devanagari"));
+        assert_eq!(pick('\u{094D}', &[]), Some("devanagari"), "the virama");
+        assert_eq!(pick('ა', &["cjk", "emoji"]), Some("georgian"));
+        // Latin, Greek and Cyrillic are the system's sans-serif's.
+        assert_eq!(pick('é', &[]), Some("sans-serif"));
+        assert_eq!(pick('ж', &[]), Some("sans-serif"));
+        assert_eq!(pick('λ', &["sans-serif"]), Some("symbol"));
+        // What several scripts share has no family of its own.
+        assert_eq!(pick('،', &[]), Some("symbol"), "the Arabic comma");
+        assert_eq!(
+            pick('\u{064E}', &[]),
+            Some("symbol"),
+            "an Arabic vowel mark"
+        );
+        assert_eq!(pick('।', &[]), Some("symbol"), "the danda");
+        // Kana past the usual blocks, by script.
+        assert_eq!(pick('\u{1B001}', &[]), Some("cjk"));
+        // Every script's family resolves as a generic name, found or not.
+        for c in ['ع', 'א', 'ไ', 'ह'] {
+            let key = pick(c, &[]).unwrap();
+            assert!(script::by_key(key).is_some(), "{key}");
         }
     }
 

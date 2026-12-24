@@ -111,7 +111,7 @@ pub(crate) fn load_system() -> Option<Config> {
 
 /// One XML event.
 #[derive(Debug, PartialEq)]
-enum Event<'a> {
+pub(super) enum Event<'a> {
     Open(&'a str, Vec<(&'a str, String)>, bool),
     Close(&'a str),
     Text(String),
@@ -119,7 +119,7 @@ enum Event<'a> {
 
 /// A forgiving XML tokenizer: elements, attributes and text, with comments,
 /// processing instructions, `<!DOCTYPE>` and CDATA markers skipped.
-fn events(src: &str) -> Vec<Event<'_>> {
+pub(super) fn events(src: &str) -> Vec<Event<'_>> {
     let mut out = Vec::new();
     let mut rest = src;
     while !rest.is_empty() {

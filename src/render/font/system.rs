@@ -13,13 +13,24 @@
 //!
 //! Extra directories can be listed in `STIPPLE_FONT_DIRS` (separated like
 //! `PATH`); they are searched first.
+//!
+//! A script's fallback family (`arabic`, `thai`: see [`script`]) is what the
+//! system itself falls back to where it says: on Android the family
+//! `fonts.xml` lists for the script ([`fontsxml`](super::fontsxml)), on
+//! macOS and iOS the font Core Text picks for the character
+//! (`platform::font_match`). Everywhere, failing that, it is the
+//! installed family that declares the script (its `OS/2` Unicode ranges, or
+//! its name) and whose `cmap` has the character that asked: fontconfig's
+//! preferences for `sans-serif` first, then the platform's own interface
+//! fonts, then Noto's.
 
 use super::fontconfig::{self, Alias};
+use super::script::{self, Script};
 use super::sfnt::{self, FaceInfo, FileSource};
 use super::{FontFamilyInfo, FontStyle, FontWeight};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// One installed face.
 #[derive(Clone, Debug)]
@@ -37,6 +48,13 @@ pub(crate) struct Index {
     by_family: HashMap<String, Vec<usize>>,
     /// Normalized family name → fontconfig alias rules.
     aliases: HashMap<String, Alias>,
+    /// The families preferred as a script's fallback (normalized names),
+    /// the most preferred first: fontconfig's for `sans-serif`, then this
+    /// platform's own (see [`fallback_preference`]).
+    preferred: Vec<String>,
+    /// The family found for each script that text needed so far
+    /// (normalized name; `None` for none installed).
+    scripts: Mutex<HashMap<&'static str, Option<String>>>,
 }
 
 /// The process-wide index (see [`index`]).
@@ -77,14 +95,22 @@ impl Index {
                 .or_default()
                 .push(i);
         }
-        let aliases = aliases
+        let aliases: HashMap<String, Alias> = aliases
             .into_iter()
             .map(|(k, v)| (normalize(&k), v))
             .collect();
+        let mut preferred: Vec<String> = Vec::new();
+        if let Some(sans) = aliases.get("sans-serif") {
+            let names = sans.prefer.iter().chain(&sans.accept).chain(&sans.default);
+            preferred.extend(names.map(|n| normalize(n)));
+        }
+        preferred.extend(fallback_preference().iter().map(|n| normalize(n)));
         Self {
             faces,
             by_family,
             aliases,
+            preferred,
+            scripts: Mutex::default(),
         }
     }
 
@@ -107,16 +133,13 @@ impl Index {
         };
         let alias = self.aliases.get(&key);
         let builtin = generic(&key);
+        let system = self.system_choice(&key);
         let mut candidates: Vec<&str> = Vec::new();
         if let Some(a) = alias {
             candidates.extend(a.prefer.iter().map(String::as_str));
         }
         candidates.push(name);
-        if key == "cjk"
-            && let Some(face) = noto_cjk_for(&locale())
-        {
-            candidates.push(face);
-        }
+        candidates.extend(system.iter().map(String::as_str));
         if let Some(a) = alias {
             candidates.extend(a.accept.iter().map(String::as_str));
         }
@@ -126,9 +149,8 @@ impl Index {
         }
         for c in candidates {
             let ck = normalize(c);
-            if let Some(ids) = self.by_family.get(&ck) {
-                let faces: Vec<&SystemFace> = ids.iter().map(|&i| &self.faces[i]).collect();
-                return Some((faces[0].info.family.clone(), faces));
+            if let Some(found) = self.family(&ck) {
+                return Some(found);
             }
             if ck != key
                 && let Some(found) = self.resolve_at(c, depth + 1)
@@ -136,7 +158,227 @@ impl Index {
                 return Some(found);
             }
         }
-        None
+        // A script's name: the family the system falls back to for it,
+        // one that has the character text needed it for, or, asked for
+        // before any text, a common letter of the script.
+        let script = script::by_key(&key)?;
+        self.script_family(script, sample(script.key).or(script.letter()))
+    }
+
+    /// The installed family whose normalized name is `key`, and its faces.
+    fn family(&self, key: &str) -> Option<(String, Vec<&SystemFace>)> {
+        let faces: Vec<&SystemFace> = self
+            .by_family
+            .get(key)?
+            .iter()
+            .map(|&i| &self.faces[i])
+            .collect();
+        Some((faces[0].info.family.clone(), faces))
+    }
+
+    /// The families this system prefers for the generic family `key`, the
+    /// best first: for `cjk`, the one for the user's language (Han
+    /// characters are drawn differently in Japan, Korea, mainland China,
+    /// Taiwan and Hong Kong); on Android, the ones `fonts.xml` lists.
+    fn system_choice(&self, key: &str) -> Vec<String> {
+        let han = (key == "cjk").then(Han::current).flatten();
+        // The script `fonts.xml` tags the generic family's fonts with.
+        let iso = match key {
+            "cjk" => "Hani",
+            "korean" => "Hang",
+            "emoji" => "Zsye",
+            _ => return Vec::new(),
+        };
+        let mut out = self.listed(iso, han.map(Han::tag));
+        if let Some(han) = han {
+            out.extend(han.families().iter().map(|f| f.to_string()));
+        }
+        out
+    }
+
+    /// The families Android's `fonts.xml` lists for the script `iso`, those
+    /// for the language `prefer` first. None on other systems.
+    fn listed(&self, iso: &str, prefer: Option<&str>) -> Vec<String> {
+        #[cfg(target_os = "android")]
+        if let Some(xml) = super::fontsxml::system() {
+            return self.listed_in(xml, iso, prefer);
+        }
+        let _ = (iso, prefer);
+        Vec::new()
+    }
+
+    /// [`listed`](Self::listed) for one `fonts.xml`: its font files' family
+    /// names, for those of the files that are installed.
+    #[cfg(any(target_os = "android", test))]
+    fn listed_in(
+        &self,
+        xml: &super::fontsxml::FontsXml,
+        iso: &str,
+        prefer: Option<&str>,
+    ) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for font in xml.fallbacks(iso, prefer) {
+            let face = self.faces.iter().find(|f| {
+                f.index == font.index && f.path.file_name().is_some_and(|n| n == font.file.as_str())
+            });
+            if let Some(face) = face
+                && !out.contains(&face.info.family)
+            {
+                out.push(face.info.family.clone());
+            }
+        }
+        out
+    }
+
+    /// The family text in `script` falls back to, chosen (the first time)
+    /// for `sample`, the character that needed it: one that has it, where
+    /// there is one. Without a sample (the script asked for by name), the
+    /// family that says it is for the script.
+    pub(crate) fn script_family(
+        &self,
+        script: &'static Script,
+        sample: Option<char>,
+    ) -> Option<(String, Vec<&SystemFace>)> {
+        let known = |index: &Self| {
+            let scripts = index.scripts.lock().unwrap_or_else(|e| e.into_inner());
+            scripts.get(script.key).cloned()
+        };
+        let found = match known(self) {
+            Some(found) => found,
+            None => {
+                // No family has the character: the script's family all the
+                // same, for the rest of the text.
+                let found = self
+                    .find_script_family(script, sample)
+                    .or_else(|| sample.and_then(|_| self.find_script_family(script, None)));
+                // Kept once a character chose it; a family asked for by
+                // name doesn't decide what text gets.
+                if sample.is_some() {
+                    let mut scripts = self.scripts.lock().unwrap_or_else(|e| e.into_inner());
+                    scripts.insert(script.key, found.clone());
+                }
+                found
+            }
+        };
+        self.family(&found?)
+    }
+
+    /// [`script_family`](Self::script_family)'s search: the normalized name
+    /// of the family found.
+    fn find_script_family(&self, script: &Script, sample: Option<char>) -> Option<String> {
+        // What the system says: Android's list, Core Text's pick.
+        let mut said = self.listed(script.iso, None);
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(c) = sample {
+            said.extend(crate::platform::font_match::family_for(c));
+        }
+        self.first_having(said.drain(..).map(|n| normalize(&n)), sample)
+            .or_else(|| self.covering(script, sample))
+    }
+
+    /// The first of the families `names` (normalized) that is installed and
+    /// has `sample`.
+    fn first_having(
+        &self,
+        names: impl IntoIterator<Item = String>,
+        sample: Option<char>,
+    ) -> Option<String> {
+        names.into_iter().find(|name| {
+            self.by_family
+                .get(name)
+                .is_some_and(|ids| sample.is_none_or(|c| self.has(self.regular(ids), c)))
+        })
+    }
+
+    /// The installed family that best covers `script`, by what the fonts
+    /// say of themselves: those that declare the script's block in `OS/2`,
+    /// or carry its name (Noto Sans Javanese: the scripts encoded since
+    /// Unicode 5.1 have no bit to declare), in the order of
+    /// [`rank`](Self::rank); the first whose `cmap` has `sample`.
+    fn covering(&self, script: &Script, sample: Option<char>) -> Option<String> {
+        /// How many families' `cmap`s are read before giving up.
+        const TRIED: usize = 24;
+        let bit = script.os2_bit();
+        let mut found: Vec<((usize, u8, u8, bool), &String, &SystemFace)> = self
+            .by_family
+            .iter()
+            .filter_map(|(key, ids)| {
+                let face = self.regular(ids);
+                let declared = bit.is_some_and(|b| face.info.declares(b));
+                let named = named_for(&face.info.family, script);
+                // A name alone is a guess (MS Gothic isn't for the Gothic
+                // script): good enough when the `cmap` is checked next, or
+                // when the script has no bit a font could declare.
+                let fits = declared || (named && (sample.is_some() || bit.is_none()));
+                fits.then(|| (self.rank(key, face, declared, named), key, face))
+            })
+            .collect();
+        found.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        found
+            .into_iter()
+            .take(TRIED)
+            .find(|(_, _, face)| sample.is_none_or(|c| self.has(face, c)))
+            .map(|(_, key, _)| key.clone())
+    }
+
+    /// Where the family `key` (whose regular face is `face`) stands among a
+    /// script's candidates, lower first: its place in the preferences
+    /// (fontconfig's for `sans-serif`, the platform's interface fonts); a
+    /// font made for the script (it declares it and is named for it) before
+    /// one only named for it, before one that happens to cover it; Noto
+    /// Sans, then the rest of Noto, the family made to be a fallback;
+    /// proportional before monospaced.
+    fn rank(
+        &self,
+        key: &str,
+        face: &SystemFace,
+        declared: bool,
+        named: bool,
+    ) -> (usize, u8, u8, bool) {
+        let place = self
+            .preferred
+            .iter()
+            .position(|p| p == key)
+            .unwrap_or(usize::MAX);
+        let made_for = match (declared, named) {
+            (true, true) => 0,
+            (false, true) => 1,
+            _ => 2,
+        };
+        let noto = if key.starts_with("notosans") {
+            0
+        } else if key.starts_with("noto") {
+            1
+        } else {
+            2
+        };
+        (place, made_for, noto, face.info.monospace)
+    }
+
+    /// The face of a family (its indices in `faces`) that draws regular
+    /// text: of normal width, upright, weight 400, or the nearest to that.
+    fn regular(&self, ids: &[usize]) -> &SystemFace {
+        let off = |f: &SystemFace| (f.info.width as i32 - 5).abs();
+        let nearest = ids.iter().map(|&i| off(&self.faces[i])).min();
+        let faces: Vec<&SystemFace> = ids
+            .iter()
+            .map(|&i| &self.faces[i])
+            .filter(|f| Some(off(f)) == nearest)
+            .collect();
+        let cands: Vec<(u16, bool)> = faces
+            .iter()
+            .map(|f| (f.info.weight, f.info.italic))
+            .collect();
+        match super::best_match(&cands, FontStyle::NORMAL) {
+            Some((i, _)) => faces[i],
+            None => &self.faces[ids[0]],
+        }
+    }
+
+    /// Whether `face` has a glyph for `c`, read from its file's `cmap`.
+    fn has(&self, face: &SystemFace, c: char) -> bool {
+        std::fs::File::open(&face.path)
+            .is_ok_and(|file| sfnt::has_char(&mut FileSource(file), face.index, c))
     }
 
     /// Every family, sorted by name.
@@ -167,6 +409,41 @@ impl Index {
     }
 }
 
+/// Whether `family` (a font's family name) names `script`: "Noto Sans Tai
+/// Tham" does Tai Tham. A short name must be a word of its own ("Noto Sans
+/// Lao", not "Malaoui").
+fn named_for(family: &str, script: &Script) -> bool {
+    if script.key.len() < 5 {
+        family
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case(script.key))
+    } else {
+        normalize(family).contains(script.key)
+    }
+}
+
+/// The first character of each script that text had no glyph for: what a
+/// script's family is chosen by (see [`Index::script_family`]).
+static SAMPLES: Mutex<Vec<(&'static str, char)>> = Mutex::new(Vec::new());
+
+/// Text needs the system fallback `key` for `c`. Kept for a script's name,
+/// the first time.
+pub(crate) fn note_sample(key: &'static str, c: char) {
+    if script::by_key(key).is_none() {
+        return;
+    }
+    let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if !samples.iter().any(|(k, _)| *k == key) {
+        samples.push((key, c));
+    }
+}
+
+/// The character that first needed the script `key`'s family, if text has.
+fn sample(key: &str) -> Option<char> {
+    let samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    samples.iter().find(|(k, _)| *k == key).map(|(_, c)| *c)
+}
+
 /// The POSIX locale (`LC_ALL`, `LC_CTYPE`, `LANG`, the first set), e.g.
 /// `ja_JP.UTF-8`; empty when none is.
 fn locale() -> String {
@@ -177,23 +454,139 @@ fn locale() -> String {
         .unwrap_or_default()
 }
 
-/// The Noto Sans CJK face for `locale`'s region: Han characters are drawn
-/// differently in Japan, Korea, mainland China, Taiwan and Hong Kong, and
-/// the collection has a face for each.
-fn noto_cjk_for(locale: &str) -> Option<&'static str> {
-    let l = locale.to_ascii_lowercase().replace('-', "_");
-    if l.starts_with("ja") {
-        Some("Noto Sans CJK JP")
-    } else if l.starts_with("ko") {
-        Some("Noto Sans CJK KR")
-    } else if l.starts_with("zh_hk") || l.starts_with("zh_mo") {
-        Some("Noto Sans CJK HK")
-    } else if l.starts_with("zh_tw") || l.contains("hant") {
-        Some("Noto Sans CJK TC")
-    } else if l.starts_with("zh") {
-        Some("Noto Sans CJK SC")
+/// Whose Han characters to draw: they are drawn differently in Japan, Korea,
+/// mainland China, Taiwan and Hong Kong, and each system has a font (or a
+/// face of a collection) for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Han {
+    Japanese,
+    Korean,
+    Simplified,
+    Traditional,
+    HongKong,
+}
+
+impl Han {
+    /// The variant a locale reads: a POSIX name (`ja_JP.UTF-8`, `zh_TW`) or
+    /// a BCP 47 tag (`zh-Hant-HK`). `None` for a language that isn't
+    /// written with Han characters.
+    fn of(locale: &str) -> Option<Han> {
+        let l = locale.to_ascii_lowercase().replace('-', "_");
+        let l = l.split(['.', '@']).next().unwrap_or("");
+        let mut parts = l.split('_');
+        let rest: Vec<&str> = match parts.next()? {
+            "ja" => return Some(Han::Japanese),
+            "ko" => return Some(Han::Korean),
+            "zh" => parts.collect(),
+            _ => return None,
+        };
+        let has = |s: &str| rest.contains(&s);
+        Some(if has("hans") {
+            Han::Simplified
+        } else if has("hk") || has("mo") {
+            Han::HongKong
+        } else if has("hant") || has("tw") {
+            Han::Traditional
+        } else {
+            Han::Simplified
+        })
+    }
+
+    /// The variant for the user: their first language written with Han
+    /// characters ([`preferred_languages`](crate::platform::preferred_languages),
+    /// an app's own choice first), else the POSIX locale's (`LC_CTYPE`
+    /// set to Japanese under an English interface).
+    fn current() -> Option<Han> {
+        crate::platform::preferred_languages()
+            .iter()
+            .find_map(|l| Han::of(l))
+            .or_else(|| Han::of(&locale()))
+    }
+
+    /// The language as Android's `fonts.xml` tags its families.
+    fn tag(self) -> &'static str {
+        match self {
+            Han::Japanese => "ja",
+            Han::Korean => "ko",
+            Han::Simplified => "zh-Hans",
+            Han::Traditional | Han::HongKong => "zh-Hant",
+        }
+    }
+
+    /// This platform's families for the variant, the best first.
+    fn families(self) -> &'static [&'static str] {
+        if cfg!(windows) {
+            match self {
+                Han::Japanese => &["Yu Gothic", "Meiryo", "MS Gothic"],
+                Han::Korean => &["Malgun Gothic", "Gulim"],
+                Han::Simplified => &["Microsoft YaHei", "SimSun"],
+                Han::Traditional | Han::HongKong => &["Microsoft JhengHei", "MingLiU"],
+            }
+        } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+            match self {
+                Han::Japanese => &["Hiragino Sans", "Hiragino Kaku Gothic ProN"],
+                Han::Korean => &["Apple SD Gothic Neo"],
+                Han::Simplified => &["PingFang SC", "Hiragino Sans GB", "Heiti SC"],
+                Han::Traditional => &["PingFang TC", "Heiti TC"],
+                Han::HongKong => &["PingFang HK", "PingFang TC", "Heiti TC"],
+            }
+        } else {
+            // Noto Sans CJK: one collection, a face per region.
+            match self {
+                Han::Japanese => &["Noto Sans CJK JP", "Noto Sans JP"],
+                Han::Korean => &["Noto Sans CJK KR", "Noto Sans KR"],
+                Han::Simplified => &["Noto Sans CJK SC", "Noto Sans SC"],
+                Han::Traditional => &["Noto Sans CJK TC", "Noto Sans TC"],
+                Han::HongKong => &["Noto Sans CJK HK", "Noto Sans CJK TC", "Noto Sans HK"],
+            }
+        }
+    }
+}
+
+/// The families a script's fallback is taken from first on this platform,
+/// after fontconfig's own preferences: the fonts its user interface falls
+/// back to. Only an order among the fonts that cover the script; a family
+/// that isn't installed, or doesn't have the character, is passed over.
+fn fallback_preference() -> &'static [&'static str] {
+    if cfg!(windows) {
+        // "Script and font support in Windows": what each script's text
+        // is drawn with since Windows 10.
+        &[
+            "Segoe UI",
+            "Leelawadee UI",
+            "Nirmala UI",
+            "Ebrima",
+            "Gadugi",
+            "Javanese Text",
+            "Myanmar Text",
+            "Microsoft Himalaya",
+            "Mongolian Baiti",
+            "Microsoft Yi Baiti",
+            "Microsoft New Tai Lue",
+            "Microsoft Tai Le",
+            "Microsoft PhagsPa",
+            "MV Boli",
+            "Estrangelo Edessa",
+            "Segoe UI Historic",
+            "Sylfaen",
+            "Tahoma",
+        ]
+    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        &[
+            ".SF Arabic",
+            ".SF Hebrew",
+            ".SF Armenian",
+            ".SF Georgian",
+            "Geeza Pro",
+            "Arial Hebrew",
+            "Thonburi",
+            "Kohinoor Devanagari",
+            "Kohinoor Bangla",
+            "Kohinoor Gujarati",
+            "Kohinoor Telugu",
+        ]
     } else {
-        None
+        &[]
     }
 }
 
@@ -534,14 +927,216 @@ mod tests {
 
     #[test]
     fn cjk_follows_the_locales_region() {
-        assert_eq!(noto_cjk_for("ja_JP.UTF-8"), Some("Noto Sans CJK JP"));
-        assert_eq!(noto_cjk_for("ko_KR"), Some("Noto Sans CJK KR"));
-        assert_eq!(noto_cjk_for("zh_TW.UTF-8"), Some("Noto Sans CJK TC"));
-        assert_eq!(noto_cjk_for("zh-Hant"), Some("Noto Sans CJK TC"));
-        assert_eq!(noto_cjk_for("zh_HK"), Some("Noto Sans CJK HK"));
-        assert_eq!(noto_cjk_for("zh_CN.UTF-8"), Some("Noto Sans CJK SC"));
+        let noto_cjk_for = |locale: &str| Han::of(locale).map(|h| h.families()[0]);
+        if cfg!(all(
+            any(target_os = "linux", target_os = "fullrust"),
+            not(target_os = "android")
+        )) {
+            assert_eq!(noto_cjk_for("ja_JP.UTF-8"), Some("Noto Sans CJK JP"));
+            assert_eq!(noto_cjk_for("ko_KR"), Some("Noto Sans CJK KR"));
+            assert_eq!(noto_cjk_for("zh_TW.UTF-8"), Some("Noto Sans CJK TC"));
+            assert_eq!(noto_cjk_for("zh-Hant"), Some("Noto Sans CJK TC"));
+            assert_eq!(noto_cjk_for("zh_HK"), Some("Noto Sans CJK HK"));
+            assert_eq!(noto_cjk_for("zh_CN.UTF-8"), Some("Noto Sans CJK SC"));
+        }
         assert_eq!(noto_cjk_for("en_US.UTF-8"), None);
         assert_eq!(noto_cjk_for(""), None);
+        // POSIX names and BCP 47 tags, a script over a region.
+        assert_eq!(Han::of("ja"), Some(Han::Japanese));
+        assert_eq!(Han::of("ko-KR"), Some(Han::Korean));
+        assert_eq!(Han::of("zh"), Some(Han::Simplified));
+        assert_eq!(Han::of("zh-Hans-HK"), Some(Han::Simplified));
+        assert_eq!(Han::of("zh-Hant-TW"), Some(Han::Traditional));
+        assert_eq!(Han::of("zh-Hant-HK"), Some(Han::HongKong));
+        assert_eq!(Han::of("zh_MO.UTF-8"), Some(Han::HongKong));
+        assert_eq!(Han::of("zh-TW"), Some(Han::Traditional));
+        assert_eq!(Han::of("zhx"), None);
+        assert_eq!(Han::of("fr-FR"), None);
+        // What `fonts.xml` calls each.
+        assert_eq!(Han::Japanese.tag(), "ja");
+        assert_eq!(Han::HongKong.tag(), "zh-Hant");
+    }
+
+    /// Font files written to a directory of their own, indexed, and removed
+    /// with the value.
+    struct Installed {
+        dir: PathBuf,
+        index: Index,
+    }
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    /// A system with these fonts: (family, the `OS/2` ranges it declares,
+    /// the characters it has).
+    fn installed(test: &str, fonts: &[(&str, &[u8], &[char])], sans_serif: &[&str]) -> Installed {
+        let dir = std::env::temp_dir().join(format!("stipple-{test}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (family, bits, chars) in fonts {
+            let bytes = super::super::sfnt::tests::fake_script_face(family, bits, chars);
+            std::fs::write(dir.join(format!("{}.ttf", normalize(family))), bytes).unwrap();
+        }
+        let mut aliases = HashMap::new();
+        if !sans_serif.is_empty() {
+            aliases.insert(
+                "sans-serif".to_string(),
+                Alias {
+                    prefer: sans_serif.iter().map(|s| s.to_string()).collect(),
+                    ..Alias::default()
+                },
+            );
+        }
+        let index = Index::new(scan(std::slice::from_ref(&dir)), aliases);
+        Installed { dir, index }
+    }
+
+    const THAI: u8 = 24;
+    const GOTHIC: u8 = 86;
+    const FONTS: &[(&str, &[u8], &[char])] = &[
+        ("Latin Only", &[0], &['a']),
+        ("Noto Serif Thai", &[THAI], &['ก', 'ข']),
+        ("Noto Sans Thai", &[THAI], &['ก', 'ข']),
+        ("Noto Sans Thai UI", &[THAI], &['ก', 'ข']),
+        ("Pan Unicode", &[0, THAI], &['a', 'ก', 'ข', 'ฃ']),
+        // Says Thai, has none of it.
+        ("A Thai Claim", &[0, THAI], &['a']),
+        // Named for its script, which has no range to declare.
+        ("Noto Sans Javanese", &[], &['ꦗ']),
+        // Not the Gothic script's.
+        ("Some Gothic", &[0], &['a']),
+    ];
+
+    fn found<'a>(index: &'a Index, key: &str, sample: Option<char>) -> Option<String> {
+        let script = script::by_key(key).unwrap();
+        index.script_family(script, sample).map(|(name, _)| name)
+    }
+
+    #[test]
+    fn a_scripts_family_declares_it_and_has_the_character() {
+        let fonts = installed("thai", FONTS, &[]);
+        let index = &fonts.index;
+        // Noto Sans before Noto Serif before the rest; the plain family
+        // before its UI cut.
+        assert_eq!(
+            found(index, "thai", Some('ก')).as_deref(),
+            Some("Noto Sans Thai")
+        );
+        // Chosen once: the next character doesn't change it.
+        assert_eq!(
+            found(index, "thai", Some('ฃ')).as_deref(),
+            Some("Noto Sans Thai")
+        );
+        assert_eq!(
+            found(index, "thai", None).as_deref(),
+            Some("Noto Sans Thai")
+        );
+        // By name, as a generic family.
+        assert_eq!(index.resolve("Thai").unwrap().0, "Noto Sans Thai");
+        assert!(index.resolve("Hebrew").is_none());
+    }
+
+    #[test]
+    fn the_character_that_asked_chooses_among_a_scripts_families() {
+        let fonts = installed("thaisample", FONTS, &[]);
+        // Only one family has this letter.
+        assert_eq!(
+            found(&fonts.index, "thai", Some('ฃ')).as_deref(),
+            Some("Pan Unicode")
+        );
+        // One nobody has: the script's family all the same.
+        let fonts = installed("thainone", FONTS, &[]);
+        assert_eq!(
+            found(&fonts.index, "thai", Some('ฮ')).as_deref(),
+            Some("Noto Sans Thai")
+        );
+    }
+
+    #[test]
+    fn fontconfigs_sans_serif_preferences_come_first() {
+        // The preferred family that lacks the letter is passed over.
+        let fonts = installed(
+            "thaiprefer",
+            FONTS,
+            &["A Thai Claim", "Pan Unicode", "Missing"],
+        );
+        assert_eq!(
+            found(&fonts.index, "thai", Some('ก')).as_deref(),
+            Some("Pan Unicode")
+        );
+    }
+
+    #[test]
+    fn a_script_without_a_range_is_found_by_the_fonts_name() {
+        let fonts = installed("javanese", FONTS, &[]);
+        let index = &fonts.index;
+        assert_eq!(
+            found(index, "javanese", None).as_deref(),
+            Some("Noto Sans Javanese")
+        );
+        assert_eq!(
+            found(index, "javanese", Some('ꦗ')).as_deref(),
+            Some("Noto Sans Javanese")
+        );
+        // A name is only a guess where a font could have declared the
+        // script: "Some Gothic" has no Gothic letter, and doesn't say so.
+        assert!(script::by_key("gothic").unwrap().os2_bit() == Some(GOTHIC));
+        assert_eq!(found(index, "gothic", None), None);
+        assert_eq!(found(index, "gothic", Some('\u{10330}')), None);
+        // A short name is a word of the family's.
+        let lao = script::by_key("lao").unwrap();
+        assert!(named_for("Noto Sans Lao UI", lao) && !named_for("Malaoui", lao));
+        let tai_tham = script::by_key("taitham").unwrap();
+        assert!(named_for("Noto Sans Tai Tham", tai_tham));
+    }
+
+    #[test]
+    fn androids_list_names_the_installed_families() {
+        let at = |file: &str, index: u32, family: &str| SystemFace {
+            path: format!("/system/fonts/{file}").into(),
+            index,
+            info: FaceInfo {
+                family: family.into(),
+                weight: 400,
+                ..FaceInfo::default()
+            },
+        };
+        let cjk = "NotoSansCJK-Regular.ttc";
+        let index = Index::new(
+            vec![
+                at("NotoNaskhArabic-Regular.ttf", 0, "Noto Naskh Arabic"),
+                at("NotoNaskhArabicUI-Bold.ttf", 0, "Noto Naskh Arabic UI"),
+                at("NotoNaskhArabicUI-Regular.ttf", 0, "Noto Naskh Arabic UI"),
+                at(cjk, 0, "Noto Sans CJK JP"),
+                at(cjk, 1, "Noto Sans CJK KR"),
+                at(cjk, 2, "Noto Sans CJK SC"),
+                at(cjk, 3, "Noto Sans CJK TC"),
+                at(cjk, 4, "Noto Sans CJK HK"),
+                // Its UI cut, which the list puts first, isn't installed.
+                at("NotoSansThai-Regular.ttf", 0, "Noto Sans Thai"),
+            ],
+            HashMap::new(),
+        );
+        let xml = super::super::fontsxml::FontsXml::parse(super::super::fontsxml::tests::API_33);
+        assert_eq!(
+            index.listed_in(&xml, "Arab", None),
+            ["Noto Naskh Arabic UI", "Noto Naskh Arabic"]
+        );
+        assert_eq!(index.listed_in(&xml, "Thai", None), ["Noto Sans Thai"]);
+        assert!(index.listed_in(&xml, "Hebr", None).is_empty());
+        assert_eq!(
+            index.listed_in(&xml, "Hani", Some("ja")),
+            [
+                "Noto Sans CJK JP",
+                "Noto Sans CJK SC",
+                "Noto Sans CJK TC",
+                "Noto Sans CJK KR"
+            ]
+        );
+        assert_eq!(index.listed_in(&xml, "Hani", None)[0], "Noto Sans CJK SC");
+        assert_eq!(index.listed_in(&xml, "Hang", None), ["Noto Sans CJK KR"]);
     }
 
     #[test]
