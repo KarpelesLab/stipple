@@ -200,7 +200,7 @@ pub(super) fn combining_class(c: char) -> u8 {
 }
 
 /// Unicode's canonical combining class of `c`.
-fn unicode_combining_class(c: char) -> u8 {
+pub(super) fn unicode_combining_class(c: char) -> u8 {
     let u = c as u32;
     let i = tables::CLASSES.partition_point(|&(first, ..)| first <= u);
     match i.checked_sub(1).map(|i| tables::CLASSES[i]) {

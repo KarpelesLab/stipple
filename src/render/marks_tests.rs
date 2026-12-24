@@ -1,4 +1,5 @@
-//! The classes of glyphs a font doesn't class, on tables built by hand.
+//! The classes of glyphs a font doesn't class, and marks placed by
+//! fallback, on tables built by hand.
 
 use super::*;
 
@@ -116,6 +117,15 @@ fn glyphs_are_classed_by_their_characters_and_what_replaces_them() {
             LIGATURE, // a mark then a letter
         ]
     );
+    let marks: Vec<(u16, u8)> = glyphs.marks.iter().map(|&(g, m)| (g, m.class)).collect();
+    // The glyphs of marks, with the class they're placed by: a mark's
+    // substitutes and ligatures of marks, not the shared accent, and not
+    // a ligature a nonspacing mark begins.
+    assert_eq!(
+        marks,
+        [(2, 230), (3, 0), (5, 230), (8, 230), (10, 230), (11, 0)]
+    );
+    assert!(glyphs.marks.iter().all(|(g, m)| m.nonspacing == (*g != 11)));
 }
 
 /// The classes go into a `GDEF`, made for a font that has none, or into
@@ -150,4 +160,30 @@ fn the_classes_go_into_a_gdef() {
         &[0xAB, 0xCD, 0xEF, 0x01]
     );
     assert_eq!((at16(6), at16(8), at16(12)), (0, 0, 0), "no offset made up");
+}
+
+/// A mark is placed by the class that says where it goes: Hebrew's and
+/// Arabic's classes say which point it is, and are taken for its place.
+#[test]
+fn marks_are_placed_by_where_their_class_puts_them() {
+    for (c, class) in [
+        ('a', 0),
+        ('\u{301}', 230), // acute: above
+        ('\u{323}', 220), // dot below
+        ('\u{361}', 234), // double inverted breve
+        ('\u{338}', 1),   // long solidus overlay
+        ('\u{5B0}', 220), // SHEVA: below
+        ('\u{5C1}', 232), // SHIN DOT: above right
+        ('\u{5C2}', 228), // SIN DOT: above left
+        ('\u{5B9}', 228), // HOLAM: above left
+        ('\u{5BF}', 214), // RAFE: attached above
+        ('\u{5BC}', 12),  // DAGESH: HarfBuzz's own class, no place
+        ('\u{64E}', 230), // FATHA: above
+        ('\u{650}', 220), // KASRA: below
+        ('\u{E38}', 222), // Thai SARA U: below right
+        ('\u{F72}', 230), // Tibetan SIGN I: above
+        ('\u{20DD}', 0),  // enclosing circle: class 0
+    ] {
+        assert_eq!(placement_class(c), class, "U+{:04X}", c as u32);
+    }
 }

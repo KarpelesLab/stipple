@@ -572,6 +572,27 @@ below):
   ligatures would form across marks no `GPOS` puts on them (Damascus's
   اللَّه). The kerning of `kerx` and of Apple's `kern` skips only the marks
   of a font that classes them itself (below).
+- In a font with no `GPOS`, no `kerx` and no cross-stream `kern` (Georgia,
+  Geneva, Helvetica, Times, Lucida Grande, Menlo, Monaco, SF Mono,
+  Palatino, Baskerville, Optima …), the marks after a letter in
+  left-to-right text are placed as HarfBuzz places them where nothing in
+  the font does (`_hb_ot_shape_fallback_mark_position`): by their combining
+  class, centered over or under the letter's advance, or at its left or
+  right edge (a double accent over the end of the letter), a sixteenth of
+  an em above the top of its box (moved down by half only where the mark
+  is drawn higher than that) or below its bottom, each mark of a class on
+  the one before. The boxes are those of the `glyf` headers, read once per
+  face. A mark that loses its advance and isn't placed moves back by it,
+  as HarfBuzz moves one in a font with neither `GPOS` nor `morx`. Not in
+  Thai, Lao, Khmer and Hangul, nor the Indic scripts, Myanmar and the
+  Universal Shaping Engine's in a font with substitutions of their own,
+  whose marks HarfBuzz's shapers for them don't place; and not in
+  right-to-left text, where Core Text leaves the points and vowels of
+  Apple's Hebrew and Arabic fonts without `GPOS` (Raanana, New Peninim,
+  Corsiva Hebrew, Al Bayan, Damascus, Nadeem …) where they are drawn, and
+  HarfBuzz places them. Core Text places the marks of left-to-right text
+  in such fonts centered as HarfBuzz does, further from the letter (see
+  [Limits](#limits)).
 - A font's `ccmp` and `calt` are the ones it lists for the run's script, so
   a Thai font's lower tone mark over a consonant alone, and its narrower one
   beside a tall consonant, are chosen. Thai SARA AM (`ำ`) and Lao AM are
@@ -664,10 +685,11 @@ Neue, Helvetica, Times, Geneva, Lucida Grande, Avenir Next, SF Hebrew and
 its rounded face, Raanana, New Peninim, Corsiva Hebrew, Apple SD Gothic
 Neo, AppleGothic): 123 of 176 shapings are HarfBuzz's, 36 before. The
 glyphs are HarfBuzz's in all but 17, Hebrew in the `morx`-only fonts,
-whose ligatures stipple's `morx` doesn't form; the other 36 differ in
-where marks go in fonts whose `GPOS` places none, and in kerning (see
-[Limits](#limits)). The nine Indic scripts and Khmer (62 strings: #110's
-greetings and more words of each, conjuncts, reph, vowel signs drawn
+whose ligatures stipple's `morx` doesn't form; the other 36 differed then
+in where marks go in fonts whose `GPOS` places none, and in kerning (for
+the marks of such fonts since, see below). The nine Indic scripts and
+Khmer (62 strings: #110's greetings and more words of each, conjuncts,
+reph, vowel signs drawn
 before their consonant and in two parts, Malayalam's chillus and DOT REPH,
 Khmer's subscripts and two-part vowels) in 49 fonts at 17 pt: the SF India
 faces, Kohinoor's, ITF Devanagari, Shree Devanagari 714, Apple's Sangam MN
@@ -710,46 +732,63 @@ Sangam MN faces and Arial Hebrew) and 20 strings in each of 17 fonts
 kerned by `GPOS` or Microsoft's `kern`, or not kerned (the SF fonts, New
 York, Times New Roman, Arial, Verdana, Palatino, Georgia, Geeza Pro …)
 shape as before, and the bench's text rows take as long.
-Glyph classes made from the characters were checked on macOS 26 against
-`hb-shape` 15.2 and Core Text, at the font's units per em (`--font-ptem`
-the same, for the SF fonts' tracking): 17 strings (Latin with an accent
-above, below, two stacked, a double breve and a tie, an overlay,
-Vietnamese written composed, apart and stacked, IPA, Cyrillic with
-stress marks and two accents, Greek with a macron and an acute, a
+Marks in fonts that class no glyph or have no `GPOS` were checked on macOS
+26 against `hb-shape` 15.2 and Core Text, at the font's units per em
+(`--font-ptem` the same, for the SF fonts' tracking): 17 strings (Latin
+with an accent above, below, two stacked, a double breve and a tie, an
+overlay, Vietnamese written composed, apart and stacked, IPA, Cyrillic
+with stress marks and two accents, Greek with a macron and an acute, a
 breathing in a kerned pair, an accent between V and A, an enclosing
 circle, and two strings with no mark) in the 224 faces of
 `/System/Library/Fonts` and its `Supplemental` folder that map ten or
 more combining marks and whose `GDEF` classes no glyph or that have no
-`GPOS`, which a scan of their tables picked out. 1694 of the 3808
+`GPOS`, which a scan of their tables picked out. 2568 of the 3808
 shapings are HarfBuzz's glyph for glyph in font units, 1623 before; where
 each glyph lands (pen and offset, kerning split between a pair or not)
-and the run's width, 1869 are, 1798 before (Cochin, Chalkboard SE,
-Marker Felt, Brush Script, the SF fonts, New York, Hiragino), and no
-string that matched before differs now; most of the others are marks in
-fonts without `GPOS`, drawn where their glyphs put them, and marks the
-fonts lack. Core Text (each glyph's position in a
-`CTLine`) draws 2442 of them with the font itself: 801 are Core Text's,
-as before. Hebrew and Arabic with and without points and vowels (8
-strings) in 22 of Apple's fonts without `GPOS` (Geeza Pro, Al Bayan,
-Baghdad, Damascus, Nadeem, Raanana, New Peninim, Corsiva Hebrew …): 56
-of 88 shapings are Core Text's, 17 HarfBuzz's, as before. Eight
-Malayalam words in Malayalam MN and Malayalam Sangam MN, regular and
-bold: 32 of 32 Core Text's, as before.
+and the run's width, 2782 are, 1798 before, and no string that matched
+before differs now. Of the 1026 that differ, 714 have a mark the font
+lacks, 220 are in Hiragino and AquaKana (accents a mark and a spacing
+character share), 51 an accent between V and A that `kerx` or Apple's
+`kern` kerns as Core Text does, 26 a Vietnamese letter the font lacks,
+which HarfBuzz 15.2 decomposes and composes again (ờ as ò and a horn),
+and 15 are in LastResort, in fonts with `morx` and `GSUB`, or in Apple
+Chancery and Skia (`kern` formats stipple doesn't read). Core Text (each
+glyph's position in a `CTLine`) draws 2442 of the shapings with the font
+itself: where each glyph lands across, and the width, 1309 are Core
+Text's (825 before, HarfBuzz's 1263); across and up, 798 (801 before,
+HarfBuzz's 790), Core Text placing marks by a rule of its own (see
+[Limits](#limits)). The three fewer are four of Georgia's faces'
+молоко́, against one more in AppleMyungjo: Georgia's `cmap` gives U+0301,
+U+0308 and U+030C its spacing accents, which its `GDEF` classes as
+bases; Core Text draws them after the letter with their advance,
+HarfBuzz and stipple on the letter. Hebrew and Arabic with and without
+points and vowels (8 strings) in 22 of Apple's fonts without `GPOS`
+(Geeza Pro, Al Bayan, Baghdad, Damascus, Nadeem, Raanana, New Peninim,
+Corsiva Hebrew …): 56 of 88 shapings are Core Text's, 17 HarfBuzz's, as
+before. Eight Malayalam words in Malayalam MN and Malayalam Sangam MN,
+regular and bold: 32 of 32 Core Text's, as before. Drawn at 48 px with
+the software renderer, x̄́, q̃, n̈, ə̃, ɛ̃, t̪, H̄̄, p̣ and V́A in Helvetica
+have their marks on the letter and stacked, as Core Text draws them but
+for the gap, where they overlapped each other or crossed the letter
+before; in Georgia those it has the marks for, where its spacing accents
+stood beside the letter before, as Core Text draws them still.
 Unit tests build fonts by hand for the joining forms (FARSI YEH and KEHEH,
 a ZWNJ, Syriac's ALAPH), a mark inside a ligature, tracking, Telugu and
 Kannada vowel signs, accents and Hebrew points composed and ordered,
-conjoining jamo, Bengali's `init` and Khmer's COENG RO, and glyph classes
-made from the characters (a kerning lookup skipping the accent between
-two letters, and not where `GDEF` classes it, checked against `hb-shape`;
-not with `morx` and `GSUB`); they check the classes of substituted
-glyphs, the `GDEF` made or rewritten and HarfBuzz's rule for when marks
-lose their room; they check the
-normalization's tables against `intl`'s, the Indic reordering (Devanagari's
-reph, a vowel sign drawn before after a visible VIRAMA, Malayalam's DOT
-REPH) and the Khmer syllables on their own, and Apple's Khmer, Lao,
-Sinhala, Myanmar, Kannada (Noto Sans Kannada), Telugu (Kohinoor Telugu)
-and Devanagari (Kohinoor Devanagari) fonts where they are installed, and
-the Thai mark test runs with `.ThonburiUI`.
+conjoining jamo, Bengali's `init` and Khmer's COENG RO, glyph classes made
+from the characters (a kerning lookup skipping the accent between two
+letters, and not where `GDEF` classes it), marks placed by fallback
+(above, below, stacked, not with a `GPOS`), each checked against
+`hb-shape`, and no classes with `morx` and `GSUB`, no marks placed right
+to left; they check the classes of substituted glyphs, the `GDEF` made or
+rewritten, the classes marks are placed by and HarfBuzz's rule for when
+marks lose their room; they check the normalization's tables against
+`intl`'s, the Indic reordering (Devanagari's reph, a vowel sign drawn
+before after a visible VIRAMA, Malayalam's DOT REPH) and the Khmer
+syllables on their own, and Apple's Khmer, Lao, Sinhala, Myanmar, Kannada
+(Noto Sans Kannada), Telugu (Kohinoor Telugu) and Devanagari (Kohinoor
+Devanagari) fonts where they are installed, and the Thai mark test runs
+with `.ThonburiUI`.
 
 On Android: drawn on the API 33 emulator, a Thai mark was stacked on the
 marks of the letter before it (in ที่นี่ the vowel and tone mark of นี่ sat
@@ -1070,17 +1109,24 @@ Emoji 17.0.
   the Presentation Forms-B characters and then its `morx`, and draws no LAM
   ALEF ligature; Core Text's fallback for Arabic (`.SF Arabic`) has
   OpenType tables.
-- Marks are placed by the font's `GPOS` alone. Where it places none
-  (Georgia, Geneva, Helvetica, Times, Helvetica Neue, Apple's Hebrew fonts
-  with `morx` alone) a mark is drawn where its glyph puts it, where
-  HarfBuzz places it from the glyphs' outlines. A font whose `GDEF`
-  classes no glyph has its glyphs classed glyph by glyph, where HarfBuzz
-  classes each character: a glyph the `cmap` gives a mark and another
-  character is a base (Hiragino's and AquaKana's accents), and a mark the
-  font lacks is drawn as its `.notdef`, which takes room, where HarfBuzz
-  takes it for a mark. Core Text doesn't kern across a mark where the
-  font's lookups skip marks (SF NS's T̃o), as HarfBuzz and stipple do.
-  Hangul tone marks (U+302E, U+302F) aren't moved before their syllable.
+- A font whose `GDEF` classes no glyph has its glyphs classed glyph by
+  glyph, where HarfBuzz classes each character: a glyph the `cmap` gives a
+  mark and another character is a base (Hiragino's and AquaKana's accents),
+  and a mark the font lacks is drawn as its `.notdef`, which takes room,
+  where HarfBuzz places it as a mark. Marks are placed by fallback against
+  each glyph's box in its `glyf` table: in a font with `CFF` outlines and
+  no `GPOS` (on macOS 26, LastResort) they stay where they are drawn; on a
+  ligature they go over it whole, where HarfBuzz puts them on the part
+  they follow. Core Text places the marks of such fonts by a rule of its
+  own, which stipple doesn't follow: centered as HarfBuzz centers them, but
+  further from the letter (a fifth of the x-height from a lowercase
+  letter, an eighth of the cap height from a capital, where HarfBuzz
+  leaves a sixteenth of an em and moves a mark drawn higher down by half:
+  Helvetica's macron over x 45 units of 2048 higher), in a font whose
+  `GPOS` places no mark too (SF NS), and it doesn't kern across a mark
+  where the font's lookups skip marks (SF NS's T̃o), as HarfBuzz and
+  stipple do. Hangul tone marks (U+302E, U+302F) aren't moved before their
+  syllable.
 - Sinhala goes through the chain's own pass (oxideav-scribe 0.1.10), not
   HarfBuzz's Universal Shaping Engine, and so do the other scripts that
   engine shapes. A mark-to-mark lookup stacks a mark on any glyph it covers

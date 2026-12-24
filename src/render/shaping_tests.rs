@@ -907,10 +907,52 @@ fn glyphs_a_font_doesnt_class_are_classed_by_their_characters() {
     assert_eq!(units(&both, "A\u{301}A"), unchanged);
 }
 
-/// HarfBuzz leaves marks their advance where `kerx` kerns, and where a
-/// `kern` table with a state machine does.
+/// In a font with no `GPOS`, marks are placed as HarfBuzz places them
+/// there: centered over the base's advance a sixteenth of an em above its
+/// box, the next of the same class above that, one below under the box;
+/// not in right-to-left text.
 #[test]
-fn marks_lose_their_room_where_harfbuzz_takes_it() {
+fn marks_a_font_doesnt_place_are_placed_by_their_class() {
+    // Glyphs 1 and 2 are 800 units wide, their boxes 600 by 700 from 100
+    // across (but a left bearing of 0).
+    let above = font(['x', '\u{301}'], Vec::new());
+    assert_eq!(
+        units(&above, "x\u{301}\u{301}"),
+        [
+            (1, 0.0, 0.0, 800.0),
+            (2, -700.0, 762.0, 0.0),
+            (2, -700.0, 1524.0, 0.0)
+        ]
+    );
+    let below = font(['x', '\u{323}'], Vec::new());
+    assert_eq!(
+        units(&below, "x\u{323}"),
+        [(1, 0.0, 0.0, 800.0), (2, -700.0, -762.0, 0.0)]
+    );
+    // ALEF and QAMATS: right to left, the point stays where it is drawn,
+    // as Core Text leaves it (HarfBuzz places it under the letter).
+    let hebrew = font(['\u{5D0}', '\u{5B8}'], Vec::new());
+    assert_eq!(
+        units(&hebrew, "\u{5D0}\u{5B8}"),
+        [(1, 0.0, 0.0, 800.0), (2, 0.0, 0.0, 0.0)]
+    );
+    // A font whose `GPOS` places nothing leaves its marks where they are,
+    // as HarfBuzz does.
+    let positioned = font(
+        ['x', '\u{301}'],
+        vec![(b"GPOS", layout_table(b"DFLT", &[]))],
+    );
+    assert_eq!(
+        units(&positioned, "x\u{301}"),
+        [(1, 0.0, 0.0, 800.0), (2, 0.0, 0.0, 0.0)]
+    );
+}
+
+/// HarfBuzz leaves marks their advance where `kerx` kerns, and where a
+/// `kern` table with a state machine does; and places them by fallback only
+/// where nothing positions them.
+#[test]
+fn marks_lose_their_room_and_are_placed_where_harfbuzz_does_it() {
     let plan = |f: fn(&mut MarkPlan)| {
         let mut plan = MarkPlan::default();
         f(&mut plan);
@@ -919,18 +961,23 @@ fn marks_lose_their_room_where_harfbuzz_takes_it() {
     let gpos_kern = || true;
     let no_gpos_kern = || false;
     assert!(plan(|_| {}).zeroes_marks(no_gpos_kern));
-    assert!(!plan(|p| p.kerx = true).zeroes_marks(no_gpos_kern));
+    assert!(plan(|_| {}).places_no_marks());
+    let kerx = plan(|p| p.kerx = true);
+    assert!(!kerx.zeroes_marks(no_gpos_kern) && !kerx.places_no_marks());
     // `kerx` beside `GSUB` and `GPOS` kerns where `GPOS` doesn't.
     let beside = plan(|p| (p.kerx, p.gsub, p.gpos) = (true, true, true));
     assert!(beside.zeroes_marks(gpos_kern));
     assert!(!beside.zeroes_marks(no_gpos_kern));
     let machine = plan(|p| (p.kern, p.kern_machine) = (true, true));
-    assert!(!machine.zeroes_marks(no_gpos_kern));
+    assert!(!machine.zeroes_marks(no_gpos_kern) && machine.places_no_marks());
     let with_gpos = plan(|p| (p.kern, p.kern_machine, p.gpos) = (true, true, true));
-    assert!(with_gpos.zeroes_marks(gpos_kern));
-    // The tables' bits: Microsoft's, Apple's and its state machine.
+    assert!(with_gpos.zeroes_marks(gpos_kern) && !with_gpos.places_no_marks());
+    let cross = plan(|p| (p.kern, p.kern_cross) = (true, true));
+    assert!(cross.zeroes_marks(no_gpos_kern) && !cross.places_no_marks());
+    // The tables' bits: Microsoft's cross-stream bit, Apple's and its
+    // state machine.
     let ms = words(&[0, 1, 0, 6, 0x0005]);
-    assert_eq!(kern_kind(&ms), (true, false));
+    assert_eq!(kern_kind(&ms), (true, true, false));
     let apple = [
         0x0001_0000u32.to_be_bytes(),
         1u32.to_be_bytes(),
@@ -938,6 +985,6 @@ fn marks_lose_their_room_where_harfbuzz_takes_it() {
     ]
     .concat();
     let apple = [apple, vec![0x00, 0x01, 0, 0]].concat();
-    assert_eq!(kern_kind(&apple), (true, true));
-    assert_eq!(kern_kind(&words(&[0, 0])), (false, false));
+    assert_eq!(kern_kind(&apple), (true, false, true));
+    assert_eq!(kern_kind(&words(&[0, 0])), (false, false, false));
 }

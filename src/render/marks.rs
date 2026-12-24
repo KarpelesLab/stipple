@@ -1,27 +1,36 @@
-//! Glyphs a font doesn't class, classed by their characters as HarfBuzz
-//! classes them.
+//! Marks in fonts that lack the tables for them, classed and placed as
+//! HarfBuzz classes and places them.
 //!
-//! A font whose `GDEF` classes no glyph (Apple's SF fonts), or that has no
-//! `GDEF` (Helvetica, Geneva, Lucida Grande, Menlo …), has its glyphs
-//! classed by the characters its `cmap` maps to them ([`classify`]), as
-//! HarfBuzz classes them in such a font (`hb_synthesize_glyph_classes`): a
-//! nonspacing mark's glyph is a mark (but a default-ignorable one's: a
-//! variation selector, the COMBINING GRAPHEME JOINER), any other a base. A
-//! glyph no character maps to, that a substitution puts in, has the class of
-//! the glyph it takes the place of, as HarfBuzz gives it
-//! (`_set_glyph_class`): a ligature of bases is a ligature, of marks a mark,
-//! of a base and the marks after it a base. The classes go into stipple's
-//! copy of the font's layout tables as a `GDEF` glyph class table
-//! ([`with_glyph_classes`]), so that a lookup that skips marks skips them (a
-//! kerning pair with an accent between its letters is kerned) and a mark
-//! takes no room.
+//! - A font whose `GDEF` classes no glyph (Apple's SF fonts), or that has no
+//!   `GDEF` (Helvetica, Geneva, Lucida Grande, Menlo …), has its glyphs
+//!   classed by the characters its `cmap` maps to them ([`classify`]), as
+//!   HarfBuzz classes them in such a font (`hb_synthesize_glyph_classes`): a
+//!   nonspacing mark's glyph is a mark (but a default-ignorable one's: a
+//!   variation selector, the COMBINING GRAPHEME JOINER), any other a base. A
+//!   glyph no character maps to, that a substitution puts in, has the class
+//!   of the glyph it takes the place of, as HarfBuzz gives it
+//!   (`_set_glyph_class`): a ligature of bases is a ligature, of marks a
+//!   mark, of a base and the marks after it a base. The classes go into
+//!   stipple's copy of the font's layout tables as a `GDEF` glyph class
+//!   table ([`with_glyph_classes`]), so that a lookup that skips marks skips
+//!   them (a kerning pair with an accent between its letters is kerned) and
+//!   a mark takes no room.
+//! - In a font with no `GPOS`, no `kerx` and no cross-stream `kern`
+//!   (Georgia, Geneva, Helvetica, Times, Lucida Grande, SF Mono …), the marks
+//!   after a base in left-to-right text are placed by their combining class
+//!   against the base's box ([`Fallback`]), as HarfBuzz places them
+//!   (`_hb_ot_shape_fallback_mark_position`): centered over or under the
+//!   base's advance, or at its left or right edge, a sixteenth of an em
+//!   away, each mark of a class stacked on the one before.
 //!
 //! The classes are per glyph, where HarfBuzz's are per character: a glyph
 //! the `cmap` maps both a mark and another character to (Hiragino's acute
 //! is U+0301 and U+00B4, its low line U+0332 and U+005F) is a base here, so
 //! that the spacing character keeps its room.
 
+use super::normalize;
 use intl::unicode::GeneralCategory;
+use oxideav_ttf::{Font, ShapedGlyph};
 
 /// `GDEF`'s glyph classes.
 pub(super) const BASE: u8 = 1;
@@ -45,11 +54,24 @@ fn word(b: &[u8], at: usize) -> Option<usize> {
     be16(b, at).map(usize::from)
 }
 
+/// A glyph of a mark character (a nonspacing, spacing or enclosing mark),
+/// as fallback positioning reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Mark {
+    /// Whether the character is a nonspacing mark (`Mn`).
+    pub(super) nonspacing: bool,
+    /// Its combining class, as HarfBuzz places it by ([`placement_class`]):
+    /// 0 for a mark it leaves where it is.
+    pub(super) class: u8,
+}
+
 /// What the characters a font's glyphs come from make them.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Glyphs {
     /// Each glyph's class ([`BASE`], [`LIGATURE`] or [`MARK`]).
     pub(super) classes: Vec<u8>,
+    /// The glyphs of mark characters, by glyph.
+    pub(super) marks: Vec<(u16, Mark)>,
 }
 
 impl Glyphs {
@@ -402,23 +424,48 @@ pub(super) fn classify(cmap: &[u8], gsub: Option<&[u8]>, num_glyphs: u16) -> Gly
     let n = usize::from(num_glyphs);
     // 0: no character maps to it (yet).
     let mut class = vec![0u8; n];
+    let mut mark: Vec<Option<Mark>> = vec![None; n];
+    let mut spacing = vec![false; n];
     mappings(cmap, |c, g| {
         let g = usize::from(g);
         let Some(c) = char::from_u32(c).filter(|_| g < n) else {
             return;
         };
-        let mark = !no_marks(c as u32)
-            && intl::unicode::general_category(c) == GeneralCategory::NonspacingMark
-            && !intl::unicode::is_default_ignorable(c);
-        let synthesized = if mark { MARK } else { BASE };
+        let category = if no_marks(c as u32) {
+            GeneralCategory::OtherLetter
+        } else {
+            intl::unicode::general_category(c)
+        };
+        let nonspacing = category == GeneralCategory::NonspacingMark;
+        let synthesized = if nonspacing && !intl::unicode::is_default_ignorable(c) {
+            MARK
+        } else {
+            BASE
+        };
         class[g] = match class[g] {
             0 => synthesized,
             was => was.min(synthesized),
         };
+        if category.is_mark() {
+            if mark[g].is_none() {
+                mark[g] = Some(Mark {
+                    nonspacing,
+                    class: placement_class(c),
+                });
+            }
+        } else {
+            spacing[g] = true;
+        }
     });
+    for (m, &spacing) in mark.iter_mut().zip(&spacing) {
+        if spacing {
+            *m = None;
+        }
+    }
     // The glyphs substitutions put in: each the class of what it takes
     // the place of. A glyph reached more than one way is a base if any
-    // makes it one, then a ligature: the classes only fall.
+    // makes it one, then a ligature: the classes only fall, and a mark
+    // stays one only while every way makes it one.
     let edges = match gsub {
         Some(gsub) => {
             let mapped: Vec<bool> = class.iter().map(|&c| c != 0).collect();
@@ -428,15 +475,15 @@ pub(super) fn classify(cmap: &[u8], gsub: Option<&[u8]>, num_glyphs: u16) -> Gly
     };
     // What a glyph reached so far is: its class (0 if not reached).
     let reached = |class: &[u8], g: u16| class.get(usize::from(g)).copied().filter(|&c| c != 0);
-    // `to` reached as `c`: whether that changed its class.
-    let merge = |class: &mut [u8], to: u16, c: u8| {
+    // `to` reached as `c`, with `m`: whether that changed what it is.
+    let merge = |class: &mut [u8], mark: &mut [Option<Mark>], to: u16, c: u8, m: Option<Mark>| {
         let to = usize::from(to);
-        let new = match class[to] {
-            0 => c,
-            was => was.min(c),
+        let (new_class, new_mark) = match class[to] {
+            0 => (c, m),
+            was => (was.min(c), m.and(mark[to])),
         };
-        let changed = new != class[to];
-        class[to] = new;
+        let changed = new_class != class[to] || new_mark != mark[to];
+        (class[to], mark[to]) = (new_class, new_mark);
         changed
     };
     for _ in 0..16 {
@@ -446,7 +493,8 @@ pub(super) fn classify(cmap: &[u8], gsub: Option<&[u8]>, num_glyphs: u16) -> Gly
                 continue;
             };
             let c = if multiple && c == LIGATURE { BASE } else { c };
-            changed |= merge(&mut class, to, c);
+            let m = mark[usize::from(from)];
+            changed |= merge(&mut class, &mut mark, to, c, m);
         }
         for &(start, len, to) in &edges.ligatures {
             let parts = &edges.parts[start as usize..start as usize + usize::from(len)];
@@ -466,18 +514,29 @@ pub(super) fn classify(cmap: &[u8], gsub: Option<&[u8]>, num_glyphs: u16) -> Gly
                 MARK if rest_marks => MARK,
                 _ => LIGATURE,
             };
-            changed |= merge(&mut class, to, c);
+            // A ligature that takes a nonspacing mark first is no mark
+            // (HarfBuzz makes it a letter).
+            let m = mark[usize::from(parts[0])].filter(|m| !(c == LIGATURE && m.nonspacing));
+            changed |= merge(&mut class, &mut mark, to, c, m);
         }
         if !changed {
             break;
         }
     }
+    let marks = mark
+        .iter()
+        .enumerate()
+        .filter_map(|(g, m)| Some((g as u16, (*m)?)))
+        .collect();
     for c in &mut class {
         if *c == 0 {
             *c = BASE;
         }
     }
-    Glyphs { classes: class }
+    Glyphs {
+        classes: class,
+        marks,
+    }
 }
 
 /// `gdef` (a font's `GDEF` table, or none) with `classes` as its glyph
@@ -533,6 +592,270 @@ pub(super) fn with_glyph_classes(gdef: Option<&[u8]>, classes: &[u8]) -> Option<
     out.extend(class_def);
     out.extend_from_slice(gdef.get(header..)?);
     Some(out)
+}
+
+/// The canonical combining classes HarfBuzz's fallback positioning places
+/// marks by.
+mod class {
+    pub(super) const ATTACHED_BELOW_LEFT: u8 = 200;
+    pub(super) const ATTACHED_BELOW: u8 = 202;
+    pub(super) const ATTACHED_ABOVE: u8 = 214;
+    pub(super) const ATTACHED_ABOVE_RIGHT: u8 = 216;
+    pub(super) const BELOW_LEFT: u8 = 218;
+    pub(super) const BELOW: u8 = 220;
+    pub(super) const BELOW_RIGHT: u8 = 222;
+    pub(super) const ABOVE_LEFT: u8 = 228;
+    pub(super) const ABOVE: u8 = 230;
+    pub(super) const ABOVE_RIGHT: u8 = 232;
+    pub(super) const DOUBLE_BELOW: u8 = 233;
+    pub(super) const DOUBLE_ABOVE: u8 = 234;
+}
+
+/// The combining class a mark `c` is placed by: HarfBuzz's own
+/// (`_hb_modified_combining_class`), with the classes of Hebrew's points,
+/// Arabic's and Syriac's vowels and some Thai, Lao and Tibetan signs, which
+/// say nothing of where the mark goes, taken for the place they go
+/// (`recategorize_combining_class`). 0 for a mark of class 0.
+pub(super) fn placement_class(c: char) -> u8 {
+    use class::*;
+    let modified = normalize::combining_class(c);
+    if modified >= 200 {
+        return modified;
+    }
+    let u = c as u32;
+    if u & !0xFF == 0x0E00 {
+        // Thai and Lao, character by character.
+        match (modified, u) {
+            (0, 0x0E31 | 0x0E34..=0x0E37 | 0x0E47 | 0x0E4C..=0x0E4E) => return ABOVE_RIGHT,
+            (0, 0x0EB1 | 0x0EB4..=0x0EB7 | 0x0EBB | 0x0ECC | 0x0ECD) => return ABOVE,
+            (0, 0x0EBC) => return BELOW,
+            (_, 0x0E3A) if modified != 0 => return BELOW_RIGHT,
+            _ => {}
+        }
+    }
+    // By Unicode's class, which HarfBuzz's modified ones stand for one to
+    // one.
+    match normalize::unicode_combining_class(c) {
+        10..=18 | 20 | 22 => BELOW, // Hebrew: SHEVA … QAMATS, QUBUTS, METEG
+        23 => ATTACHED_ABOVE,       // RAFE
+        24 => ABOVE_RIGHT,          // SHIN DOT
+        19 | 25 => ABOVE_LEFT,      // HOLAM, SIN DOT
+        26 => ABOVE,                // VARIKA
+        27 | 28 | 30 | 31 | 33..=36 => ABOVE, // Arabic, Syriac
+        29 | 32 => BELOW,           // KASRATAN, KASRA
+        103 => BELOW_RIGHT,         // Thai SARA U, UU
+        107 => ABOVE_RIGHT,         // Thai MAI
+        118 => BELOW,               // Lao SIGN U, UU
+        122 => ABOVE,               // Lao MAI
+        129 | 132 => BELOW,         // Tibetan SIGN AA, U
+        130 => ABOVE,               // Tibetan SIGN I
+        _ => modified,
+    }
+}
+
+/// A glyph's extents as HarfBuzz reads them (`hb_glyph_extents_t`), in font
+/// units: where its box starts across, its top, its width and its height
+/// (down, so not above 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Extents {
+    x_bearing: i32,
+    y_bearing: i32,
+    width: i32,
+    height: i32,
+}
+
+/// What fallback mark positioning reads of a face, from its `glyf` table
+/// once: its marks, each with its box (x min, y min, x max, y max), and
+/// every glyph's bottom and top, the box a base's marks are placed against
+/// (across, a base's advance stands for its box). A glyph with no outline
+/// has a box of zeros, as HarfBuzz reads it.
+#[derive(Debug)]
+pub(super) struct Fallback {
+    /// The glyphs of mark characters, by glyph.
+    marks: Vec<(u16, Mark, [i16; 4])>,
+    /// Each glyph's y min and y max.
+    heights: Box<[[i16; 2]]>,
+}
+
+impl Fallback {
+    /// `marks` (see [`Glyphs::marks`]) placed in a font of `num_glyphs`
+    /// glyphs whose `glyf` table `bbox` reads: `None` for a font without
+    /// marks, or with no `glyf`.
+    pub(super) fn new(
+        marks: &[(u16, Mark)],
+        num_glyphs: u16,
+        has_glyf: bool,
+        bbox: impl Fn(u16) -> Option<[i16; 4]>,
+    ) -> Option<Fallback> {
+        if marks.is_empty() || !has_glyf {
+            return None;
+        }
+        let heights = (0..num_glyphs)
+            .map(|g| bbox(g).map_or([0; 2], |b| [b[1], b[3]]))
+            .collect();
+        let marks = marks
+            .iter()
+            .map(|&(g, m)| (g, m, bbox(g).unwrap_or_default()))
+            .collect();
+        Some(Fallback { marks, heights })
+    }
+
+    fn mark(&self, gid: u16) -> Option<Mark> {
+        self.mark_and_box(gid).map(|m| m.0)
+    }
+
+    fn mark_and_box(&self, gid: u16) -> Option<(Mark, [i16; 4])> {
+        let i = self.marks.binary_search_by_key(&gid, |m| m.0).ok()?;
+        Some((self.marks[i].1, self.marks[i].2))
+    }
+
+    /// The extents of base `gid` in `font`: its top and height from its
+    /// box, across its advance.
+    fn base_extents(&self, font: &Font<'_>, gid: u16) -> Option<Extents> {
+        let [y_min, y_max] = self.heights.get(usize::from(gid))?.map(i32::from);
+        Some(Extents {
+            x_bearing: 0,
+            y_bearing: y_min.max(y_max),
+            width: i32::from(font.glyph_advance(gid) as u16),
+            height: y_min.min(y_max) - y_min.max(y_max),
+        })
+    }
+
+    /// The extents of mark `gid` in `font` (whose `hmtx` gives its left
+    /// bearing), from its box.
+    fn mark_extents(&self, font: &Font<'_>, gid: u16) -> Option<Extents> {
+        let [x_min, y_min, x_max, y_max] = self.mark_and_box(gid)?.1.map(i32::from);
+        Some(Extents {
+            x_bearing: i32::from(font.glyph_lsb(gid)),
+            y_bearing: y_min.max(y_max),
+            width: x_max.max(x_min) - x_min.min(x_max),
+            height: y_min.min(y_max) - y_min.max(y_max),
+        })
+    }
+
+    /// Place the marks of `glyphs`, left-to-right text as the lookup engine
+    /// positioned it in font units, as HarfBuzz places them where nothing in
+    /// the font does: each base's marks against its box. `adjust`: a mark
+    /// zeroed and left in place moves back by its advance, as HarfBuzz
+    /// moves one in a font without `GPOS` (and without `morx`).
+    pub(super) fn position(&self, font: &Font<'_>, glyphs: &mut [ShapedGlyph], adjust: bool) {
+        if !glyphs.iter().any(|g| self.mark(g.glyph_id).is_some()) {
+            return;
+        }
+        let mut base = 0;
+        while base < glyphs.len() {
+            let mut end = base + 1;
+            while end < glyphs.len() && self.mark(glyphs[end].glyph_id).is_some() {
+                end += 1;
+            }
+            if end - base >= 2 && self.mark(glyphs[base].glyph_id).is_none() {
+                self.around_base(font, glyphs, base, end, adjust);
+            }
+            base = end;
+        }
+    }
+
+    /// `_hb_ot_shape_fallback_mark_position`'s `position_around_base`, for
+    /// the marks after `glyphs[base]` up to `end`.
+    fn around_base(
+        &self,
+        font: &Font<'_>,
+        glyphs: &mut [ShapedGlyph],
+        base: usize,
+        end: usize,
+        adjust: bool,
+    ) {
+        let base_glyph = glyphs[base];
+        let Some(mut base_extents) = self.base_extents(font, base_glyph.glyph_id) else {
+            // No box: the marks lose their room, and go home.
+            for g in &mut glyphs[base + 1..end] {
+                if self.mark(g.glyph_id).is_some_and(|m| m.nonspacing) {
+                    if adjust {
+                        g.x_offset -= g.x_advance;
+                    }
+                    g.x_advance = 0;
+                }
+            }
+            return;
+        };
+        base_extents.y_bearing += base_glyph.y_offset;
+        // Back from the pen after the base to it.
+        let (mut x_offset, mut y_offset) = (-base_glyph.x_advance, -base_glyph.y_advance);
+        let mut last_class = 255;
+        let mut cluster = base_extents;
+        for g in &mut glyphs[base + 1..end] {
+            let class = self.mark(g.glyph_id).map_or(0, |m| m.class);
+            if class == 0 {
+                x_offset -= g.x_advance;
+                y_offset -= g.y_advance;
+                continue;
+            }
+            if last_class != class {
+                last_class = class;
+                cluster = base_extents;
+            }
+            if let Some(mark) = self.mark_extents(font, g.glyph_id) {
+                place(g, &mut cluster, mark, class, font.units_per_em());
+            }
+            g.x_advance = 0;
+            g.y_advance = 0;
+            g.x_offset += x_offset;
+            g.y_offset += y_offset;
+        }
+    }
+}
+
+/// `position_mark`: `glyph`, a mark of `class` with `mark` extents, placed
+/// against `base` (the base's extents with the marks of its class placed
+/// before it), which then takes the mark in.
+fn place(glyph: &mut ShapedGlyph, base: &mut Extents, mark: Extents, class: u8, upem: u16) {
+    use class::*;
+    let y_gap = i32::from(upem) / 16;
+    let (mut x, mut y) = (0, 0);
+    x += match class {
+        // Over the base's end and the start of the next letter.
+        DOUBLE_BELOW | DOUBLE_ABOVE => {
+            base.x_bearing + base.width - mark.width / 2 - mark.x_bearing
+        }
+        ATTACHED_BELOW_LEFT | BELOW_LEFT | ABOVE_LEFT => base.x_bearing - mark.x_bearing,
+        ATTACHED_ABOVE_RIGHT | BELOW_RIGHT | ABOVE_RIGHT => {
+            base.x_bearing + base.width - mark.width - mark.x_bearing
+        }
+        _ => base.x_bearing + (base.width - mark.width) / 2 - mark.x_bearing,
+    };
+    match class {
+        DOUBLE_BELOW | BELOW_LEFT | BELOW | BELOW_RIGHT | ATTACHED_BELOW_LEFT | ATTACHED_BELOW => {
+            if !matches!(class, ATTACHED_BELOW_LEFT | ATTACHED_BELOW) {
+                base.height -= y_gap;
+            }
+            y = base.y_bearing + base.height - mark.y_bearing;
+            // Never shift up a mark below.
+            if (y_gap > 0) == (y > 0) {
+                base.height -= y;
+                y = 0;
+            }
+            base.height += mark.height;
+        }
+        DOUBLE_ABOVE | ABOVE_LEFT | ABOVE | ABOVE_RIGHT | ATTACHED_ABOVE | ATTACHED_ABOVE_RIGHT => {
+            if !matches!(class, ATTACHED_ABOVE | ATTACHED_ABOVE_RIGHT) {
+                base.y_bearing += y_gap;
+                base.height -= y_gap;
+            }
+            y = base.y_bearing - (mark.y_bearing + mark.height);
+            // Don't shift a mark above down too much.
+            if (y_gap > 0) != (y > 0) {
+                let correction = -y / 2;
+                base.y_bearing += correction;
+                base.height -= correction;
+                y += correction;
+            }
+            base.y_bearing -= mark.height;
+            base.height += mark.height;
+        }
+        _ => {}
+    }
+    glyph.x_offset = x;
+    glyph.y_offset = y;
 }
 
 #[cfg(test)]

@@ -158,25 +158,31 @@ struct FaceShaping {
     /// glyphs, as asked by the Indic shaping ([`indic`]): by script tag,
     /// feature tag and glyphs.
     would: Mutex<HashMap<WouldKey, bool>>,
-    /// What decides whether its marks take room (see [`marks`]).
+    /// What decides whether its marks take room and where they go where
+    /// no table of it places them (see [`marks`]).
     marks: MarkPlan,
 }
 
 /// Which of a face's tables position its glyphs, as HarfBuzz decides it
 /// (`hb_ot_shape_planner_t::compile`), for its marks: whether they lose
-/// their advance.
+/// their advance, and whether they are placed by [fallback](marks::Fallback).
 #[derive(Default)]
 struct MarkPlan {
-    /// A `GSUB` and a `GPOS` table.
+    /// A `GSUB`, `GPOS` and `morx` table.
     gsub: bool,
     gpos: bool,
+    morx: bool,
     /// A `kerx` table, but in a font stipple shapes with `GSUB` that has
     /// `morx` too, whose `kerx` isn't read (see [`super::kerx`]).
     kerx: bool,
-    /// A `kern` table with subtables, and whether one is a state machine
-    /// (Apple's format 1).
+    /// A `kern` table with subtables, and whether one is cross-stream or
+    /// a state machine (Apple's format 1).
     kern: bool,
+    kern_cross: bool,
     kern_machine: bool,
+    /// Its marks and its glyphs' boxes, for a face whose marks are placed
+    /// by fallback that has any.
+    fallback: Option<marks::Fallback>,
     /// Whether its glyph classes were made from its characters (see
     /// [`marks::classify`]), its `GDEF` having none.
     synthesized: bool,
@@ -189,13 +195,17 @@ impl MarkPlan {
         let header = super::morx::face_header(bytes, face.subfont_index());
         let table = |tag| super::morx::find_table(bytes, header, tag);
         let morx = table(b"morx").is_some();
-        let (kern, kern_machine) = table(b"kern").map_or((false, false), kern_kind);
+        let (kern, kern_cross, kern_machine) =
+            table(b"kern").map_or((false, false, false), kern_kind);
         MarkPlan {
             gsub: table(b"GSUB").is_some(),
             gpos: table(b"GPOS").is_some(),
+            morx,
             kerx: table(b"kerx").is_some() && !(gsub_lookups && morx),
             kern,
+            kern_cross,
             kern_machine,
+            fallback: None,
             synthesized: false,
         }
     }
@@ -218,11 +228,18 @@ impl MarkPlan {
         let kern = !kerx && self.kern && (!self.gpos || !gpos_kern());
         !kerx && !(kern && self.kern_machine)
     }
+
+    /// Whether nothing in the face places marks: no `GPOS`, no `kerx`, and
+    /// no cross-stream `kern` (HarfBuzz's
+    /// `adjust_mark_positioning_when_zeroing`, before `morx` cancels it).
+    fn places_no_marks(&self) -> bool {
+        !self.gpos && !self.kerx && !(self.kern && self.kern_cross)
+    }
 }
 
-/// Whether a `kern` table has subtables, and whether one is a state
-/// machine, in Microsoft's format (version 0) or Apple's.
-fn kern_kind(kern: &[u8]) -> (bool, bool) {
+/// Whether a `kern` table has subtables, and whether one is cross-stream
+/// and one a state machine, in Microsoft's format (version 0) or Apple's.
+fn kern_kind(kern: &[u8]) -> (bool, bool, bool) {
     let be16 = |at: usize| {
         kern.get(at..at + 2)
             .map(|b| u16::from_be_bytes([b[0], b[1]]))
@@ -231,28 +248,32 @@ fn kern_kind(kern: &[u8]) -> (bool, bool) {
         kern.get(at..at + 4)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     };
-    let (mut any, mut machine) = (false, false);
+    let (mut any, mut cross, mut machine) = (false, false, false);
     if be16(0) == Some(0) {
         let mut at = 4;
         for _ in 0..be16(2).unwrap_or(0) {
-            let Some(length) = be16(at + 2) else {
+            let (Some(length), Some(coverage)) = (be16(at + 2), be16(at + 4)) else {
                 break;
             };
             any = true;
+            cross |= coverage & 0x04 != 0;
             at += usize::from(length.max(6));
         }
     } else if be32(0) == Some(0x0001_0000) {
         let mut at = 8;
         for _ in 0..be32(4).unwrap_or(0) {
-            let (Some(length), Some(&format)) = (be32(at), kern.get(at + 5)) else {
+            let (Some(length), Some(&coverage), Some(&format)) =
+                (be32(at), kern.get(at + 4), kern.get(at + 5))
+            else {
                 break;
             };
             any = true;
+            cross |= coverage & 0x40 != 0;
             machine |= format == 1;
             at += (length as usize).max(8);
         }
     }
-    (any, machine)
+    (any, cross, machine)
 }
 
 impl FaceShaping {
@@ -511,6 +532,23 @@ struct RunKind {
     /// as marks): elsewhere a mark has no advance, whatever the font's
     /// metrics say.
     spacing_marks: bool,
+    /// Whether HarfBuzz's shaper for the script places marks by fallback
+    /// in a font where nothing else does (see [`marks::Fallback`]).
+    fallback_marks: FallbackMarks,
+}
+
+/// Whether HarfBuzz's shaper for a script places marks by fallback
+/// (its `fallback_position`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FallbackMarks {
+    /// The default shaper's scripts, Arabic's and Hebrew's.
+    Yes,
+    /// The Indic scripts, Myanmar and the Universal Shaping Engine's: only
+    /// in a font without substitutions of the script's own, which HarfBuzz
+    /// shapes with the default shaper.
+    WithoutScript,
+    /// Thai, Lao, Khmer, Hangul.
+    No,
 }
 
 impl RunKind {
@@ -519,6 +557,7 @@ impl RunKind {
         tags: &[*b"latn"],
         rtl: false,
         spacing_marks: false,
+        fallback_marks: FallbackMarks::Yes,
     };
 
     /// An emoji sequence: no script.
@@ -526,6 +565,7 @@ impl RunKind {
         tags: &[*b"DFLT"],
         rtl: false,
         spacing_marks: false,
+        fallback_marks: FallbackMarks::Yes,
     };
 
     /// `piece`, a run of `script`.
@@ -550,6 +590,37 @@ impl RunKind {
                     | Script::Khmer
                     | Script::Hangul
             ),
+            fallback_marks: match normalize::Shaper::of(script) {
+                _ if matches!(script, Script::Thai | Script::Lao) => FallbackMarks::No,
+                normalize::Shaper::Khmer | normalize::Shaper::Hangul => FallbackMarks::No,
+                normalize::Shaper::Indic | normalize::Shaper::Myanmar | normalize::Shaper::Use => {
+                    FallbackMarks::WithoutScript
+                }
+                // The joining scripts but Arabic and Syriac are the
+                // Universal Shaping Engine's.
+                _ if joining::joins(script)
+                    && !matches!(script, Script::Arabic | Script::Syriac) =>
+                {
+                    FallbackMarks::WithoutScript
+                }
+                _ => FallbackMarks::Yes,
+            },
+        }
+    }
+
+    /// Whether marks are placed by fallback in a run of this kind
+    /// positioned with `tables`, in a face where nothing else places them.
+    fn falls_back(&self, tables: &Tables) -> bool {
+        match self.fallback_marks {
+            FallbackMarks::Yes => true,
+            FallbackMarks::No => false,
+            // The default shaper, which HarfBuzz takes where the script
+            // the font's substitutions are found under is the default or
+            // Latin.
+            FallbackMarks::WithoutScript => tables
+                .gsub
+                .as_ref()
+                .is_some_and(|(tag, _)| matches!(tag, b"DFLT" | b"latn" | b"mymr")),
         }
     }
 }
@@ -633,8 +704,9 @@ fn substitute_traced(
 /// the font's order (kerning from the `kern` table where `GPOS` has none),
 /// and the kerning of its `kerx` table where HarfBuzz would kern from that
 /// (see [`super::kerx`]). Marks are attached to their base, and to each
-/// other, against final positions. A mark has no advance but where
-/// HarfBuzz leaves it one (see [`MarkPlan::zeroes_marks`]).
+/// other, against final positions; in a face where nothing places them,
+/// they are placed by [fallback](marks::Fallback). A mark has no advance
+/// but where HarfBuzz leaves it one (see [`MarkPlan::zeroes_marks`]).
 ///
 /// The last substitutions and the positioning are one call to
 /// `oxideav-ttf`'s lookup engine, which then knows which part of a
@@ -711,6 +783,29 @@ fn position(
     }
     let px = |units: i32| units as f32 * scale;
     let mut shaped = font.shape_glyphs(&run, &options);
+    if plan.places_no_marks() {
+        // As HarfBuzz in a font with no `GPOS`: a mark that lost its
+        // advance moves back by it, in left-to-right text (not with
+        // `morx`, which Apple Color Emoji's sequences rely on); then the
+        // marks are placed by fallback, before `kerx` and Apple's `kern`
+        // put their kerning on the advance before the next letter.
+        let adjust = !kind.rtl && !plan.morx;
+        if zero_marks && adjust {
+            for g in shaped.iter_mut().filter(|g| font.is_mark_glyph(g.glyph_id)) {
+                g.x_offset -= i32::from(font.glyph_advance(g.glyph_id));
+            }
+        }
+        // Not in right-to-left text: Core Text leaves the points and vowels
+        // of Apple's Hebrew and Arabic fonts without `GPOS` (Raanana, New
+        // Peninim, Al Bayan, Damascus …) where they are drawn, where
+        // HarfBuzz places them.
+        if let Some(fallback) = plan.fallback.as_ref()
+            && !kind.rtl
+            && kind.falls_back(tables)
+        {
+            fallback.position(font, &mut shaped, adjust);
+        }
+    }
     if let Some(kerx) = kerx {
         kerx.kern(font, &mut shaped, kind.rtl, !plan.synthesized);
     }
@@ -805,20 +900,32 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
             let gsub = !font.gsub_lookup_list().is_empty();
             let header = super::morx::face_header(face.raw_bytes(), face.subfont_index());
             let table = |tag| super::morx::find_table(face.raw_bytes(), header, tag);
+            let color = font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps();
             // Its glyphs classed by their characters, for a font whose
-            // `GDEF` classes none (see `marks`); not a font with `morx` as
-            // well as `GSUB`, which HarfBuzz and Core Text shape with
-            // `morx` and stipple with `GSUB`: its `GSUB` stays as it was,
-            // its ligatures not formed across marks no `GPOS` would place
-            // on them (Damascus's اللَّه).
+            // `GDEF` classes none, and for one whose marks are placed by
+            // fallback (see `marks`).
             let mut plan = MarkPlan::of(face, gsub);
-            let synthesize = !table(b"GDEF").is_some_and(marks::has_glyph_classes)
-                && !(gsub && table(b"morx").is_some());
-            let glyphs = synthesize
-                .then(|| table(b"cmap"))
-                .flatten()
-                .map(|cmap| marks::classify(cmap, table(b"GSUB"), font.glyph_count()));
-            plan.synthesized = glyphs.is_some();
+            // Not a font with `morx` as well as `GSUB`, which HarfBuzz and
+            // Core Text shape with `morx` and stipple with `GSUB`: its
+            // `GSUB` stays as it was, its ligatures not formed across marks
+            // no `GPOS` would place on them (Damascus's اللَّه).
+            let synthesize =
+                !table(b"GDEF").is_some_and(marks::has_glyph_classes) && !(gsub && plan.morx);
+            let fallback = plan.places_no_marks() && !color;
+            let glyphs = if synthesize || fallback {
+                table(b"cmap").map(|cmap| marks::classify(cmap, table(b"GSUB"), font.glyph_count()))
+            } else {
+                None
+            };
+            plan.synthesized = synthesize && glyphs.is_some();
+            if fallback && let Some(glyphs) = &glyphs {
+                let bbox = |gid| {
+                    let b = font.glyph_bounding_box(gid)?;
+                    Some([b.x_min, b.y_min, b.x_max, b.y_max])
+                };
+                let glyf = table(b"glyf").is_some();
+                plan.fallback = marks::Fallback::new(&glyphs.marks, font.glyph_count(), glyf, bbox);
+            }
             FaceShaping {
                 ligatures: positional_ligatures(font),
                 morx: if gsub {
@@ -826,8 +933,8 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                 } else {
                     table(b"morx").map(<[u8]>::to_vec)
                 },
-                color: font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps(),
-                font: layout_font(face, glyphs.as_ref()),
+                color,
+                font: layout_font(face, glyphs.as_ref().filter(|_| synthesize)),
                 tracking: table(b"STAT").and(table(b"trak")).and_then(Tracking::parse),
                 kerx: table(b"kerx")
                     .and_then(|kerx| {
@@ -1556,6 +1663,7 @@ impl normalize::Fonts for Faces<'_> {
             tags: &[*b"hebr"],
             rtl: true,
             spacing_marks: false,
+            fallback_marks: FallbackMarks::Yes,
         };
         let info = self.info(font);
         info.with_font(self.chain.face(font), |f| {
