@@ -461,8 +461,8 @@ or the export's success. `open_file` and friends still return `None`.
 `pick_folder_then` hands over a `Folder` read and written by name: a
 document tree (`ACTION_OPEN_DOCUMENT_TREE`) on Android, which the emulator
 picked in DocumentsUI and wrote to in API 34 CI, and a security-scoped
-directory on iOS. The iOS self-test listed, read and wrote files inside
-the app sandbox. Scoped access outside it remains untested. See
+directory on iOS. The iOS self-test lists, reads and writes files inside
+the app sandbox (required). Scoped access outside it remains untested. See
 [ios.md](platforms/ios.md#file-pickers) and [android.md](platforms/android.md#file-pickers).
 
 ⁶³ `NotificationManager` on a channel of the app's, asking for
@@ -921,8 +921,8 @@ On Android the APK and the asset's range in it, for an asset stored
 uncompressed (a compressed one is `AssetError::Compressed`); elsewhere the
 asset's own file, with its path; the web has none. The Android emulator
 reads an uncompressed PNG back through the descriptor and sees a compressed
-file refused; the desktop path is unit-tested; iOS logs it in the simulator
-self-test (not blocking). See
+file refused; the desktop path is unit-tested; the iOS simulator self-test
+checks the asset's own file (required). See
 [os-integration.md](os-integration.md#packaged-assets).
 
 ¹⁰³ A list item, tree item, tab, radio button or menu item says its place in

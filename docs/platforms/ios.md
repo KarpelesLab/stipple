@@ -659,9 +659,9 @@ bundles a font and loads it with `Font::from_bytes`.
 - File pickers answer with contents only (`open_file` and friends return
   `None`); the folder picker answers with a `Folder`, whose access isn't
   kept across launches (no security-scoped bookmark yet). The simulator
-  self-test handed the folder picker's delegate a directory in the app's
-  sandbox. Listing, reading and writing passed in CI. A failure here
-  warns, and picking a folder outside the sandbox remains untested.
+  self-test hands the folder picker's delegate a directory in the app's
+  sandbox; listing, reading and writing it pass in CI and are required.
+  Picking a folder outside the sandbox remains untested.
   The simulator can't script a file choice because the picker runs in
   another process. CI checks that the pickers appear and cancelling
   reaches the app. It passes the delegate a file URL through

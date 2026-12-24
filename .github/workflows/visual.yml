@@ -6147,13 +6147,12 @@ jobs:
           print(f"{h:08x}")' examples/touchdemo/assets/hello.txt)
           grep -qF "touchdemo: asset hello.txt bytes=$size fnv1a=$fnv text=\"Hello from a packaged asset.\"" "$LOG"
           grep -qF 'touchdemo: assets list=["hello.txt"] img=["dot.svg"] exists=true missing=Some("no asset \"nope.txt\"")' "$LOG"
-          # The folder picker (not blocking yet): answered with a directory,
-          # the app lists, reads and writes it through its Folder.
-          grep -qF 'touchdemo: folder picked name="touchdemo-folder" entries=["a.txt", "b.txt"] read=Ok("in the folder") wrote=Ok(())' "$LOG" \
-            || echo "::warning::touchdemo: the folder picker didn't hand over the folder ($(grep 'touchdemo: folder' "$LOG" | tr '\n' ' '))"
-          # Assets::open_fd (not blocking yet): the asset's own file, from 0.
-          grep -qE "touchdemo: asset fd hello.txt=Ok\(\(0, $size, true, true\)\)" "$LOG" \
-            || echo "::warning::touchdemo: Assets::open_fd didn't give hello.txt's file"
+          # The folder picker: answered with a directory, the app lists,
+          # reads and writes it through its Folder.
+          grep -E "touchdemo: folder" "$LOG" || true
+          grep -qF 'touchdemo: folder picked name="touchdemo-folder" entries=["a.txt", "b.txt"] read=Ok("in the folder") wrote=Ok(())' "$LOG"
+          # Assets::open_fd: the asset's own file, from 0.
+          grep -qE "touchdemo: asset fd hello.txt=Ok\(\(0, $size, true, true\)\)" "$LOG"
           grep -qF 'touchdemo: loaded img/dot.svg Ok("16x16")' "$LOG"
           # The view adopts UIKeyInput and takes the keyboard while the field
           # has focus...
@@ -6206,11 +6205,9 @@ jobs:
           # Editing with a finger and the system's edit menu
           # (UIEditMenuInteraction): a long press selects the word and asks
           # for the menu, copy:/cut:/paste: sent to the view reach the field
-          # and the pasteboard. New and not yet run here: reported, not
-          # required.
+          # and the pasteboard.
           grep -E "touchdemo: edit menu" "$LOG" || true
-          grep -q "touchdemo: edit menu passed" "$LOG" \
-            || echo "::warning::touchdemo's edit menu part didn't pass (see the log above)"
+          grep -q "touchdemo: edit menu passed" "$LOG"
 
       # Mobile input (touchdemo, after part 1): a hardware keyboard's dead key
       # through UITextInput's marked text (the accent, then the composed
