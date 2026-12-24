@@ -449,6 +449,91 @@ pub(crate) mod tests {
         );
     }
 
+    /// Lines of the Android 11 emulator's file (API 30): a family lists
+    /// its serif stand-ins after its own fonts, and nothing is variable.
+    const API_30: &str = r#"<familyset version="23">
+    <family name="sans-serif">
+        <font weight="400" style="normal">Roboto-Regular.ttf</font>
+    </family>
+    <family lang="und-Ethi">
+        <font weight="400" style="normal">NotoSansEthiopic-Regular.ttf</font>
+        <font weight="700" style="normal">NotoSansEthiopic-Bold.ttf</font>
+        <font weight="400" style="normal" fallbackFor="serif">NotoSerifEthiopic-Regular.otf</font>
+        <font weight="700" style="normal" fallbackFor="serif">NotoSerifEthiopic-Bold.otf</font>
+    </family>
+    <family lang="und-Java">
+        <font weight="400" style="normal">NotoSansJavanese-Regular.ttf</font>
+    </family>
+    <family lang="ja">
+        <font weight="400" style="normal" index="0">NotoSansCJK-Regular.ttc</font>
+        <font weight="400" style="normal" index="0" fallbackFor="serif">NotoSerifCJK-Regular.ttc</font>
+    </family>
+    <family lang="ko">
+        <font weight="400" style="normal" index="1">NotoSansCJK-Regular.ttc</font>
+        <font weight="400" style="normal" index="1" fallbackFor="serif">NotoSerifCJK-Regular.ttc</font>
+    </family>
+    <family lang="und-Zsye">
+        <font weight="400" style="normal">NotoColorEmoji.ttf</font>
+    </family>
+</familyset>
+"#;
+
+    /// Lines of the Android 16 emulator's file (API 36), which its header
+    /// now calls deprecated: the CJK collection is variable, each weight a
+    /// `<font>` with its file on a line of its own, and Japanese has a
+    /// second family.
+    const API_36: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<!--
+    DEPRECATED: This XML file is no longer a source of the font files installed
+    in the system.
+-->
+<familyset version="23">
+    <family lang="ja">
+        <font weight="100" style="normal" index="0" postScriptName="NotoSansCJKJP-Regular">
+            NotoSansCJK-Regular.ttc
+            <axis tag="wght" stylevalue="100"/>
+        </font>
+        <font weight="400" style="normal" index="0" postScriptName="NotoSansCJKJP-Regular">
+            NotoSansCJK-Regular.ttc
+            <axis tag="wght" stylevalue="400"/>
+        </font>
+        <font weight="400" style="normal" index="0" fallbackFor="serif"
+              postScriptName="NotoSerifCJKjp-Regular">NotoSerifCJK-Regular.ttc
+        </font>
+    </family>
+    <family lang="ja">
+        <font weight="400" style="normal" postScriptName="NotoSerifHentaigana-ExtraLight">
+            NotoSerifHentaigana.ttf
+            <axis tag="wght" stylevalue="400"/>
+        </font>
+    </family>
+    <family lang="ko">
+        <font weight="100" style="normal" index="1" postScriptName="NotoSansCJKJP-Regular">
+            NotoSansCJK-Regular.ttc
+            <axis tag="wght" stylevalue="100"/>
+        </font>
+    </family>
+</familyset>
+"#;
+
+    #[test]
+    fn older_and_newer_files_read_the_same() {
+        let xml = FontsXml::parse(API_30);
+        assert_eq!(names(&xml, "Ethi"), ["NotoSansEthiopic-Regular.ttf"]);
+        // As the file has it: the emulator's font is a `.otf`, so the
+        // index doesn't find this one and looks for the script's family
+        // itself.
+        assert_eq!(names(&xml, "Java"), ["NotoSansJavanese-Regular.ttf"]);
+        let cjk = |i| ("NotoSansCJK-Regular.ttc".to_string(), i);
+        assert_eq!(files(&xml, "Hani", Some("ko")), [cjk(1), cjk(0)]);
+        assert_eq!(names(&xml, "Zsye"), ["NotoColorEmoji.ttf"]);
+
+        let xml = FontsXml::parse(API_36);
+        let hentaigana = ("NotoSerifHentaigana.ttf".to_string(), 0);
+        assert_eq!(files(&xml, "Hani", None), [cjk(0), hentaigana, cjk(1)]);
+        assert_eq!(files(&xml, "Hang", None), [cjk(1)]);
+    }
+
     #[test]
     fn language_tags_name_their_scripts() {
         assert!(writes("und-Arab", "Arab") && !writes("und-Arab", "Hebr"));
