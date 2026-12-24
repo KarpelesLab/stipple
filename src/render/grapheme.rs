@@ -44,20 +44,55 @@ fn cluster_end(text: &str, start: usize) -> usize {
     start + graphemes(rest).next().map_or(0, str::len)
 }
 
+/// Whether `intl` ends a cluster between `a` and `b`, taken as a text of
+/// their own.
+fn parts(a: char, b: char) -> bool {
+    let mut pair = [0u8; 8];
+    let first = a.encode_utf8(&mut pair).len();
+    let len = first + b.encode_utf8(&mut pair[first..]).len();
+    std::str::from_utf8(&pair[..len])
+        .is_ok_and(|pair| graphemes(pair).next().is_some_and(|c| c.len() == first))
+}
+
+/// Whether a cluster surely ends between `a` and `b`, two characters that
+/// follow each other, whatever comes before them.
+///
+/// What comes before `a` matters to three of the standard's rules: two
+/// regional indicators pair up from the start of their run, a joiner joins
+/// two pictographs only after a pictograph, and a virama links two
+/// consonants only after a consonant. In each of them the character before
+/// the boundary is a regional indicator or one that goes with what is
+/// before it (a mark, a joiner, a virama). When `a` is neither, the two
+/// characters decide by themselves.
+fn surely_ends(a: char, b: char) -> bool {
+    !is_regional_indicator(a) && parts('x', a) && parts(a, b)
+}
+
 /// A byte index at or before `i` where a cluster surely starts whatever
-/// comes before: the start of the text or of a line, or between two ASCII
-/// characters (other than `\r\n`). Segmenting from there finds the boundaries around
-/// `i` without reading the whole text.
+/// comes before: the start of the text or of a line, between two ASCII
+/// characters (other than `\r\n`), or between any two characters that
+/// [`surely_ends`] says so of (two ideographs, two letters, two emoji).
+/// Segmenting from there finds the boundaries around `i` without reading
+/// the whole text: in a long line of Japanese, the characters next to `i`.
 fn safe_start(text: &str, i: usize) -> usize {
     let bytes = text.as_bytes();
     let mut s = i.min(bytes.len());
     while s > 0 {
-        let after_ascii = s < bytes.len()
-            && bytes[s] < 0x80
-            && bytes[s - 1] < 0x80
-            && !(bytes[s - 1] == b'\r' && bytes[s] == b'\n');
-        if after_ascii || bytes[s - 1] == b'\n' {
+        if bytes[s - 1] == b'\n' {
             break;
+        }
+        if s < bytes.len() {
+            if bytes[s] < 0x80 && bytes[s - 1] < 0x80 {
+                if !(bytes[s - 1] == b'\r' && bytes[s] == b'\n') {
+                    break;
+                }
+            } else if text.is_char_boundary(s)
+                && let (Some(a), Some(b)) =
+                    (text[..s].chars().next_back(), text[s..].chars().next())
+                && surely_ends(a, b)
+            {
+                break;
+            }
         }
         s -= 1;
     }
@@ -544,5 +579,27 @@ mod tests {
             }
         }
         assert!(texts > 30_000, "{texts}");
+    }
+
+    #[test]
+    fn the_scan_around_an_offset_starts_next_to_it() {
+        // A long line of Japanese, no ASCII and no line end in it: two
+        // letters side by side are two clusters whatever precedes them.
+        let line = "日本語のテキスト".repeat(50);
+        let i = line.len() - 3;
+        assert_eq!(safe_start(&line, i), i);
+        assert_eq!(prev_boundary(&line, i), i - 3);
+        // A run of flags pairs up from its start: back to it.
+        let flags = format!("日{}", "\u{1F1EF}\u{1F1F5}".repeat(6));
+        assert_eq!(safe_start(&flags, flags.len() - 4), 3);
+        assert_eq!(prev_boundary(&flags, flags.len()), flags.len() - 8);
+        // A joiner, a mark or a virama goes with what is before it: back
+        // to before the first of the characters they hold together.
+        let family = format!("本{FAMILY}");
+        assert_eq!(safe_start(&family, family.len() - 4), 3);
+        let conjunct = "語\u{0915}\u{094D}\u{0937}";
+        assert_eq!(safe_start(conjunct, conjunct.len() - 3), 3);
+        let marks = "e\u{301}\u{308}\u{304}";
+        assert_eq!(safe_start(marks, marks.len() - 2), 0);
     }
 }
