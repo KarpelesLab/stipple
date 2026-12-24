@@ -516,8 +516,8 @@ frame. The focused node is `AXFocused` and the application's
 `AXFocusedUIElement`. In CI, VoiceOver announced "Row 0" as a button and
 activated it. Tab, Space and Return passed too. The AX probe set a field's
 value and selection, toggled a checkbox, moved a scroll bar and observed
-change notifications. Its optional `--links` check read the field's title
-and the static text value and pressed "Row 20" out of view. See
+change notifications. Its `--links` check (required too) reads the field's
+title and the static text value and presses "Row 20" out of view. See
 [accessibility.md](accessibility.md#macos).
 
 ⁶⁹ In the shared core, so the same everywhere: `Cx::memo` and `Cx::derive`,
