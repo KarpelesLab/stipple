@@ -142,8 +142,8 @@ frames by Present's vblank notifies (a timer at the RandR refresh rate
 without Present); Wayland, Windows and macOS use frame callbacks, `DwmFlush`
 (a GPU window's DXGI waitable object) and `CVDisplayLink`. The `framepacing`
 example checks an animation presents at roughly the display's rate and an
-idle app presents nothing and never wakes: on Xvfb (CPU, Vulkan, GLES) and
-headless sway; on Windows and macOS not blocking yet. The selftests print
+idle app presents nothing and never wakes: on Xvfb (CPU, Vulkan, GLES),
+headless sway, Windows and macOS. The selftests print
 where frames came from and what they cost; the macOS job also checks the
 frame count loosely. See [gpu.md](gpu.md#frame-pacing).
 ¹² CI drives `webdemo` with scripted DOM events in headless Chrome, at a pixel
@@ -580,7 +580,7 @@ arrows, hover, two-way areas left to right and mirrored, the virtualized
 table's and tree's extents, skins, a wide table scrolling sideways under its
 header with frozen columns, its cell cursor revealed, right to left);
 on X11, CI drags `tabledemo`'s thumb with
-`xdotool`, scrolls its table sideways (non-blocking) and holds a press on
+`xdotool`, scrolls its table sideways and holds a press on
 `scrolldemo`'s track. The other backends
 deliver the same pointer events, unchecked there. See
 [widgets.md](widgets.md#scroll-bars).
@@ -726,8 +726,8 @@ Android through Stipple's `Link` activity, a windowless trampoline in its APK
 dex, as `NativeActivity` doesn't pass `onNewIntent` on: passed on local API
 34 and 30 emulators cold, warm and from the background
 (`examples/androiddemo/test-open-url.sh`), non-blocking in CI. On the iOS
-simulator, the non-blocking XCUITest opened both URLs through the system,
-cold and warm, and `touchdemo` logged each once. macOS uses
+simulator, an XCUITest (required) opens both URLs through the system,
+cold and warm, and `touchdemo` logs each once. macOS uses
 `application:openURLs:` (build-checked); Windows and Linux take the URL a
 protocol handler starts the app with on its command line (checked on X11),
 and with `App::single_instance` the one a second launch hands the running
@@ -759,7 +759,8 @@ path, merging their manifests, resources (an `R` class per library) and
 classes as Gradle would; the example packaged with androidx.startup's AAR
 and its dependencies passed on a local API 34 emulator (the library's
 provider runs the app's initializer, which reads the library's own
-resource), and CI runs it there without blocking. See
+resource); CI packages it so (required) and runs it there without
+blocking. See
 [packaging.md](packaging.md#the-apps-own-java-classes-and-components).
 ⁹¹ Online, the transport, metered, constrained (Low Data Mode, Data Saver)
 and a generation that changes with the default network, as `Event::Network`
@@ -785,9 +786,9 @@ access group shared with an app extension; on Android, files in
 when there is one); Windows Credential Manager; the Secret Service over
 D-Bus on Linux, unlocking through its prompt, and an error rather than a
 plain file without one. CI runs the Linux checks against GNOME Keyring in a
-private session. Linux and Windows are required. The non-blocking
-Android check passed on API 34, 33 and 30. The macOS login keychain
-self-test and cross-process read also passed in CI. The iOS simulator's
+private session. Linux, Windows and macOS (the login keychain self-test
+and cross-process read) are required. The non-blocking
+Android check passed on API 34, 33 and 30. The iOS simulator's
 round trip passes and is required, with the app's entitlements
 linked into its executable's `__TEXT,__entitlements` section as Xcode does
 for the simulator (`cargo stipple ios --simulator` does the same). See
@@ -903,16 +904,16 @@ settable value, `AXRowCount`, `AXColumnCount`, `AXRows`, a cell's index
 ranges. iOS: a slider is adjustable (VoiceOver's swipe up and down) with its
 value as words, a table is a data table (`UIAccessibilityContainerDataTable`)
 whose cells say their row and column, and a caption is in its control's
-label (non-blocking XCUITest check). Android: `RangeInfo`,
+label (an XCUITest check). Android: `RangeInfo`,
 `ACTION_SET_PROGRESS` and scroll forward / backward on a slider,
 `CollectionInfo` / `CollectionItemInfo`, `setLabeledBy`. Web: `aria-valuenow`
 / `min` / `max` / `valuetext`, `aria-rowcount`, `aria-rowindex`,
 `aria-labelledby` (read-only). A screen reader sets a slider by pressing it at
 the value's place (`platform::access`), a spin button by typing the number.
 App tests set them through those events; from outside, the AT-SPI walk and
-the UIA checks, the Android probe and the AX check (`axprobe --ranges`) pass
-in CI and are required. The optional iOS table and caption checks also
-passed. See [accessibility.md](accessibility.md#range-values-tables-and-captions).
+the UIA checks, the Android probe, the AX check (`axprobe --ranges`) and
+the iOS table and caption check pass in CI and are required. See
+[accessibility.md](accessibility.md#range-values-tables-and-captions).
 
 ¹⁰² `assets().open_fd(path)`: an open `File`, the asset's offset and length.
 On Android the APK and the asset's range in it, for an asset stored
@@ -931,8 +932,8 @@ its siblings. Linux: the `posinset` / `setsize` attributes; Windows: UIA's
 `PositionInSet` / `SizeOfSet`; Android: a list's `CollectionInfo` and its
 items' `CollectionItemInfo`; web: `aria-posinset` / `aria-setsize`. macOS
 and iOS have no such attribute (VoiceOver counts the rows itself; a macOS
-tree item's level is its `AXDisclosureLevel`). All four non-blocking
-position checks passed in CI. See
+tree item's level is its `AXDisclosureLevel`). CI requires the Linux,
+Windows and web position checks; Android's is reported. See
 [accessibility.md](accessibility.md#positions-in-a-set).
 
 ¹⁰⁴ `AccessNode::text_runs()` returns a rich text's runs. Each run has a byte
@@ -953,8 +954,8 @@ highlighted matches. They are built only when a bridge asks for them.
 - Web: `<strong>`, `<em>`, `<a href>`, `<mark>`, `<del>` and `lang` in the
   ARIA overlay.
 
-App-tested and unit-tested on every bridge. The non-blocking checks
-passed on Linux, Windows, macOS, Android and the web. On iOS the speech
+App-tested and unit-tested on every bridge. CI requires the checks on
+Linux, Windows, macOS and Android; the web's is reported. On iOS the speech
 language is build-checked. AT-SPI's `Hypertext`, UIA's `Link` and spelling
 errors remain unsupported. See
 [accessibility.md](accessibility.md#range-values-tables-and-captions).

@@ -424,8 +424,7 @@ script no font has is skipped and one that has a font is checked and
 reported. CI runs it on Windows and macOS requiring every script, and on X11
 requiring the ones that job's fonts cover (Arabic, Hebrew, Greek, Cyrillic,
 Armenian and Georgian from Liberation Sans and DejaVu Sans; Japanese,
-Chinese and Korean from Noto Sans CJK). The Windows and X11 steps block the
-build; the macOS one doesn't until it has passed once in CI.
+Chinese and Korean from Noto Sans CJK). All three steps block the build.
 
 ## Ligatures and color glyphs
 

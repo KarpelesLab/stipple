@@ -89,8 +89,7 @@ reaching every pane, the keys, and the translations. In CI, out of process:
 an AT-SPI walk on X11 (`.github/scripts/atspi-mediabrowser.sh`, the walk
 Orca's library does), a UI Automation walk on Windows
 (`.github/scripts/uia-roles.ps1`), and `axprobe` on macOS, which also presses
-Play through `AXPress`. The UI Automation and AX ones are required; the
-AT-SPI one passes locally and doesn't fail the job yet.
+Play through `AXPress`. All three are required.
 
 ## Localized
 

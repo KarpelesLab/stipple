@@ -571,7 +571,7 @@ field is a `UITextField` that takes typing (`insertText:`) and composition
 app sets and submits on Return, and VoiceOver's elements name each control
 once, as the UIKit control (the field by its hint).
 
-The non-blocking `nativegallery extra checks` exercise a second list.
+The `nativegallery extra checks` (required) exercise a second list.
 Dragging up from the slider or select scrolls the list. A sideways drag
 moves the slider and a tap on the select opens a UIKit menu. The test
 uses reduced motion during the drags so a fling from one gesture can't

@@ -262,14 +262,11 @@ byte value, reads it back, replaces it and removes it). On Android,
   `__TEXT,__entitlements` section (and `__TEXT,__ents_der`), as Xcode links
   a simulator build, where the simulator reads them.
 
-The Windows, macOS and iOS checks run on CI only. The Linux and Windows
-steps pass in CI and are required. On macOS the selftest passed (the data
-protection keychain refused to the unsigned binary, the login keychain
-used), but the cross-process check failed in every run: a fresh unsigned
-process that only read went to the data protection keychain and missed
-the item in the login keychain. The keychain is now chosen up front from
-the process's signature, which passed in a CI scratch run; the step stays
-non-blocking until it has passed on master. The iOS simulator's round
+The Windows, macOS and iOS checks run on CI only. The Linux, Windows and
+macOS steps pass in CI and are required. On macOS the keychain is chosen
+up front from the process's signature: the unsigned example is refused
+the data protection keychain and uses the login keychain, where a fresh
+process that only reads finds the item another stored. The iOS simulator's round
 trip passes and is required in both jobs: it failed with
 `errSecMissingEntitlement` while the bundle carried no application
 identifier (one signed ad hoc into its code signature was refused a

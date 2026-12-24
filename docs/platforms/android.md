@@ -318,7 +318,8 @@ a `BroadcastReceiver` and an app widget calling into Rust, and
 (passed on a local API 34 one and in CI trial runs on API 34; CI packages
 it (required) and runs it there without blocking); `package-libraries.sh` packages it with
 androidx.startup's AAR, whose provider runs an initializer of the app's
-(passed on a local API 34 emulator; CI runs it without blocking).
+(passed on a local API 34 emulator; CI packages it so, required, and runs
+it without blocking).
 
 **Reaching the Rust code.** The classes call into the app's library, the
 same `.so` the `NativeActivity` runs: a static initializer loads it with

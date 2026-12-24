@@ -279,12 +279,12 @@ if ranges:
             check(pos == (2, 0), "it is at row 2, column 0 (got {})".format(pos))
             check(tc.table is not None and tc.table.name == "Items", "its table is 'Items'")
     # Text drawn in runs: "Rich bold link bonjour", whose "bold" is bold,
-    # "link" underlined and blue, "bonjour" italic and in French. Reported,
-    # not required yet: CI's non-blocking step greps for the summary line.
+    # "link" underlined and blue, "bonjour" italic and in French. Reported
+    # here, not failing the walk: CI's own step requires the summary line.
     soft_failures = []
 
     def soft(ok, what):
-        print(("ok: " if ok else "FAILED (not required yet): ") + what, flush=True)
+        print(("ok: " if ok else "FAILED (text runs): ") + what, flush=True)
         if not ok:
             soft_failures.append(what)
 

@@ -905,8 +905,7 @@ and reads `on_open_url`'s log back (passed locally on API 34 and 30, plus a
 verified-by-hand App Link with a path prefix on API 34; non-blocking in CI).
 On the iOS simulator, touchdemo's bundle claims the scheme and an XCUITest
 (`StippleOpenURLTests`) opens two URLs through the system, one launching
-it (`simctl openurl` never started the app there); it passed in a CI
-scratch run and is non-blocking until it has passed on master. macOS's `application:openURLs:` is build-checked; the desktops'
+it (`simctl openurl` never started the app there); CI requires it. macOS's `application:openURLs:` is build-checked; the desktops'
 command-line URL was checked by hand on X11.
 
 Single instance: `.github/scripts/single-instance.sh` starts `instancedemo`,

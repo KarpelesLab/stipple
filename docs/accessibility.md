@@ -137,8 +137,8 @@ each row's among its parent's children (the rows not built counted too).
 App tests (`src/a11y_relations_tests.rs`, `src/widgets/virtual_list_tests.rs`)
 check a tree's items, a radio group, a tab bar and a virtualized list's row
 5000 of 10000; unit tests cover the counting and the AT-SPI, UIA and ARIA
-encodings. The [Visual run on master](https://github.com/KarpelesLab/stipple/actions/runs/50516228066)
-passed all four position checks. They remain non-blocking.
+encodings. CI requires the Linux, Windows and web position checks; the
+Android probe reports its list's positions without failing.
 
 - The X11 AT-SPI client found "PNG" first of three format chips and
   "Music" second of three folders in the media browser.
@@ -339,8 +339,9 @@ bonjour", and these out-of-process checks read its attributes:
 - `axprobe --ranges`.
 
 `androiddemo`'s caption "Type your name:" and `webdemo`'s "Notes" caption
-are rich, for the Android probe and the web selftest. The text run checks
-passed on all five platforms in CI. They remain non-blocking.
+are rich, for the Android probe and the web selftest. CI requires the text
+run checks on Linux, Windows, macOS and Android; the web selftest reports
+its runs without failing.
 
 App tests (`src/a11y_range_tests.rs`) set a slider (both directions,
 exactly to its end, a step down) and a number input through those events,
@@ -730,8 +731,8 @@ notifications it hears. It passes on the runner and is required. Another,
 *Title elements, static text values and a press out of view*, runs
 `axprobe --links`: the field's `AXTitleUIElement` must be the static text
 "Note", "Rows tapped: N" must have its text as its `AXValue`, and `AXPress`
-on "Row 20", below the list, must reach the app. This non-blocking step
-passed on master. The probe read "Note" and "Rows tapped: 0", and the
+on "Row 20", below the list, must reach the app. It passes on the runner
+and is required: the probe read "Note" and "Rows tapped: 0", and the
 press brought "Row 20" into view and activated it.
 
 *Range values and a table from outside the app* runs
@@ -799,7 +800,7 @@ scrolls it into view first and taps it where it then is; VoiceOver's cursor
 landing on one (`accessibilityElementDidBecomeFocused`) scrolls it into
 view. Unit tests cover the table's items, cell lookup and captions.
 
-Two additional, non-blocking iOS checks passed on master.
+Two more iOS checks pass in CI and are required.
 
 - *A data table and a caption (XCUITest)* found the "Items" container
   by label, "Item 0" inside it and the "Level" field with value 3. XCUITest
@@ -1082,8 +1083,8 @@ pane of its own that scrolls; the "Remember" check box's action checks it
 "Row 2" scrolled out of view above the list by then, presses it (the app
 logs that row's tap, and it is in view again after) and raises a toast that
 arrives as `object:announcement` "Row 2 tapped", with a polite
-notification in the tree. This non-blocking check passed locally under
-Xvfb (at-spi2-core 2.58) and in X11 CI. It doesn't run under sway.
+notification in the tree. It passes locally under Xvfb (at-spi2-core
+2.58) and in X11 CI, where it is required. It doesn't run under sway.
 
 The required sway walk uses `wtype` for the keys. A separate sleeping
 `wtype` keeps a keyboard on the seat throughout the walk. Otherwise each

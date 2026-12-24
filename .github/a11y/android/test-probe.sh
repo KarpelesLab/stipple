@@ -123,8 +123,8 @@ else
 fi
 # Text attribute runs: "Type your name:" is a Spanned with "Type" in en-GB
 # (LocaleSpan), "your" bold (StyleSpan BOLD) and "name" a link (URLSpan,
-# underlined), in UTF-16 ranges. Reported here, not failing the run yet
-# (CI's "Android text spans" step checks the saved log).
+# underlined), in UTF-16 ranges. Reported here, not failing the run: CI's
+# "Android text spans" step checks the saved log and requires them.
 spans="$(grep -E 'probe spans text="Type your name:"' "$log" | sed 's/.*a11yprobe: //' | tail -1 || true)"
 if [ -n "$spans" ] \
   && grep -q 'locale(en-GB)@0\.\.4' <<< "$spans" \
