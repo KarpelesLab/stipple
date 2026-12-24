@@ -103,13 +103,26 @@ its own around the focused control.
 
 ## Fonts
 
-`Font::system_default()` loads San Francisco (`SFNS.ttf`), falling back to
-Helvetica and Arial, with Apple Symbols for symbols. Text in another script
-(Arabic, Hebrew, Thai, Devanagari …) falls back to the family Core Text
-picks for it (`CTFontCreateForString`), when that family is in the font
-directories Stipple reads, and otherwise to an installed family made for the
-script (see [a script's family](../fonts.md#a-scripts-family)). This compiles
-for macOS but has not been run there yet.
+`Font::system_default()` loads the file Core Text draws the interface with
+(San Francisco, `SFNS.ttf`), with Apple Symbols for symbols. Text in another
+script (Arabic, Hebrew, Thai, Devanagari …) falls back to the family Core
+Text picks for it (`CTFontCreateForString`), read from the file Core Text
+names, and otherwise to an installed family made for the script (see
+[a script's family](../fonts.md#a-scripts-family)). The `cjk` family follows
+the user's language: Hiragino Sans, PingFang SC, TC or HK (which macOS 26
+keeps in a mobile asset under `/System/Library/AssetsV2`, found through
+Core Text), Apple SD Gothic Neo.
+
+Run on macOS 26 (Apple silicon): every script of
+`fontdemo --scripts --scripts-require all` draws from Core Text's pick
+(`.SF Arabic`, `.ThonburiUI`, the SF India faces, Khmer, Lao and Sinhala
+Sangam MN, Noto Sans Myanmar …), full-width punctuation takes its em and
+Japanese wraps (#108, #109), and the glyphs of 27 of 33 strings in the
+picked fonts are HarfBuzz's (see [Ligatures and color
+glyphs](../fonts.md#ligatures-and-color-glyphs) for which aren't, and the
+SF fonts' `trak` tracking, which isn't applied). Emoji, flags and ZWJ
+sequences draw from Apple Color Emoji. Older macOS releases have not been
+run.
 
 ## Debugging
 

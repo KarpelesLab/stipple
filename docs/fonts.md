@@ -83,11 +83,22 @@ render) fallbacks still load when the text needs them, on its thread
 | Linux, BSDs | those fontconfig's configuration lists (`/etc/fonts/fonts.conf` or `$FONTCONFIG_FILE`, following its `<include>`s), else `/usr/share/fonts`, `/usr/local/share/fonts`, `~/.local/share/fonts`, `~/.fonts` |
 | Windows | `%WINDIR%\Fonts` and the per-user `%LOCALAPPDATA%\Microsoft\Windows\Fonts` |
 | macOS | `/System/Library/Fonts`, `/Library/Fonts`, `/Network/Library/Fonts`, `~/Library/Fonts` |
-| iOS | `/System/Library/Fonts` |
+| iOS | `/System/Library/Fonts`; in the simulator, the simulator's own (`$SIMULATOR_ROOT/System/Library/Fonts`), not the Mac's |
 | Android | `/system/fonts`, `/product/fonts` |
 | Web | none: load the app's fonts with `Font::from_bytes` |
 
 `STIPPLE_FONT_DIRS` (a `PATH`-style list) adds directories, searched first.
+
+On macOS and iOS, a family asked for by name that the scan didn't find is
+asked of Core Text, once per name, and read from the files Core Text has it
+in: macOS 26 keeps PingFang (the `cjk` family for Chinese) in a mobile
+asset under `/System/Library/AssetsV2`. The interface font itself
+(`Font::system_default()`) is the file Core Text draws the interface with:
+`SFNS.ttf` on macOS, `Core/SFUI.ttf` on iOS. A face whose glyphs are in
+Apple's `hvgl` table alone isn't indexed, as it can't be drawn here:
+PingFang's faces in `PingFangUI.ttc`, the only PingFang iOS 26 has. A face's
+family is its English name, from a Mac record where the Windows ones are
+in other languages only (Geeza Pro, Damascus, Al Bayan).
 
 On Linux, fontconfig's `<alias>` rules are honored too: `monospace` takes the
 first installed family of its `prefer` list (so a user's `fonts.conf`
@@ -118,8 +129,14 @@ Gothic, Microsoft YaHei, Microsoft JhengHei or Malgun Gothic on Windows.
 With no such language, the order above stands (Simplified Chinese first on
 Android, as the system's own text). Checked on the Android 13 emulator with
 the app's language set to `ja-JP`, `ko-KR`, `zh-TW` and `zh-HK`
-(`cmd locale set-app-locales`), and by unit tests; the macOS, iOS and
-Windows names have not been run there.
+(`cmd locale set-app-locales`), and by unit tests. On macOS 26, with
+`set_preferred_languages` set to `ja`, `zh-Hans`, `zh-Hant`, `zh-HK` and
+`ko` in turn: Hiragino Sans, PingFang SC, TC and HK (read from the mobile
+asset, six weights, no bold: Semibold is drawn for it) and Apple SD Gothic
+Neo, each drawing `骨` and full-width punctuation. In the iOS 26.3
+simulator the same, but for Chinese: its PingFang is in `hvgl` alone, so
+the `cjk` family is Hiragino Sans, whose Han characters are drawn the
+Japanese way. Windows' names have not been run.
 Where the `cjk` family has no Hangul (Hiragino, Yu Gothic), the system fallbacks add a
 Korean family after it (Apple SD Gothic Neo, Malgun Gothic, Noto Sans CJK KR,
 Nanum Gothic).
@@ -134,7 +151,7 @@ needs it, with the character that needed it, and kept for the process:
 | Platform | A script's family |
 |---|---|
 | Android | the one `/system/etc/fonts.xml` lists for the script (`lang="und-Thai"`), the `compact` design before the `elegant` one (Noto Naskh Arabic UI, Noto Sans Thai UI, as the system's own interface); failing that, the search below |
-| macOS, iOS | the one Core Text falls back to for the character (`CTFontCreateForString`), when it is among the scanned directories; failing that, the search below |
+| macOS, iOS | the one Core Text falls back to for the character (`CTFontCreateForString`), read from the file Core Text names if the scan didn't find it; failing that, the search below |
 | Linux, BSDs, Windows | the search below |
 | Web | none: pass a font for the script in `stipple.js`'s `font` list |
 
@@ -179,8 +196,26 @@ How this was checked:
   on API 30, whose file names a `.ttf` where the image has an `.otf`; the
   search finds that one, and alone picks a family the file lists for 121
   of the 122.
-- macOS, iOS and Windows: compiled, not run. On macOS and iOS a failure of
-  the Core Text lookup leaves the search.
+- macOS 26 (Apple silicon) and the iOS 26.3 simulator (a test binary run
+  with `xcrun simctl spawn`): the greetings above and two dozen more
+  (Gujarati, Gurmukhi, Kannada, Malayalam, Oriya, Telugu, Sinhala, Lao,
+  Myanmar, Tibetan, Syriac, Thaana, Cherokee, Mongolian, Tifinagh,
+  Canadian syllabics, Javanese, N'Ko, Persian, Urdu, Korean, Japanese,
+  emoji) drawn through `Font::system_default()`, every letter a glyph, each
+  script from the family Core Text picks, found in the index and loaded
+  from the file Core Text names: `.SF Arabic`, `.SF Hebrew`, `.ThonburiUI`,
+  `.SF Devanagari`, `.SF Bangla` and the other SF India faces, `.SF
+  Georgian`, `.SF Armenian`, Kefa III, Khmer, Lao and Sinhala Sangam MN,
+  Noto Sans Myanmar, Kokonor on macOS and Kailasa on iOS for Tibetan, the
+  Noto Sans families for the rest. In the simulator they are the
+  simulator's files. Emoji are Apple Color Emoji's glyphs on both, drawn on
+  macOS; iOS 26 keeps their bitmaps in a format not drawn here (see
+  [Limits](#limits)), so there they draw nothing. `fontdemo --scripts --scripts-require all` passes on
+  macOS. Unit tests (macOS and iOS only, a missing font skipped) check
+  Core Text's files and the system font, that a script is drawn from the
+  file of Core Text's pick, and the `cjk` families; they pass in the
+  simulator too. A failure of the Core Text lookup leaves the search.
+- Windows: compiled, not run.
 
 ## Bold, italic and other weights
 
@@ -384,9 +419,35 @@ build until it has passed once.
 ## Ligatures and color glyphs
 
 Text is shaped with the OpenType features other toolkits turn on by default:
-`ccmp`, `liga`, `clig`, `rlig`, `calt`, kerning and mark positioning, and the
-substitutions complex scripts need. Discretionary (`dlig`), historical
-(`hlig`) and stylistic forms stay off, so Roboto doesn't join every "st".
+`ccmp`, `locl`, `liga`, `clig`, `rlig`, `rclt`, `calt`, kerning and mark
+positioning, and the substitutions complex scripts need. Discretionary
+(`dlig`), historical (`hlig`) and stylistic forms stay off, so Roboto doesn't
+join every "st".
+
+The substitutions are applied in HarfBuzz's order, every lookup of a feature
+whatever its type, under the run's script (`src/render/shaping.rs`): `ccmp`
+and `locl`; the ligatures of the positional features of the Indic scripts,
+Khmer, Myanmar and Hangul jamo (`half`, `blwf`, `rphf` …, which the chain's
+own Indic pass applies at their positions); the presentation forms (`pres`,
+`abvs`, `blws`, `psts`, `haln`); then `rlig`, `rclt`, `calt`, `liga`, `clig`
+and Arabic's `mset`. Apple's Khmer, Lao and Sinhala fonts pick the form a
+vowel sign takes on its consonant with contextual lookups under `clig` and
+`liga` (their `cmap` glyph for the sign is drawn on a dotted circle), and
+`.SF Arabic` places its dots that way. Some scripts get more:
+
+- Khmer's positional features (`pref`, `blwf`, `abvf`, `pstf`, `cfar`) are
+  applied whole, to the run, after `ccmp`: what they substitute (a
+  subscript after its coeng, a vowel's form) never begins a syllable.
+- Myanmar is put in the order it is drawn before the font is looked at, as
+  HarfBuzz does: the vowel sign E and the medial RA before their consonant,
+  a kinzi after the consonant it is written before; and a positional
+  ligature doesn't join two syllables, so a kinzi's virama doesn't stack
+  the next syllable's consonant.
+- Two-part vowel signs of Bengali, Oriya, Tamil, Malayalam and Sinhala are
+  split into their parts where the font has them (`ෝ` as `ෙ` `ා` `්`), and
+  the chain moves the part drawn first before the consonant. Telugu's and
+  Kannada's are left whole: the chain would move their first part, drawn
+  above the consonant, before it.
 
 Glyphs are positioned a run of one script at a time, with that script's
 `kern`, `mark`, `mkmk`, `curs`, `dist`, `abvm` and `blwm` lookups, through
@@ -417,8 +478,25 @@ glyphs are picked, not where they go: a letter and its accent aren't
 composed into the font's one glyph, Arabic joins through presentation forms,
 Hebrew points aren't reordered, some Devanagari, Tamil and Myanmar clusters.
 Unit tests build fonts with these tables by hand, and measure the system's
-CJK and Thai fonts where there are any. Not run on macOS or Windows,
-beyond those unit tests on the CI that has them.
+CJK and Thai fonts where there are any. Not run on Windows, beyond those
+unit tests on the CI that has them.
+
+On macOS 26, against `hb-shape` in font units, in the font Core Text falls
+back to for each script: of 33 strings (#110's greetings, a Thai sentence
+and 22 more scripts and languages), the glyphs are HarfBuzz's in 27, and so
+are the positions but in the SF fonts that have a `trak` table (the SF India
+faces), whose size-dependent tracking HarfBuzz and Core Text apply and this
+doesn't. The six that differ are Kannada (the chain moves its vowel signs
+before the consonant), and Syriac, Mongolian, N'Ko, Persian and Urdu, which
+the chain doesn't join (see [Limits](#limits)). Burmese words in Noto Sans
+Myanmar (23 of 23), Sinhala in Sinhala Sangam MN and Sinhala MN (8 of 8),
+Tamil and Malayalam two-part vowels in the SF faces are HarfBuzz's;
+Myanmar Sangam MN differs in 5 of 23 (a medial's width variant). Hiragino
+Sans' and Apple SD Gothic Neo's punctuation and kerning are HarfBuzz's
+(`す` is 900 units before `。` in Hiragino Sans: its kerning). Tibetan
+in Kokonor, a `morx`-only font, is HarfBuzz's as well. Unit tests check
+Apple's Khmer, Lao, Sinhala and Myanmar fonts where they are installed,
+and the Thai mark test runs with `.ThonburiUI`.
 
 On Android: drawn on the API 33 emulator, a Thai mark was stacked on the
 marks of the letter before it (in ที่นี่ the vowel and tone mark of นี่ sat
@@ -657,6 +735,26 @@ Emoji 17.0.
   themselves are exact.
 - In a `COLR` version 1 glyph, sweep gradients draw as one color and
   composite modes other than source-over approximately.
+- Arabic letters are joined through their Presentation Forms-B characters
+  (oxideav-scribe's joining), not through the font's `init`, `medi` and
+  `fina`: letters with no such form don't join, which leaves Persian and
+  Urdu text partly unjoined (`ی`, `ہ`, `پ`, `چ`, `گ`, `ک` …), and Syriac,
+  N'Ko and Mongolian, which have none, unjoined. A font with Apple's `morx`
+  alone (Geeza Pro) joins Arabic but draws no LAM ALEF ligature; Core
+  Text's fallback for Arabic (`.SF Arabic`) has OpenType tables.
+- The chain's Indic pass takes Telugu's vowel signs E, EE and AI and
+  Kannada's I, E, EE and AI for signs drawn before the consonant and moves
+  them there (they are drawn above it), so such syllables, and a Kannada
+  conjunct with a vowel sign after it (`ಸ್ಕಾ`), don't come out as
+  HarfBuzz shapes them (oxideav-scribe 0.1.10).
+- `trak`, the size-dependent tracking of Apple's SF fonts, isn't applied:
+  their letters are spaced as the font's advances say, a fraction of a
+  pixel a letter apart from what Core Text draws at interface sizes (in
+  the SF India faces, 20 units of 1000 at 17 pt).
+- Glyphs in Apple's `hvgl` table aren't drawn (PingFang in `PingFangUI.ttc`
+  on macOS 26 and iOS 26: such faces aren't indexed), nor `sbix` bitmaps in
+  Apple's `emjc` format: iOS 26's Apple Color Emoji keeps all its emoji so,
+  and they draw nothing there. macOS 26's are PNGs and draw.
 - OpenType features can't be chosen per text yet (`tnum`, `liga` off for
   code).
 - Variable fonts draw their default instance; weights come from separate

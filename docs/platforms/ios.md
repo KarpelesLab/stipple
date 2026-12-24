@@ -587,16 +587,38 @@ exercises the responder chain without a hardware keyboard.
 
 ## Fonts
 
-`Font::system_default()` finds San Francisco in the simulator, but this hasn't
-been checked on a device, where the app is sandboxed. Bundle a font and load it
-with `Font::from_bytes` to be safe. Japanese, Chinese and Korean text falls
-back to Hiragino Sans, PingFang and Apple SD Gothic Neo (CFF collections in
-`/System/Library/Fonts`), loaded when text first needs them; the same caveat
-applies. Text in another script (Arabic, Hebrew, Thai, Devanagari …) falls
-back as on macOS, to the family Core Text picks for it when it is in
-`/System/Library/Fonts` (see
-[a script's family](../fonts.md#a-scripts-family)): compiled for iOS, not
-run there yet, on the simulator or a device.
+`Font::system_default()` loads the file Core Text draws the interface with
+(San Francisco, `/System/Library/Fonts/Core/SFUI.ttf`), and the system
+fallbacks come from `/System/Library/Fonts`. The simulator runs on the Mac's
+file system, so there the fonts are read from the simulator's own runtime
+(`$SIMULATOR_ROOT/System/Library/Fonts`), the ones Core Text draws with
+there, not the Mac's. Text in another script (Arabic, Hebrew, Thai,
+Devanagari …) falls back to the family Core Text picks for it, read from the
+file Core Text names (see [a script's family](../fonts.md#a-scripts-family)).
+Japanese and Korean fall back to Hiragino Sans and Apple SD Gothic Neo.
+Chinese falls back to Hiragino Sans too: iOS 26's PingFang is in Apple's
+`hvgl` format alone, which isn't drawn here, so its Han characters are drawn
+the Japanese way; bundle a Chinese font for a Chinese interface.
+
+Emoji draw nothing on iOS 26: its Apple Color Emoji keeps every emoji as an
+`sbix` bitmap in Apple's `emjc` format, which isn't decoded here (macOS 26's
+are PNGs). An app that must show emoji there can give a color emoji font
+of a format drawn here (`CBDT` like Noto Color Emoji's, or `COLR`) as a
+fallback; that hasn't been tried on iOS.
+
+Run in the iOS 26.3 simulator (iPhone 17 Pro), as a test binary under
+`xcrun simctl spawn`: every script of #110's greetings and two dozen more
+drawn through `Font::system_default()` from Core Text's pick, from the
+simulator's files (`.SF Arabic`, `.ThonburiUI`, the SF India faces, Khmer,
+Lao and Sinhala Sangam MN, Noto Sans Myanmar, Kailasa for Tibetan …);
+full-width punctuation an em wide and nothing drawn over anything in
+`の「常時」と、V。シ：9` through a text element, `接続しました。接続しました。`
+wrapping at 60 px with no line starting with `。`, U+200B taking no width;
+the font, shaping and text unit tests (`render::font`, `render::shaping`,
+`render::text`), which pass there. Not run on a device, where the app is
+sandboxed: whether it may read `/System/Library/Fonts` there is unchecked,
+so an app that must draw text bundles a font and loads it with
+`Font::from_bytes`.
 
 ## Known gaps
 
