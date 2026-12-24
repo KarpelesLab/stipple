@@ -498,7 +498,8 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
 Glyphs are positioned a run of one script at a time, with that script's
 `kern`, `mark`, `mkmk`, `curs`, `dist`, `abvm` and `blwm` lookups, through
 `oxideav-ttf`'s lookup engine (kerning from the `kern` table where `GPOS`
-has none):
+has none, in Microsoft's format or in Apple's, or from Apple's `kerx`,
+below):
 
 - The widths a font offers as alternates stay off. A CJK font's full-width
   punctuation (`。` `、` `「` `」` `：` `（` `）`) takes its em and an opening
@@ -524,6 +525,32 @@ has none):
   as HarfBuzz places it. HarfBuzz leaves a font without `STAT` untracked
   (Hiragino's interface faces, Hoefler Text, Apple Color Emoji), and so
   does stipple.
+- A font that keeps its kerning in Apple's `kerx` table, or in the `kern`
+  table as Apple defines it (version 1.0, which `oxideav-ttf` doesn't
+  decode), is kerned from it (`src/render/kerx.rs`), each table read once
+  per face. `kerx` kerns where HarfBuzz reads it: in place of `GPOS` and
+  `kern` in a font that hasn't both `GSUB` and `GPOS` (Helvetica Neue's
+  bold, italic, light, condensed and ultralight italic faces, Helvetica
+  Light, Malayalam MN and Malayalam Sangam MN, all with `morx` alone), and
+  alongside `GPOS`
+  where the font's `GPOS` has no `kern` feature for the run's script
+  (Hiragino Sans W8's interface face). Not in a font with `morx` and
+  `GSUB`, which HarfBuzz and Core Text shape with `morx` and `kerx` and
+  stipple with `GSUB` and `GPOS` (Apple's Indic MN and Sangam MN fonts,
+  Arial Hebrew): its `GPOS` may have the `kerx` pairs already, as Kannada
+  MN's `dist` does. Apple's `kern` (Helvetica but its light faces, Times,
+  Optima, Baskerville, Didot, Gill Sans, Hoefler Text, American
+  Typewriter, Zapfino, Baghdad) kerns as a `kern` table does, where `GPOS`
+  has no `kern` feature and `kerx` doesn't kern. Of either table, the
+  horizontal, in-stream subtables of format 0 (pairs) are read, and
+  `kerx`'s of format 2 (class pairs, through AAT lookup tables). A pair is
+  looked up in the order its glyphs are drawn, a mark between them
+  skipped, and its value goes to the advance before the second glyph, as
+  Core Text puts it (HarfBuzz splits it between the two: each glyph lands
+  in the same place). Helvetica Neue's faces with both tables were kerned
+  from `kern`, whose pairs in the italic, bold italic and light faces
+  include some Core Text and HarfBuzz don't apply (`.?`, `ď` `ľ` `ť`
+  before some letters).
 
 When positioning moved to `oxideav-ttf`'s engine it was checked on Linux
 against HarfBuzz (`hb-shape`), string by string in font units: where both
@@ -549,7 +576,12 @@ Core Text falls back to for each script (and Apple's other Telugu and
 Kannada fonts), 152 of 175 shapings are HarfBuzz's, 32 before these
 changes; in the Noto fonts of the Android 15 emulator (35 files, the UI
 faces among them, pulled from a read-only instance), 197 of 198, 72 before.
-What still differs: Helvetica Neue's kerning, which is in `kerx` (3);
+What still differs: Helvetica Neue's kerning (3), taken then for `kerx`'s
+(its regular face has none): HarfBuzz splits a pair's kerning between the
+two glyphs, half on the first's advance and half moving the second, where
+stipple, as Core Text, puts it on the first's advance, which a comparison
+glyph by glyph counts as a difference though each glyph lands in the same
+place (see below);
 Kannada Sangam MN and Kannada MN (9 each), Lao Sangam MN and Khmer Sangam
 MN (1 each), which have both `morx` and `GSUB`: HarfBuzz shapes them with
 `morx`, stipple with `GSUB`, and the two give different glyphs (an empty
@@ -564,6 +596,31 @@ checked as HarfBuzz's at d02b25f, and so was Tibetan in Kokonor, a
 `morx`-only font; Myanmar Sangam MN differed in 5 of 23 (a medial's width
 variant). Geeza Pro, `morx`-only too, doesn't join Arabic as HarfBuzz does
 (0 of 4; see [Limits](#limits)).
+Kerning from `kerx` and Apple's `kern` was checked on macOS 26 against
+Core Text (each glyph's position in a `CTLine`, at the font's units per
+em) and `hb-shape` 15.2, the position of each glyph and the run's width
+to within a unit: 13 Latin strings (AVATAR, Tokyo, WAVE, To, Ty, LT, y.,
+f(, AT&T, two sentences, `.?`, a Slovak line) in 70 faces of Helvetica
+Neue, Helvetica, Times, Optima, Baskerville, Didot, Gill Sans, Hoefler
+Text, American Typewriter, Zapfino, Apple Chancery, Papyrus, Skia,
+Avenir, Avenir Next, Geneva, Lucida Grande, Menlo, Courier and Hiragino
+Sans W8: 878 of 910 shapings are Core Text's, 471 before; 879
+HarfBuzz's, 473 before (the two agree in 885). Helvetica Neue's italic,
+bold italic and light faces 12 -> 13 of 13, its other eleven 13 of 13
+before and after; Helvetica's six faces and Times's four 3 -> 13 each;
+Hiragino Sans W8's interface face 2 -> 12. What differs: the Slovak line
+in fonts that lack a letter of it (Core Text and HarfBuzz don't shape it
+alike either), Apple Chancery and Skia, whose `kern` is of formats 2 and
+3. Eight Malayalam words in Malayalam MN and Malayalam Sangam MN, regular
+and bold: 7 of 8 are Core Text's in each (2 before), 4 HarfBuzz's (3
+before): HarfBuzz doesn't kern the vowel sign U or the VA formed with a
+virama, which it takes for marks in a font without `GDEF`, and Core Text
+does. Six Arabic words in Baghdad: 4 of 6 (3 before). The fonts with
+`kerx`, `GSUB` and `morx` (128 strings in Apple's Indic and Myanmar MN and
+Sangam MN faces and Arial Hebrew) and 20 strings in each of 17 fonts
+kerned by `GPOS` or Microsoft's `kern`, or not kerned (the SF fonts, New
+York, Times New Roman, Arial, Verdana, Palatino, Georgia, Geeza Pro …)
+shape as before, and the bench's text rows take as long.
 Unit tests build fonts by hand for the joining forms (FARSI YEH and KEHEH,
 a ZWNJ, Syriac's ALAPH), a mark inside a ligature, tracking, and Telugu and
 Kannada vowel signs; they check Apple's Khmer, Lao, Sinhala, Myanmar,
@@ -847,9 +904,15 @@ Emoji 17.0.
   part. Text of a right-to-left script forced left to right has its marks
   placed for right to left.
 - `morx` insertion subtables aren't applied, nor features other than a
-  chain's defaults; `kerx` (AAT kerning) isn't read, so Helvetica Neue
-  (`sans-serif` on macOS) isn't kerned. A font with both `morx` and `GSUB`
-  is shaped with its `GSUB`, where HarfBuzz and Core Text use its `morx`:
+  chain's defaults. Of Apple's kerning, `kerx`'s state machines (formats 1
+  and 4, contextual kerning and marks attached by anchor point), its format
+  6 and its vertical, cross-stream and variation subtables aren't read, nor
+  formats 1 to 3 of Apple's `kern` (Geeza Pro and Apple's other Arabic
+  fonts, Apple Chancery, Skia). On macOS 26 only fonts with `GSUB` and
+  `morx` as well have the state machines, and such a font's `kerx` isn't
+  read: a font with both `morx` and `GSUB` is shaped with its `GSUB`, and
+  positioned with its `GPOS`, where HarfBuzz and Core Text use its `morx`
+  and `kerx`:
   Apple's Kannada Sangam MN and Kannada MN then leave out an empty glyph
   after a vowel sign that `morx` gives (Core Text falls back to `.SF
   Kannada`, which has `GSUB` alone). Which characters are
