@@ -524,6 +524,31 @@ the API 24, 30, 33 and 35 emulators `androiddemo`'s self-test (above),
 which checks Thai marks over their consonant and full-width punctuation
 an em wide among the rest, passes, and the screenshots show it.
 
+`examples/shapecheck` keeps that comparison as a check. `shapecheck FONT
+TEXT` prints stipple's glyphs as `hb-shape --no-glyph-names --no-clusters`
+prints HarfBuzz's (`--json` as its JSON, `--hb` both). `shapecheck --check`
+shapes the strings of `examples/shapecheck/corpus.txt` (Latin with kerning,
+ligatures and combining accents, Greek, Cyrillic, Arabic, Persian, Urdu,
+Hebrew with and without points, Thai, Lao, Khmer, Myanmar, the nine Indic
+scripts, Sinhala, Tibetan, Georgian, Armenian, Ethiopic, Japanese, Chinese,
+Korean, emoji sequences) in the fonts Ubuntu's packages install (Noto's
+families for each script, Noto Sans and Serif CJK, Noto Color Emoji,
+DejaVu, Liberation), compares each with `hb-shape` glyph by glyph in font
+units, positions to within one unit, and fails on a difference not listed,
+with its reason, in `examples/shapecheck/known-differences.txt`, or on one
+listed there that is gone. Run on macOS against hb-shape 15.2.0 with the
+font files of Ubuntu 24.04's packages, 180 of its 250 strings (in 57 fonts)
+match. The 70 listed differ in: accents not composed into the font's glyph
+for both (Latin, Hebrew's presentation forms in DejaVu and Liberation),
+Arabic-script joining (see [Limits](#limits); Nastaliq too), Hebrew
+points' order, Telugu and Kannada vowel signs and conjuncts, a few
+clusters (Devanagari's reph, Bengali's `init` form, a Khmer subscript RO,
+a Malayalam conjunct), conjoining Hangul jamo, and two places where only
+positions differ (the shadda on Noto Naskh Arabic's ligature for اللّه,
+an accent stacked over x̄ in Liberation Sans). CI runs it on Ubuntu 24.04 with
+`libharfbuzz-bin`'s hb-shape (the CI workflow's `shapecheck` job), not
+blocking until it has passed once.
+
 Emoji and other color glyphs draw in their own colors in every format the
 system fonts use: `sbix` bitmaps (Apple Color Emoji), `CBDT` bitmaps (Noto
 Color Emoji), and `COLR`/`CPAL` layers (Segoe UI Emoji, Twemoji), both version

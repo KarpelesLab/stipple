@@ -3,8 +3,11 @@
 Four workflows run on every push and pull request:
 
 - **CI**: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test`;
-  the 1.95 minimum Rust version; cross-compiling for Android and iOS; and
-  static builds (not blocking yet): the examples for
+  the 1.95 minimum Rust version; cross-compiling for Android and iOS; text
+  shaped as HarfBuzz shapes it, string by string in two dozen scripts, in
+  the Noto, DejaVu and Liberation fonts of Ubuntu 24.04
+  ([`examples/shapecheck`](fonts.md#ligatures-and-color-glyphs), not
+  blocking yet); and static builds (not blocking yet): the examples for
   [fullrust](platforms/linux.md#static-builds) (no C library), running
   `audiodemo --selftest` through the system's libasound and ALSA's dummy
   driver, the todo selftest and the window example under Xvfb, and the same
