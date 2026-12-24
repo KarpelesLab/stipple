@@ -344,6 +344,32 @@ decoration; `--family "Name"` picks another family, `--list` prints the
 installed families, and `--check` renders off screen and checks the result (CI
 runs it on X11, Windows and macOS, and screenshots the window on X11).
 
+`fontdemo --scripts` checks text in other scripts the way an app draws it,
+through `Font::system_default()` and the system's fallbacks, off screen. A
+greeting in each of 23 scripts (Arabic, Hebrew, Greek, Cyrillic, Armenian,
+Georgian, Ethiopic, Devanagari, Bengali, Gurmukhi, Gujarati, Tamil, Telugu,
+Kannada, Malayalam, Sinhala, Thai, Lao, Khmer, Myanmar, Japanese, Chinese,
+Korean) must draw every letter as a glyph, not the missing box, with no
+dotted circle (what a font draws for a mark it found no letter to sit on),
+and the log names the family each letter came from. Through the `cjk` family
+and through the default font, full-width punctuation must measure one em,
+each character of `の「常時」と、V。シ：9` must move the caret on by about an
+em and be inked inside its own advance, `接続しました。接続しました。` must wrap
+at 60 px into lines that fit, none starting with `。`, and U+200B must take
+no width. Thai and Lao vowels and tone marks must take no room and sit on
+their consonant, a tone mark above an upper vowel; a Thai line must break at
+U+200B; `مرحبا` must join. Whether an Indic, Khmer or Myanmar cluster is
+shaped as a reference shaper shapes it isn't checked: `--scripts-png PATH`
+saves a picture of it all to look at. `--scripts-require all`, `none` or a
+list of the scripts' names says which must pass: by default all of them on
+Windows and macOS, which ship a font for each, and none elsewhere, where a
+script no font has is skipped and one that has a font is checked and
+reported. CI runs it on Windows and macOS requiring every script, and on X11
+requiring the ones that job's fonts cover (Arabic, Hebrew, Greek, Cyrillic,
+Armenian and Georgian from Liberation Sans and DejaVu Sans; Japanese,
+Chinese and Korean from Noto Sans CJK). None of the three steps blocks the
+build until it has passed once.
+
 ## Ligatures and color glyphs
 
 Text is shaped with the OpenType features other toolkits turn on by default:
