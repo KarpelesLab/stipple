@@ -19,7 +19,6 @@
 // that genuinely need it (the X11 and headless backends stay safe).
 #![deny(unsafe_code)]
 
-/// Hand-written D-Bus / AT-SPI accessibility bridge (Linux).
 // Public only for the repository's `a11ydemo` and `filedialog` harness
 // examples, which drive the D-Bus client and the mock file portal directly.
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
@@ -49,7 +48,6 @@ pub(crate) mod badge;
 /// The app's directories (data, config, cache, temp) and bundle information
 /// (identifier, name, version, build number).
 mod bundle;
-/// The system clipboard (plain text) on Windows, macOS, iOS and Android.
 pub mod clipboard;
 /// Dead keys and compose sequences from the libX11 Compose file (X11 and
 /// Wayland, where composing is the client's job).
@@ -89,14 +87,12 @@ mod extension;
 pub fn android_receiver_dex(lib: &str) -> Vec<u8> {
     dex::receiver_dex(lib)
 }
-/// Native file dialogs (open/save/folder) backed by each OS's picker.
 pub mod dialog;
 mod error;
 mod event;
 // Images in another API's memory (dma-buf, IOSurface, DXGI shared handles,
 // AHardwareBuffer), drawn without a copy; public as `render::external`.
 pub(crate) mod external;
-/// The display-driven frame clock that paces animations.
 pub mod frame;
 // Static, libc-free Linux (`x86_64-unknown-linux-fullrust`): the few C
 // library functions the Linux backends declare, as raw system calls.
@@ -140,8 +136,6 @@ pub mod permission;
 /// A window's placement, kept across runs (`App::remember_window`).
 pub(crate) mod placement;
 mod pointer;
-/// seccomp-BPF syscall sandbox for the content process (the hardening layer of
-/// the Stipple-as-compositor content path).
 // Public only for the repository's `contentproc` harness example.
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 #[doc(hidden)]
@@ -163,8 +157,6 @@ pub(crate) mod secure_store;
 /// Opening URLs and files in the default app, notifications, and the plumbing
 /// behind tray icons.
 pub(crate) mod shell;
-/// `memfd`-backed shared-memory buffers — the CPU side of the content path (a
-/// content process's pixels shared with the UI process, the dual of GPU dma-buf).
 // Public only for the repository's `contentproc` harness example.
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 #[doc(hidden)]
@@ -175,7 +167,6 @@ pub(crate) mod store;
 /// the COM (unit-tested everywhere).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) mod text_store;
-/// A monotonic clock that also works on the web.
 pub mod time;
 /// Hand-written UI Automation provider (Windows accessibility bridge).
 // Public only for the repository's `uiademo` harness example, which runs its

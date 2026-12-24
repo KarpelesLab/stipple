@@ -1581,7 +1581,7 @@ impl Element {
     /// readers offer to jump there (AT-SPI's controller-for / controlled-by
     /// relations, UIA's `ControllerFor`, `AXLinkedUIElements`,
     /// `aria-controls`). [`select`](crate::widgets::select) and the tab
-    /// strips with a [`panel`](crate::widgets::Tabs::panel) set it
+    /// strips with a [`panel`](crate::widgets::TabBar::panel) set it
     /// themselves.
     pub fn controls(mut self, id: impl Into<String>) -> Self {
         self.semantics
@@ -1876,8 +1876,10 @@ impl Element {
 
     /// Cut this text (or the text inside this container) where it would run
     /// past its box, or past its [`max_lines`](Self::max_lines), and put an
-    /// ellipsis (…) in its place: at the end ([`Ellipsis::End`]), or in the
-    /// middle of the last line shown ([`Ellipsis::Middle`], for paths and
+    /// ellipsis (…) in its place: at the end
+    /// ([`Ellipsis::End`](crate::render::Ellipsis::End)), or in the middle
+    /// of the last line shown
+    /// ([`Ellipsis::Middle`](crate::render::Ellipsis::Middle), for paths and
     /// URLs). Each line too wide for the box is cut, so a single-line
     /// [`label`](crate::widgets::label) stays on its line. The element can
     /// then [`shrink`](Self::shrink) (weight 1 unless set) in a row that

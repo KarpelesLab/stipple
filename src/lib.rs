@@ -3199,7 +3199,7 @@ impl<S: 'static> App<S> {
     /// moved a transition is painted without building the view, and on the
     /// software renderer a frame whose damage is localized re-rasterizes and
     /// presents only those rectangles (the `damage` argument of
-    /// [`Surface::present`](crate::render::Surface::present)). Nothing is
+    /// [`Surface::present`]). Nothing is
     /// presented when nothing changed. For benchmarks and tests of what a
     /// frame costs in a window
     /// ([`RasterStats`](crate::render::RasterStats) counts the pixels):

@@ -68,7 +68,7 @@ pub struct FrameStats {
     pub wakeups: u64,
     /// How far apart the display source's ticks came while frames were
     /// asked for back to back: the refresh as observed, once enough ticks
-    /// have been seen (see [`Meter`]).
+    /// have been seen (see `Meter`).
     pub measured_interval: Option<Duration>,
 }
 
@@ -396,7 +396,7 @@ pub(crate) fn name_source(name: &'static str) {
     }
 }
 
-/// The display source's name (see [`name_source`]).
+/// The display source's name (see `name_source`).
 pub fn source_name() -> &'static str {
     SOURCE_NAME.lock().map(|n| *n).unwrap_or("timer")
 }

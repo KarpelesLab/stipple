@@ -164,7 +164,7 @@ impl Folder {
     }
 
     /// Android: the folder's `content:` document URI (for the platform's
-    /// own APIs, through [`platform::android`](crate::platform::android));
+    /// own APIs, through `platform::android`);
     /// `None` elsewhere.
     pub fn uri(&self) -> Option<String> {
         match &self.inner.at {

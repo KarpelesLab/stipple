@@ -1,7 +1,7 @@
 //! The system clipboard: text, HTML and images.
 //!
 //! [`text`] reads the clipboard's text and [`set_text`] replaces it; [`read`]
-//! and [`write`] do the same with a [`ClipboardContent`], which holds several
+//! and [`write()`] do the same with a [`ClipboardContent`], which holds several
 //! representations at once (plain text, HTML, an image). Apps rarely call
 //! these directly: the `App` already syncs its in-process mirror
 //! (`stipple::core::clipboard`) with the OS around each copy, cut and paste,
@@ -24,7 +24,7 @@
 //!   browser only lets a page read the clipboard from a `paste` event, so
 //!   [`text`] returns what the last one carried; Ctrl/Cmd+V reaches the app
 //!   through that event, with the text.
-//!   [`write`] also hands HTML to the `copy` event; [`read`] returns the HTML
+//!   [`write()`] also hands HTML to the `copy` event; [`read`] returns the HTML
 //!   the last paste carried, too. Images aren't supported.
 //! - **iOS, Android**: text only.
 //! - **Elsewhere**: these return `None` / `false`. On Linux the clipboard

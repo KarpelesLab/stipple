@@ -509,7 +509,7 @@ pub enum Event {
     /// The user acted on a live OS control (under
     /// [`Theme::native`](crate::style::Theme::native), in a window that
     /// hosts real controls; see
-    /// [`Window::set_native_views`](crate::platform::Window::set_native_views)):
+    /// `Window::set_native_views`):
     /// the App runs the handler of the element it stands for.
     NativeView {
         id: u64,
