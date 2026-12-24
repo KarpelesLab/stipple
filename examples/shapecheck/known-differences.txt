@@ -1,0 +1,99 @@
+# The strings of corpus.txt that stipple doesn't yet shape as HarfBuzz
+# does, and why: `FONT LABEL KIND REASON`, KIND `glyphs` (other glyphs, or
+# as many in another order) or `positions` (the same glyphs, placed more
+# than the tolerance apart). `shapecheck --check` fails on a difference
+# not listed here, and on one listed that no longer shows: then delete
+# its line.
+#
+# Filled from a run on macOS against hb-shape 15.2.0, with the font files of
+# Ubuntu 24.04's packages (fonts-noto-core 20201225-2, fonts-noto-cjk
+# 20230817, fonts-noto-color-emoji 2.047, fonts-dejavu-core 2.37,
+# fonts-liberation 2.1.5), which CI installs.
+
+# A letter and its accent, written apart, aren't composed into the font's
+# glyph for both, as HarfBuzz composes them.
+DejaVuSans.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
+DejaVuSerif.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
+LiberationSans-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
+LiberationSerif-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
+NotoSans-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
+NotoSerif-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
+LiberationSans-Regular.ttf latin-stacked positions the acute over x̄ is moved (-249,-10); HarfBuzz finds no anchor for it there and leaves it
+
+# Arabic-script joining goes through Presentation Forms-B, not the font's
+# init/medi/fina, so other forms are picked, and letters with no form there
+# (Farsi yeh, peh, keheh: Presentation Forms-A) don't join.
+DejaVuSans.ttf ar-digits glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+DejaVuSans.ttf ar-harakat glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+DejaVuSans.ttf ar-lam-alef glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+DejaVuSans.ttf ar-salam glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoKufiArabic-Regular.ttf ar-digits glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoKufiArabic-Regular.ttf ar-harakat glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoKufiArabic-Regular.ttf ar-hello glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoKufiArabic-Regular.ttf ar-lam-alef glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoKufiArabic-Regular.ttf ar-salam glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoSansArabic-Regular.ttf ar-digits glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoSansArabic-Regular.ttf ar-harakat glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoSansArabic-Regular.ttf ar-lam-alef glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoSansArabic-Regular.ttf ar-salam glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoNaskhArabic-Regular.ttf fa-farsi glyphs Farsi yeh has no Presentation Forms-B form, so it doesn't join
+NotoNaskhArabic-Regular.ttf fa-hello glyphs Farsi yeh has no Presentation Forms-B form, so it doesn't join
+NotoNaskhArabic-Regular.ttf fa-zwnj glyphs Farsi yeh doesn't join; U+200C draws as the font's glyph for it, HarfBuzz's as the space glyph with no advance
+NotoSansArabic-Regular.ttf fa-farsi glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; Farsi yeh doesn't join
+NotoSansArabic-Regular.ttf fa-hello glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; Farsi yeh doesn't join
+NotoSansArabic-Regular.ttf fa-zwnj glyphs Farsi yeh doesn't join, other joining forms; U+200C draws as the font's glyph for it, HarfBuzz's as the space glyph
+NotoNaskhArabic-Regular.ttf ur-pakistan glyphs peh and keheh have no Presentation Forms-B forms, so they don't join
+NotoNaskhArabic-Regular.ttf ur-welcome glyphs Farsi yeh has no Presentation Forms-B form, so it doesn't join
+NotoSansArabic-Regular.ttf ur-pakistan glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; peh and keheh don't join
+NotoSansArabic-Regular.ttf ur-urdu glyphs Arabic joined through Presentation Forms-B, not init/medi/fina
+NotoSansArabic-Regular.ttf ur-welcome glyphs Arabic joined through Presentation Forms-B, not init/medi/fina; Farsi yeh doesn't join
+NotoNastaliqUrdu-Regular.ttf ur-pakistan glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
+NotoNastaliqUrdu-Regular.ttf ur-urdu glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
+NotoNastaliqUrdu-Regular.ttf ur-welcome glyphs Nastaliq's forms and cursive joins come from init/medi/fina, which aren't applied
+# The ligature of اللّه forms, but the shadda on it isn't put on the
+# component HarfBuzz puts it on.
+NotoNaskhArabic-Regular.ttf ar-harakat positions the shadda on the ligature of اللّه is at dx 171, HarfBuzz's at 497: another component
+
+# Hebrew points stay in the text's order (HarfBuzz reorders them by its own
+# classes) and aren't composed into the font's presentation forms (U+FB2A
+# and the like), which DejaVu and Liberation draw with.
+DejaVuSans.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
+DejaVuSans.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
+LiberationSans-Regular.ttf he-bereshit glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
+LiberationSans-Regular.ttf he-points glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
+LiberationSerif-Regular.ttf he-bereshit glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
+LiberationSerif-Regular.ttf he-points glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
+NotoRashiHebrew-Regular.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
+NotoRashiHebrew-Regular.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
+NotoSansHebrew-Regular.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
+NotoSansHebrew-Regular.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
+NotoSerifHebrew-Regular.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
+NotoSerifHebrew-Regular.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
+
+# Indic and Khmer clusters.
+NotoSansDevanagari-Regular.ttf hi-reph glyphs the reph (र्) isn't moved after the consonant it is drawn over
+NotoSerifDevanagari-Regular.ttf hi-reph glyphs the reph (र्) isn't moved after the consonant it is drawn over
+NotoSerifDevanagari-Regular.ttf hi-conjuncts glyphs द्व stays two glyphs where HarfBuzz forms the font's conjunct
+NotoSansBengali-Regular.ttf bn-two-part glyphs the vowel sign before a word's first consonant doesn't take its `init` form
+NotoSerifBengali-Regular.ttf bn-two-part glyphs the vowel sign before a word's first consonant doesn't take its `init` form
+NotoSansTelugu-Regular.ttf te-hello glyphs the conjunct స్క takes other forms than HarfBuzz's
+NotoSerifTelugu-Regular.ttf te-hello glyphs the conjunct స్క takes other forms than HarfBuzz's
+NotoSansTelugu-Regular.ttf te-telugu glyphs the vowel sign E is moved before its consonant, not joined to it
+NotoSerifTelugu-Regular.ttf te-telugu glyphs the vowel sign E is moved before its consonant, not joined to it
+NotoSansTelugu-Regular.ttf te-vowels glyphs the vowel sign AI is moved before its consonant, not joined to it
+NotoSerifTelugu-Regular.ttf te-vowels glyphs the vowel sign AI is moved before its consonant, not joined to it
+NotoSansKannada-Regular.ttf kn-hello glyphs the conjunct ಸ್ಕ takes other forms than HarfBuzz's
+NotoSerifKannada-Regular.ttf kn-hello glyphs the conjunct ಸ್ಕ takes other forms than HarfBuzz's
+NotoSansKannada-Regular.ttf kn-kannada glyphs the below-base NA of ನ್ನ is moved before its consonant
+NotoSerifKannada-Regular.ttf kn-kannada glyphs the below-base NA of ನ್ನ is moved before its consonant
+NotoSansKannada-Regular.ttf kn-vowels glyphs the two-part vowel signs (ೊ ೋ ೈ) aren't drawn as HarfBuzz draws them
+NotoSerifKannada-Regular.ttf kn-vowels glyphs the two-part vowel signs (ೊ ೋ ೈ) aren't drawn as HarfBuzz draws them
+NotoSansMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's conjunct; HarfBuzz keeps SA, a visible virama and KA
+NotoSerifMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's conjunct; HarfBuzz keeps SA, a visible virama and KA
+NotoSansKhmer-Regular.ttf km-kingdom glyphs the subscript RO (្រ) isn't moved before its consonant
+NotoSerifKhmer-Regular.ttf km-kingdom glyphs the subscript RO (្រ) isn't moved before its consonant
+
+# Conjoining jamo aren't composed into their syllable (HarfBuzz composes
+# ᄀ ᅡ ᆨ into 각): three glyphs a full em each.
+NotoSansCJK-Regular.ttc:1 ko-jamo glyphs conjoining jamo not composed into the syllable they spell
+NotoSerifCJK-Regular.ttc:1 ko-jamo glyphs conjoining jamo not composed into the syllable they spell

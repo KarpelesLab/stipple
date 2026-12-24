@@ -1084,6 +1084,22 @@ impl Font {
         self.shape_cached(text, size_px)
     }
 
+    /// For `examples/shapecheck` (CI), which compares stipple's shaping with
+    /// HarfBuzz's: `text` shaped as layout shapes it, at one pixel per font
+    /// unit of the primary face, each glyph as (its face's index in the
+    /// chain, glyph id, advance, x offset, y offset), the offsets in font
+    /// units with y up. In the text's order; the glyphs of right-to-left
+    /// letters are positioned for being drawn last to first. Public for that
+    /// example alone: glyph ids aren't an API.
+    #[doc(hidden)]
+    pub fn shaped_in_font_units(&self, text: &str) -> Vec<(u16, u16, f32, f32, f32)> {
+        let upem = self.chain().primary().units_per_em().max(1) as f64;
+        self.shaped(text, upem)
+            .iter()
+            .map(|g| (g.face_idx, g.glyph_id, g.x_advance, g.x_offset, -g.y_offset))
+            .collect()
+    }
+
     /// The hyphen drawn at the end of a line that breaks at a soft hyphen
     /// (U+00AD), shaped at `size_px`: U+2010 HYPHEN where the font's own
     /// face has it, else U+002D HYPHEN-MINUS. A fallback's U+2010 would sit

@@ -181,6 +181,10 @@ name = "richeditor"
 test = true
 
 [[example]]
+name = "shapecheck"
+test = true
+
+[[example]]
 name = "sessionsdemo"
 test = true
 

@@ -1,0 +1,164 @@
+# What `shapecheck --check` shapes, with stipple and with hb-shape, and
+# compares glyph by glyph.
+#
+# `[FILE FILE:FACE ...]` starts a section: font files by name, as Ubuntu's
+# packages install them under /usr/share/fonts (fonts-noto-core,
+# fonts-noto-cjk, fonts-noto-color-emoji, fonts-dejavu-core,
+# fonts-liberation), `:N` for face N of a collection. Each line after it is
+# `label: text`, shaped in each of those fonts; `\u{200D}` and the like
+# stand for characters that don't show. A label names its string in
+# known-differences.txt, so it is unique per font.
+#
+# A string is one paragraph in one script (punctuation, digits and spaces
+# aside): hb-shape shapes the whole line as one run, in the script of its
+# first letter.
+
+# Latin: kerning, ligatures, accents composed and not.
+[DejaVuSans.ttf DejaVuSerif.ttf LiberationSans-Regular.ttf LiberationSerif-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]
+latin-kern: AVATAR Wave To. Yo, P. LT TAVERN
+latin-liga: office affluent fjord waffle shuffle
+latin-sentence: The quick brown fox jumps over the lazy dog.
+latin-punct: 1,234.56 – “quoted” (x+y)=z 10% ‘a’
+latin-accents: Ærøskøbing Łódź Şişli Dvořák Tiếng Việt
+# Letters and accents the font has a composed glyph for, written apart.
+latin-combining: Ame\u{301}lie Zoe\u{308} n\u{303} a\u{30A} Vie\u{323}\u{302}t
+# Accents no composed glyph exists for: marks on their base.
+latin-stacked: q\u{323}\u{307} x\u{304}\u{301} w\u{31B}
+
+# Greek and Cyrillic.
+[DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]
+greek: Καλημέρα κόσμε, ταχίστη αλώπηξ
+greek-polytonic: Ἐν ἀρχῇ ἦν ὁ λόγος
+cyrillic: Съешь же ещё этих мягких французских булок, да выпей чаю.
+cyrillic-stress: Москва\u{301} и до\u{301}ма
+
+# Arabic.
+[NotoSansArabic-Regular.ttf NotoNaskhArabic-Regular.ttf NotoKufiArabic-Regular.ttf DejaVuSans.ttf]
+ar-hello: مرحبا بالعالم
+ar-salam: السلام عليكم
+ar-lam-alef: لا إله إلا الله
+ar-harakat: بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ
+ar-digits: عام ٢٠٢٦ للميلاد
+
+# Persian (with a zero-width non-joiner) and Urdu.
+[NotoSansArabic-Regular.ttf NotoNaskhArabic-Regular.ttf]
+fa-hello: سلام دنیا
+fa-zwnj: می\u{200C}خواهم
+fa-farsi: زبان فارسی
+[NotoNastaliqUrdu-Regular.ttf NotoSansArabic-Regular.ttf NotoNaskhArabic-Regular.ttf]
+ur-welcome: خوش آمدید
+ur-urdu: اردو زبان
+ur-pakistan: پاکستان
+
+# Hebrew, without points and with.
+[NotoSansHebrew-Regular.ttf NotoSerifHebrew-Regular.ttf NotoRashiHebrew-Regular.ttf DejaVuSans.ttf LiberationSans-Regular.ttf LiberationSerif-Regular.ttf]
+he-hello: שלום עולם
+he-points: שָׁלוֹם
+he-bereshit: בְּרֵאשִׁית בָּרָא אֱלֹהִים
+
+# Thai and Lao: vowels and tone marks on their consonant, SARA AM.
+[NotoSansThai-Regular.ttf NotoSerifThai-Regular.ttf NotoLoopedThai-Regular.ttf]
+thai-login: เข้าสู่ระบบ ชื่อผู้ใช้ ที่นี่ น้ำ
+thai-hello: สวัสดีครับ
+thai-language: ภาษาไทย
+thai-marks: กี่ ปั้น ญู ฐุ ป่ำ
+[NotoSansLao-Regular.ttf NotoSerifLao-Regular.ttf NotoLoopedLao-Regular.ttf]
+lao-hello: ສະບາຍດີ
+lao-language: ພາສາລາວ
+lao-marks: ນ້ຳ ກໍ່ ປີ້
+
+# Khmer and Myanmar: subscripts, vowels before their consonant, kinzi.
+[NotoSansKhmer-Regular.ttf NotoSerifKhmer-Regular.ttf]
+km-hello: សួស្តី
+km-language: ភាសាខ្មែរ
+km-kingdom: ព្រះរាជាណាចក្រកម្ពុជា
+[NotoSansMyanmar-Regular.ttf NotoSerifMyanmar-Regular.ttf]
+my-hello: မင်္ဂလာပါ
+my-myanmar: မြန်မာ
+my-thanks: ကျေးဇူးတင်ပါတယ်
+
+# The Indic scripts: conjuncts, reph, vowel signs drawn before their
+# consonant, two-part vowels.
+[NotoSansDevanagari-Regular.ttf NotoSerifDevanagari-Regular.ttf]
+hi-namaste: नमस्ते
+hi-hindi: हिन्दी
+hi-conjuncts: क्षत्रिय द्वार श्री
+hi-reph: कर्म धर्म
+hi-i: कि की
+[NotoSansBengali-Regular.ttf NotoSerifBengali-Regular.ttf]
+bn-hello: নমস্কার
+bn-bangla: বাংলা
+bn-two-part: কোথায় কৌশল
+[NotoSansGurmukhi-Regular.ttf NotoSerifGurmukhi-Regular.ttf]
+pa-hello: ਸਤ ਸ੍ਰੀ ਅਕਾਲ
+pa-punjabi: ਪੰਜਾਬੀ
+[NotoSansGujarati-Regular.ttf NotoSerifGujarati-Regular.ttf]
+gu-hello: નમસ્તે
+gu-gujarati: ગુજરાતી
+[NotoSansOriya-Regular.ttf]
+or-hello: ନମସ୍କାର
+or-odia: ଓଡ଼ିଆ
+or-two-part: କୋ କୌ
+[NotoSansTamil-Regular.ttf NotoSerifTamil-Regular.ttf]
+ta-hello: வணக்கம்
+ta-tamil: தமிழ்
+ta-two-part: கொ கோ கௌ
+[NotoSansTelugu-Regular.ttf NotoSerifTelugu-Regular.ttf]
+te-hello: నమస్కారం
+te-telugu: తెలుగు
+te-vowels: కై కొ
+[NotoSansKannada-Regular.ttf NotoSerifKannada-Regular.ttf]
+kn-hello: ನಮಸ್ಕಾರ
+kn-kannada: ಕನ್ನಡ
+kn-vowels: ಕೊ ಕೋ ಕೈ
+[NotoSansMalayalam-Regular.ttf NotoSerifMalayalam-Regular.ttf]
+ml-hello: നമസ്കാരം
+ml-malayalam: മലയാളം
+ml-two-part: കൊ കോ കൗ
+[NotoSansSinhala-Regular.ttf NotoSerifSinhala-Regular.ttf]
+si-hello: ආයුබෝවන්
+si-sinhala: සිංහල
+si-shri: ශ්\u{200D}රී ලංකා
+
+# Tibetan, Georgian, Armenian, Ethiopic.
+[NotoSerifTibetan-Regular.ttf]
+bo-tashi: བཀྲ་ཤིས་བདེ་ལེགས།
+bo-tibetan: བོད་ཡིག
+[NotoSansGeorgian-Regular.ttf NotoSerifGeorgian-Regular.ttf DejaVuSans.ttf]
+ka-hello: გამარჯობა
+ka-kartuli: ქართული ენა
+[NotoSansArmenian-Regular.ttf NotoSerifArmenian-Regular.ttf DejaVuSans.ttf]
+hy-hello: Բարեւ ձեզ
+hy-armenian: Հայերեն լեզու
+[NotoSansEthiopic-Regular.ttf NotoSerifEthiopic-Regular.ttf]
+am-hello: ሰላም
+am-amharic: አማርኛ ቋንቋ
+
+# Japanese, Chinese and Korean in Noto Sans and Serif CJK: face 0 is JP,
+# 1 KR, 2 SC, 3 TC (and 4 HK in Sans). Full-width punctuation keeps its
+# em; kerning.
+[NotoSansCJK-Regular.ttc:0 NotoSerifCJK-Regular.ttc:0]
+ja-punct: の「常時」と、V。シ：9
+ja-hello: こんにちは世界
+ja-wrap: 接続しました。接続しました。
+ja-kana: （テスト）カタカナ・ひらがな
+[NotoSansCJK-Regular.ttc:2 NotoSansCJK-Regular.ttc:3 NotoSerifCJK-Regular.ttc:2]
+zh-hello: 你好，世界！
+zh-simplified: 中文（简体）汉字
+zh-traditional: 繁體中文「測試」
+[NotoSansCJK-Regular.ttc:1 NotoSerifCJK-Regular.ttc:1]
+ko-hello: 안녕하세요
+ko-korean: 한국어 「테스트」
+# Conjoining jamo, which make 각.
+ko-jamo: \u{1100}\u{1161}\u{11A8}
+
+# Emoji sequences in Noto Color Emoji.
+[NotoColorEmoji.ttf]
+emoji-faces: 😀😃
+emoji-skin-tone: 👍🏽
+emoji-flags: 🇯🇵🇫🇷
+emoji-family: \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}
+emoji-keycap: 1\u{FE0F}\u{20E3}
+emoji-heart: \u{2764}\u{FE0F}
+emoji-england: \u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}
+emoji-technologist: \u{1F9D1}\u{1F3FB}\u{200D}\u{1F4BB}

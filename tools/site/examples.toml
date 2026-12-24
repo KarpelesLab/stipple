@@ -454,6 +454,10 @@ needs = "A native window; `STIPPLE_RENDERER` picks the GPU path. It prints the f
 description = "System fonts by family name, bold and italic faces (real or synthesized), a fallback chain, terminal metrics, and text decorations (underline styles, strikethrough, overline, colors)."
 needs = "System fonts, found by family name; the web has only the font the page loads."
 
+[native.shapecheck]
+description = "Text shaped as stipple shapes it, glyph by glyph in font units, printed as hb-shape prints it, or compared with hb-shape over a corpus in two dozen scripts (docs/fonts.md#ligatures-and-color-glyphs)."
+needs = "A terminal, font files and HarfBuzz's hb-shape: CI runs it on Ubuntu's Noto, DejaVu and Liberation fonts."
+
 [native.bench]
 description = "Stipple's benchmarks: frames, interactions, sprites, layout and text, timed on the software and GPU renderers, with a JSON report (docs/performance.md#benchmarks)."
 needs = "A terminal: it prints a table and writes JSON. In the browser it runs from tools/bench/ instead."
