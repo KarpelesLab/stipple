@@ -187,3 +187,34 @@ fn marks_are_placed_by_where_their_class_puts_them() {
         assert_eq!(placement_class(c), class, "U+{:04X}", c as u32);
     }
 }
+
+/// A mark-to-mark lookup keeps the anchors of the marks it stacks on, and
+/// loses those of the glyphs that aren't marks.
+#[test]
+fn marks_stack_on_marks_alone() {
+    // MarkMarkPosFormat1: mark 5 on glyphs 2 and 3, one class.
+    let mut sub = words(&[1, 12, 18, 1, 26, 38]);
+    sub.extend(coverage(&[5]));
+    sub.extend(coverage(&[2, 3]));
+    sub.extend(words(&[1, 0, 6, 1, 0, 0])); // the mark's anchor
+    sub.extend(words(&[2, 6, 12, 1, 10, 20, 1, 30, 40])); // two anchors
+    // A `GPOS` of that one lookup (type 6).
+    let mut gpos = words(&[1, 0, 0, 0, 10, 1, 4, 6, 0, 1, 8]);
+    gpos.extend(&sub);
+    let before = gpos.clone();
+    mark_to_mark_on_marks_only(&mut gpos, |g| g == 2);
+    let array = 22 + 38;
+    let anchors = |t: &[u8]| {
+        (
+            t[array + 2..array + 4].to_vec(),
+            t[array + 4..array + 6].to_vec(),
+        )
+    };
+    assert_eq!(
+        anchors(&gpos).0,
+        anchors(&before).0,
+        "glyph 2's anchor stays"
+    );
+    assert_eq!(anchors(&gpos).1, [0, 0], "glyph 3's is gone");
+    assert_eq!(gpos.len(), before.len());
+}

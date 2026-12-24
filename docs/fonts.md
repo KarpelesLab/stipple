@@ -549,7 +549,13 @@ below):
   left-to-right text as in Arabic and Hebrew: Thai and Lao vowels and tone
   marks, Latin accents a font has no composed letter for, Khmer and Myanmar
   signs. A mark takes no room, but where HarfBuzz leaves marks theirs: in a
-  run `kerx` kerns, or a `kern` table with a state machine (Geeza Pro).
+  run `kerx` kerns, or a `kern` table with a state machine (Geeza Pro). A
+  mark stacks on a mark alone: the anchors a mark-to-mark lookup has for a
+  glyph that isn't a mark (by the font's `GDEF`, or its characters, below)
+  are left out of the copy of `GPOS` shaping keeps, as HarfBuzz stacks a
+  mark only on a mark (Liberation Sans classes its combining accents as
+  letters, and the acute of x̄́ went onto the macron's anchor, where
+  HarfBuzz leaves it as it is drawn).
 - A font whose `GDEF` classes no glyph (Apple's SF fonts, New York, Avenir
   Next, Hiragino), or that has no `GDEF` (Helvetica, Times, Geneva, Lucida
   Grande, Menlo, SF Mono …), has its glyphs classed by the characters its
@@ -778,17 +784,17 @@ Kannada vowel signs, accents and Hebrew points composed and ordered,
 conjoining jamo, Bengali's `init` and Khmer's COENG RO, glyph classes made
 from the characters (a kerning lookup skipping the accent between two
 letters, and not where `GDEF` classes it), marks placed by fallback
-(above, below, stacked, not with a `GPOS`), each checked against
-`hb-shape`, and no classes with `morx` and `GSUB`, no marks placed right
-to left; they check the classes of substituted glyphs, the `GDEF` made or
-rewritten, the classes marks are placed by and HarfBuzz's rule for when
-marks lose their room; they check the normalization's tables against
-`intl`'s, the Indic reordering (Devanagari's reph, a vowel sign drawn
-before after a visible VIRAMA, Malayalam's DOT REPH) and the Khmer
-syllables on their own, and Apple's Khmer, Lao, Sinhala, Myanmar, Kannada
-(Noto Sans Kannada), Telugu (Kohinoor Telugu) and Devanagari (Kohinoor
-Devanagari) fonts where they are installed, and the Thai mark test runs
-with `.ThonburiUI`.
+(above, below, stacked, not with a `GPOS`) and a mark stacked on a mark
+alone, each checked against `hb-shape`, and no classes with `morx` and
+`GSUB`, no marks placed right to left; they check the classes of
+substituted glyphs, the `GDEF` made or rewritten, the classes marks are
+placed by and HarfBuzz's rule for when marks lose their room; they check
+the normalization's tables against `intl`'s, the Indic reordering
+(Devanagari's reph, a vowel sign drawn before after a visible VIRAMA,
+Malayalam's DOT REPH) and the Khmer syllables on their own, and Apple's
+Khmer, Lao, Sinhala, Myanmar, Kannada (Noto Sans Kannada), Telugu
+(Kohinoor Telugu) and Devanagari (Kohinoor Devanagari) fonts where they
+are installed, and the Thai mark test runs with `.ThonburiUI`.
 
 On Android: drawn on the API 33 emulator, a Thai mark was stacked on the
 marks of the letter before it (in ที่นี่ the vowel and tone mark of นี่ sat
@@ -819,19 +825,19 @@ DejaVu, Liberation), compares each with `hb-shape` glyph by glyph in font
 units, positions to within one unit, and fails on a difference not listed,
 with its reason, in `examples/shapecheck/known-differences.txt`, or on one
 listed there that is gone. Run on macOS against hb-shape 15.2.0 with the
-font files of Ubuntu 24.04's packages, 249 of its 250 strings (in 57 fonts)
+font files of Ubuntu 24.04's packages, all 250 of its strings (in 57 fonts)
 match, 180 before Arabic-script joining, Telugu and Kannada were shaped
-here (all of Noto Sans, Naskh, Kufi Arabic and Nastaliq Urdu's 30, and
-Noto Sans and Serif Telugu and Kannada's 12, match now), 220 before text
-was normalized (all of the Latin accents written apart, the Hebrew with
-points and the conjoining jamo match now), 240 before the other Indic
-scripts and Khmer were shaped here (Devanagari's reph and a conjunct,
-Bengali's `init` form, a Malayalam conjunct, Khmer's subscript RO match
-now). The one listed is an accent stacked over x̄ in Liberation Sans, where
-only its position differs (see [Limits](#limits)). CI runs it on Ubuntu 24.04 with
-`libharfbuzz-bin`'s hb-shape (HarfBuzz 8.3; the CI workflow's
-`shapecheck` job, which blocks the build), and it gives the same answers
-as HarfBuzz 15.2 does.
+here (all of Noto Sans, Naskh, Kufi Arabic and Nastaliq Urdu's 30, and Noto
+Sans and Serif Telugu and Kannada's 12, match now), 220 before text was
+normalized (all of the Latin accents written apart, the Hebrew with points
+and the conjoining jamo match now), 240 before the other Indic scripts and
+Khmer were shaped here (Devanagari's reph and a conjunct, Bengali's `init`
+form, a Malayalam conjunct, Khmer's subscript RO match now), 249 before a
+mark stacked on a mark alone (an accent over x̄ in Liberation Sans matches
+now); none is listed. CI runs it on Ubuntu 24.04 with `libharfbuzz-bin`'s
+hb-shape (HarfBuzz 8.3; the CI workflow's `shapecheck` job, which blocks
+the build), which gave the same answers as HarfBuzz 15.2 up to the accent
+over x̄ (matched since, and not run against 8.3 here).
 
 Emoji and other color glyphs draw in their own colors in every format the
 system fonts use: `sbix` bitmaps (Apple Color Emoji: PNGs on macOS, Apple's
@@ -1129,10 +1135,7 @@ Emoji 17.0.
   syllable.
 - Sinhala goes through the chain's own pass (oxideav-scribe 0.1.10), not
   HarfBuzz's Universal Shaping Engine, and so do the other scripts that
-  engine shapes. A mark-to-mark lookup stacks a mark on any glyph it covers
-  before it, where HarfBuzz stacks it only on one `GDEF` calls a mark
-  (Liberation Sans classes its combining marks as letters: the acute of
-  x̄́ goes on the macron's anchor, where HarfBuzz leaves it).
+  engine shapes.
 - Glyphs in Apple's `hvgl` table aren't drawn (PingFang in `PingFangUI.ttc`
   on macOS 26 and iOS 26: such faces aren't indexed).
 - A bitmap glyph drawn at another size than its strike's is averaged down

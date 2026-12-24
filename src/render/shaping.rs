@@ -421,7 +421,8 @@ const LAYOUT_TABLES: [&[u8; 4]; 10] = [
 ///
 /// A font whose `GDEF` classes no glyph gets `classes` (see
 /// [`marks::classify`]) as its `GDEF`'s glyph class table. Its `GPOS` has
-/// [mark-to-mark lookups that stop at a base](mark_to_mark_stops_at_bases).
+/// [mark-to-mark lookups that stop at a base](mark_to_mark_stops_at_bases)
+/// and [stack marks on marks alone](marks::mark_to_mark_on_marks_only).
 ///
 /// `None` for a face with variation coordinates set, whose advances the
 /// tables left out would change (no face has any today).
@@ -440,6 +441,12 @@ fn layout_font(face: &Face, classes: Option<&marks::Glyphs>) -> Option<SharedFon
             _ => Some((tag, super::morx::find_table(bytes, header, tag)?)),
         })
         .collect();
+    // Which glyphs are marks, by the classes the copy has.
+    let classed = synthesized.is_some() || gdef.is_some_and(marks::has_glyph_classes);
+    let is_mark = |gid: u16| match (classes, &synthesized) {
+        (Some(classes), Some(_)) => classes.class(gid) == marks::MARK,
+        _ => gdef.is_some_and(|gdef| marks::gdef_class(gdef, gid) == u16::from(marks::MARK)),
+    };
     let mut out = Vec::new();
     out.extend_from_slice(bytes.get(header..header + 4)?); // the kind of font
     out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
@@ -457,6 +464,9 @@ fn layout_font(face: &Face, classes: Option<&marks::Glyphs>) -> Option<SharedFon
         out.extend_from_slice(table);
         if *tag == b"GPOS" {
             mark_to_mark_stops_at_bases(&mut out[start..]);
+            if classed {
+                marks::mark_to_mark_on_marks_only(&mut out[start..], is_mark);
+            }
         }
         out.resize(out.len().next_multiple_of(4), 0);
     }

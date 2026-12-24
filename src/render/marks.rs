@@ -22,6 +22,8 @@
 //!   (`_hb_ot_shape_fallback_mark_position`): centered over or under the
 //!   base's advance, or at its left or right edge, a sixteenth of an em
 //!   away, each mark of a class stacked on the one before.
+//! - A mark-to-mark lookup stacks a mark on a mark alone
+//!   ([`mark_to_mark_on_marks_only`]).
 //!
 //! The classes are per glyph, where HarfBuzz's are per character: a glyph
 //! the `cmap` maps both a mark and another character to (Hiragino's acute
@@ -75,7 +77,6 @@ pub(super) struct Glyphs {
 }
 
 impl Glyphs {
-    #[cfg(test)]
     pub(super) fn class(&self, gid: u16) -> u8 {
         self.classes.get(usize::from(gid)).copied().unwrap_or(BASE)
     }
@@ -101,7 +102,6 @@ pub(super) fn has_glyph_classes(gdef: &[u8]) -> bool {
 }
 
 /// The class `gdef`'s glyph class table gives `gid` (0 for none).
-#[cfg(test)]
 pub(super) fn gdef_class(gdef: &[u8], gid: u16) -> u16 {
     word(gdef, 4)
         .filter(|&at| at > 0)
@@ -110,7 +110,6 @@ pub(super) fn gdef_class(gdef: &[u8], gid: u16) -> u16 {
 }
 
 /// The class a ClassDef table gives `gid`.
-#[cfg(test)]
 fn class_of(class_def: &[u8], gid: u16) -> Option<u16> {
     match be16(class_def, 0)? {
         1 => {
@@ -592,6 +591,62 @@ pub(super) fn with_glyph_classes(gdef: Option<&[u8]>, classes: &[u8]) -> Option<
     out.extend(class_def);
     out.extend_from_slice(gdef.get(header..)?);
     Some(out)
+}
+
+/// In each mark-to-mark lookup of `gpos` (LookupType 6, or an extension of
+/// one), no anchor for a glyph `is_mark` says isn't a mark to stack another
+/// mark on: HarfBuzz stacks a mark only on one `GDEF` (or, for a font
+/// without classes, the character) calls a mark (`MarkMarkPosFormat1::apply`),
+/// `oxideav-ttf` (0.1.11) on any glyph the lookup has an anchor for.
+/// Liberation Sans classes its combining accents as bases, and has anchors
+/// to stack them: HarfBuzz leaves the acute of x̄́ where it is.
+pub(super) fn mark_to_mark_on_marks_only(gpos: &mut [u8], is_mark: impl Fn(u16) -> bool) {
+    let Some(list) = word(gpos, 8).filter(|&at| at > 0) else {
+        return;
+    };
+    for k in 0..word(gpos, list).unwrap_or(0) {
+        let Some(lookup) = word(gpos, list + 2 + 2 * k).map(|at| list + at) else {
+            return;
+        };
+        let kind = word(gpos, lookup).unwrap_or(0);
+        for s in 0..word(gpos, lookup + 4).unwrap_or(0) {
+            let Some(mut sub) = word(gpos, lookup + 6 + 2 * s).map(|at| lookup + at) else {
+                break;
+            };
+            let mut kind = kind;
+            if kind == 9 {
+                let (Some(real), Some(at)) = (word(gpos, sub + 2), be32(gpos, sub + 4)) else {
+                    continue;
+                };
+                kind = real;
+                sub += at as usize;
+            }
+            if kind != 6 || be16(gpos, sub) != Some(1) {
+                continue;
+            }
+            let (Some(cov), Some(classes), Some(array)) = (
+                word(gpos, sub + 4),
+                word(gpos, sub + 6),
+                word(gpos, sub + 10),
+            ) else {
+                continue;
+            };
+            let Some(glyphs) = gpos.get(sub + cov..).map(coverage) else {
+                continue;
+            };
+            let array = sub + array;
+            let count = word(gpos, array).unwrap_or(0);
+            for (i, gid) in glyphs.into_iter().enumerate().take(count) {
+                if is_mark(gid) {
+                    continue;
+                }
+                let at = array + 2 + 2 * classes * i;
+                if let Some(record) = gpos.get_mut(at..at + 2 * classes) {
+                    record.fill(0);
+                }
+            }
+        }
+    }
 }
 
 /// The canonical combining classes HarfBuzz's fallback positioning places

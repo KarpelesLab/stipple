@@ -948,6 +948,40 @@ fn marks_a_font_doesnt_place_are_placed_by_their_class() {
     );
 }
 
+/// A mark stacks on a mark, not on a glyph `GDEF` calls a base that the
+/// mark-to-mark lookup has an anchor for (Liberation Sans's accents).
+#[test]
+fn a_mark_stacks_on_a_mark_alone() {
+    let gpos = || {
+        layout_table(
+            b"DFLT",
+            &[
+                (b"mark", 4, 0, mark_to_base(1, 2, (400, 700), (100, 0))),
+                (b"mkmk", 6, 0, mark_to_base(2, 2, (100, 900), (100, 0))),
+            ],
+        )
+    };
+    let marks = font(['x', '\u{301}'], vec![(b"GDEF", gdef()), (b"GPOS", gpos())]);
+    assert_eq!(
+        units(&marks, "x\u{301}\u{301}"),
+        [
+            (1, 0.0, 0.0, 800.0),
+            (2, -500.0, 700.0, 0.0),
+            (2, -500.0, 1600.0, 0.0)
+        ]
+    );
+    let bases = words(&[1, 0, 12, 0, 0, 0, 2, 1, 1, 2, 1]);
+    let accents = font(['x', '\u{301}'], vec![(b"GDEF", bases), (b"GPOS", gpos())]);
+    assert_eq!(
+        units(&accents, "x\u{301}\u{301}"),
+        [
+            (1, 0.0, 0.0, 800.0),
+            (2, -500.0, 700.0, 800.0),
+            (2, 0.0, 0.0, 800.0)
+        ]
+    );
+}
+
 /// HarfBuzz leaves marks their advance where `kerx` kerns, and where a
 /// `kern` table with a state machine does; and places them by fallback only
 /// where nothing positions them.
