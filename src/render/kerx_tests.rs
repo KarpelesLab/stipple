@@ -363,6 +363,24 @@ fn marks_are_skipped() {
     assert_eq!(f.measure("X\u{301}X", 1000.0).width, 2300.0);
 }
 
+/// A default-ignorable character between two letters is in no pair: the
+/// letters either side of it are kerned, as HarfBuzz kerns them, and it
+/// is drawn as the font's space with no advance.
+#[test]
+fn ignorable_characters_are_stepped_over() {
+    let f = font(
+        ['X', ' '],
+        vec![(b"kerx", kerx(&[(0, 0, format0(&[(1, 1, -100)]))]))],
+    );
+    for c in ['\u{200D}', '\u{200B}', '\u{2060}'] {
+        assert_eq!(
+            advances(&f, &format!("X{c}X")),
+            [(1, 700.0), (2, 0.0), (1, 800.0)],
+            "{c:?}"
+        );
+    }
+}
+
 /// Apple's `kern` table (Helvetica, Times) is read as `kerx` is: its
 /// format 0 subtables, horizontal and in-stream, not a variation's. It
 /// kerns where `GPOS` has no `kern` feature, and a `kerx` table comes

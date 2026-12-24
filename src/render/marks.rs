@@ -844,33 +844,45 @@ impl Fallback {
     /// positioned it in font units, as HarfBuzz places them where nothing in
     /// the font does: each base's marks against its box, or against the part
     /// of it they go with, for a ligature the lookup engine formed of
-    /// `input` (the glyphs it was given, each with its feature mask;
-    /// `origin` gives, of a glyph's cluster, the index in `input` of the
-    /// glyph it comes from). `adjust`: a mark zeroed and left in place moves
-    /// back by its advance, as HarfBuzz moves one in a font without `GPOS`
-    /// (and without `morx`).
+    /// `input` (the glyphs it was given, each with its feature mask; a
+    /// glyph's cluster is the index in `input` of the glyph it comes from).
+    /// `adjust`: a mark zeroed and left in place moves back by its advance,
+    /// as HarfBuzz moves one in a font without `GPOS` (and without `morx`).
+    ///
+    /// A glyph `hidden` says is a default-ignorable character's (one flag
+    /// per glyph, or none) is stepped over, as HarfBuzz 15.2 steps over it
+    /// (`position_cluster`): it ends no letter's marks, which go on past it.
+    /// HarfBuzz 8.3 ended them at one that is no mark (a ZWJ, a ZWNJ),
+    /// which took the marks after it on its own box.
     pub(super) fn position(
         &self,
         font: &Font<'_>,
         glyphs: &mut [ShapedGlyph],
         input: &[(u16, u32)],
-        origin: impl Fn(u32) -> usize,
+        hidden: &[bool],
         adjust: bool,
     ) {
         if !glyphs.iter().any(|g| self.mark(g.glyph_id).is_some()) {
             return;
         }
-        let parts = Parts::new(font, glyphs, input, origin);
-        let mut base = 0;
-        while base < glyphs.len() {
-            let mut end = base + 1;
-            while end < glyphs.len() && self.mark(glyphs[end].glyph_id).is_some() {
+        let parts = Parts::new(font, glyphs, input);
+        let hidden = |i: usize| hidden.get(i).copied().unwrap_or(false);
+        let mark = |glyphs: &[ShapedGlyph], i: usize| self.mark(glyphs[i].glyph_id).is_some();
+        // The run cut where a glyph is neither a mark nor hidden, and in
+        // each piece the marks after its first glyph that is no mark.
+        let mut start = 0;
+        while start < glyphs.len() {
+            let mut end = start + 1;
+            while end < glyphs.len() && (mark(glyphs, end) || hidden(end)) {
                 end += 1;
             }
-            if end - base >= 2 && self.mark(glyphs[base].glyph_id).is_none() {
+            if end - start >= 2
+                && let Some(base) = (start..end).find(|&i| !mark(glyphs, i))
+                && base + 1 < end
+            {
                 self.around_base(font, glyphs, base, end, &parts, adjust);
             }
-            base = end;
+            start = end;
         }
     }
 
@@ -965,13 +977,8 @@ struct Parts {
 }
 
 impl Parts {
-    fn new(
-        font: &Font<'_>,
-        glyphs: &[ShapedGlyph],
-        input: &[(u16, u32)],
-        origin: impl Fn(u32) -> usize,
-    ) -> Parts {
-        let origin: Vec<usize> = glyphs.iter().map(|g| origin(g.cluster)).collect();
+    fn new(font: &Font<'_>, glyphs: &[ShapedGlyph], input: &[(u16, u32)]) -> Parts {
+        let origin: Vec<usize> = glyphs.iter().map(|g| g.cluster as usize).collect();
         let mut parts = Parts {
             ligatures: Vec::new(),
             starts: Vec::new(),

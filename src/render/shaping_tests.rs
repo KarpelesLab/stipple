@@ -1107,3 +1107,109 @@ fn marks_lose_their_room_and_are_placed_where_harfbuzz_does_it() {
     assert_eq!(kern_kind(&apple), (true, false, true));
     assert_eq!(kern_kind(&words(&[0, 0])), (false, false, false));
 }
+
+/// A default-ignorable character between a mark and its letter, or
+/// between two letters, is stepped over by positioning, as HarfBuzz steps
+/// over it: the mark goes on the letter, the letters are kerned, and it
+/// is left out where the font has no space to draw it as. `mark`'s lookups
+/// see a ZWJ (HarfBuzz's `F_MANUAL_ZWJ`), the other features' don't.
+#[test]
+fn positioning_steps_over_default_ignorable_characters() {
+    let to_base = || mark_to_base(1, 2, (400, 700), (100, 0));
+    let abvm = font(
+        ['X', '\u{301}'],
+        vec![
+            (b"GDEF", gdef()),
+            (
+                b"GPOS",
+                layout_table(
+                    b"DFLT",
+                    &[
+                        (b"abvm", 4, 0, to_base()),
+                        (b"kern", 2, 0, pair(1, 1, -100)),
+                    ],
+                ),
+            ),
+        ],
+    );
+    // The font has no space: its missing glyph stands for the joiner, with
+    // no advance.
+    let hidden = (0, 0.0, 0.0, 0.0);
+    let attached = [(1, 0.0, 0.0, 800.0), hidden, (2, -500.0, 700.0, 0.0)];
+    let kerned = [(1, 0.0, 0.0, 700.0), hidden, (1, 0.0, 0.0, 800.0)];
+    for c in ['\u{200C}', '\u{200D}', '\u{2060}', '\u{FE00}', '\u{34F}'] {
+        assert_eq!(units(&abvm, &format!("X{c}\u{301}")), attached, "{c:?}");
+        assert_eq!(units(&abvm, &format!("X{c}X")), kerned, "{c:?}");
+    }
+    let mark = font(
+        ['X', '\u{301}'],
+        vec![
+            (b"GDEF", gdef()),
+            (
+                b"GPOS",
+                layout_table(
+                    b"DFLT",
+                    &[
+                        (b"kern", 2, 0, pair(1, 1, -100)),
+                        (b"mark", 4, 0, to_base()),
+                    ],
+                ),
+            ),
+        ],
+    );
+    assert_eq!(units(&mark, "X\u{200C}\u{301}"), attached);
+    assert_eq!(units(&mark, "X\u{200D}X"), kerned);
+    assert_eq!(
+        units(&mark, "X\u{200D}\u{301}\u{301}"),
+        [
+            (1, 0.0, 0.0, 800.0),
+            hidden,
+            (2, 0.0, 0.0, 0.0),
+            (2, 0.0, 0.0, 0.0)
+        ]
+    );
+    assert_eq!(
+        units(&mark, "X\u{301}\u{200D}"),
+        [attached[0], attached[2], hidden]
+    );
+}
+
+/// A default-ignorable character no lookup changed is drawn as the font's
+/// space with no advance, whatever the font has for it, as HarfBuzz draws
+/// it (`hb_ot_hide_default_ignorables`): a joiner, a zero-width space, a
+/// word joiner, a direction mark. A soft hyphen too, but the letters
+/// either side of it aren't kerned: the layout draws its hyphen. A mark
+/// placed by fallback goes on past one.
+#[test]
+fn a_default_ignorable_character_is_drawn_as_a_space_with_no_advance() {
+    let gpos = layout_table(b"DFLT", &[(b"kern", 2, 0, pair(1, 1, -100))]);
+    let spaced = font(['X', ' '], vec![(b"GPOS", gpos)]);
+    for c in ['\u{200D}', '\u{200B}', '\u{2060}', '\u{FEFF}', '\u{200E}'] {
+        assert_eq!(
+            units(&spaced, &format!("X{c}X")),
+            [
+                (1, 0.0, 0.0, 700.0),
+                (2, 0.0, 0.0, 0.0),
+                (1, 0.0, 0.0, 800.0)
+            ],
+            "{c:?}"
+        );
+    }
+    assert_eq!(
+        units(&spaced, "X\u{AD}X"),
+        [
+            (1, 0.0, 0.0, 800.0),
+            (2, 0.0, 0.0, 0.0),
+            (1, 0.0, 0.0, 800.0)
+        ]
+    );
+    let above = font(['x', '\u{301}'], Vec::new());
+    assert_eq!(
+        units(&above, "x\u{200C}\u{301}"),
+        [
+            (1, 0.0, 0.0, 800.0),
+            (0, 0.0, 0.0, 0.0),
+            (2, -700.0, 762.0, 0.0)
+        ]
+    );
+}

@@ -45,6 +45,32 @@ bamum-marks: ꚠ\u{A6F0}ꚡ\u{A6F1}ꚢ\u{A6F0}\u{A6F1}
 [NotoSansCanadianAboriginal-Regular.ttf]
 cans-marks: ᐊ\u{307}ᐱ\u{307}ᑕ\u{307}\u{307}
 
+# Default-ignorable characters (joiners, a zero-width space, a word joiner,
+# a direction mark, a variation selector): drawn as the font's space with
+# no advance, and stepped over by positioning, which kerns the letters
+# either side of one and puts a mark after one on the letter before it;
+# but for a ZWJ, which `mark` and `mkmk` see. Not before a mark placed by
+# fallback, nor a CGJ: HarfBuzz 8.3 doesn't step over those.
+[DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf]
+ignorable-kern: A\u{200D}V T\u{200C}o W\u{2060}a V\u{200B}A Y\u{FEFF}o
+ignorable-marks: x\u{200C}\u{301} q\u{2060}\u{323} e\u{200D}\u{301} o\u{200E}\u{308} n\u{FE00}\u{303}
+[NotoSansArabic-Regular.ttf NotoNaskhArabic-Regular.ttf]
+ignorable-arabic: ب\u{200C}\u{650} ك\u{2060}\u{650} ب\u{200D}\u{650}
+[NotoSansHebrew-Regular.ttf]
+ignorable-hebrew: ש\u{200C}\u{5B8} ב\u{2060}\u{5BC}
+[NotoSansThai-Regular.ttf NotoSerifThai-Regular.ttf NotoLoopedThai-Regular.ttf]
+ignorable-thai: ก\u{200B}\u{E34} น\u{200C}\u{E35}\u{E48}
+[NotoSansLao-Regular.ttf]
+ignorable-lao: ກ\u{200B}\u{EB4}
+[NotoSansSinhala-Regular.ttf NotoSerifSinhala-Regular.ttf]
+ignorable-sinhala: ක\u{200C}\u{DCF}
+[NotoSansBalinese-Regular.ttf]
+ignorable-balinese: ᬓ\u{200C}\u{1B00} ᬝ\u{200C}\u{1B00}\u{1B42}
+[NotoSansJavanese-Regular.ttf]
+ignorable-javanese: ꦏ\u{200C}\u{A981}
+[NotoSerifTibetan-Regular.ttf]
+ignorable-tibetan: ཀ\u{200C}\u{F72}
+
 # Greek and Cyrillic.
 [DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]
 greek: Καλημέρα κόσμε, ταχίστη αλώπηξ

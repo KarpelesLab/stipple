@@ -353,6 +353,12 @@ impl Kerx {
     /// deleted (`deleted`, by their index in the run's logical order, which
     /// a glyph's `cluster` is too) where they were, as HarfBuzz leaves them
     /// for its tables; what they do to such a glyph itself goes with it.
+    ///
+    /// A glyph `hidden` says is a default-ignorable character's (one flag
+    /// per glyph, or none: a joiner, a variation selector) is in no pair:
+    /// the pair subtables kern the glyphs either side of it, as HarfBuzz's
+    /// kerning steps over it (`hb_kern_machine_t`). The state machines see
+    /// it, as HarfBuzz's do.
     pub(crate) fn kern(
         &self,
         font: &Font<'_>,
@@ -360,9 +366,10 @@ impl Kerx {
         rtl: bool,
         own_classes: bool,
         deleted: &[u32],
+        hidden: &[bool],
     ) {
         if self.subtables.iter().any(|s| s.kind.is_pairs()) {
-            self.kern_pairs(font, glyphs, rtl, own_classes);
+            self.kern_pairs(font, glyphs, rtl, own_classes, hidden);
         }
         // Only simple, in-stream kerning alongside `GPOS`.
         let with_gpos = !self.replaces_gpos && self.gpos;
@@ -440,21 +447,30 @@ impl Kerx {
         glyphs: &mut [ShapedGlyph],
         rtl: bool,
         own_classes: bool,
+        hidden: &[bool],
     ) {
+        let hidden = |i: usize| hidden.get(i).copied().unwrap_or(false);
         let mut first: Option<usize> = None;
+        // The glyph before the one looked at, but a hidden one.
+        let mut before: Option<usize> = None;
         for i in 0..glyphs.len() {
+            if hidden(i) {
+                continue;
+            }
             let gid = glyphs[i].glyph_id;
             if own_classes && font.is_mark_glyph(gid) {
+                before = Some(i);
                 continue;
             }
             if let Some(f) = first {
                 let kerning = self.kerning(glyphs[f].glyph_id, gid);
                 if kerning != 0 {
-                    let to = if rtl { f } else { i - 1 };
+                    let to = if rtl { f } else { before.unwrap_or(f) };
                     glyphs[to].x_advance = glyphs[to].x_advance.saturating_add(kerning);
                 }
             }
             first = Some(i);
+            before = Some(i);
         }
     }
 

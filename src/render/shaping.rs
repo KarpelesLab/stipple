@@ -76,7 +76,7 @@ use joining::Form;
 use oxideav_scribe::bidi::{BidiClass, bidi_class};
 use oxideav_scribe::script::{ot_script_tags, script_runs};
 use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
-use oxideav_ttf::{Direction, RunGlyph, ShapeFeature, ShapeOptions, SharedFont};
+use oxideav_ttf::{Direction, RunGlyph, ShapeFeature, ShapeOptions, ShapedGlyph, SharedFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -716,6 +716,101 @@ fn substitute_traced(
         .collect()
 }
 
+/// How positioning steps over the glyph of a default-ignorable character
+/// (a joiner, a variation selector, a direction mark …) that no
+/// substitution changed, as HarfBuzz steps over it
+/// (`_hb_glyph_info_is_default_ignorable`, `matcher_t::may_skip`): it is
+/// left out of the run the positioning lookups see, so that a mark after
+/// it goes on the letter before it and the letters either side of it are
+/// kerned, then put back with no advance and drawn as the font's space
+/// (`hb_ot_zero_width_default_ignorables`, `hb_ot_hide_default_ignorables`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Ignorable {
+    /// Not one.
+    #[default]
+    No,
+    /// U+200D ZERO WIDTH JOINER, which the lookups of `mark` and `mkmk`
+    /// see (HarfBuzz's `F_MANUAL_ZWJ` for them): a mark after it isn't put
+    /// on the letter before it by those (see [`joiner_masks`]).
+    Zwj,
+    /// Any other, which every positioning lookup steps over.
+    Other,
+}
+
+impl Ignorable {
+    fn of(c: char) -> Ignorable {
+        match c {
+            '\u{200D}' => Ignorable::Zwj,
+            c if is_ignorable(c) => Ignorable::Other,
+            _ => Ignorable::No,
+        }
+    }
+}
+
+/// A glyph of a [positioned](position) run: the index in what [`position`]
+/// was given of the glyph it comes from, and whether it is a
+/// default-ignorable character's, drawn as the font's space with no
+/// advance (see [`Ignorable`]).
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    glyph: PositionedGlyph,
+    from: usize,
+    hidden: bool,
+}
+
+/// The mask bits `mark` and `mkmk` act on in a run with a ZWJ (see
+/// [`joiner_masks`]).
+const MARK_FEATURE: u32 = 1 << 30;
+const MKMK_FEATURE: u32 = 1 << 29;
+
+/// The masks `mark` and `mkmk` act on for each glyph of `run` (logical
+/// order, each glyph's id and [`Ignorable`]), the ZWJs among them left out
+/// of the run positioned: HarfBuzz's lookups of those features see a ZWJ,
+/// which the others step over (`F_MANUAL_ZWJ`). A glyph after a ZWJ, with
+/// only marks and other ignorable glyphs between, is then put on no base
+/// by `mark`, whose lookups look past marks for one and find the ZWJ
+/// (unless the font calls it a mark, which they step over too:
+/// `MarkBasePosFormat1::apply`); one with only what `mkmk`'s lookups step
+/// over between (`mkmk_skips` says, of a mark, whether all of them do:
+/// those that look for marks of a class or set alone) is stacked by
+/// `mkmk` on no mark (`MarkMarkPosFormat1::apply`).
+fn joiner_masks(
+    font: &oxideav_ttf::Font<'_>,
+    run: &[(u16, Ignorable)],
+    mkmk_skips: impl Fn(u16) -> bool,
+) -> Vec<u32> {
+    let both = MARK_FEATURE | MKMK_FEATURE;
+    let mut no_base = false;
+    let mut out = Vec::with_capacity(run.len());
+    for (i, &(gid, kind)) in run.iter().enumerate() {
+        match kind {
+            Ignorable::Zwj => no_base |= !font.is_mark_glyph(gid),
+            Ignorable::Other => {}
+            Ignorable::No => {
+                let mut bits = both;
+                if no_base {
+                    bits &= !MARK_FEATURE;
+                }
+                // The glyph a mark-to-mark lookup stacks this one on.
+                let under = run[..i].iter().rev().find_map(|&(g, k)| match k {
+                    Ignorable::Zwj => Some(true),
+                    Ignorable::Other => None,
+                    Ignorable::No if font.is_mark_glyph(g) && mkmk_skips(g) => None,
+                    Ignorable::No => Some(false),
+                });
+                if under == Some(true) {
+                    bits &= !MKMK_FEATURE;
+                }
+                no_base &= font.is_mark_glyph(gid);
+                out.push(bits);
+                continue;
+            }
+        }
+        out.push(both);
+    }
+    out
+}
+
 /// `glyphs` (each its id and feature mask, in logical order) after the
 /// last stage of their substitutions (`last`, each feature with its mask,
 /// see [`substitute_glyphs`]), with their advances and offsets in pixels:
@@ -737,6 +832,14 @@ fn substitute_traced(
 /// substitutions and positioning under different scripts, which one call
 /// can't do.
 ///
+/// `ignorable` (one per glyph, or empty for none) says which glyphs are
+/// default-ignorable characters' that no substitution before changed:
+/// those the last substitutions leave as they are are kept out of the
+/// positioning lookups' run (see [`Ignorable`]). The last substitutions
+/// then see them in a call of their own (a ZWNJ keeps two letters from
+/// forming a ligature), and again without them in the call that positions
+/// where that forms the same glyphs.
+///
 /// The glyphs come back in logical order too, each with the index in
 /// `glyphs` of the glyph it comes from. In a right-to-left run they are
 /// positioned for being drawn in reverse, which is what the caller does
@@ -751,7 +854,8 @@ fn position(
     scale: f32,
     face_idx: u16,
     info: &FaceShaping,
-) -> Vec<(PositionedGlyph, usize)> {
+    ignorable: &[Ignorable],
+) -> Vec<Placed> {
     // A glyph `morx` deleted (a ligature's other parts) is none to the
     // lookup engine; `kerx` and Apple's `kern` see where it was.
     let deleted: Vec<u32> = (0..glyphs.len() as u32)
@@ -771,44 +875,193 @@ fn position(
     };
     let zero_marks = !kind.spacing_marks && plan.zeroes_marks(gpos_kern);
     let mut options = ShapeOptions::new(tables.gpos).with_zero_mark_advances(zero_marks);
-    // Where each glyph of `run` comes from in `glyphs`.
-    let mut from: Option<Vec<usize>> = None;
-    match &tables.gsub {
-        Some((script, listed)) if last.iter().any(|(f, _)| listed.contains(f)) => {
-            if *script == tables.gpos {
-                for &(tag, mask) in last {
-                    options = options.with_shape_feature(ShapeFeature::new(tag).with_mask(mask));
-                }
-            } else {
-                let mut options = ShapeOptions::new(*script);
-                for &(tag, mask) in last {
-                    options = options.with_shape_feature(ShapeFeature::new(tag).with_mask(mask));
-                }
-                let shaped = font.shape_glyphs(&run, &options);
-                from = Some(shaped.iter().map(|g| g.cluster as usize).collect());
-                run = shaped
-                    .iter()
-                    .enumerate()
-                    .map(|(i, g)| RunGlyph::new(g.glyph_id, i as u32))
-                    .collect();
-            }
-        }
-        _ => {}
-    }
     if kind.rtl {
         options = options.with_direction(Direction::RightToLeft);
     }
+    // The script the last substitutions go by, where the font lists any.
+    let gsub = match &tables.gsub {
+        Some((script, listed)) if last.iter().any(|(f, _)| listed.contains(f)) => Some(*script),
+        _ => None,
+    };
+    let with_last = |options: ShapeOptions| {
+        last.iter().fold(options, |options, &(tag, mask)| {
+            options.with_shape_feature(ShapeFeature::new(tag).with_mask(mask))
+        })
+    };
     let kerx = info
         .kerx
         .as_ref()
         .filter(|kerx| kerx.applies(font, tables.gpos));
-    for &feature in POSITION_FEATURES {
-        if kerx.is_none_or(|kerx| kerx.keeps(feature)) {
-            options = options.with_feature(feature);
+    // The positioning features, `mark` and `mkmk` where a ZWJ is left out
+    // of the run on the glyphs it lets them act on (see [`joiner_masks`]).
+    let positioning = |mut options: ShapeOptions, zwj: bool| {
+        for &feature in POSITION_FEATURES {
+            if kerx.is_some_and(|kerx| !kerx.keeps(feature)) {
+                continue;
+            }
+            options = match &feature {
+                b"mark" if zwj => options.with_masked_feature(feature, MARK_FEATURE),
+                b"mkmk" if zwj => options.with_masked_feature(feature, MKMK_FEATURE),
+                _ => options.with_feature(feature),
+            };
         }
-    }
+        options
+    };
+    // Each glyph of the run positioned that positioning steps over, if any.
+    let mut hidden: Vec<bool> = Vec::new();
+    let mut shaped = if ignorable.iter().all(|&k| k == Ignorable::No) {
+        options = positioning(options, false);
+        match gsub {
+            Some(script) if script == tables.gpos => options = with_last(options),
+            Some(script) => {
+                run = font
+                    .shape_glyphs(&run, &with_last(ShapeOptions::new(script)))
+                    .iter()
+                    .map(|g| RunGlyph::new(g.glyph_id, g.cluster))
+                    .collect();
+            }
+            None => {}
+        }
+        font.shape_glyphs(&run, &options)
+    } else {
+        // The last substitutions see every glyph.
+        let after: Vec<RunGlyph> = match gsub {
+            Some(script) => font
+                .shape_glyphs(&run, &with_last(ShapeOptions::new(script)))
+                .iter()
+                .map(|g| RunGlyph::new(g.glyph_id, g.cluster))
+                .collect(),
+            None => run.clone(),
+        };
+        let kinds: Vec<Ignorable> = after
+            .iter()
+            .map(|g| {
+                let at = g.cluster as usize;
+                match ignorable.get(at) {
+                    Some(&k) if glyphs[at].0 == g.glyph_id => k,
+                    _ => Ignorable::No,
+                }
+            })
+            .collect();
+        let zwj = kinds.contains(&Ignorable::Zwj);
+        let options = positioning(options, zwj);
+        let masks = match zwj {
+            true => {
+                // What each `mkmk` lookup steps over looking for a mark:
+                // marks of another class or set.
+                let filters: Vec<(u16, Option<u16>)> = font
+                    .gpos_features_for_script(tables.gpos, None)
+                    .iter()
+                    .filter(|f| f.tag == *b"mkmk")
+                    .flat_map(|f| f.lookup_indices.iter())
+                    .map(|&i| {
+                        let set = font.gpos_lookup_mark_filtering_set(i);
+                        (font.gpos_lookup_flags(i) & 0xFF10, set)
+                    })
+                    .collect();
+                let skips = |gid| {
+                    filters
+                        .iter()
+                        .all(|&(flags, set)| font.lookup_skips_glyph(flags, set, gid))
+                };
+                let run: Vec<(u16, Ignorable)> = after
+                    .iter()
+                    .zip(&kinds)
+                    .map(|(g, &k)| (g.glyph_id, k))
+                    .collect();
+                joiner_masks(font, &run, skips)
+            }
+            false => Vec::new(),
+        };
+        let mask_of = |i: usize| masks.get(i).copied().unwrap_or(0);
+        let mut visible: Vec<RunGlyph> = Vec::with_capacity(after.len());
+        // The clusters left out, and each glyph's masks of `mark` and
+        // `mkmk` by its cluster, for the glyphs before the substitutions.
+        let mut left_out: Vec<u32> = Vec::new();
+        let mut bits: Vec<(u32, u32)> = Vec::new();
+        for (i, g) in after.iter().enumerate() {
+            if kinds[i] == Ignorable::No {
+                let mask = glyphs[g.cluster as usize].1;
+                visible.push(RunGlyph::new(g.glyph_id, g.cluster).with_mask(mask | mask_of(i)));
+                if zwj {
+                    bits.push((g.cluster, mask_of(i)));
+                }
+            } else {
+                left_out.push(g.cluster);
+            }
+        }
+        hidden = kinds.iter().map(|&k| k != Ignorable::No).collect();
+        let shaped = match gsub {
+            Some(script) if script == tables.gpos && left_out.is_empty() => {
+                font.shape_glyphs(&run, &with_last(options.clone()))
+            }
+            Some(script) if script == tables.gpos => {
+                // In the call that positions, where they form without the
+                // ignorable glyphs what they formed with them.
+                let both = MARK_FEATURE | MKMK_FEATURE;
+                let without: Vec<RunGlyph> = run
+                    .iter()
+                    .filter(|g| !left_out.contains(&g.cluster))
+                    .map(|g| {
+                        let bits = match zwj {
+                            true => bits.iter().find(|b| b.0 == g.cluster).map_or(both, |b| b.1),
+                            false => 0,
+                        };
+                        g.with_mask(g.mask | bits)
+                    })
+                    .collect();
+                let one = font.shape_glyphs(&without, &with_last(options.clone()));
+                let logical = |i: usize| if kind.rtl { one.len() - 1 - i } else { i };
+                let same = one.len() == visible.len()
+                    && visible.iter().enumerate().all(|(i, v)| {
+                        let g = &one[logical(i)];
+                        (g.glyph_id, g.cluster) == (v.glyph_id, v.cluster)
+                    });
+                match same {
+                    true => one,
+                    false => font.shape_glyphs(&visible, &options),
+                }
+            }
+            _ => font.shape_glyphs(&visible, &options),
+        };
+        if left_out.is_empty() {
+            hidden.clear();
+            shaped
+        } else {
+            // Back in their places, after the others are positioned (see
+            // below), with no advance.
+            let template = shaped.first().copied();
+            let mut shaped = shaped.into_iter();
+            let mut logical: Vec<ShapedGlyph> = Vec::with_capacity(after.len());
+            if kind.rtl {
+                shaped = shaped.rev().collect::<Vec<_>>().into_iter();
+            }
+            let mut put_back = Vec::new();
+            for (g, &skip) in after.iter().zip(&hidden) {
+                if skip {
+                    put_back.push(*g);
+                    if let Some(mut t) = template {
+                        (t.glyph_id, t.cluster) = (g.glyph_id, g.cluster);
+                        (t.x_offset, t.y_offset, t.x_advance, t.y_advance) = (0, 0, 0, 0);
+                        logical.push(t);
+                    }
+                } else {
+                    logical.extend(shaped.next());
+                }
+            }
+            if template.is_none() {
+                // Nothing but ignorable glyphs.
+                return hidden_only(font, &put_back, face_idx);
+            }
+            if kind.rtl {
+                logical.reverse();
+                hidden.reverse();
+            }
+            logical
+        }
+    };
+    let hidden_at = |i: usize| hidden.get(i).copied().unwrap_or(false);
     let px = |units: i32| units as f32 * scale;
-    let mut shaped = font.shape_glyphs(&run, &options);
     if plan.places_no_marks() {
         // As HarfBuzz in a font with no `GPOS`: a mark that lost its
         // advance moves back by it, in left-to-right text (not with
@@ -817,8 +1070,10 @@ fn position(
         // put their kerning on the advance before the next letter.
         let adjust = !kind.rtl && !plan.morx;
         if zero_marks && adjust {
-            for g in shaped.iter_mut().filter(|g| font.is_mark_glyph(g.glyph_id)) {
-                g.x_offset -= i32::from(font.glyph_advance(g.glyph_id));
+            for (i, g) in shaped.iter_mut().enumerate() {
+                if !hidden_at(i) && font.is_mark_glyph(g.glyph_id) {
+                    g.x_offset -= i32::from(font.glyph_advance(g.glyph_id));
+                }
             }
         }
         // Not in right-to-left text: Core Text leaves the points and vowels
@@ -829,32 +1084,50 @@ fn position(
             && !kind.rtl
             && kind.falls_back(tables)
         {
-            let origin = |cluster: u32| {
-                let at = cluster as usize;
-                from.as_ref().map_or(at, |from| from[at])
-            };
             // Its ligatures' parts, but in a font with `morx`, which
             // HarfBuzz shapes with it, giving its ligatures none.
             let input = if plan.morx { &[][..] } else { glyphs };
-            fallback.position(font, &mut shaped, input, origin, adjust);
+            fallback.position(font, &mut shaped, input, &hidden, adjust);
         }
     }
     if let Some(kerx) = kerx {
-        kerx.kern(font, &mut shaped, kind.rtl, !plan.synthesized, &deleted);
+        kerx.kern(
+            font,
+            &mut shaped,
+            kind.rtl,
+            !plan.synthesized,
+            &deleted,
+            &hidden,
+        );
+        for (i, g) in shaped.iter_mut().enumerate() {
+            if hidden_at(i) {
+                (g.x_advance, g.x_offset) = (0, 0);
+            }
+        }
     }
-    let mut out: Vec<(PositionedGlyph, usize)> = shaped
+    // A font without a space keeps the glyph (HarfBuzz leaves it out),
+    // with no advance: a glyph per character, which the caret steps over.
+    let space = match hidden.is_empty() {
+        true => None,
+        false => font.glyph_index(' ').filter(|&g| g != 0),
+    };
+    let mut out: Vec<Placed> = shaped
         .iter()
-        .map(|g| {
-            let at = g.cluster as usize;
-            let glyph = PositionedGlyph {
-                glyph_id: g.glyph_id,
+        .enumerate()
+        .map(|(i, g)| Placed {
+            glyph: PositionedGlyph {
+                glyph_id: match hidden_at(i) {
+                    true => space.unwrap_or(g.glyph_id),
+                    false => g.glyph_id,
+                },
                 x_offset: px(g.x_offset),
                 // Font units go up, pixels down.
                 y_offset: 0.0 - px(g.y_offset),
                 x_advance: px(g.x_advance),
                 face_idx,
-            };
-            (glyph, from.as_ref().map_or(at, |from| from[at]))
+            },
+            from: g.cluster as usize,
+            hidden: hidden_at(i),
         })
         .collect();
     if kind.rtl {
@@ -862,6 +1135,27 @@ fn position(
         out.reverse();
     }
     out
+}
+
+/// A run of ignorable glyphs alone (`put_back`, each its glyph and where
+/// it comes from), drawn as `font`'s space with no advance (as themselves
+/// in a font without a space, see [`position`]).
+fn hidden_only(font: &oxideav_ttf::Font<'_>, put_back: &[RunGlyph], face_idx: u16) -> Vec<Placed> {
+    let space = font.glyph_index(' ').filter(|&g| g != 0);
+    put_back
+        .iter()
+        .map(|g| Placed {
+            glyph: PositionedGlyph {
+                glyph_id: space.unwrap_or(g.glyph_id),
+                x_offset: 0.0,
+                y_offset: 0.0,
+                x_advance: 0.0,
+                face_idx,
+            },
+            from: g.cluster as usize,
+            hidden: true,
+        })
+        .collect()
 }
 
 /// Widen the first glyph of each grapheme of `run` (as [`position`] gives
@@ -875,21 +1169,19 @@ fn position(
 /// widened base moves left with it (in right-to-left text the base's own
 /// advance doesn't count). So does a glyph attached as a mark that begins
 /// a grapheme of its own, as a reph does (from a RA), and it is widened too.
-fn track(
-    run: &mut [(PositionedGlyph, usize)],
-    continues: impl Fn(usize) -> bool,
-    tracking: f32,
-    rtl: bool,
-) {
+/// A default-ignorable character's glyph is not: HarfBuzz takes its
+/// advance away after tracking.
+fn track(run: &mut [Placed], continues: impl Fn(usize) -> bool, tracking: f32, rtl: bool) {
     if tracking == 0.0 {
         return;
     }
-    for (i, (glyph, from)) in run.iter_mut().enumerate() {
+    for (i, placed) in run.iter_mut().enumerate() {
+        let glyph = &mut placed.glyph;
         let attached = glyph.x_advance == 0.0 && (glyph.x_offset != 0.0 || glyph.y_offset != 0.0);
         if i > 0 && !rtl && attached {
             glyph.x_offset -= tracking;
         }
-        if i == 0 || !continues(*from) {
+        if (i == 0 || !continues(placed.from)) && !placed.hidden {
             glyph.x_advance += tracking;
         }
     }
@@ -1032,23 +1324,16 @@ pub(crate) fn shape(chain: &FaceChain, text: &str, size_px: f32) -> (Vec<Positio
     (out, missing_emoji)
 }
 
-/// The characters that only say where a line may break (U+200B ZERO WIDTH
-/// SPACE, U+00AD SOFT HYPHEN) or may not (U+2060 WORD JOINER, U+FEFF ZERO
-/// WIDTH NO-BREAK SPACE): they take no room and draw nothing, whatever a
-/// font has for them, which is often nothing (the missing-glyph box, an em
-/// wide) and for the soft hyphen often a hyphen. The hyphen of a line that
-/// breaks at a soft hyphen is the layout's to draw (see
-/// [`linebreak`](super::linebreak)).
-fn is_break_control(c: char) -> bool {
-    matches!(c, '\u{00AD}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}')
-}
-
 /// `text` (no emoji sequence in it, or none a color face has) shaped
-/// through `chain`: the text between its [break
-/// controls](is_break_control), each of those a space's glyph with no
-/// advance, so that the run still has a glyph per character.
+/// through `chain` ([`shape_plain`]), the text between its soft hyphens
+/// (U+00AD) apart, each of those the first face's space with no advance:
+/// the layout draws the hyphen of a line that breaks at one itself (see
+/// [`linebreak`](super::linebreak)), after the letters and not kerned with
+/// them, and measures the letters before it as they are drawn here.
+/// HarfBuzz kerns the letters either side of a soft hyphen.
 fn shape_text(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyph> {
-    if !text.contains(is_break_control) {
+    const SOFT_HYPHEN: char = '\u{AD}';
+    if !text.contains(SOFT_HYPHEN) {
         return shape_plain(chain, text, size_px);
     }
     let blank = chain
@@ -1065,29 +1350,37 @@ fn shape_text(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyp
             face_idx: 0,
         });
     let mut out = Vec::new();
-    let mut at = 0;
-    for (i, c) in text.char_indices().filter(|(_, c)| is_break_control(*c)) {
-        if at < i {
-            out.append(&mut shape_plain(chain, &text[at..i], size_px));
+    for (i, piece) in text.split(SOFT_HYPHEN).enumerate() {
+        if i > 0 {
+            out.extend(blank);
         }
-        out.extend(blank);
-        at = i + c.len_utf8();
-    }
-    if at < text.len() {
-        out.append(&mut shape_plain(chain, &text[at..], size_px));
+        if !piece.is_empty() {
+            out.append(&mut shape_plain(chain, piece, size_px));
+        }
     }
     out
 }
 
-/// [`shape_text`] for text with no break control in it: cut into runs of
+/// `text`, without a soft hyphen, shaped through `chain`: cut into runs of
 /// one script, since a font lists its features per script (punctuation,
 /// digits and spaces go with the letters before them), each run mapped to
 /// glyphs through the chain. Kerning stops at a run's end, as it does at
 /// a change of font.
+///
+/// The characters that only say where a line may break (U+200B ZERO WIDTH
+/// SPACE) or may not (U+2060 WORD JOINER, U+FEFF ZERO WIDTH NO-BREAK
+/// SPACE) are default-ignorable: each is drawn as the font's space with no
+/// advance, whatever the font has for it (often nothing, the missing-glyph
+/// box an em wide), and positioning steps over it (see [`Ignorable`]).
 fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyph> {
     // Latin and what has no script: one run, mapped without the chain.
-    if let Some(mapped) = simple_mapping(chain, text) {
-        return shape_mapped(chain, &mapped, RunKind::LATIN, size_px)
+    if let Some(mut mapped) = simple_mapping(chain, text) {
+        // The only default-ignorable character it maps alone.
+        let tags = match text.contains('\u{200B}') {
+            true => ignorable_tags(&mut Faces::new(chain), text, &mut mapped, Vec::new()),
+            false => Vec::new(),
+        };
+        return shape_mapped_tagged(chain, &mapped, &tags, RunKind::LATIN, size_px)
             .unwrap_or_else(|| chain.shape(text, size_px).unwrap_or_default());
     }
     let chars: Vec<char> = text.chars().collect();
@@ -1150,8 +1443,11 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         let Ok(glyphs) = chain.shape_with_features(piece, size_px, &[]) else {
             continue;
         };
-        let mapped: Vec<(u16, u16)> = glyphs.iter().map(|g| (g.face_idx, g.glyph_id)).collect();
-        let tags = continuation_tags(chain, piece, &mapped);
+        let mut mapped: Vec<(u16, u16)> = glyphs.iter().map(|g| (g.face_idx, g.glyph_id)).collect();
+        let mut tags = continuation_tags(chain, piece, &mapped);
+        if piece.contains(is_ignorable) {
+            tags = ignorable_tags(&mut faces, piece, &mut mapped, tags);
+        }
         match shape_mapped_tagged(
             chain,
             &mapped,
@@ -1205,6 +1501,40 @@ fn continuation_tags(chain: &FaceChain, piece: &str, mapped: &[(u16, u16)]) -> V
         .iter()
         .map(|g| if marks.contains(g) { CONTINUES } else { 0 })
         .collect()
+}
+
+/// `tags` (see [`continuation_tags`], empty for none) with the
+/// [tags](ignorable_tag) of the glyphs of `piece`'s default-ignorable
+/// characters, the chain having mapped `piece` to `mapped` a glyph for each
+/// character; each such glyph from the face of the glyph before it (that
+/// face's glyph for it, or none), so that positioning steps over it rather
+/// than ending at it, as HarfBuzz positions it with the run's font. The
+/// tags unchanged where the glyphs aren't one per character.
+fn ignorable_tags(
+    faces: &mut Faces<'_>,
+    piece: &str,
+    mapped: &mut [(u16, u16)],
+    mut tags: Vec<u32>,
+) -> Vec<u32> {
+    if piece.chars().count() != mapped.len() {
+        return tags;
+    }
+    if tags.is_empty() {
+        tags = vec![0; mapped.len()];
+    }
+    for (i, c) in piece.chars().enumerate() {
+        let tag = ignorable_tag(c);
+        if tag == 0 {
+            continue;
+        }
+        tags[i] |= tag;
+        if let Some(&(face, _)) = i.checked_sub(1).and_then(|at| mapped.get(at))
+            && mapped[i].0 != face
+        {
+            mapped[i] = (face, faces.glyph(face, c).unwrap_or(0));
+        }
+    }
+    tags
 }
 
 /// Thai SARA AM (U+0E33) and Lao AM (U+0EB3) as the two signs each stands
@@ -1276,7 +1606,8 @@ fn shape_myanmar(chain: &FaceChain, piece: &str, size_px: f32) -> Option<Vec<Pos
                 None => Some(0),
             };
             mapped.push((idx.unwrap_or(0), gid.unwrap_or(0)));
-            syllables.push(n as u32 | if continues(c) { CONTINUES } else { 0 });
+            let tag = if continues(c) { CONTINUES } else { 0 };
+            syllables.push(n as u32 | tag | ignorable_tag(c));
         }
     }
     shape_mapped_tagged(chain, &mapped, &syllables, kind, size_px)
@@ -1411,55 +1742,12 @@ fn shape_aat(
         let info = faces.info(face_idx);
         let run = info.with_font(chain.face(face_idx), |font| {
             let gids: Vec<u16> = mapped[start..end].iter().map(|g| g.1).collect();
-            let mut run = shape_run(font, &gids, size_px, face_idx, &info, kind);
-            hide_joiners(font, &mut run, &chars[start..end], &mapped[start..end]);
-            run
+            let tags = ignorable_tags_of(&chars[start..end]);
+            shape_syllables(font, &gids, &tags, size_px, face_idx, &info, kind)
         })?;
         out.extend(run);
     }
     Some(out)
-}
-
-/// The glyphs in `run` of the characters of `chars` (mapped to glyphs as
-/// `mapped`) that show nothing, joiners and selectors, drawn as `font`'s
-/// space with no advance, as HarfBuzz draws them
-/// (`hb_ot_hide_default_ignorables`): in a run shaped with `morx`, which
-/// keeps no track of what character a glyph comes from, every glyph the
-/// font maps one of them to (its missing glyph where it has none for them,
-/// and every character it has none for is one).
-fn hide_joiners(
-    font: &oxideav_ttf::Font<'_>,
-    run: &mut [PositionedGlyph],
-    chars: &[char],
-    mapped: &[(u16, u16)],
-) {
-    let missing = || {
-        chars
-            .iter()
-            .zip(mapped)
-            .all(|(&c, &(_, gid))| gid != 0 || is_ignorable(c))
-    };
-    let hidden: Vec<u16> = chars
-        .iter()
-        .zip(mapped)
-        .filter(|&(&c, &(_, gid))| is_ignorable(c) && (gid != 0 || missing()))
-        .map(|(_, &(_, gid))| gid)
-        .collect();
-    if hidden.is_empty() {
-        return;
-    }
-    let Some(space) = font.glyph_index(' ').filter(|&g| g != 0) else {
-        return;
-    };
-    for g in run.iter_mut().filter(|g| hidden.contains(&g.glyph_id)) {
-        *g = PositionedGlyph {
-            glyph_id: space,
-            x_offset: 0.0,
-            y_offset: 0.0,
-            x_advance: 0.0,
-            ..*g
-        };
-    }
 }
 
 /// Whether the face of `chain` that draws `whole` has both `parts` too: a
@@ -1477,19 +1765,11 @@ fn has_glyph(face: &Face, c: char) -> bool {
     matches!(face.with_font(|font| font.glyph_index(c)), Ok(Some(gid)) if gid != 0)
 }
 
-/// A run of one script, given as each glyph's face and id: every stretch
-/// one face draws is shaped in that face. `None` if a face can't be read.
-fn shape_mapped(
-    chain: &FaceChain,
-    mapped: &[(u16, u16)],
-    kind: RunKind,
-    size_px: f32,
-) -> Option<Vec<PositionedGlyph>> {
-    shape_mapped_tagged(chain, mapped, &[], kind, size_px)
-}
-
-/// [`shape_mapped`] with each glyph's tag: its syllable, and whether it
-/// continues a grapheme (see [`shape_syllables`]).
+/// A run of one script, given as each glyph's face and id, with each
+/// glyph's tag (its syllable, whether it continues a grapheme, whether it
+/// is a default-ignorable character's: see [`shape_syllables`], empty for
+/// none): every stretch one face draws is shaped in that face. `None` if
+/// a face can't be read.
 fn shape_mapped_tagged(
     chain: &FaceChain,
     mapped: &[(u16, u16)],
@@ -1587,13 +1867,39 @@ fn shape_run(
 /// of the glyph before: it comes from a mark.
 const CONTINUES: u32 = 1 << 31;
 
+/// A glyph's tags (see [`shape_syllables`]) when it is a default-ignorable
+/// character's ([`Ignorable::Other`]), or a ZWJ's ([`Ignorable::Zwj`]).
+const IGNORABLE: u32 = 1 << 30;
+const ZWJ: u32 = 1 << 29;
+
+/// The [tags](shape_syllables) of a glyph of `c` that say what it is to
+/// positioning: [`IGNORABLE`] or [`ZWJ`] for a default-ignorable character.
+fn ignorable_tag(c: char) -> u32 {
+    match Ignorable::of(c) {
+        Ignorable::No => 0,
+        Ignorable::Zwj => ZWJ,
+        Ignorable::Other => IGNORABLE,
+    }
+}
+
+/// The [tags](ignorable_tag) of a glyph for each of `chars`, for
+/// [`shape_syllables`]: empty where none is a default-ignorable character.
+fn ignorable_tags_of(chars: &[char]) -> Vec<u32> {
+    match chars.iter().any(|&c| is_ignorable(c)) {
+        true => chars.iter().map(|&c| ignorable_tag(c)).collect(),
+        false => Vec::new(),
+    }
+}
+
 /// [`shape_run`] with each glyph's tag (`tags`, one per glyph, or empty for
-/// none): its syllable, in the low bits, and [`CONTINUES`] for a glyph
-/// that continues the grapheme of the one before. The ligatures of the
-/// positional features are formed within a syllable, as HarfBuzz forms
-/// them; the font's [tracking](Tracking) widens a grapheme's first glyph.
-/// A glyph keeps the tag of the one it comes from through the
-/// substitutions (a ligature, its first part's).
+/// none): its syllable, in the low bits, [`CONTINUES`] for a glyph that
+/// continues the grapheme of the one before, and [`IGNORABLE`] or [`ZWJ`]
+/// for a default-ignorable character's. The ligatures of the positional
+/// features are formed within a syllable, as HarfBuzz forms them; the
+/// font's [tracking](Tracking) widens a grapheme's first glyph. A glyph
+/// keeps the tag of the one it comes from through the substitutions (a
+/// ligature, its first part's), but a default-ignorable character's glyph
+/// a lookup changes is no longer one.
 fn shape_syllables(
     font: &oxideav_ttf::Font<'_>,
     gids: &[u16],
@@ -1608,10 +1914,21 @@ fn shape_syllables(
     let tracking = info.tracking_at(size_px);
     if let Some(morx) = &info.morx {
         let shaped = super::morx::apply(morx, font.glyph_count(), gids, kind.rtl);
+        let ignorable = morx_ignorables(gids, tags, &shaped);
         let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-        let mut run = position(font, &shaped, &[], &tables, kind, scale, face_idx, info);
+        let mut run = position(
+            font,
+            &shaped,
+            &[],
+            &tables,
+            kind,
+            scale,
+            face_idx,
+            info,
+            &ignorable,
+        );
         track(&mut run, |_| false, tracking * scale, kind.rtl);
-        return run.into_iter().map(|(glyph, _)| glyph).collect();
+        return run.into_iter().map(|placed| placed.glyph).collect();
     }
     // A stage of features, if the font lists any of them for the script,
     // each glyph with the tag of the one it comes from.
@@ -1622,7 +1939,13 @@ fn shape_syllables(
             } else {
                 substitute_traced(font, &glyphs, *script, features)
                     .into_iter()
-                    .map(|(gid, from)| (gid, tags.get(from).copied().unwrap_or(0)))
+                    .map(|(gid, from)| {
+                        let tag = tags.get(from).copied().unwrap_or(0);
+                        match glyphs.get(from) == Some(&gid) {
+                            true => (gid, tag),
+                            false => (gid, tag & !(IGNORABLE | ZWJ)),
+                        }
+                    })
                     .unzip()
             }
         }
@@ -1633,8 +1956,10 @@ fn shape_syllables(
     // later lookup sees an earlier one's ligatures. A ligature doesn't take
     // glyphs of two syllables.
     let one_syllable = |tags: &[u32], at: usize, count: usize| {
-        tags.get(at..at + count)
-            .is_none_or(|of| of.iter().all(|&s| (s ^ of[0]) & !CONTINUES == 0))
+        tags.get(at..at + count).is_none_or(|of| {
+            of.iter()
+                .all(|&s| (s ^ of[0]) & !(CONTINUES | IGNORABLE | ZWJ) == 0)
+        })
     };
     for &lookup in info.ligatures.iter() {
         let mut out = Vec::with_capacity(shaped.len());
@@ -1647,7 +1972,7 @@ fn shape_syllables(
                 && one_syllable(&tags, i, count)
             {
                 out.push(glyph);
-                kept.extend(tags.get(i));
+                kept.extend(tags.get(i).map(|t| t & !(IGNORABLE | ZWJ)));
                 i += count;
             } else {
                 out.push(shaped[i]);
@@ -1663,10 +1988,53 @@ fn shape_syllables(
     // of.
     (shaped, tags) = stage(STAGES[1], shaped, tags);
     let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-    let mut run = position(font, &shaped, LAST, &tables, kind, scale, face_idx, info);
+    let ignorable: Vec<Ignorable> = match tags.iter().any(|&t| t & (IGNORABLE | ZWJ) != 0) {
+        true => tags
+            .iter()
+            .map(|&t| match t & (IGNORABLE | ZWJ) {
+                0 => Ignorable::No,
+                ZWJ => Ignorable::Zwj,
+                _ => Ignorable::Other,
+            })
+            .collect(),
+        false => Vec::new(),
+    };
+    let mut run = position(
+        font, &shaped, LAST, &tables, kind, scale, face_idx, info, &ignorable,
+    );
     let continues = |from: usize| tags.get(from).is_some_and(|&t| t & CONTINUES != 0);
     track(&mut run, continues, tracking * scale, kind.rtl);
-    run.into_iter().map(|(glyph, _)| glyph).collect()
+    run.into_iter().map(|placed| placed.glyph).collect()
+}
+
+/// Which of the glyphs `morx` gave for `gids` (tagged `tags`, see
+/// [`shape_syllables`]) are default-ignorable characters' (see
+/// [`Ignorable`]), `morx` keeping no track of what a glyph comes from:
+/// every glyph such a character of the run is mapped to (the missing glyph
+/// where every character the font has none for is one). HarfBuzz keeps a
+/// glyph `morx` changed one too. Empty for none.
+fn morx_ignorables(gids: &[u16], tags: &[u32], shaped: &[u16]) -> Vec<Ignorable> {
+    if !tags.iter().any(|&t| t & (IGNORABLE | ZWJ) != 0) {
+        return Vec::new();
+    }
+    let kind = |t: u32| match t & (IGNORABLE | ZWJ) {
+        0 => Ignorable::No,
+        ZWJ => Ignorable::Zwj,
+        _ => Ignorable::Other,
+    };
+    let missing = gids
+        .iter()
+        .zip(tags)
+        .all(|(&gid, &t)| gid != 0 || kind(t) != Ignorable::No);
+    shaped
+        .iter()
+        .map(|&g| {
+            gids.iter()
+                .zip(tags)
+                .find(|&(&gid, &t)| gid == g && kind(t) != Ignorable::No && (g != 0 || missing))
+                .map_or(Ignorable::No, |(_, &t)| kind(t))
+        })
+        .collect()
 }
 
 /// A glyph of a run whose characters are mapped to glyphs here (the
@@ -1842,9 +2210,25 @@ impl normalize::Fonts for Faces<'_> {
 }
 
 /// Whether `c` has no glyph of its own to show (a joiner, a selector, a
-/// direction mark): hidden after shaping, as HarfBuzz hides it.
+/// direction mark): hidden after shaping, as HarfBuzz hides it. HarfBuzz's
+/// list (`hb_unicode_funcs_t::is_default_ignorable`): Unicode's
+/// `Default_Ignorable_Code_Point` but the Hangul fillers (U+115F, U+1160,
+/// U+3164, U+FFA0), which fonts draw, and the shorthand format controls.
 fn is_ignorable(c: char) -> bool {
-    intl::unicode::is_default_ignorable(c)
+    matches!(c as u32,
+        0x00AD
+        | 0x034F
+        | 0x061C
+        | 0x17B4..=0x17B5
+        | 0x180B..=0x180F
+        | 0x200B..=0x200F
+        | 0x202A..=0x202E
+        | 0x2060..=0x206F
+        | 0xFE00..=0xFE0F
+        | 0xFEFF
+        | 0xFFF0..=0xFFF8
+        | 0x1D173..=0x1D17A
+        | 0xE0000..=0xE0FFF)
 }
 
 /// Each of `chars` mapped to a face of the chain and its glyph there: the
@@ -1875,9 +2259,9 @@ fn map_chars(faces: &mut Faces<'_>, chars: &[char]) -> Vec<(u16, u16)> {
 /// of substitutions (`glyphs`, from `chars`, which `mapped` mapped to
 /// glyphs): its last stage, `last`, and its positioning
 /// ([`position`]), the font's tracking, and the characters that show
-/// nothing (joiners, selectors) drawn as the font's space with no advance
-/// where no lookup changed their glyph: what HarfBuzz draws for them
-/// (`hb_ot_hide_default_ignorables`).
+/// nothing (joiners, selectors) stepped over by positioning and drawn as
+/// the font's space with no advance where no lookup changed their glyph:
+/// what HarfBuzz does with them (see [`Ignorable`]).
 #[allow(clippy::too_many_arguments)]
 fn finish(
     font: &oxideav_ttf::Font<'_>,
@@ -1893,7 +2277,20 @@ fn finish(
 ) -> Vec<PositionedGlyph> {
     let scale = size_px / font.units_per_em().max(1) as f32;
     let input: Vec<(u16, u32)> = glyphs.iter().map(|g| (g.gid, g.mask)).collect();
-    let mut run = position(font, &input, last, tables, kind, scale, face_idx, info);
+    let ignorable_at = |g: &Glyph| {
+        let i = g.from as usize;
+        match g.gid == mapped[i].1 {
+            true => Ignorable::of(chars[i]),
+            false => Ignorable::No,
+        }
+    };
+    let ignorable: Vec<Ignorable> = match glyphs.iter().any(|g| ignorable_at(g) != Ignorable::No) {
+        true => glyphs.iter().map(ignorable_at).collect(),
+        false => Vec::new(),
+    };
+    let mut run = position(
+        font, &input, last, tables, kind, scale, face_idx, info, &ignorable,
+    );
     let continues = |at: usize| continues(chars[glyphs[at].from as usize]);
     track(
         &mut run,
@@ -1901,19 +2298,7 @@ fn finish(
         info.tracking_at(size_px) * scale,
         kind.rtl,
     );
-    let space = font.glyph_index(' ').filter(|&g| g != 0);
-    run.into_iter()
-        .map(|(mut out, at)| {
-            let i = glyphs[at].from as usize;
-            if is_ignorable(chars[i]) && out.glyph_id == mapped[i].1 {
-                out.glyph_id = space.unwrap_or(out.glyph_id);
-                out.x_advance = 0.0;
-                out.x_offset = 0.0;
-                out.y_offset = 0.0;
-            }
-            out
-        })
-        .collect()
+    run.into_iter().map(|placed| placed.glyph).collect()
 }
 
 /// The stages of HarfBuzz's Arabic shaper (Arabic, Syriac): each joining
@@ -2030,9 +2415,10 @@ fn shape_joining(
             if info.morx.is_some() {
                 // Through the font's `morx`, as `shape_aat` shapes it.
                 let gids: Vec<u16> = glyphs.iter().map(|g| g.gid).collect();
-                let mut run = shape_run(font, &gids, size_px, face_idx, &info, kind);
-                hide_joiners(font, &mut run, &chars[start..end], &mapped[start..end]);
-                return Some(run);
+                let tags = ignorable_tags_of(&chars[start..end]);
+                return Some(shape_syllables(
+                    font, &gids, &tags, size_px, face_idx, &info, kind,
+                ));
             }
             let listed = tables.gsub.as_ref().map_or(&[][..], |(_, l)| &l[..]);
             if script == Script::Arabic && !Form::ALL.iter().any(|f| listed.contains(&f.feature()))
@@ -2181,7 +2567,9 @@ fn shape_indic(
                 // Through the font's `morx`, which puts the syllables in
                 // order itself, as HarfBuzz shapes such a font.
                 let gids: Vec<u16> = run.iter().map(|g| g.gid).collect();
-                return shape_run(font, &gids, size_px, face_idx, &info, kind);
+                let of: Vec<char> = run.iter().map(|g| chars[g.from as usize]).collect();
+                let tags = ignorable_tags_of(&of);
+                return shape_syllables(font, &gids, &tags, size_px, face_idx, &info, kind);
             }
             let tables = Tables::of(font, kind);
             let (shaped, last) = match khmer {
