@@ -1,19 +1,28 @@
 //! Apple's `morx` glyph metamorphosis table (AAT), read by hand: the
-//! substitutions Apple Color Emoji forms its skin tones, flags, keycaps and
-//! ZWJ sequences with, and that other AAT-only fonts rely on.
+//! substitutions of the fonts that keep theirs there (Apple Color Emoji's
+//! skin tones, flags, keycaps and ZWJ sequences, Geeza Pro's joining
+//! forms, the ligatures of Apple's Hebrew fonts, the syllables of its
+//! Indic, Thai and Tibetan fonts).
 //!
 //! A `morx` table is a list of chains, each a list of subtables applied in
 //! turn to the whole glyph run when their feature flags are among the
-//! chain's defaults. Four kinds are read: rearrangement (0), contextual (1),
-//! ligature (2) and noncontextual (4). The state machine drivers follow
-//! Apple's TrueType Reference Manual and HarfBuzz's behaviour where the
-//! manual is vague (end of text, a mark never set, a ligature stack running
-//! out). Insertion subtables (5) are skipped: no system emoji font uses
-//! them. Only the chain defaults are applied (no feature selection), for
-//! horizontal text in logical order.
+//! chain's defaults. All five kinds are read: rearrangement (0),
+//! contextual (1), ligature (2), noncontextual (4) and insertion (5). The
+//! state machine drivers follow Apple's TrueType Reference Manual and
+//! HarfBuzz's behaviour where the manual is vague (end of text, a mark
+//! never set, a ligature stack running out, where an insertion leaves the
+//! glyph pointer). Only the chain defaults are applied (no feature
+//! selection, as HarfBuzz applies them), for horizontal text.
+//!
+//! The glyphs come in logical order. A subtable runs over them in layout
+//! order, which is left to right (so a right-to-left run's glyphs in
+//! reverse), else in logical order where its coverage says so, and
+//! backwards from either where it says that: as HarfBuzz and Core Text run
+//! it. Apple's right-to-left fonts mark theirs "backwards" (Geeza Pro,
+//! Raanana), which in a right-to-left run is the logical order.
 
-/// Glyph id marking a glyph a ligature consumed; removed at the end.
-const DELETED: u16 = 0xFFFF;
+/// Glyph id marking a glyph a ligature consumed, as HarfBuzz marks it.
+pub(crate) const DELETED: u16 = 0xFFFF;
 
 /// Classes every extended state table reserves.
 const END_OF_TEXT: u16 = 0;
@@ -24,12 +33,21 @@ const DELETED_GLYPH: u16 = 2;
 const VERTICAL: u32 = 0x8000_0000;
 const BACKWARDS: u32 = 0x4000_0000;
 const ALL_DIRECTIONS: u32 = 0x2000_0000;
+const LOGICAL: u32 = 0x1000_0000;
 
 /// Entry flags shared by the state machines.
 const DONT_ADVANCE: u16 = 0x4000;
 
 /// How many glyphs a ligature subtable remembers as components.
 const STACK: usize = 64;
+
+/// How many steps a run of `len` glyphs may take through its subtables
+/// without advancing, and how many glyphs it may grow to: HarfBuzz's
+/// bounds (`HB_BUFFER_MAX_OPS_FACTOR`, `HB_BUFFER_MAX_LEN_FACTOR` and
+/// their minimums), against tables that never advance or insert forever.
+fn limit(len: usize) -> usize {
+    len.saturating_mul(64).max(16384)
+}
 
 fn be16(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(
@@ -217,23 +235,41 @@ impl<'a> StateTable<'a> {
     }
 }
 
-/// A state machine's actions: `transition` sees each glyph (and the end of
-/// text, at `i == glyphs.len()`) with the entry its state and class chose.
+/// A state machine's actions: `transition` sees the glyph at `*i` (or the
+/// end of text, at `*i == glyphs.len()`) with the entry its state and class
+/// chose. Only an insertion changes how many glyphs there are, and moves
+/// `*i`.
 trait Machine {
     /// Bytes per entry, `newState` and `flags` first.
     const ENTRY: usize;
-    fn transition(&mut self, glyphs: &mut [u16], i: usize, flags: u16, entry: &[u8]);
+    fn transition(
+        &mut self,
+        glyphs: &mut Vec<u16>,
+        i: &mut usize,
+        flags: u16,
+        entry: &[u8],
+        budget: &mut Budget,
+    );
+}
+
+/// What is left of a run's [limits](limit): steps without advancing, and
+/// room to insert glyphs in.
+struct Budget {
+    ops: usize,
+    max_len: usize,
 }
 
 /// Run `machine` over `glyphs` through `table`.
-fn drive<M: Machine>(table: &StateTable<'_>, glyphs: &mut [u16], machine: &mut M) {
-    let len = glyphs.len();
+fn drive<M: Machine>(
+    table: &StateTable<'_>,
+    glyphs: &mut Vec<u16>,
+    machine: &mut M,
+    budget: &mut Budget,
+) {
     let mut state: u16 = 0;
     let mut i = 0usize;
-    // A guard against tables that never advance.
-    let mut budget = len * 16 + 64;
     loop {
-        let class = if i < len {
+        let class = if i < glyphs.len() {
             table.class(glyphs[i])
         } else {
             END_OF_TEXT
@@ -246,15 +282,15 @@ fn drive<M: Machine>(table: &StateTable<'_>, glyphs: &mut [u16], machine: &mut M
         };
         let new_state = u16::from_be_bytes([entry[0], entry[1]]);
         let flags = u16::from_be_bytes([entry[2], entry[3]]);
-        machine.transition(glyphs, i, flags, entry);
+        machine.transition(glyphs, &mut i, flags, entry, budget);
         state = new_state;
-        if i >= len {
+        if i >= glyphs.len() {
             return;
         }
-        if flags & DONT_ADVANCE == 0 || budget == 0 {
+        if flags & DONT_ADVANCE == 0 || budget.ops == 0 {
             i += 1;
         } else {
-            budget -= 1;
+            budget.ops -= 1;
         }
     }
 }
@@ -267,7 +303,15 @@ struct Rearrangement {
 
 impl Machine for Rearrangement {
     const ENTRY: usize = 4;
-    fn transition(&mut self, glyphs: &mut [u16], i: usize, flags: u16, _: &[u8]) {
+    fn transition(
+        &mut self,
+        glyphs: &mut Vec<u16>,
+        i: &mut usize,
+        flags: u16,
+        _: &[u8],
+        _: &mut Budget,
+    ) {
+        let i = *i;
         const MARK_FIRST: u16 = 0x8000;
         const MARK_LAST: u16 = 0x2000;
         // Per verb: how many glyphs move from the start (high nibble) and
@@ -332,7 +376,15 @@ impl Contextual<'_> {
 
 impl Machine for Contextual<'_> {
     const ENTRY: usize = 8;
-    fn transition(&mut self, glyphs: &mut [u16], i: usize, flags: u16, entry: &[u8]) {
+    fn transition(
+        &mut self,
+        glyphs: &mut Vec<u16>,
+        i: &mut usize,
+        flags: u16,
+        entry: &[u8],
+        _: &mut Budget,
+    ) {
+        let i = *i;
         const SET_MARK: u16 = 0x8000;
         let len = glyphs.len();
         if len == 0 || (i >= len && !self.mark_set) {
@@ -368,7 +420,15 @@ struct Ligature<'a> {
 
 impl Machine for Ligature<'_> {
     const ENTRY: usize = 6;
-    fn transition(&mut self, glyphs: &mut [u16], i: usize, flags: u16, entry: &[u8]) {
+    fn transition(
+        &mut self,
+        glyphs: &mut Vec<u16>,
+        i: &mut usize,
+        flags: u16,
+        entry: &[u8],
+        _: &mut Budget,
+    ) {
+        let i = *i;
         const SET_COMPONENT: u16 = 0x8000;
         const PERFORM_ACTION: u16 = 0x2000;
         const LAST: u32 = 0x8000_0000;
@@ -433,44 +493,138 @@ impl Machine for Ligature<'_> {
     }
 }
 
+/// Type 5: glyphs inserted before or after the current glyph and a marked
+/// earlier one, from the subtable's list of glyphs, as HarfBuzz inserts
+/// them: after a glyph unless the entry says before, the "kashida-like"
+/// flags (where the glyphs would go in justification) not read. The
+/// glyph pointer ends past what was inserted at the current glyph, or, the
+/// entry saying not to advance, on the first of it (an insertion after the
+/// current glyph: on that glyph).
+struct Insertion<'a> {
+    /// The subtable's list of glyphs to insert.
+    glyphs: &'a [u8],
+    mark: usize,
+}
+
+impl Insertion<'_> {
+    /// `count` glyphs from the list at `index`, put in `glyphs` at `at`, if
+    /// the list has them and the run has room: how many went in.
+    fn insert(
+        &self,
+        glyphs: &mut Vec<u16>,
+        at: usize,
+        index: u16,
+        count: usize,
+        budget: &mut Budget,
+    ) -> usize {
+        let start = usize::from(index) * 2;
+        let Some(list) = self.glyphs.get(start..start + count * 2) else {
+            return 0;
+        };
+        if count > budget.ops || glyphs.len() + count > budget.max_len || at > glyphs.len() {
+            return 0;
+        }
+        budget.ops -= count;
+        let new = list
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_be_bytes(b));
+        glyphs.splice(at..at, new);
+        count
+    }
+}
+
+impl Machine for Insertion<'_> {
+    const ENTRY: usize = 8;
+    fn transition(
+        &mut self,
+        glyphs: &mut Vec<u16>,
+        i: &mut usize,
+        flags: u16,
+        entry: &[u8],
+        budget: &mut Budget,
+    ) {
+        const SET_MARK: u16 = 0x8000;
+        const CURRENT_BEFORE: u16 = 0x0800;
+        const MARKED_BEFORE: u16 = 0x0400;
+        let current = u16::from_be_bytes([entry[4], entry[5]]);
+        let marked = u16::from_be_bytes([entry[6], entry[7]]);
+        if current == 0xFFFF && marked == 0xFFFF {
+            if flags & SET_MARK != 0 {
+                self.mark = *i;
+            }
+            return;
+        }
+        // Where the current glyph was, which a mark set here points at
+        // even when glyphs went in before it.
+        let mark_at = *i;
+        if marked != 0xFFFF {
+            let count = usize::from(flags & 0x1F);
+            let end = *i;
+            let mark = self.mark.min(glyphs.len());
+            let at = match flags & MARKED_BEFORE != 0 || mark == glyphs.len() {
+                true => mark,
+                false => mark + 1,
+            };
+            let n = self.insert(glyphs, at, marked, count, budget);
+            *i = (end + n).min(glyphs.len());
+        }
+        if flags & SET_MARK != 0 {
+            self.mark = mark_at;
+        }
+        if current != 0xFFFF {
+            let count = usize::from((flags >> 5) & 0x1F);
+            let end = *i;
+            let at = match flags & CURRENT_BEFORE != 0 || end == glyphs.len() {
+                true => end,
+                false => end + 1,
+            };
+            let n = self.insert(glyphs, at, current, count, budget);
+            *i = if flags & DONT_ADVANCE != 0 {
+                end
+            } else {
+                end + n
+            };
+        }
+    }
+}
+
 /// Apply `morx` table `morx` to `glyphs` (of a font with `num_glyphs`
-/// glyphs). Each output glyph comes with how many input glyphs it stands
-/// for (a ligature its components', a deleted glyph's count going to the
-/// glyph before it).
-pub(crate) fn apply(morx: &[u8], num_glyphs: u16, glyphs: &[u16]) -> (Vec<u16>, Vec<u16>) {
+/// glyphs), in logical order, of a run set right to left or not (`rtl`):
+/// the glyphs it makes of them, in logical order, those a ligature took
+/// left in as [`DELETED`] (`kerx` and Apple's `kern` see them, as
+/// HarfBuzz keeps them for its tables; nothing draws them).
+pub(crate) fn apply(morx: &[u8], num_glyphs: u16, glyphs: &[u16], rtl: bool) -> Vec<u16> {
     let mut g = glyphs.to_vec();
+    let mut budget = Budget {
+        ops: limit(glyphs.len()),
+        max_len: limit(glyphs.len()),
+    };
     let version = be16(morx, 0).unwrap_or(0);
     if (2..=3).contains(&version)
         && let Some(chains) = be32(morx, 4)
     {
         let mut at = 8usize;
         for _ in 0..chains {
-            let Some(len) = apply_chain(morx, at, num_glyphs, &mut g) else {
+            let Some(len) = apply_chain(morx, at, num_glyphs, &mut g, rtl, &mut budget) else {
                 break;
             };
             at += len;
         }
     }
-    // Drop deleted glyphs, folding their counts into the glyph before (or,
-    // leading ones, the glyph after).
-    let mut out = Vec::with_capacity(g.len());
-    let mut counts: Vec<u16> = Vec::with_capacity(g.len());
-    let mut pending: u16 = 0;
-    for glyph in g {
-        if glyph != DELETED {
-            out.push(glyph);
-            counts.push(1 + std::mem::take(&mut pending));
-        } else if let Some(c) = counts.last_mut() {
-            *c = c.saturating_add(1);
-        } else {
-            pending = pending.saturating_add(1);
-        }
-    }
-    (out, counts)
+    g
 }
 
 /// One chain at `at`: its subtables applied to `glyphs`. The chain's length.
-fn apply_chain(morx: &[u8], at: usize, num_glyphs: u16, glyphs: &mut [u16]) -> Option<usize> {
+fn apply_chain(
+    morx: &[u8],
+    at: usize,
+    num_glyphs: u16,
+    glyphs: &mut Vec<u16>,
+    rtl: bool,
+    budget: &mut Budget,
+) -> Option<usize> {
     let flags = be32(morx, at)?;
     let length = be32(morx, at + 4)? as usize;
     let features = be32(morx, at + 8)? as usize;
@@ -487,12 +641,18 @@ fn apply_chain(morx: &[u8], at: usize, num_glyphs: u16, glyphs: &mut [u16]) -> O
         let body = chain.get(sub + 12..sub + len)?;
         let horizontal = coverage & ALL_DIRECTIONS != 0 || coverage & VERTICAL == 0;
         if sub_flags & flags != 0 && horizontal {
+            // Layout order is the logical order reversed in a right-to-left
+            // run; backwards, the other way.
             let backwards = coverage & BACKWARDS != 0;
-            if backwards {
+            let reverse = match coverage & LOGICAL != 0 {
+                true => backwards,
+                false => backwards != rtl,
+            };
+            if reverse {
                 glyphs.reverse();
             }
-            apply_subtable(coverage & 0xFF, body, num_glyphs, glyphs);
-            if backwards {
+            apply_subtable(coverage & 0xFF, body, num_glyphs, glyphs, budget);
+            if reverse {
                 glyphs.reverse();
             }
         }
@@ -501,18 +661,23 @@ fn apply_chain(morx: &[u8], at: usize, num_glyphs: u16, glyphs: &mut [u16]) -> O
     Some(length)
 }
 
-fn apply_subtable(kind: u32, body: &[u8], num_glyphs: u16, glyphs: &mut [u16]) {
+fn apply_subtable(
+    kind: u32,
+    body: &[u8],
+    num_glyphs: u16,
+    glyphs: &mut Vec<u16>,
+    budget: &mut Budget,
+) {
+    let part = |at: usize| be32(body, at).and_then(|o| body.get(o as usize..));
     match kind {
         0 => {
             if let Some(table) = StateTable::new(body, num_glyphs) {
-                drive(&table, glyphs, &mut Rearrangement { start: 0, end: 0 });
+                let mut m = Rearrangement { start: 0, end: 0 };
+                drive(&table, glyphs, &mut m, budget);
             }
         }
         1 => {
-            let Some(table) = StateTable::new(body, num_glyphs) else {
-                return;
-            };
-            let Some(subs) = be32(body, 16).and_then(|o| body.get(o as usize..)) else {
+            let (Some(table), Some(subs)) = (StateTable::new(body, num_glyphs), part(16)) else {
                 return;
             };
             let mut m = Contextual {
@@ -521,13 +686,12 @@ fn apply_subtable(kind: u32, body: &[u8], num_glyphs: u16, glyphs: &mut [u16]) {
                 mark: 0,
                 mark_set: false,
             };
-            drive(&table, glyphs, &mut m);
+            drive(&table, glyphs, &mut m, budget);
         }
         2 => {
             let Some(table) = StateTable::new(body, num_glyphs) else {
                 return;
             };
-            let part = |at: usize| be32(body, at).and_then(|o| body.get(o as usize..));
             let (Some(actions), Some(components), Some(ligatures)) = (part(16), part(20), part(24))
             else {
                 return;
@@ -539,7 +703,7 @@ fn apply_subtable(kind: u32, body: &[u8], num_glyphs: u16, glyphs: &mut [u16]) {
                 stack: [0; STACK],
                 len: 0,
             };
-            drive(&table, glyphs, &mut m);
+            drive(&table, glyphs, &mut m, budget);
         }
         4 => {
             for g in glyphs.iter_mut() {
@@ -549,6 +713,16 @@ fn apply_subtable(kind: u32, body: &[u8], num_glyphs: u16, glyphs: &mut [u16]) {
                     *g = n;
                 }
             }
+        }
+        5 => {
+            let (Some(table), Some(list)) = (StateTable::new(body, num_glyphs), part(16)) else {
+                return;
+            };
+            let mut m = Insertion {
+                glyphs: list,
+                mark: 0,
+            };
+            drive(&table, glyphs, &mut m, budget);
         }
         _ => {}
     }

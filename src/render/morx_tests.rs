@@ -120,10 +120,11 @@ fn ligatures_join_their_components() {
 }
 
 #[test]
-fn a_ligature_reports_its_components() {
-    let (glyphs, counts) = apply(&ligature(), 3, &[1, 1, 2, 2]);
-    assert_eq!(glyphs, [1, 2, 2]);
-    assert_eq!(counts, [1, 2, 1]);
+fn a_ligature_marks_its_other_components_deleted() {
+    assert_eq!(
+        apply(&ligature(), 3, &[1, 1, 2, 2], false),
+        [1, 2, DELETED, 2]
+    );
 }
 
 /// A contextual subtable: X sets the mark; a Y after it turns the marked
@@ -194,6 +195,83 @@ fn disabled_and_vertical_subtables_are_skipped() {
     assert_eq!(shaped(t, "XY"), [1, 2]);
 }
 
+/// An insertion subtable: X sets the mark (entry 1); a Y after it takes
+/// entry 2, with `flags` and the glyph lists at `current` and `marked`
+/// (0xFFFF for none) in the list `glyphs`.
+fn insertion(flags: u16, current: u16, marked: u16, glyphs: &[u32]) -> Vec<u8> {
+    let entries = [
+        words(&[0, 0, 0xFFFF, 0xFFFF]),
+        words(&[2, 0x8000, 0xFFFF, 0xFFFF]),
+        words(&[0, u32::from(flags), u32::from(current), u32::from(marked)]),
+    ]
+    .concat();
+    let (mut b, extra_at) = state_table(&entries, 1);
+    let list_at = b.len();
+    b.extend(words(glyphs));
+    b[extra_at..extra_at + 4].copy_from_slice(&longs(&[list_at as u32]));
+    morx(&[(5, b)])
+}
+
+#[test]
+fn insertion_puts_glyphs_by_the_current_and_the_marked_glyph() {
+    const DONT_ADVANCE: u16 = 0x4000;
+    const CURRENT_BEFORE: u16 = 0x0800;
+    const MARKED_BEFORE: u16 = 0x0400;
+    let one = 1 << 5; // one glyph at the current glyph
+    let run = |table: Vec<u8>, glyphs: &[u16]| apply(&table, 3, glyphs, false);
+    // After the current glyph (Y), and before it.
+    assert_eq!(run(insertion(one, 0, 0xFFFF, &[1]), &[1, 2]), [1, 2, 1]);
+    let before = CURRENT_BEFORE | one;
+    assert_eq!(run(insertion(before, 0, 0xFFFF, &[1]), &[1, 2]), [1, 1, 2]);
+    // After the marked glyph (X), and before it; two at once.
+    assert_eq!(run(insertion(1, 0xFFFF, 0, &[2]), &[1, 2]), [1, 2, 2]);
+    let before = MARKED_BEFORE | 2;
+    assert_eq!(
+        run(insertion(before, 0xFFFF, 0, &[2, 1]), &[1, 2]),
+        [2, 1, 1, 2]
+    );
+    // Both, the list read from the index each names.
+    let both = insertion(one | 1, 1, 0, &[2, 1]);
+    assert_eq!(run(both, &[1, 2, 2]), [1, 2, 2, 1, 2]);
+    // Nothing to insert after an X with no Y, or a Y with no X before it.
+    assert_eq!(run(insertion(one, 0, 0xFFFF, &[1]), &[2, 1]), [2, 1]);
+    // Through the font's glyphs.
+    assert_eq!(shaped(insertion(one, 0, 0xFFFF, &[1]), "XYY"), [1, 2, 1, 2]);
+    // Not advancing past glyphs inserted before the current one, a table
+    // that inserts again each time it sees them stops at the bound.
+    let again = DONT_ADVANCE | CURRENT_BEFORE | one;
+    let out = run(insertion(again, 0, 0xFFFF, &[1]), &[1, 2]);
+    assert!(out.len() > 2 && out.len() <= limit(2), "{}", out.len());
+    // A list too short for its count inserts nothing.
+    assert_eq!(run(insertion(3 << 5, 0, 0xFFFF, &[1]), &[1, 2]), [1, 2]);
+}
+
+/// A right-to-left run's glyphs go through a subtable in layout order, left
+/// to right, unless it says logical order; backwards, the other way.
+#[test]
+fn subtables_run_in_layout_order() {
+    let lig = ligature();
+    let body = lig[8 + 16 + 12..].to_vec();
+    let run = |table: &[u8], glyphs: &[u16], rtl: bool| {
+        let mut out = apply(table, 3, glyphs, rtl);
+        out.retain(|&g| g != DELETED);
+        out
+    };
+    // Left to right: X then Y joins.
+    assert_eq!(run(&lig, &[1, 2], false), [2]);
+    // Right to left: the X after the Y comes first.
+    assert_eq!(run(&lig, &[1, 2], true), [1, 2]);
+    assert_eq!(run(&lig, &[2, 1], true), [2]);
+    // Backwards: in a right-to-left run, the logical order.
+    let backwards = morx(&[(BACKWARDS | 2, body.clone())]);
+    assert_eq!(run(&backwards, &[1, 2], true), [2]);
+    assert_eq!(run(&backwards, &[2, 1], false), [2]);
+    // In logical order, whatever the direction.
+    let logical = morx(&[(LOGICAL | 2, body)]);
+    assert_eq!(run(&logical, &[1, 2], true), [2]);
+    assert_eq!(run(&logical, &[1, 2], false), [2]);
+}
+
 #[test]
 fn lookup_formats() {
     // 0: one value per glyph.
@@ -231,6 +309,6 @@ fn lookup_formats() {
 #[test]
 fn garbage_is_ignored() {
     for t in [vec![], vec![0, 2], vec![0, 2, 0, 0, 0, 0, 0, 9, 1, 2, 3]] {
-        assert_eq!(apply(&t, 3, &[1, 2]).0, [1, 2]);
+        assert_eq!(apply(&t, 3, &[1, 2], false), [1, 2]);
     }
 }

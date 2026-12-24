@@ -742,9 +742,12 @@ fn position(
     face_idx: u16,
     info: &FaceShaping,
 ) -> Vec<(PositionedGlyph, usize)> {
+    // A glyph `morx` deleted (a ligature's other parts) is none to the
+    // lookup engine.
     let mut run: Vec<RunGlyph> = glyphs
         .iter()
         .enumerate()
+        .filter(|(_, g)| g.0 != super::morx::DELETED)
         .map(|(i, &(gid, mask))| RunGlyph::new(gid, i as u32).with_mask(mask))
         .collect();
     let plan = &info.marks;
@@ -1467,7 +1470,7 @@ fn shape_syllables(
     let tables = Tables::of(font, kind);
     let tracking = info.tracking_at(size_px);
     if let Some(morx) = &info.morx {
-        let (shaped, _) = super::morx::apply(morx, font.glyph_count(), gids);
+        let shaped = super::morx::apply(morx, font.glyph_count(), gids, kind.rtl);
         let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
         let mut run = position(font, &shaped, &[], &tables, kind, scale, face_idx, info);
         track(&mut run, |_| false, tracking * scale, kind.rtl);
