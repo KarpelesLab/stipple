@@ -634,3 +634,36 @@ fn text_around_an_object_in_no_width_is_laid_out() {
         }
     }
 }
+
+/// Text with no spaces flows too: Japanese between its characters, and a
+/// word wider than the room cut to fit it, the lines touching.
+#[test]
+fn text_without_spaces_flows_between_characters() {
+    let Some(font) = font() else { return };
+    let word = "abcdefghijklmnopqrstuvwxyz";
+    let mut texts = vec![word.repeat(3)];
+    if Font::from_family("cjk", crate::render::FontStyle::NORMAL).is_ok() {
+        texts.push("接続しました。「常時」と、接続しました。".repeat(3));
+    }
+    for text in &texts {
+        let room = 90.0;
+        let layout = font.layout_flow(text, 14.0, &TextFlow::new(room));
+        let n = layout.line_count();
+        assert!(n >= 4, "{n} lines of {text}");
+        let mut at = 0;
+        for i in 0..n {
+            let r = layout.line_range(i).unwrap();
+            assert_eq!(r.start, at, "line {i} of {text}");
+            assert!(r.end > r.start);
+            at = r.end;
+            let rect = layout.line_rect(i).unwrap();
+            assert!(rect.width() <= room + 0.5, "line {i}: {rect:?}");
+            let line = &text[r];
+            assert!(
+                !line.starts_with(['。', '、', '」']) && !line.ends_with('「'),
+                "{line}"
+            );
+        }
+        assert_eq!(at, text.len(), "all of it is laid out");
+    }
+}

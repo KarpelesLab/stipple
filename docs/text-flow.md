@@ -212,8 +212,9 @@ floats as it uses inline images:
 
 ## Limits
 
-- Breaks are at spaces, as everywhere in Stipple: no hyphenation, and a word
-  is never split across pieces.
+- Lines break [as everywhere in Stipple](fonts.md#where-lines-break): no
+  hyphenation, and a word is split across pieces only when no room would
+  hold it whole.
 - Pieces are start-aligned; there's no justification.
 - Floats don't avoid objects placed at a point, and objects never avoid one
   another: only the text flows.

@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex, Weak};
 use crate::geometry::{PhysicalSize, Point, Rect, Size};
 use crate::layout::LayoutDirection;
 use crate::render::bidi::{ParagraphLevels, TextDirection, has_strong};
+use crate::render::linebreak::Break;
 use crate::render::text::{LayoutLine, Styling, TextLayout};
 use crate::render::{Color, ImageFit, ImageSource, Pixmap, Svg};
 
@@ -1092,6 +1093,8 @@ struct Para<'p> {
     start: usize,
     levels: ParagraphLevels,
     offsets: Vec<usize>,
+    /// Where it may break across lines.
+    breaks: Arc<[Break]>,
 }
 
 /// Bands already filled, by text and looks (see [`content_key`]), then by
@@ -1399,6 +1402,7 @@ impl Styling {
                     .map(|(i, _)| i)
                     .chain(std::iter::once(para.len()))
                     .collect(),
+                breaks: super::linebreak::breaks(para),
             };
             let rtl = p.levels.base == 1;
             let mut pos = 0usize;
@@ -1602,10 +1606,11 @@ impl Styling {
         })
     }
 
-    /// The words of the paragraph from byte `pos` that fit in `max` logical
-    /// pixels: the piece's range and where the text goes on (past the space
-    /// it broke at), both relative to the paragraph. `None` when even the
-    /// first word doesn't fit, unless `force`d.
+    /// The pieces of the paragraph from byte `pos` that fit in `max` logical
+    /// pixels: the range they make and where the text goes on (past the
+    /// space it broke at, if it broke at one), both relative to the
+    /// paragraph. `None` when even the first piece doesn't fit, unless
+    /// `force`d: then as much of that piece as fits, a cluster at least.
     fn fill_piece(
         &self,
         text: &str,
@@ -1616,21 +1621,32 @@ impl Styling {
     ) -> Option<(Range<usize>, usize)> {
         let s = p.start;
         let w = |a: usize, b: usize| self.width(text, s + a..s + b);
-        let word_end = |at: usize| p.text[at..].find(' ').map_or(p.text.len(), |i| at + i);
-        let first = word_end(pos);
+        let len = p.text.len();
+        // The first break past `pos`: one that would leave something on
+        // the line, or a space to break at.
+        let mut i = p.breaks.partition_point(|b| b.next <= pos);
+        let piece_end = |i: usize| p.breaks.get(i).map_or(len, |b| b.end);
+        let first = piece_end(i);
         let mut width = w(pos, first);
-        if width > max + 1e-6 && !force {
-            return None;
+        if width > max + 1e-6 {
+            if !force {
+                return None;
+            }
+            let (cuts, _) = self.cut_to_fit(text, s, pos..first, max);
+            if let Some(&cut) = cuts.first() {
+                return Some((pos..cut, cut));
+            }
         }
         let mut end = first;
-        while end < p.text.len() {
-            let next = word_end(end + 1);
-            let more = w(end, end + 1) + w(end + 1, next);
+        while let Some(b) = p.breaks.get(i) {
+            let next = piece_end(i + 1);
+            let more = w(end, b.next) + w(b.next, next);
             if width + more > max + 1e-6 {
-                return Some((pos..end, end + 1));
+                return Some((pos..end, b.next));
             }
             width += more;
             end = next;
+            i += 1;
         }
         Some((pos..end, end))
     }

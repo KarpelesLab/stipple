@@ -349,7 +349,7 @@ in `EditBuffer` (text fields, the text area), the rich editor, and
 `TextLayout`'s `index_at`, `caret_position` and `selection_rects`.
 Backspace takes an emoji sequence whole, and from any other cluster only
 its last character, so an accent or a vowel sign just typed goes without
-its letter. Lines break at spaces only, so never inside a cluster.
+its letter. Lines never break inside a cluster.
 
 The rest of the toolkit counts characters the same way wherever a reader
 would: `TextView`'s selection (Shift+arrows, drags, `select`, a
@@ -367,6 +367,39 @@ One thing deliberately doesn't: what an input method asks to delete around
 the caret (`Ime::DeleteSurrounding`) is deleted as it counted it, whole code
 points but not whole clusters, as each platform's own fields do; see
 [text-editing.md](text-editing.md#input-methods).
+
+### Where lines break
+
+Wrapped text (`.wrap()` on a text element, `Font::wrap`, rich text, text
+[flowing around shapes](text-flow.md)) breaks where the Unicode Line
+Breaking Algorithm (UAX #14) allows, whatever the script:
+
+- after a space, which is then on neither line, and after a hyphen or a
+  slash (`well-` `known`, a URL after each `/`);
+- between the characters of Japanese and Chinese, but not before closing
+  punctuation (`。` `、` `」` `）`), a small kana or the long vowel mark
+  `ー`, nor after an opening bracket; between Korean syllables;
+- at U+200B ZERO WIDTH SPACE, which draws nothing and takes no room;
+- never at U+00A0 NO-BREAK SPACE or U+2060 WORD JOINER (`Bonjour !` with a
+  plain space stays whole too: nothing breaks before `!`, `?` or `:` after
+  a space).
+
+Thai, Lao and Khmer are written without spaces between words, and finding
+the words takes a dictionary, which Stipple doesn't carry: their text
+breaks at its spaces and at U+200B, so a translation can carry the marks
+where a line may break (`สวัสดี\u{200B}ครับ`).
+
+A word wider than its line (a long URL, a German compound on a phone) is
+cut between two characters, wherever it stops fitting, rather than run out
+of its box. There is no hyphenation, and a soft hyphen (U+00AD) is a place
+to break that shows no hyphen.
+
+Where a line breaks with no space, the end of the line and the start of
+the next are the same place in the text: the caret there is drawn at the
+start of the next line.
+
+The break opportunities come from the [`intl`](https://crates.io/crates/intl)
+crate (`src/render/linebreak.rs`).
 
 ### Checked on each system's font
 

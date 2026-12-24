@@ -201,9 +201,52 @@ pub(crate) fn shape(chain: &FaceChain, text: &str, size_px: f32) -> (Vec<Positio
     (out, missing_emoji)
 }
 
+/// The characters that only say where a line may break (U+200B ZERO WIDTH
+/// SPACE) or may not (U+2060 WORD JOINER, U+FEFF ZERO WIDTH NO-BREAK
+/// SPACE): they take no room and draw nothing, whatever a font has for
+/// them, which is often nothing (the missing-glyph box, an em wide).
+fn is_break_control(c: char) -> bool {
+    matches!(c, '\u{200B}' | '\u{2060}' | '\u{FEFF}')
+}
+
 /// `text` (no emoji sequence in it, or none a color face has) shaped
-/// through `chain`.
+/// through `chain`: the text between its [break
+/// controls](is_break_control), each of those a space's glyph with no
+/// advance, so that the run still has a glyph per character.
 fn shape_text(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyph> {
+    if !text.contains(is_break_control) {
+        return shape_plain(chain, text, size_px);
+    }
+    let blank = chain
+        .face(0)
+        .with_font(|font| font.glyph_index(' '))
+        .ok()
+        .flatten()
+        .filter(|gid| *gid != 0)
+        .map(|glyph_id| PositionedGlyph {
+            glyph_id,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            x_advance: 0.0,
+            face_idx: 0,
+        });
+    let mut out = Vec::new();
+    let mut at = 0;
+    for (i, c) in text.char_indices().filter(|(_, c)| is_break_control(*c)) {
+        if at < i {
+            out.append(&mut shape_plain(chain, &text[at..i], size_px));
+        }
+        out.extend(blank);
+        at = i + c.len_utf8();
+    }
+    if at < text.len() {
+        out.append(&mut shape_plain(chain, &text[at..], size_px));
+    }
+    out
+}
+
+/// [`shape_text`] for text with no break control in it.
+fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyph> {
     // Each character's face and glyph, one entry per glyph.
     let mapped: Vec<(u16, u16)> = match simple_mapping(chain, text) {
         Some(m) => m,

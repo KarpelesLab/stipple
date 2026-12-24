@@ -1672,8 +1672,12 @@ impl Element {
         self
     }
 
-    /// Enable wrapping. On a text element the text word-wraps to the element's
-    /// content width across as many lines as needed. On a stack (row or
+    /// Enable wrapping. On a text element the text wraps to the element's
+    /// content width across as many lines as needed, breaking where its
+    /// script does (after spaces and hyphens, between the characters of
+    /// Japanese and Chinese, at U+200B; see
+    /// [`Font::wrap`](crate::render::Font::wrap)), and inside a
+    /// word only when the word is wider than the element. On a stack (row or
     /// column), children that don't fit the main axis flow onto new lines, with
     /// the stack's gap between items and between lines; main-axis alignment and
     /// grow apply per line, and cross-axis alignment within each line.

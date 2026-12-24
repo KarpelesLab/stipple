@@ -50,8 +50,9 @@ Brackets and other mirrored characters in right-to-left runs are drawn
 mirrored (rule L4). Numbers keep their left-to-right digit order inside
 right-to-left text.
 
-Wrapping picks breaks on the logical text, at spaces, exactly as for
-left-to-right text; each wrapped line is then reordered on its own, with
+Wrapping picks breaks on the logical text, exactly as for left-to-right
+text (see [where lines break](fonts.md#where-lines-break)); each wrapped
+line is then reordered on its own, with
 trailing spaces moved to the paragraph's end (rule L1).
 
 Arabic joining comes from scribe, which substitutes the Arabic Presentation

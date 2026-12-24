@@ -333,9 +333,15 @@ impl Font {
     }
 
     /// Greedily wrap `text` to lines no wider than `max_width` logical pixels at
-    /// `size_px`, breaking at spaces. Existing `\n` are hard breaks. A single
-    /// word wider than `max_width` is kept on its own (over-long) line rather
-    /// than split mid-word. Returns at least one line.
+    /// `size_px`, breaking where the Unicode Line Breaking Algorithm (UAX #14)
+    /// allows: after spaces and hyphens; between the characters of Japanese
+    /// and Chinese, though not before closing punctuation or a small kana,
+    /// nor after an opening bracket; at U+200B ZERO WIDTH SPACE (the way to
+    /// mark where Thai, Lao or Khmer may break); never at a no-break space
+    /// (U+00A0) or a word joiner (U+2060). The space a line breaks at is on
+    /// neither line. Existing `\n` are hard breaks. A word wider than
+    /// `max_width` by itself is cut between two of its characters, wherever
+    /// it stops fitting. Returns at least one line.
     pub fn wrap(&self, text: &str, size_px: f64, max_width: f64) -> Vec<String> {
         let styling = Styling::plain(self, size_px);
         let mut out = Vec::new();
@@ -570,48 +576,155 @@ impl Styling {
         w
     }
 
+    /// The advance of `text[r]` (no newlines) up to each of its characters,
+    /// from shaping it once: `out[k]` up to the character at byte
+    /// `r.start + k`, and `out[r.len()]` all of it. `None` when its glyphs
+    /// aren't one per character (a ligature, an emoji sequence, an inline
+    /// image), where a part's advance isn't a sum of glyphs'.
+    fn prefix_widths(&self, text: &str, r: Range<usize>) -> Option<Vec<f64>> {
+        let mut out = vec![0.0; r.len() + 1];
+        let mut w = 0.0;
+        let mut s = r.start;
+        while s < r.end {
+            let k = self.span_at(s);
+            let e = self.span_end(k).min(r.end);
+            let face = &self.faces[self.spans[k].1];
+            if face.icon.is_some() {
+                return None;
+            }
+            let piece = &text[s..e];
+            let shaped = face.font.shaped_run(piece, face.size);
+            if shaped.glyphs.len() != piece.chars().count() {
+                return None;
+            }
+            for ((i, c), g) in piece.char_indices().zip(&shaped.glyphs) {
+                out[s - r.start + i] = w;
+                w += g.x_advance as f64;
+                // Inside a character: as at its end.
+                for b in 1..c.len_utf8() {
+                    out[s - r.start + i + b] = w;
+                }
+            }
+            s = e;
+        }
+        out[r.len()] = w;
+        Some(out)
+    }
+
     /// The byte ranges (relative to the paragraph) of the lines the
-    /// paragraph `text[para]` (no `\n`) wraps into. The space a line breaks
+    /// paragraph `text[para]` (no `\n`) wraps into: broken where
+    /// [`linebreak`](super::linebreak) allows, and a piece wider than a line
+    /// by itself between any two of its characters. The space a line breaks
     /// at belongs to neither line. Returns at least one (possibly empty)
     /// range.
     fn wrap_ranges(&self, text: &str, para: Range<usize>, max_width: f64) -> Vec<Range<usize>> {
-        // Measure each word once and accumulate widths (a space between
-        // words), rather than re-measuring the growing line.
+        // Measure each piece once and accumulate widths (with the space
+        // between two of them), rather than re-measuring the growing line.
         let p = &text[para.clone()];
         let w = |r: Range<usize>| self.width(text, para.start + r.start..para.start + r.end);
+        let breaks = super::linebreak::breaks(p);
         let mut out = Vec::new();
         let mut line: Option<Range<usize>> = None;
         let mut width = 0.0;
-        let mut at = 0usize;
-        for word in p.split(' ') {
-            let (ws, we) = (at, at + word.len());
-            at = we + 1;
-            let ww = w(ws..we);
-            let space = if ws > 0 { w(ws - 1..ws) } else { 0.0 };
+        // The piece being placed starts at `ts`, after `gap` bytes of space.
+        let (mut ts, mut gap) = (0usize, 0usize);
+        // Pieces with no space between them (a line of Japanese is one
+        // piece a character) are measured together: the stretch shaped
+        // once, from `stretch.0`, rather than each piece on its own.
+        let mut stretch: Option<(usize, Vec<f64>)> = None;
+        for i in 0..=breaks.len() {
+            let te = breaks.get(i).map_or(p.len(), |b| b.end);
+            if i == 0 || gap > 0 {
+                let mut j = i;
+                while breaks.get(j).is_some_and(|b| b.gap() == 0) {
+                    j += 1;
+                }
+                let end = breaks.get(j).map_or(p.len(), |b| b.end);
+                stretch = (j > i)
+                    .then(|| self.prefix_widths(text, para.start + ts..para.start + end))
+                    .flatten()
+                    .map(|widths| (ts, widths));
+            }
+            let tw = match &stretch {
+                Some((from, widths)) => widths[te - from] - widths[ts - from],
+                None => w(ts..te),
+            };
+            let space = if gap > 0 { w(ts - gap..ts) } else { 0.0 };
             match &mut line {
-                // The first word, or a line that so far is empty (a run of
-                // spaces keeps joining it).
-                Some(l) if l.start == l.end => {
-                    l.end = we;
-                    width += space + ww;
-                }
-                None => {
-                    line = Some(ws..we);
-                    width = ww;
-                }
-                Some(l) if width + space + ww <= max_width => {
-                    l.end = we;
-                    width += space + ww;
+                // A line that so far is empty (a run of spaces keeps
+                // joining it), or one with room for the piece.
+                Some(l) if l.start == l.end || width + space + tw <= max_width => {
+                    l.end = te;
+                    width += space + tw;
                 }
                 Some(l) => {
                     out.push(l.clone());
-                    line = Some(ws..we);
-                    width = ww;
+                    line = Some(ts..te);
+                    width = tw;
                 }
+                None => {
+                    line = Some(ts..te);
+                    width = tw;
+                }
+            }
+            // A piece too wide for a line of its own: cut where it stops
+            // fitting, and go on with what is left of it.
+            if width > max_width
+                && let Some(l) = &mut line
+            {
+                let (cuts, rest) = self.cut_to_fit(text, para.start, l.clone(), max_width);
+                if !cuts.is_empty() {
+                    width = rest;
+                }
+                for cut in cuts {
+                    out.push(l.start..cut);
+                    l.start = cut;
+                }
+            }
+            if let Some(b) = breaks.get(i) {
+                ts = b.next;
+                gap = b.gap();
             }
         }
         out.push(line.unwrap_or(0..0));
         out
+    }
+
+    /// Where to cut `r` (bytes of the paragraph that starts at `para_start`
+    /// in `text`), which no line of `max_width` holds, so that each part
+    /// fits: between clusters, at least one to a part. Also the width of
+    /// the last part. Nothing to cut when `r` is one cluster.
+    pub(super) fn cut_to_fit(
+        &self,
+        text: &str,
+        para_start: usize,
+        r: Range<usize>,
+        max_width: f64,
+    ) -> (Vec<usize>, f64) {
+        let at = para_start + r.start;
+        let piece = &text[at..para_start + r.end];
+        let widths = self.prefix_widths(text, at..at + piece.len());
+        let mut cuts = Vec::new();
+        let mut width = 0.0;
+        let mut from = 0;
+        for end in crate::render::grapheme::boundaries(piece)
+            .into_iter()
+            .skip(1)
+        {
+            let cw = match &widths {
+                Some(widths) => widths[end] - widths[from],
+                None => self.width(text, at + from..at + end),
+            };
+            // The part has a cluster already and no room for this one
+            // (one that takes no room, a zero-width space, stays with it).
+            if width > 0.0 && cw > 0.0 && width + cw > max_width {
+                cuts.push(r.start + from);
+                width = 0.0;
+            }
+            width += cw;
+            from = end;
+        }
+        (cuts, width)
     }
 
     /// Lay `text` out in these looks; see [`Font::layout_with`].
@@ -1206,12 +1319,20 @@ impl TextLayout<'_> {
             .unwrap_or(li)
     }
 
-    /// The display line holding caret position `index`.
+    /// The display line holding caret position `index`. Where a line breaks
+    /// with no space to break at (Japanese, a word cut to fit), the end of
+    /// the line and the start of the next are one position: the caret is
+    /// drawn at the start of the next.
     pub(crate) fn line_of(&self, index: usize) -> usize {
-        self.lines
+        let li = self
+            .lines
             .iter()
             .position(|l| index <= l.range.end)
-            .unwrap_or(self.lines.len().saturating_sub(1))
+            .unwrap_or(self.lines.len().saturating_sub(1));
+        match self.lines.get(li + 1) {
+            Some(next) if next.range.start == index && next.range.end > index => li + 1,
+            _ => li,
+        }
     }
 
     /// The height of display line `line` (0 past the last).
@@ -2048,6 +2169,147 @@ mod tests {
         }
         // Hard newlines are preserved as breaks.
         assert_eq!(font.wrap("a\nb", 16.0, 10_000.0), vec!["a", "b"]);
+    }
+
+    /// The system's CJK family, or `None` (and a note) without one.
+    fn cjk() -> Option<Font> {
+        let f = Font::from_family("cjk", FontStyle::NORMAL).ok();
+        if f.is_none() {
+            eprintln!("skipping: no system CJK font");
+        }
+        f
+    }
+
+    /// Japanese wraps between its characters, with no space to break at:
+    /// the lines touch, none is too wide, and none starts with the full stop
+    /// or ends with the opening bracket.
+    #[test]
+    fn japanese_wraps_between_characters() {
+        let Some(font) = cjk() else { return };
+        let text = "接続しました。「常時」と、接続しました。";
+        let em = font.measure("接", 16.0).width;
+        let room = em * 4.5;
+        let lines = font.wrap(text, 16.0, room);
+        assert!(lines.len() >= 4, "{lines:?}");
+        assert_eq!(lines.concat(), text, "nothing is left out");
+        for line in &lines {
+            assert!(font.measure(line, 16.0).width <= room + 0.5, "{line}");
+            assert!(!line.starts_with(['。', '、', '」']), "{lines:?}");
+            assert!(!line.ends_with('「'), "{lines:?}");
+        }
+        // Laid out, each line starts where the one before ends.
+        let layout = font.layout(text, 16.0, TextDirection::Auto, Some(room));
+        assert_eq!(layout.lines.len(), lines.len());
+        for pair in layout.lines.windows(2) {
+            assert_eq!(pair[0].range.end, pair[1].range.start);
+        }
+        assert!(layout.width <= room + 0.5);
+    }
+
+    /// A zero-width space is a place to break and takes no room; a word
+    /// joiner takes none either, and neither it nor a no-break space
+    /// breaks.
+    #[test]
+    fn zero_width_space_breaks_and_takes_no_room() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let w = |s: &str| font.measure(s, 16.0).width;
+        let apart = w("a") + w("b");
+        for mark in ['\u{200B}', '\u{2060}', '\u{FEFF}'] {
+            let got = w(&format!("a{mark}b"));
+            assert!((got - apart).abs() < 0.01, "{mark:?}: {got} for {apart}");
+        }
+        let room = w("aaaa") * 1.5;
+        assert_eq!(
+            font.wrap("aaaa\u{200B}bbbb", 16.0, room),
+            ["aaaa\u{200B}", "bbbb"]
+        );
+        // Thai as an app marks it up (whatever the font draws it as).
+        let room = w("สวัสดี") * 1.5;
+        assert_eq!(
+            font.wrap("สวัสดี\u{200B}สวัสดี\u{200B}สวัสดี", 16.0, room),
+            ["สวัสดี\u{200B}", "สวัสดี\u{200B}", "สวัสดี"]
+        );
+        // In a word cut to fit, a mark that takes no room stays with the
+        // cluster before it.
+        assert_eq!(font.wrap("a\u{2060}b", 16.0, 0.0), ["a\u{2060}", "b"]);
+        // What may not break: the two words go to the next line together.
+        let room = w("aaaa bbbb") * 1.2;
+        for glue in ['\u{A0}', '\u{2060}'] {
+            let text = format!("aaaa bbbb{glue}cccc");
+            let lines = font.wrap(&text, 16.0, room);
+            assert_eq!(lines, ["aaaa", &text[5..]], "{glue:?}");
+        }
+    }
+
+    /// A word wider than the line is cut where it stops fitting, between
+    /// clusters; the words after it go on from what is left of it.
+    #[test]
+    fn a_word_too_wide_is_cut_to_fit() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let word = "abcdefghijklmnopqrstuvwxyz";
+        let room = font.measure(word, 16.0).width / 3.5;
+        let lines = font.wrap(word, 16.0, room);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.concat(), word);
+        for line in &lines {
+            assert!(font.measure(line, 16.0).width <= room + 0.5, "{line}");
+        }
+        // The rest of the word shares its line with the next one.
+        let text = format!("{word} a");
+        let lines = font.wrap(&text, 16.0, room);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[3].ends_with(" a"), "{lines:?}");
+        // After a word that fits, it starts a line of its own.
+        let text = format!("ab {word}");
+        let lines = font.wrap(&text, 16.0, room);
+        assert_eq!(lines[0], "ab");
+        assert_eq!(lines[1..].concat(), word);
+        // No room at all: a cluster to a line, never half of one.
+        assert_eq!(font.wrap("abc", 16.0, 0.0), ["a", "b", "c"]);
+        let accents = "e\u{301}".repeat(3);
+        assert_eq!(font.wrap(&accents, 16.0, 0.0), ["e\u{301}"; 3]);
+        // One cluster stays whole, however little room there is.
+        assert_eq!(font.wrap("W", 16.0, 1.0), ["W"]);
+    }
+
+    /// Where a line breaks with no space, the end of the line and the start
+    /// of the next are the same position: the caret is drawn on the next
+    /// line, where a click at its start puts it. At a space it stays at the
+    /// end of its line.
+    #[test]
+    fn the_caret_at_a_spaceless_break_is_on_the_next_line() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let word = "abcdefghijklmnopqrstuvwxyz";
+        let room = font.measure(word, 16.0).width / 2.5;
+        let layout = font.layout(word, 16.0, TextDirection::Auto, Some(room));
+        assert_eq!(layout.lines.len(), 3);
+        let second = &layout.lines[1];
+        let at = second.range.start;
+        assert_eq!(layout.lines[0].range.end, at);
+        assert_eq!(layout.line_of(at), 1);
+        let caret = layout.caret_position(at);
+        assert_eq!((caret.x, caret.y), (0.0, second.top));
+        assert_eq!(layout.index_at(Point::new(0.0, second.top + 1.0)), at);
+        // The end of the text is the end of the last line.
+        assert_eq!(layout.line_of(word.len()), 2);
+        assert!(layout.caret_position(word.len()).x > 0.0);
+        // A selection across the break highlights both lines' characters.
+        let rects = layout.selection_rects(at - 1, at + 1);
+        assert_eq!(rects.len(), 2, "{rects:?}");
+
+        let text = "aaaa bbbb";
+        let room = font.measure("aaaa b", 16.0).width;
+        let layout = font.layout(text, 16.0, TextDirection::Auto, Some(room));
+        assert_eq!(layout.lines.len(), 2);
+        assert_eq!(layout.line_of(4), 0, "before the space: the first line");
+        assert_eq!(layout.line_of(5), 1, "after it: the second");
+        assert!(layout.caret_position(4).x > 0.0);
     }
 
     /// Dark pixels in `pm` (glyph ink on white).

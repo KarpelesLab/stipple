@@ -679,6 +679,7 @@ the buffer onto the screen, and the declarative UI toolkit itself.
 | SVG (icons) | `oxideav-svg` |
 | Pixel conversion / blit prep | `oxideav-pixfmt` |
 | Loading system libraries at run time | `dlsym` (first-party; dldota underneath on fullrust) |
+| Unicode data and algorithms (line breaking) | `intl` (first-party, pure Rust; the copy `oxideav-scribe` uses) |
 | Windowing, input, IME, clipboard | **Stipple, hand-written per OS** |
 | Layout, reactivity, widgets, theming, animation | **Stipple** |
 
@@ -930,8 +931,22 @@ abstraction is frozen at the end of Phase 2.
   also be centered (`FloatImage::center`), objects positioned in fractions
   of the width from their paragraph's top (`positioned`), and images' widths
   be relative to the text's (`RelativeWidth`). See
-  [`docs/text-flow.md`](docs/text-flow.md). *Breaks at spaces only, pieces
-  start-aligned (no justification), floats don't avoid placed objects.*
+  [`docs/text-flow.md`](docs/text-flow.md). *Pieces start-aligned (no
+  justification), floats don't avoid placed objects.*
+- ✅ **Line breaking for every script** (#109): lines break where the
+  Unicode Line Breaking Algorithm (UAX #14) allows, from the first-party
+  `intl` crate (the copy `oxideav-scribe` already brings in, with its
+  segmentation tables): after spaces and hyphens, between the characters of
+  Japanese and Chinese but not before closing punctuation, small kana or
+  `ー`, nor after an opening bracket, between Korean syllables, at U+200B
+  (how an app marks where Thai, Lao or Khmer may break), never at U+00A0 or
+  U+2060. A word wider than its line is cut between clusters where it stops
+  fitting. In `Font::wrap`, wrapped text elements, rich text and text
+  flowing around shapes (`src/render/linebreak.rs`). U+200B, U+2060 and
+  U+FEFF take no room, whatever the font has for them. Where a line breaks
+  with no space, the caret at that position is drawn at the start of the
+  next line. *No dictionary for Thai, Lao and Khmer, no hyphenation, and a
+  soft hyphen (U+00AD) breaks without showing a hyphen.*
 - ✅ **Rich text editor**: `rich_editor` editing a `RichEditor` (a
   `RichDocument`: paragraphs, H1–H3, bulleted and numbered list items,
   quotes and code lines holding text with bold, italic, underline,

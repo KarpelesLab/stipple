@@ -155,7 +155,7 @@ and the 95th percentile:
 | `canvas_scroll` | The same grid scrolled up a line with `scroll_canvas_rect` (its pixels moved) and the new bottom line painted, to the frame ready |
 | `transition` | Each frame of a page pushed and popped on a `nav_stack` and a bottom sheet opened and dismissed, animating, on a phone-sized window (390×844 at scale 3) |
 | `layout_tree` | Laying out a tree of ~4,000 elements |
-| `text_layout`, `text_layout_cold`, `text_layout_cjk` | Laying out a 400-word paragraph wrapped at 560 px: with shaping cached, with a font just loaded, and 1,200 Japanese characters through the system's CJK fallback (when there is one) |
+| `text_layout`, `text_layout_cold`, `text_layout_cjk` | Laying out a 400-word paragraph wrapped at 560 px: with shaping cached, with a font just loaded, and 1,200 Japanese characters through the system's CJK fallback (when there is one), which wrap between characters |
 | `startup` | Loading the system font, making the app and drawing its first frame |
 | `calibration` | A fixed CPU loop: how fast the machine was during the run |
 
