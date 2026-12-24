@@ -732,3 +732,34 @@ fn flowed_text_breaks_at_soft_hyphens_with_a_hyphen() {
     }
     assert!(hyphens > 100, "{hyphens}");
 }
+
+/// A flowed line, as a wrapped one, goes on past a soft hyphen whose hyphen
+/// has no room where the letter after it fits: a soft hyphen that isn't
+/// broken at takes no room.
+#[test]
+fn a_flowed_line_goes_on_past_a_soft_hyphen_with_no_room_for_its_hyphen() {
+    let Some(font) = font() else { return };
+    let w = |s: &str| font.measure(s, 14.0).width;
+    let hyphen = font.hyphen(14.0).1.width;
+    // A letter narrower than the hyphen (a monospace font has none).
+    let letter = ["i", "l", "j", "t", "f", "r"]
+        .into_iter()
+        .min_by(|a, b| w(a).total_cmp(&w(b)))
+        .expect("a letter");
+    if w(letter) + 0.5 >= hyphen {
+        return;
+    }
+    // Room for "Donaui", not for "Donau" and a hyphen.
+    let word = format!("Donau\u{AD}{letter}");
+    let room = w(&word) + 0.25;
+    assert!(w("Donau") + hyphen > room);
+    let text = format!("{word} und {word}");
+    let flowed = font.layout_flow(&text, 14.0, &TextFlow::new(room));
+    let lines: Vec<&str> = flowed
+        .lines
+        .iter()
+        .map(|l| &text[l.range.clone()])
+        .collect();
+    assert_eq!(lines, [&word[..], "und", &word[..]]);
+    assert!(flowed.lines.iter().all(|l| !l.hyphenated()));
+}

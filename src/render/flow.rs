@@ -1646,7 +1646,7 @@ impl Styling {
         // the line, or a space to break at.
         let mut i = p.breaks.partition_point(|b| b.next <= pos);
         let piece_end = |i: usize| p.breaks.get(i).map_or(len, |b| b.end);
-        let hyphen_at = |i: usize| p.breaks.get(i).filter(|b| b.hyphenates(p.text));
+        let hyphen_at = |i: usize| p.breaks.get(i).filter(|b| b.hyphen);
         // Whether pieces `width` wide up to break `i` can end there, with
         // the hyphen they then show, or go on to a break they can end at:
         // a soft hyphen that isn't broken at takes no room.
@@ -1687,7 +1687,7 @@ impl Styling {
                 return Some(Piece {
                     range: pos..end,
                     next: b.next,
-                    hyphen: b.hyphenates(p.text),
+                    hyphen: b.hyphen,
                 });
             }
             width = longer;

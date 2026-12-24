@@ -661,6 +661,35 @@ impl Styling {
         let w = |r: Range<usize>| self.width(text, para.start + r.start..para.start + r.end);
         let breaks = super::linebreak::breaks(p);
         let piece_end = |i: usize| breaks.get(i).map_or(p.len(), |b| b.end);
+        // Pieces with no space between them (a line of Japanese is one
+        // piece a character) are measured together: the stretch shaped
+        // once, from its `.0`, rather than each piece on its own.
+        type Stretch = Option<(usize, Vec<f64>)>;
+        // The width of a piece of the stretch, or of one on its own.
+        let piece = |stretch: &Stretch, from: usize, to: usize| match stretch {
+            Some((start, widths)) => widths[to - start] - widths[from - start],
+            None => w(from..to),
+        };
+        // Whether a line `width` wide up to the soft hyphen at break `i`,
+        // which it fits up to, can end there with its hyphen, or go on to a
+        // break it can end at: a soft hyphen the line doesn't break at
+        // takes no room. (Text with no soft hyphen never gets here, which
+        // is why this takes what it reads rather than borrow it for every
+        // piece.)
+        let ends_soft = |stretch: &Stretch, mut i: usize, mut width: f64| loop {
+            let b = breaks[i];
+            if width + self.hyphen_width(para.start + b.end) <= max_width {
+                break true;
+            }
+            i += 1;
+            width += piece(stretch, b.next, piece_end(i));
+            if width > max_width {
+                break false;
+            }
+            if !breaks.get(i).is_some_and(|b| b.hyphen) {
+                break true;
+            }
+        };
         let mut out = Vec::new();
         let mut line: Option<Range<usize>> = None;
         let mut width = 0.0;
@@ -668,12 +697,13 @@ impl Styling {
         // or (`soft`) a soft hyphen: the line that ends before it then
         // shows a hyphen.
         let (mut ts, mut gap, mut soft) = (0usize, 0usize, false);
-        // Pieces with no space between them (a line of Japanese is one
-        // piece a character) are measured together: the stretch shaped
-        // once, from `stretch.0`, rather than each piece on its own.
-        let mut stretch: Option<(usize, Vec<f64>)> = None;
+        let mut stretch: Stretch = None;
         for i in 0..=breaks.len() {
-            let te = piece_end(i);
+            // The break after the piece (none after the last), and whether
+            // a line that ends there shows a hyphen.
+            let after = breaks.get(i);
+            let te = after.map_or(p.len(), |b| b.end);
+            let hyphen = after.is_some_and(|b| b.hyphen);
             if i == 0 || gap > 0 {
                 let mut j = i;
                 while breaks.get(j).is_some_and(|b| b.gap() == 0) {
@@ -685,37 +715,25 @@ impl Styling {
                     .flatten()
                     .map(|widths| (ts, widths));
             }
-            // The width of a piece of the stretch, or of one on its own.
-            let piece = |from: usize, to: usize| match &stretch {
-                Some((start, widths)) => widths[to - start] - widths[from - start],
-                None => w(from..to),
-            };
-            // Whether a line `width` wide up to break `i` (the end of the
-            // text past the last) can end there, with the hyphen it then
-            // shows, or go on to a break it can end at: a soft hyphen the
-            // line doesn't break at takes no room.
-            let ends = |mut i: usize, mut width: f64| loop {
-                if width > max_width {
-                    break false;
-                }
-                let Some(b) = breaks.get(i).filter(|b| b.hyphenates(p)) else {
-                    break true;
-                };
-                if width + self.hyphen_width(para.start + b.end) <= max_width {
-                    break true;
-                }
-                i += 1;
-                width += piece(b.next, piece_end(i));
-            };
-            let tw = piece(ts, te);
+            let tw = piece(&stretch, ts, te);
             let space = if gap > 0 { w(ts - gap..ts) } else { 0.0 };
             let longer = width + (space + tw);
-            match &mut line {
-                // A line that so far is empty (a run of spaces keeps
-                // joining it), or one with room for the piece.
-                Some(l) if l.start == l.end || ends(i, longer) => {
+            // Whether the piece starts its line, which takes it whatever
+            // its width.
+            let starts = match &mut line {
+                // A line that so far is empty: a run of spaces keeps
+                // joining it.
+                Some(l) if l.start == l.end => {
                     l.end = te;
                     width = longer;
+                    true
+                }
+                // One with room for the piece: it can end after it, or
+                // further on.
+                Some(l) if longer <= max_width && (!hyphen || ends_soft(&stretch, i, longer)) => {
+                    l.end = te;
+                    width = longer;
+                    false
                 }
                 Some(l) => {
                     out.push(Wrapped {
@@ -724,22 +742,26 @@ impl Styling {
                     });
                     line = Some(ts..te);
                     width = tw;
+                    true
                 }
                 None => {
                     line = Some(ts..te);
                     width = tw;
+                    true
                 }
-            }
+            };
             // A piece too wide for a line of its own, or with no room for
             // its hyphen: cut where it stops fitting, and go on with what
             // is left of it.
-            if let Some(l) = &mut line
-                && !ends(i, width)
+            if starts
+                && !(width <= max_width && (!hyphen || ends_soft(&stretch, i, width)))
+                && let Some(l) = &mut line
             {
-                let reserve = breaks
-                    .get(i)
-                    .filter(|b| b.hyphenates(p))
-                    .map_or(0.0, |b| self.hyphen_width(para.start + b.end));
+                let reserve = if hyphen {
+                    self.hyphen_width(para.start + te)
+                } else {
+                    0.0
+                };
                 let (cuts, rest) = self.cut_to_fit(text, para.start, l.clone(), max_width, reserve);
                 if !cuts.is_empty() {
                     width = rest;
@@ -752,10 +774,10 @@ impl Styling {
                     l.start = cut;
                 }
             }
-            if let Some(b) = breaks.get(i) {
+            if let Some(b) = after {
                 ts = b.next;
                 gap = b.gap();
-                soft = b.hyphenates(p);
+                soft = b.hyphen;
             }
         }
         out.push(Wrapped {
@@ -2576,6 +2598,46 @@ mod tests {
                 assert!((line.width - w(shown)).abs() < 0.5, "{room}: {shown}");
             }
             assert!(layout.size().width <= room + 0.5, "{room}");
+        }
+    }
+
+    /// A soft hyphen a line doesn't break at takes no room: where its
+    /// hyphen wouldn't fit but the letter after it does, up to a break that
+    /// shows none, the line goes on past it.
+    #[test]
+    fn a_line_goes_on_past_a_soft_hyphen_with_no_room_for_its_hyphen() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let w = |s: &str| font.measure(s, 16.0).width;
+        let hyphen = font.hyphen(16.0).1.width;
+        // A letter narrower than the hyphen (a monospace font has none).
+        let letter = ["i", "l", "j", "t", "f", "r"]
+            .into_iter()
+            .min_by(|a, b| w(a).total_cmp(&w(b)))
+            .expect("a letter");
+        if w(letter) + 0.5 >= hyphen {
+            return;
+        }
+        // Room for "Donaui", not for "Donau" and a hyphen.
+        let word = format!("Donau\u{AD}{letter}");
+        let room = w(&word) + 0.25;
+        assert!(w("Donau") + hyphen > room);
+        // Before a space, and at the end of the text.
+        let text = format!("{word} und {word}");
+        assert_eq!(font.wrap(&text, 16.0, room), [&word[..], "und", &word[..]]);
+        let layout = font.layout(&text, 16.0, TextDirection::Auto, Some(room));
+        assert_eq!(layout.line_count(), 3);
+        assert!(layout.lines.iter().all(|l| !l.hyphenated()));
+        assert!(layout.size().width <= room);
+        // Before another soft hyphen, the line needs the room of that
+        // one's hyphen: it has none here, and the word is cut for the
+        // first one's.
+        let text = format!("{word}\u{AD}dampf");
+        let lines = font.wrap(&text, 16.0, room);
+        assert!(!lines[0].contains(letter), "{lines:?}");
+        for line in &lines {
+            assert!(w(line) <= room + 0.01, "{line:?} of {lines:?}");
         }
     }
 

@@ -14,7 +14,7 @@
 //! rather than hanging past the edge.
 //!
 //! After U+00AD SOFT HYPHEN a word may break, and the line that ends there
-//! shows a hyphen the text doesn't have ([`Break::hyphenates`]): whoever
+//! shows a hyphen the text doesn't have ([`Break::hyphen`]): whoever
 //! lays the lines out draws it and counts its width.
 
 use std::collections::HashMap;
@@ -33,19 +33,16 @@ pub(crate) struct Break {
     /// Where the line after it starts: `end`, or `end + 1` past the space
     /// the break is at, which belongs to neither line.
     pub next: usize,
+    /// Whether the break is the one a soft hyphen gives (the text up to
+    /// `end` ends with it): a line that ends here ends with a hyphen. Not
+    /// when a space follows the soft hyphen: the break is the space's.
+    pub hyphen: bool,
 }
 
 impl Break {
     /// How many bytes (0 or 1: a space) the break takes out of the text.
     pub(crate) fn gap(self) -> usize {
         self.next - self.end
-    }
-
-    /// Whether the break is the one a soft hyphen of `para` (the paragraph
-    /// the break is of) gives: a line that ends here ends with a hyphen.
-    /// Not when a space follows the soft hyphen: the break is the space's.
-    pub(crate) fn hyphenates(self, para: &str) -> bool {
-        self.next == self.end && para[..self.end].ends_with(SOFT_HYPHEN)
     }
 }
 
@@ -66,8 +63,8 @@ struct Kept {
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
-/// How much text has its breaks kept. A break is 16 bytes, and Chinese has
-/// one for every 3 of its own: some 1.5 MB at most.
+/// How much text has its breaks kept. A break is 24 bytes, and Chinese has
+/// one for every 3 of its own: some 2 MB at most.
 const KEPT_BYTES: usize = 256 * 1024;
 
 /// A longer paragraph than this is broken again each time.
@@ -106,6 +103,7 @@ pub(crate) fn breaks(para: &str) -> Arc<[Break]> {
             .map(|(i, _)| Break {
                 end: i,
                 next: i + 1,
+                hyphen: false,
             })
             .collect();
     }
@@ -141,12 +139,17 @@ fn algorithm(para: &str) -> Vec<Break> {
             out.push(Break {
                 end: i,
                 next: i + 1,
+                hyphen: false,
             });
         }
         // No space to break at: the lines touch. (The end of the text is
         // no break.)
         if body == segment.text.len() && end < para.len() {
-            out.push(Break { end, next: end });
+            out.push(Break {
+                end,
+                next: end,
+                hyphen: segment.text.ends_with(SOFT_HYPHEN),
+            });
         }
         at = end;
     }
@@ -264,7 +267,7 @@ mod tests {
     fn soft_hyphens_break_and_hyphenate() {
         let text = "Donau\u{AD}dampf\u{AD}schiff";
         assert_eq!(pieces(text), ["Donau\u{AD}", "dampf\u{AD}", "schiff"]);
-        assert!(breaks(text).iter().all(|b| b.hyphenates(text)));
+        assert!(breaks(text).iter().all(|b| b.hyphen));
         // Twice in a row is one place to break.
         assert_eq!(pieces("a\u{AD}\u{AD}b"), ["a\u{AD}\u{AD}", "b"]);
         // The end of the text is no break.
@@ -281,7 +284,7 @@ mod tests {
             ("ab\u{AD}\u{2060}cd", vec![]),
             ("ab\u{AD}", vec![]),
         ] {
-            let got: Vec<bool> = breaks(text).iter().map(|b| b.hyphenates(text)).collect();
+            let got: Vec<bool> = breaks(text).iter().map(|b| b.hyphen).collect();
             assert_eq!(got, hyphens, "{text:?}");
         }
     }
@@ -316,6 +319,11 @@ mod tests {
                 if b.gap() == 1 {
                     assert_eq!(&text[b.end..b.next], " ");
                 }
+                assert_eq!(
+                    b.hyphen,
+                    b.gap() == 0 && text[..b.end].ends_with(SOFT_HYPHEN),
+                    "{text}: {b:?}"
+                );
                 at = b.next;
             }
             assert!(at <= text.len());
