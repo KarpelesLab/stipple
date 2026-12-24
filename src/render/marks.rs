@@ -21,7 +21,8 @@
 //!   against the base's box ([`Fallback`]), as HarfBuzz places them
 //!   (`_hb_ot_shape_fallback_mark_position`): centered over or under the
 //!   base's advance, or at its left or right edge, a sixteenth of an em
-//!   away, each mark of a class stacked on the one before.
+//!   away, each mark of a class stacked on the one before; on a ligature,
+//!   over the part of it the mark follows.
 //! - A mark-to-mark lookup stacks a mark on a mark alone
 //!   ([`mark_to_mark_on_marks_only`]).
 //!
@@ -764,12 +765,14 @@ impl Fallback {
         Some((self.marks[i].1, self.marks[i].2))
     }
 
-    /// The extents of base `gid` in `font`: its top and height from its
-    /// box, across its advance.
-    fn base_extents(&self, font: &Font<'_>, gid: u16) -> Option<Extents> {
+    /// The extents of base `gid` in `font`, drawn at `x_offset`: its top
+    /// and height from its box, across its advance.
+    fn base_extents(&self, font: &Font<'_>, gid: u16, x_offset: i32) -> Option<Extents> {
         let [y_min, y_max] = self.heights.get(usize::from(gid))?.map(i32::from);
         Some(Extents {
-            x_bearing: 0,
+            // HarfBuzz 15.2's: 8.3 took 0, which a base in a font that
+            // places no marks is drawn at anyway.
+            x_bearing: x_offset,
             y_bearing: y_min.max(y_max),
             width: i32::from(font.glyph_advance(gid) as u16),
             height: y_min.min(y_max) - y_min.max(y_max),
@@ -790,13 +793,25 @@ impl Fallback {
 
     /// Place the marks of `glyphs`, left-to-right text as the lookup engine
     /// positioned it in font units, as HarfBuzz places them where nothing in
-    /// the font does: each base's marks against its box. `adjust`: a mark
-    /// zeroed and left in place moves back by its advance, as HarfBuzz
-    /// moves one in a font without `GPOS` (and without `morx`).
-    pub(super) fn position(&self, font: &Font<'_>, glyphs: &mut [ShapedGlyph], adjust: bool) {
+    /// the font does: each base's marks against its box, or against the part
+    /// of it they go with, for a ligature the lookup engine formed of
+    /// `input` (the glyphs it was given, each with its feature mask;
+    /// `origin` gives, of a glyph's cluster, the index in `input` of the
+    /// glyph it comes from). `adjust`: a mark zeroed and left in place moves
+    /// back by its advance, as HarfBuzz moves one in a font without `GPOS`
+    /// (and without `morx`).
+    pub(super) fn position(
+        &self,
+        font: &Font<'_>,
+        glyphs: &mut [ShapedGlyph],
+        input: &[(u16, u32)],
+        origin: impl Fn(u32) -> usize,
+        adjust: bool,
+    ) {
         if !glyphs.iter().any(|g| self.mark(g.glyph_id).is_some()) {
             return;
         }
+        let parts = Parts::new(font, glyphs, input, origin);
         let mut base = 0;
         while base < glyphs.len() {
             let mut end = base + 1;
@@ -804,7 +819,7 @@ impl Fallback {
                 end += 1;
             }
             if end - base >= 2 && self.mark(glyphs[base].glyph_id).is_none() {
-                self.around_base(font, glyphs, base, end, adjust);
+                self.around_base(font, glyphs, base, end, &parts, adjust);
             }
             base = end;
         }
@@ -818,10 +833,12 @@ impl Fallback {
         glyphs: &mut [ShapedGlyph],
         base: usize,
         end: usize,
+        parts: &Parts,
         adjust: bool,
     ) {
         let base_glyph = glyphs[base];
-        let Some(mut base_extents) = self.base_extents(font, base_glyph.glyph_id) else {
+        let extents = self.base_extents(font, base_glyph.glyph_id, base_glyph.x_offset);
+        let Some(mut base_extents) = extents else {
             // No box: the marks lose their room, and go home.
             for g in &mut glyphs[base + 1..end] {
                 if self.mark(g.glyph_id).is_some_and(|m| m.nonspacing) {
@@ -834,20 +851,41 @@ impl Fallback {
             return;
         };
         base_extents.y_bearing += base_glyph.y_offset;
+        // The parts of a ligature, where it is one.
+        let ligature = parts.of(base);
         // Back from the pen after the base to it.
         let (mut x_offset, mut y_offset) = (-base_glyph.x_advance, -base_glyph.y_advance);
+        let mut last_part = None;
         let mut last_class = 255;
+        let mut part = base_extents;
         let mut cluster = base_extents;
-        for g in &mut glyphs[base + 1..end] {
+        for (i, g) in glyphs.iter_mut().enumerate().take(end).skip(base + 1) {
             let class = self.mark(g.glyph_id).map_or(0, |m| m.class);
             if class == 0 {
                 x_offset -= g.x_advance;
                 y_offset -= g.y_advance;
                 continue;
             }
+            if let Some(ligature) = ligature {
+                // The part the mark goes with: the one it follows, the
+                // last for a mark after the ligature.
+                let n = ligature.len() as i32;
+                let at = parts.origin[i];
+                let this = ligature
+                    .partition_point(|&k| k < at)
+                    .clamp(1, ligature.len())
+                    - 1;
+                if last_part != Some(this) {
+                    last_part = Some(this);
+                    last_class = 255;
+                    part = base_extents;
+                    part.x_bearing += this as i32 * part.width / n;
+                    part.width /= n;
+                }
+            }
             if last_class != class {
                 last_class = class;
-                cluster = base_extents;
+                cluster = part;
             }
             if let Some(mark) = self.mark_extents(font, g.glyph_id) {
                 place(g, &mut cluster, mark, class, font.units_per_em());
@@ -857,6 +895,83 @@ impl Fallback {
             g.x_offset += x_offset;
             g.y_offset += y_offset;
         }
+    }
+}
+
+/// The ligatures among a run's positioned glyphs, the lookup engine having
+/// formed them of the glyphs it was given, as HarfBuzz numbers their parts
+/// (`ligate_input`): a ligature takes the place of the glyph it starts
+/// with, the glyphs it was formed of after that one are gone, and a mark it
+/// stepped over stays, after it. A ligature of a letter and the marks
+/// after it, or of marks, is none (HarfBuzz gives those no parts).
+struct Parts {
+    /// The index of the input glyph each positioned glyph comes from.
+    origin: Vec<usize>,
+    /// The ligatures: the index of each among the positioned glyphs, and
+    /// where its parts start and end in `starts`.
+    ligatures: Vec<(usize, usize, usize)>,
+    /// Each ligature's parts: the index of the input glyph each starts
+    /// with, in order.
+    starts: Vec<usize>,
+}
+
+impl Parts {
+    fn new(
+        font: &Font<'_>,
+        glyphs: &[ShapedGlyph],
+        input: &[(u16, u32)],
+        origin: impl Fn(u32) -> usize,
+    ) -> Parts {
+        let origin: Vec<usize> = glyphs.iter().map(|g| origin(g.cluster)).collect();
+        let mut parts = Parts {
+            ligatures: Vec::new(),
+            starts: Vec::new(),
+            origin,
+        };
+        let mut kept = vec![false; input.len()];
+        for &at in &parts.origin {
+            if let Some(k) = kept.get_mut(at) {
+                *k = true;
+            }
+        }
+        if !kept.contains(&false) {
+            // Nothing was taken into a ligature.
+            return parts;
+        }
+        let is_mark = |k: usize| font.is_mark_glyph(input[k].0);
+        for (i, &at) in parts.origin.iter().enumerate() {
+            if at >= input.len() || is_mark(at) {
+                continue;
+            }
+            // The glyphs gone after it, up to the next letter kept, are
+            // what it was formed of.
+            let start = parts.starts.len();
+            parts.starts.push(at);
+            let mut letters = false;
+            for (k, &kept) in kept.iter().enumerate().skip(at + 1) {
+                match kept {
+                    true if is_mark(k) => continue,
+                    true => break,
+                    false => {
+                        parts.starts.push(k);
+                        letters |= !is_mark(k);
+                    }
+                }
+            }
+            if letters {
+                parts.ligatures.push((i, start, parts.starts.len()));
+            } else {
+                parts.starts.truncate(start);
+            }
+        }
+        parts
+    }
+
+    /// The parts of the positioned glyph `i`, where it is a ligature.
+    fn of(&self, i: usize) -> Option<&[usize]> {
+        let at = self.ligatures.binary_search_by_key(&i, |l| l.0).ok()?;
+        let (_, start, end) = self.ligatures[at];
+        Some(&self.starts[start..end])
     }
 }
 

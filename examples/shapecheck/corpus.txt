@@ -38,6 +38,12 @@ ko-tone-jamo: \u{1100}\u{1161}\u{11A8}〮노래〯
 ko-tone-alone: 〮
 ko-tone-no-syllable: \u{1100}〮가〮〮
 ko-marks: 가\u{301}\u{323}
+# Marks in fonts with no GPOS, placed by their class over their letter's
+# advance, a sixteenth of an em away, stacked.
+[NotoSansBamum-Regular.ttf]
+bamum-marks: ꚠ\u{A6F0}ꚡ\u{A6F1}ꚢ\u{A6F0}\u{A6F1}
+[NotoSansCanadianAboriginal-Regular.ttf]
+cans-marks: ᐊ\u{307}ᐱ\u{307}ᑕ\u{307}\u{307}
 
 # Greek and Cyrillic.
 [DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]

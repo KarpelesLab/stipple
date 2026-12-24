@@ -629,7 +629,9 @@ below):
   right edge (a double accent over the end of the letter), a sixteenth of
   an em above the top of its box (moved down by half only where the mark
   is drawn higher than that) or below its bottom, each mark of a class on
-  the one before. The boxes are those of the `glyf` headers, read once per
+  the one before. On a ligature a mark goes over the part it follows (the
+  last for a mark after the ligature), the ligature's advance cut into as
+  many parts. The boxes are those of the `glyf` headers, read once per
   face. A mark that loses its advance and isn't placed moves back by it,
   as HarfBuzz moves one in a font with neither `GPOS` nor `morx`. Not in
   Thai, Lao, Khmer and Hangul, nor the Indic scripts, Myanmar and the
@@ -1183,9 +1185,8 @@ Emoji 17.0.
   and a mark the font lacks is drawn as its `.notdef`, which takes room,
   where HarfBuzz places it as a mark. Marks are placed by fallback against
   each glyph's box in its `glyf` table: in a font with `CFF` outlines and
-  no `GPOS` (on macOS 26, LastResort) they stay where they are drawn; on a
-  ligature they go over it whole, where HarfBuzz puts them on the part
-  they follow. Core Text places the marks of such fonts by a rule of its
+  no `GPOS` (on macOS 26, LastResort) they stay where they are drawn.
+  Core Text places the marks of such fonts by a rule of its
   own, which stipple doesn't follow: centered as HarfBuzz centers them, but
   further from the letter (a fifth of the x-height from a lowercase
   letter, an eighth of the cap height from a capital, where HarfBuzz

@@ -683,6 +683,48 @@ fn a_mark_in_a_ligature_goes_on_the_part_it_follows() {
     assert_eq!((run[1].x_offset, run[1].y_offset), (10.0 - 80.0, -70.0));
 }
 
+/// The advance, offsets and glyphs of `text`'s last glyph in `font`, at an
+/// em of 1000 pixels (one a font unit), and its glyphs.
+fn last_mark(font: &Font, text: &str) -> (Vec<u16>, (f32, f32, f32)) {
+    let run = font.shaped(text, 1000.0);
+    let ids = run.iter().map(|g| g.glyph_id).collect();
+    let g = run.last().expect("glyphs");
+    (ids, (g.x_advance, g.x_offset, g.y_offset))
+}
+
+/// In a font with no `GPOS`, a mark after a ligature goes over the last of
+/// its parts, and one the ligature stepped over goes over the part it
+/// follows, as HarfBuzz places them by fallback, the ligature's advance cut
+/// into as many parts. A ligature of a letter and a mark has no parts.
+#[test]
+fn a_mark_placed_by_fallback_goes_over_its_part_of_a_ligature() {
+    let liga = |flag, parts: [u16; 2]| {
+        let lookup = ligature(parts[0], parts[1], 1);
+        let gsub = layout_table(b"DFLT", &[(b"liga", 4, flag, lookup)]);
+        font(['X', '\u{301}'], vec![(b"GSUB", gsub)])
+    };
+    // The acute (600 wide, no left bearing) centered over the second half
+    // of the 800 units of XX: 400 + (400 - 600) / 2 = 300 from the
+    // ligature's origin, the pen 800 past it; a sixteenth of an em over
+    // the ligature's top (700).
+    let letters = liga(0x0008, [1, 1]);
+    assert_eq!(
+        last_mark(&letters, "XX\u{301}"),
+        (vec![1, 2], (0.0, 300.0 - 800.0, -762.0))
+    );
+    // Stepped over (the lookup skips marks): over the first half.
+    assert_eq!(
+        last_mark(&letters, "X\u{301}X"),
+        (vec![1, 2], (0.0, -100.0 - 800.0, -762.0))
+    );
+    // A letter and a mark make no parts: over the whole.
+    let with_mark = liga(0, [1, 2]);
+    assert_eq!(
+        last_mark(&with_mark, "X\u{301}\u{301}"),
+        (vec![1, 2], (0.0, 100.0 - 800.0, -762.0))
+    );
+}
+
 /// A `trak` table, horizontal, with `tracks` (each its value and its
 /// tracking at each of `sizes`, in font units).
 fn trak(sizes: &[i32], tracks: &[(i32, &[i16])]) -> Vec<u8> {

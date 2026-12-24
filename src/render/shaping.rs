@@ -823,7 +823,14 @@ fn position(
             && !kind.rtl
             && kind.falls_back(tables)
         {
-            fallback.position(font, &mut shaped, adjust);
+            let origin = |cluster: u32| {
+                let at = cluster as usize;
+                from.as_ref().map_or(at, |from| from[at])
+            };
+            // Its ligatures' parts, but in a font with `morx`, which
+            // HarfBuzz shapes with it, giving its ligatures none.
+            let input = if plan.morx { &[][..] } else { glyphs };
+            fallback.position(font, &mut shaped, input, origin, adjust);
         }
     }
     if let Some(kerx) = kerx {
