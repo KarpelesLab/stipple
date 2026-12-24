@@ -342,7 +342,12 @@ fn cmap_glyph(cmap: &[u8], c: u32) -> Option<u32> {
 }
 
 /// Name `id` from a `name` table, preferring US English Windows (Unicode)
-/// records, then any Unicode record, then Mac Roman.
+/// records, then Unicode-platform and English Mac Roman ones, then Windows
+/// records in another language, then Mac Roman ones in another language.
+///
+/// English first, the name Core Text gives the family: Geeza Pro,
+/// Damascus, Al Bayan and four others on macOS have their English name in
+/// a Mac record alone, and Windows records in Arabic, Urdu or Hindi.
 fn name_string(table: &[u8], id: u16) -> Option<String> {
     let count = be16(table, 2)? as usize;
     let storage = be16(table, 4)? as usize;
@@ -371,15 +376,19 @@ fn name_string(table: &[u8], id: u16) -> Option<String> {
                     .iter()
                     .map(|c| u16::from_be_bytes(*c))
                     .collect();
-                let rank = if platform == 3 && language == 0x409 {
-                    0
-                } else {
-                    1
+                let rank = match (platform, language) {
+                    (3, 0x409) => 0,
+                    (0, _) => 1,
+                    _ => 2,
                 };
                 (rank, String::from_utf16_lossy(&units))
             }
-            // Mac Roman: ASCII is all a family name realistically needs.
-            (1, 0) => (2, raw.iter().map(|&b| b as char).collect()),
+            // Mac Roman, language 0 English: ASCII is all a family name
+            // realistically needs.
+            (1, 0) => (
+                if language == 0 { 1 } else { 3 },
+                raw.iter().map(|&b| b as char).collect(),
+            ),
             _ => continue,
         };
         if best.as_ref().is_none_or(|(r, _)| rank < *r) {
@@ -603,6 +612,57 @@ pub(crate) mod tests {
         );
         assert!(info.cff);
         assert_eq!(info.weight, 400);
+    }
+
+    /// A family named in English in a Mac record alone, and in other
+    /// languages in Windows ones, is the English name (Geeza Pro on macOS,
+    /// whose Windows records are in Urdu, Hindi and Arabic).
+    #[test]
+    fn the_english_name_wins_over_other_languages() {
+        // (platform, encoding, language, text) records of name 1.
+        let table = |records: &[(u16, u16, u16, &str)]| {
+            let mut head = Vec::new();
+            let mut strings: Vec<u8> = Vec::new();
+            for &(platform, encoding, language, text) in records {
+                let raw: Vec<u8> = if platform == 1 {
+                    text.bytes().collect()
+                } else {
+                    text.encode_utf16().flat_map(u16::to_be_bytes).collect()
+                };
+                for v in [
+                    platform,
+                    encoding,
+                    language,
+                    1,
+                    raw.len() as u16,
+                    strings.len() as u16,
+                ] {
+                    head.extend_from_slice(&v.to_be_bytes());
+                }
+                strings.extend(raw);
+            }
+            let mut out = Vec::new();
+            for v in [0u16, records.len() as u16, 6 + head.len() as u16] {
+                out.extend_from_slice(&v.to_be_bytes());
+            }
+            out.extend(head);
+            out.extend(strings);
+            out
+        };
+        let geeza = table(&[
+            (1, 0, 0, "Geeza Pro"),
+            (3, 1, 0x420, "\u{6AF}\u{6CC}\u{632}\u{627}"),
+            (3, 1, 0xC01, "\u{62C}\u{64A}\u{632}\u{629}"),
+        ]);
+        assert_eq!(name_string(&geeza, 1).as_deref(), Some("Geeza Pro"));
+        // US English Windows first, then the Unicode platform's.
+        let both = table(&[(1, 0, 0, "Mac"), (3, 1, 0x409, "Windows")]);
+        assert_eq!(name_string(&both, 1).as_deref(), Some("Windows"));
+        let unicode = table(&[(3, 1, 0x411, "\u{65E5}"), (0, 3, 0, "Unicode")]);
+        assert_eq!(name_string(&unicode, 1).as_deref(), Some("Unicode"));
+        // Another language's Windows name before a French Mac one.
+        let french = table(&[(1, 0, 2, "Nom"), (3, 1, 0x411, "\u{65E5}")]);
+        assert_eq!(name_string(&french, 1).as_deref(), Some("\u{65E5}"));
     }
 
     #[test]
