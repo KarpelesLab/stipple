@@ -161,9 +161,20 @@ How this was checked:
   Tamil, Georgian, Armenian, Ethiopic and Khmer greetings drawn through
   `Font::system_default()` with every letter a glyph (a script the machine
   has no font for is skipped; `STIPPLE_DUMP=dir` writes the picture).
-- Android: a screen of those scripts and a dozen more on the API 30, 33, 34
-  and 36 emulators, letters in every row. The `fonts.xml` and the fonts of
-  each were pulled and read on the host: every script the file lists (122
+- Android: `androiddemo` checks it as it starts
+  (`examples/androiddemo/scripts.rs`): Thai, Arabic, Hebrew, Devanagari,
+  Bengali, Tamil, Japanese and emoji drawn through
+  `Font::system_default()`, every letter a glyph, and the family each
+  script found logged. CI's emulator job requires that on API 30, 33 and
+  34, and keeps a screenshot of the same text (`android-scripts.png`).
+  It passed on local arm64 emulators of API 24, 30, 33 and 35 (December
+  2026), each finding Noto Sans Thai UI, Noto Naskh Arabic UI, Noto Sans
+  Hebrew, Noto Sans Devanagari UI, Noto Sans Bengali UI, Noto Sans Tamil
+  UI, Noto Sans CJK SC and Noto Color Emoji (the flags from Noto Color
+  Emoji Flags on 33 and 35). Before it, a screen of those scripts and a
+  dozen more on the API 30, 33, 34 and 36 emulators, letters in every row,
+  looked at by hand. The `fonts.xml` and the fonts of each were pulled and
+  read on the host: every script the file lists (122
   on API 33, 34 and 36) resolves to an installed family, but for Javanese
   on API 30, whose file names a `.ttf` where the image has an `.otf`; the
   search finds that one, and alone picks a family the file lists for 121
@@ -406,8 +417,24 @@ glyphs are picked, not where they go: a letter and its accent aren't
 composed into the font's one glyph, Arabic joins through presentation forms,
 Hebrew points aren't reordered, some Devanagari, Tamil and Myanmar clusters.
 Unit tests build fonts with these tables by hand, and measure the system's
-CJK and Thai fonts where there are any. Not run on macOS, Windows or
-Android, beyond those unit tests on the CI that has them.
+CJK and Thai fonts where there are any. Not run on macOS or Windows,
+beyond those unit tests on the CI that has them.
+
+On Android: drawn on the API 33 emulator, a Thai mark was stacked on the
+marks of the letter before it (in ที่นี่ the vowel and tone mark of นี่ sat
+over the ท). `oxideav-ttf` looks back for the mark to stack one on with
+the lookup's own flags, and Noto Sans Thai's mark-to-mark lookup skips
+bases, so the search went past the mark's own consonant. Stipple now
+clears those flags in the copy of the font's tables it shapes with: the
+search ends at the base, as HarfBuzz's does. Shaped on the host against
+`hb-shape` with the fonts pulled from the API 33 and 35 emulators, the
+Thai (Noto Sans Thai UI and Noto Sans Thai), Arabic, Hebrew, Bengali,
+Tamil and Japanese lines `androiddemo` draws then get HarfBuzz's glyphs
+and positions, and Devanagari's differs in one glyph (the short i's width
+variant); API 30's Thai, Arabic, Hebrew and CJK fonts give the same. On
+the API 24, 30, 33 and 35 emulators `androiddemo`'s self-test (above),
+which checks Thai marks over their consonant and full-width punctuation
+an em wide among the rest, passes, and the screenshots show it.
 
 Emoji and other color glyphs draw in their own colors in every format the
 system fonts use: `sbix` bitmaps (Apple Color Emoji), `CBDT` bitmaps (Noto

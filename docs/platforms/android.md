@@ -285,6 +285,12 @@ installed` and `network callback registered`:
   offline. With the permission added (tried on API 25) it stays online with
   `constrained=true`, as on later releases.
 
+Run again later that month, one launch on a local API 24 emulator
+(`default`, arm64): `host view installed` and `network callback
+registered` in the log, both dex files compiled by `dex2oat` into
+`code_cache/stipple/opt/`, no `can't load`; the scripts self-test (see
+[Fonts](#fonts)) passed there too.
+
 Not run on Android 7: `test-input.sh` (its drags use `adb shell input
 motionevent`, which Android 7 doesn't have; one slow `input swipe` from the
 greeting gave the same `lifted drag started` and `drop read` lines as on API
@@ -810,12 +816,38 @@ boot). Flags come from
 `NotoColorEmojiFlags.ttf` on Android 13 and later. See
 [fonts](../fonts.md#a-scripts-family).
 
-Seen on the API 30, 33, 34 and 36 emulators: a screen of Arabic, Hebrew,
-Thai, Hindi, Bengali, Tamil, Georgian, Armenian, Amharic, Khmer, Japanese,
-Korean, Chinese, Cherokee, Inuktitut, Tifinagh, Syriac, Javanese, Burmese,
-Lao, Sinhala and Tibetan text, and a flag, drew letters in every row, where
-Arabic and Thai were boxes before. This was a throwaway app looked at by
-hand: no CI job draws it, and no phone has.
+`androiddemo` checks this as it starts, on a thread of its own
+([`scripts.rs`](../../examples/androiddemo/scripts.rs)), through the
+default font: every letter of a line of Thai, Arabic, Hebrew, Devanagari,
+Bengali, Tamil and Japanese is a glyph; Thai vowels and tone marks take no
+room and are drawn over their consonant, after other marked letters too, a
+tone mark over an upper vowel above it and over SARA AM's ring; `。、「」：（）`
+are an em wide and `「` is drawn in its own em; Arabic letters join, and a
+right-to-left line with a Latin word inside runs the right way; a flag is
+one color glyph; Japanese wraps between characters in a narrow box, no
+line starting with `。`, `、` or `」`. It logs `androiddemo: scripts
+self-test ok`, or `FAILED:` and what failed, with the family each script
+found. Its *Scripts* chip shows the same text. `test-on-device.sh`
+requires the line, so CI's emulator job does on API 30, 33 and 34, and
+saves the page's screenshot as `android-scripts.png`.
+
+Run locally (December 2026, arm64 emulators): `test-on-device.sh`
+passed, these two parts with it, in quick mode on API 30 (`google_apis`),
+33 and 35 (Pixel 7 Pro, `google_apis_playstore`) and in full mode on API
+33, and the self-test passed in one launch on API 24. Each found Noto Sans Thai UI, Noto Naskh
+Arabic UI, Noto Sans Hebrew, Noto Sans Devanagari UI, Noto Sans Bengali
+UI, Noto Sans Tamil UI, Noto Sans CJK SC (for English, the emulators'
+language) and Noto Color Emoji, and for flags Noto Color Emoji Flags on 33
+and 35. The screenshots, looked at, show what the self-test checks. On API
+33 they first showed some Thai marks stacked on the marks of the letter
+before (ที่นี่, เข้าสู่ระบบ, ชื่อผู้ใช้), which is fixed (see
+[fonts](../fonts.md#ligatures-and-color-glyphs)). Before that, a screen of
+Arabic, Hebrew, Thai, Hindi, Bengali, Tamil, Georgian, Armenian, Amharic,
+Khmer, Japanese, Korean, Chinese, Cherokee, Inuktitut, Tifinagh, Syriac,
+Javanese, Burmese, Lao, Sinhala and Tibetan text, and a flag, drew letters
+in every row on the API 30, 33, 34 and 36 emulators, where Arabic and Thai
+were boxes before: a throwaway app looked at by hand. No phone has run
+either.
 
 `fonts.xml` is not an API: its header warns against reading it, and on
 Android 16 calls it deprecated in favour of `ASystemFontIterator` and
