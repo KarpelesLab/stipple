@@ -555,15 +555,14 @@ pub(super) fn split_lookalikes(chars: &mut Vec<char>) {
 /// A run of a USE script (normalized), shaped as HarfBuzz's Universal
 /// Shaping Engine shapes it: each syllable drawn by the first face that
 /// has its first character, a dotted circle put in a syllable that has no
-/// base where that face has one. A face with `morx` and no `GSUB` is
-/// shaped through its `morx`.
+/// base where that face has one. A face with `morx` (Apple's Sinhala MN,
+/// whatever else it has) is shaped through its `morx`, as HarfBuzz shapes
+/// it (see [`super::FaceShaping::morx`]); a run such faces draw alone
+/// doesn't come here.
 ///
 /// `None` where the face that draws the run's first letter lists the
 /// script's substitutions under the default script or Latin, which
-/// HarfBuzz shapes with its default shaper, as the caller does; and where
-/// it has `morx` as well as `GSUB` (Apple's Sinhala MN), which HarfBuzz
-/// shapes through its `morx`, with no shaper of the script, and stipple
-/// through its `GSUB` (see [`super::FaceShaping::morx`]), as before.
+/// HarfBuzz shapes with its default shaper, as the caller does.
 pub(super) fn shape(
     chain: &FaceChain,
     piece: &str,
@@ -582,10 +581,9 @@ pub(super) fn shape(
     let (idx, _) = faces.first_with(letter)?;
     let info = faces.info(idx);
     let default = info.with_font(chain.face(idx), |font| {
-        (info.marks.morx && info.morx.is_none())
-            || Tables::of(font, kind)
-                .gsub
-                .is_some_and(|(tag, _)| matches!(&tag, b"DFLT" | b"latn"))
+        Tables::of(font, kind)
+            .gsub
+            .is_some_and(|(tag, _)| matches!(&tag, b"DFLT" | b"latn"))
     })?;
     if default {
         return None;
