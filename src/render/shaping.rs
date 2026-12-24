@@ -69,6 +69,8 @@ use std::sync::{Arc, Mutex};
 mod indic;
 #[path = "joining.rs"]
 mod joining;
+#[path = "normalize.rs"]
+mod normalize;
 
 /// The default-on substitution features applied to the whole of a run,
 /// stage by stage, each stage's lookups (of whatever type) in the font's
@@ -835,11 +837,28 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
     }
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::with_capacity(chars.len());
+    let mut faces = Faces::new(chain);
     let mut at = 0;
     for run in script_runs(&chars) {
         let len: usize = chars[run.start..run.end].iter().map(|c| c.len_utf8()).sum();
         let piece = &text[at..at + len];
         at += len;
+        // Thai SARA AM split, then the run normalized for its fonts, as
+        // HarfBuzz does before it looks at the font's lookups.
+        let split = match run.script {
+            Script::Thai | Script::Lao => {
+                split_sara_am(piece, |am, parts| has_parts(chain, am, &parts))
+            }
+            _ => None,
+        };
+        let normalized = match &split {
+            Some(split) => {
+                normalize::normalize(&split.chars().collect::<Vec<_>>(), run.script, &mut faces)
+            }
+            None => normalize::normalize(&chars[run.start..run.end], run.script, &mut faces),
+        }
+        .map(String::from_iter);
+        let piece = normalized.as_deref().or(split.as_deref()).unwrap_or(piece);
         if run.script == Script::Myanmar
             && let Some(mut run) = shape_myanmar(chain, piece, size_px)
         {
@@ -858,18 +877,6 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             out.append(&mut run);
             continue;
         }
-        let split = match run.script {
-            Script::Thai | Script::Lao => {
-                split_sara_am(piece, |am, parts| has_parts(chain, am, &parts))
-            }
-            Script::Bengali
-            | Script::Oriya
-            | Script::Tamil
-            | Script::Malayalam
-            | Script::Sinhala => split_vowels(piece, |whole, parts| has_parts(chain, whole, parts)),
-            _ => None,
-        };
-        let piece = split.as_deref().unwrap_or(piece);
         // The chain's own mapping, after its Arabic joining, Indic
         // reordering and keeping marks with their base. It positions the
         // glyphs too, which is thrown away: so only for text that needs it.
@@ -1097,50 +1104,6 @@ fn has_parts(chain: &FaceChain, whole: char, parts: &[char]) -> bool {
         .find(|face| has_glyph(face, whole))
         .or_else(|| faces().find(|face| parts.first().is_some_and(|&c| has_glyph(face, c))))
         .is_some_and(|face| parts.iter().all(|&c| has_glyph(face, c)))
-}
-
-/// The vowel signs of Bengali, Oriya, Tamil, Malayalam and Sinhala written
-/// in two or three parts, as Unicode decomposes them: the
-/// part drawn before the consonant (Sinhala's KOMBUVA U+0DD9) is then moved
-/// there by the chain's reordering, and the font joins the others to the
-/// consonant. What HarfBuzz and Uniscribe do before they look at the font;
-/// whole, the sign is a glyph of its own, often drawn on a dotted circle.
-fn vowel_parts(c: char) -> Option<&'static [char]> {
-    Some(match c {
-        '\u{09CB}' => &['\u{09C7}', '\u{09BE}'],
-        '\u{09CC}' => &['\u{09C7}', '\u{09D7}'],
-        '\u{0B48}' => &['\u{0B47}', '\u{0B56}'],
-        '\u{0B4B}' => &['\u{0B47}', '\u{0B3E}'],
-        '\u{0B4C}' => &['\u{0B47}', '\u{0B57}'],
-        '\u{0BCA}' => &['\u{0BC6}', '\u{0BBE}'],
-        '\u{0BCB}' => &['\u{0BC7}', '\u{0BBE}'],
-        '\u{0BCC}' => &['\u{0BC6}', '\u{0BD7}'],
-        '\u{0D4A}' => &['\u{0D46}', '\u{0D3E}'],
-        '\u{0D4B}' => &['\u{0D47}', '\u{0D3E}'],
-        '\u{0D4C}' => &['\u{0D46}', '\u{0D57}'],
-        '\u{0DDA}' => &['\u{0DD9}', '\u{0DCA}'],
-        '\u{0DDC}' => &['\u{0DD9}', '\u{0DCF}'],
-        '\u{0DDD}' => &['\u{0DD9}', '\u{0DCF}', '\u{0DCA}'],
-        '\u{0DDE}' => &['\u{0DD9}', '\u{0DDF}'],
-        _ => return None,
-    })
-}
-
-/// `piece` with its [two-part vowel signs](vowel_parts) as their parts,
-/// each where `has_parts` says, of the sign and its parts, that the font
-/// drawing it has them. `None` when it has no such sign.
-fn split_vowels(piece: &str, has_parts: impl Fn(char, &[char]) -> bool) -> Option<String> {
-    if !piece.chars().any(|c| vowel_parts(c).is_some()) {
-        return None;
-    }
-    let mut out = String::with_capacity(piece.len() + 8);
-    for c in piece.chars() {
-        match vowel_parts(c) {
-            Some(parts) if has_parts(c, parts) => out.extend(parts),
-            _ => out.push(c),
-        }
-    }
-    Some(out)
 }
 
 /// Whether `face` has a glyph for `c`.
@@ -1466,6 +1429,39 @@ impl<'a> Faces<'a> {
     }
 }
 
+impl normalize::Fonts for Faces<'_> {
+    fn font_for(&mut self, c: char) -> Option<u16> {
+        self.first_with(c).map(|(idx, _)| idx)
+    }
+
+    fn has(&mut self, font: u16, c: char) -> bool {
+        self.glyph(font, c).is_some()
+    }
+
+    /// Whether the face's `GPOS` has `mark` under the script it positions
+    /// Hebrew by (HarfBuzz's `has_gpos_mark`).
+    fn places_hebrew_marks(&mut self, font: u16) -> bool {
+        const HEBREW: RunKind = RunKind {
+            tags: &[*b"hebr"],
+            rtl: true,
+            spacing_marks: false,
+            order: Order::Common,
+        };
+        let info = self.info(font);
+        info.with_font(self.chain.face(font), |f| {
+            let script = Tables::of(f, HEBREW).gpos;
+            f.gpos_features_for_script(script, None)
+                .iter()
+                .any(|feature| feature.tag == *b"mark")
+        })
+        .unwrap_or(false)
+    }
+
+    fn shaped_by_morx(&mut self, font: u16) -> bool {
+        self.info(font).morx.is_some()
+    }
+}
+
 /// Whether `c` has no glyph of its own to show (a joiner, a selector, a
 /// direction mark): hidden after shaping, as HarfBuzz hides it.
 fn is_ignorable(c: char) -> bool {
@@ -1673,9 +1669,9 @@ fn shape_joining(
     Some(out)
 }
 
-/// A run of Telugu or Kannada, its characters mapped to glyphs here (a
-/// vowel sign written in two parts split into them where the font has
-/// them, a dotted circle put before a vowel sign with no consonant), cut
+/// A run of Telugu or Kannada (normalized: a vowel sign written in two
+/// parts split into them where the font has them), its characters mapped to
+/// glyphs here (a dotted circle put before a vowel sign with no consonant), cut
 /// into syllables and shaped as HarfBuzz shapes them ([`indic`]). Each
 /// syllable is drawn by the first face that has its first character.
 fn shape_indic(
@@ -1685,14 +1681,7 @@ fn shape_indic(
     size_px: f32,
 ) -> Option<Vec<PositionedGlyph>> {
     let mut faces = Faces::new(chain);
-    let src: Vec<char> = piece.chars().collect();
-    let src_faces = map_chars(&mut faces, &src);
-    let mut chars: Vec<char> = Vec::with_capacity(src.len() + 4);
-    for (&c, &(idx, _)) in src.iter().zip(&src_faces) {
-        if !indic::decompose(c, &mut |p| faces.glyph(idx, p).is_some(), &mut chars) {
-            chars.push(c);
-        }
-    }
+    let mut chars: Vec<char> = piece.chars().collect();
     let mut props: Vec<(u8, u8)> = chars.iter().map(|&c| indic::props(c)).collect();
     let mut cuts = indic::syllables(&props.iter().map(|p| p.0).collect::<Vec<_>>());
     // A dotted circle before a syllable that has no base, as HarfBuzz puts

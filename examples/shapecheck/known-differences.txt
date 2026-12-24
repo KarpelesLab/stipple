@@ -10,31 +10,8 @@
 # 20230817, fonts-noto-color-emoji 2.047, fonts-dejavu-core 2.37,
 # fonts-liberation 2.1.5), which CI installs.
 
-# A letter and its accent, written apart, aren't composed into the font's
-# glyph for both, as HarfBuzz composes them.
-DejaVuSans.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
-DejaVuSerif.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
-LiberationSans-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
-LiberationSerif-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
-NotoSans-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
-NotoSerif-Regular.ttf latin-combining glyphs e + U+0301 and the like stay two glyphs where the font has é
+# An accent stacked on another where the font has no anchor for the pair.
 LiberationSans-Regular.ttf latin-stacked positions the acute over x̄ is moved (-249,-10); HarfBuzz finds no anchor for it there and leaves it
-
-# Hebrew points stay in the text's order (HarfBuzz reorders them by its own
-# classes) and aren't composed into the font's presentation forms (U+FB2A
-# and the like), which DejaVu and Liberation draw with.
-DejaVuSans.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
-DejaVuSans.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
-LiberationSans-Regular.ttf he-bereshit glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
-LiberationSans-Regular.ttf he-points glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
-LiberationSerif-Regular.ttf he-bereshit glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
-LiberationSerif-Regular.ttf he-points glyphs Hebrew points not composed into the font's presentation forms (U+FB2A ...)
-NotoRashiHebrew-Regular.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
-NotoRashiHebrew-Regular.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
-NotoSansHebrew-Regular.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
-NotoSansHebrew-Regular.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
-NotoSerifHebrew-Regular.ttf he-bereshit glyphs Hebrew points not reordered as HarfBuzz reorders them
-NotoSerifHebrew-Regular.ttf he-points glyphs Hebrew points not reordered as HarfBuzz reorders them
 
 # Indic and Khmer clusters.
 NotoSansDevanagari-Regular.ttf hi-reph glyphs the reph (र्) isn't moved after the consonant it is drawn over
@@ -46,8 +23,3 @@ NotoSansMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's c
 NotoSerifMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's conjunct; HarfBuzz keeps SA, a visible virama and KA
 NotoSansKhmer-Regular.ttf km-kingdom glyphs the subscript RO (្រ) isn't moved before its consonant
 NotoSerifKhmer-Regular.ttf km-kingdom glyphs the subscript RO (្រ) isn't moved before its consonant
-
-# Conjoining jamo aren't composed into their syllable (HarfBuzz composes
-# ᄀ ᅡ ᆨ into 각): three glyphs a full em each.
-NotoSansCJK-Regular.ttc:1 ko-jamo glyphs conjoining jamo not composed into the syllable they spell
-NotoSerifCJK-Regular.ttc:1 ko-jamo glyphs conjoining jamo not composed into the syllable they spell

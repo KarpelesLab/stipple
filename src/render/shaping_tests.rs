@@ -71,11 +71,14 @@ fn gdef() -> Vec<u8> {
 
 /// A font of two glyphs, each 800 of its 1000 units wide: `chars[0]`
 /// glyph 1 and `chars[1]` glyph 2, with `tables` added.
-fn font(chars: [char; 2], tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Font {
-    // Faces are cached by their size and leading bytes: a name of its own
-    // length for each font.
+fn font(chars: [char; 2], mut tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Font {
+    // Faces are cached by their size and leading bytes (their table
+    // directory, and little of their `cmap`): a name of its own length for
+    // each font, and a table of its own length that no other test's fonts
+    // have, or one with the same name length elsewhere is taken for it.
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tables.push((b"shpt", vec![0; n]));
     Font::from_bytes(ttf_with(
         &format!("Shaping {}", "x".repeat(n)),
         chars,
@@ -444,28 +447,6 @@ fn myanmar_syllables_are_put_in_drawing_order() {
     assert_eq!(syllables("ကမ္ဘာ ၁"), ["က", "မ\u{1039}ဘာ", " ", "၁"]);
 }
 
-/// Two-part vowel signs as their parts, where the font has them (Sinhala's
-/// O drawn as KOMBUVA, AELA-PILLA and AL-LAKUNA).
-#[test]
-fn two_part_vowel_signs_are_split() {
-    let all = |_: char, _: &[char]| true;
-    assert_eq!(
-        split_vowels("බෝ", all).as_deref(),
-        Some("බ\u{0DD9}\u{0DCF}\u{0DCA}")
-    );
-    assert_eq!(
-        split_vowels("பொ", all).as_deref(),
-        Some("ப\u{0BC6}\u{0BBE}")
-    );
-    assert_eq!(
-        split_vowels("বো", all).as_deref(),
-        Some("ব\u{09C7}\u{09BE}")
-    );
-    assert_eq!(split_vowels("ବା", all), None, "no two-part sign");
-    // Whole, where the font lacks a part.
-    assert_eq!(split_vowels("බෝ", |_, _| false).as_deref(), Some("බෝ"));
-}
-
 /// An installed font file, or `None` (and a note) without it.
 fn system_file(path: &str) -> Option<Font> {
     let found = Font::from_file(path).ok();
@@ -786,4 +767,50 @@ fn a_vowel_sign_alone_is_drawn_on_the_dotted_circle_of_its_font() {
     assert_eq!(faces, [(1, 1), (1, 2)], "both from the fallback");
     let without = font(['క', '\u{C3F}'], Vec::new());
     assert_eq!(ids(&without, "\u{C3F}"), [2]);
+}
+
+/// A letter and its accent written apart are drawn with the font's glyph
+/// for both, as HarfBuzz draws them (macOS gives file names so, and some
+/// input methods type so); a font without that glyph draws the two.
+#[test]
+fn a_letter_and_its_accent_are_composed_where_the_font_has_both() {
+    let composed = font(['e', 'é'], Vec::new());
+    assert_eq!(ids(&composed, "e\u{301}"), [2]);
+    assert_eq!(ids(&composed, "é"), [2]);
+    let apart = font(['e', '\u{301}'], Vec::new());
+    assert_eq!(ids(&apart, "e\u{301}"), [1, 2]);
+    // Two accents typed in either order: the dot below first, composed
+    // with the letter (ệ is ẹ and a circumflex, and the font lacks it).
+    let dotted = font(['e', 'ẹ'], Vec::new());
+    assert_eq!(ids(&dotted, "e\u{323}\u{302}"), [2, 0]);
+    assert_eq!(ids(&dotted, "e\u{302}\u{323}"), [2, 0]);
+}
+
+/// Hebrew points in HarfBuzz's order, SHIN DOT before QAMATS whichever is
+/// typed first; composed into the presentation form for the letter and the
+/// dot (U+FB2A) in a font that doesn't place its marks, and not in one
+/// that does.
+#[test]
+fn hebrew_points_are_ordered_and_composed_as_harfbuzz_does() {
+    let points = font(['\u{5B8}', '\u{5C1}'], Vec::new());
+    assert_eq!(ids(&points, "\u{5E9}\u{5B8}\u{5C1}"), [0, 2, 1]);
+    assert_eq!(ids(&points, "\u{5E9}\u{5C1}\u{5B8}"), [0, 2, 1]);
+    let forms = font(['\u{5E9}', '\u{FB2A}'], Vec::new());
+    assert_eq!(ids(&forms, "\u{5E9}\u{5C1}"), [2]);
+    let gpos = layout_table(
+        b"hebr",
+        &[(b"mark", 4, 0, mark_to_base(1, 2, (400, 700), (100, 0)))],
+    );
+    let placed = font(['\u{5E9}', '\u{FB2A}'], vec![(b"GPOS", gpos)]);
+    assert_eq!(ids(&placed, "\u{5E9}\u{5C1}"), [1, 0]);
+}
+
+/// Conjoining jamo are drawn as the syllable they spell where the font has
+/// it (ᄀ ᅡ ᆨ as 각), as HarfBuzz composes them.
+#[test]
+fn conjoining_jamo_are_composed_into_their_syllable() {
+    let syllable = font(['\u{1100}', '각'], Vec::new());
+    assert_eq!(ids(&syllable, "\u{1100}\u{1161}\u{11A8}"), [2]);
+    let jamo = font(['\u{1100}', '\u{1161}'], Vec::new());
+    assert_eq!(ids(&jamo, "\u{1100}\u{1161}"), [1, 2]);
 }

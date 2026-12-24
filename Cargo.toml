@@ -122,6 +122,10 @@ compcol = { version = "0.8.3", default-features = false, features = ["alloc", "l
 # The emjc decoder is tested on every system, with bitmaps compressed by
 # compcol's LZFSE encoder.
 compcol = { version = "0.8.3", default-features = false, features = ["alloc", "lzfse"] }
+# `intl`'s normalization, which the tests check shaping's own tables of
+# Unicode's canonical mappings and combining classes against (the library
+# leaves it out: it would link its compatibility mappings too).
+intl = { version = "0.4", default-features = false, features = ["full", "normalization"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Only the multi-threaded scheduler; apps enable the drivers they use (net, time,

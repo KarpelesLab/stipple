@@ -202,42 +202,6 @@ fn matra_position(c: char, side: u8) -> u8 {
     }
 }
 
-/// The canonical decomposition of a vowel sign written in two parts.
-fn decomposition(c: char) -> Option<(char, char)> {
-    Some(match c {
-        '\u{0C48}' => ('\u{0C46}', '\u{0C56}'),
-        '\u{0CC0}' => ('\u{0CBF}', '\u{0CD5}'),
-        '\u{0CC7}' => ('\u{0CC6}', '\u{0CD5}'),
-        '\u{0CC8}' => ('\u{0CC6}', '\u{0CD6}'),
-        '\u{0CCA}' => ('\u{0CC6}', '\u{0CC2}'),
-        '\u{0CCB}' => ('\u{0CCA}', '\u{0CD5}'),
-        _ => return None,
-    })
-}
-
-/// Push the parts of `c`, a vowel sign written in two (or three) parts,
-/// onto `out`, as far as `has` says the font has them: what HarfBuzz's
-/// normalization does for these scripts, which always splits such a sign
-/// where the font can draw its parts (and never joins them again).
-/// `false`, pushing nothing, where it can't be split.
-pub(super) fn decompose(c: char, has: &mut impl FnMut(char) -> bool, out: &mut Vec<char>) -> bool {
-    let Some((a, b)) = decomposition(c) else {
-        return false;
-    };
-    if !has(b) {
-        return false;
-    }
-    if decompose(a, has, out) {
-        out.push(b);
-        return true;
-    }
-    if has(a) {
-        out.extend([a, b]);
-        return true;
-    }
-    false
-}
-
 /// `cats` cut into syllables: each one's end (exclusive) and kind, as
 /// HarfBuzz's syllable machine cuts them (the longest match at each place,
 /// the first kind listed on a tie).
@@ -943,19 +907,5 @@ mod tests {
         let mut gl = syllable("ర్మ");
         initial_reordering(&mut gl, &TELUGU, &would);
         assert_ne!(gl[0].pos, RA_TO_BECOME_REPH);
-    }
-
-    #[test]
-    fn two_part_vowel_signs_split_where_the_font_has_the_parts() {
-        let mut out = Vec::new();
-        assert!(decompose('\u{0CCB}', &mut |_| true, &mut out));
-        assert_eq!(out, ['\u{0CC6}', '\u{0CC2}', '\u{0CD5}']);
-        out.clear();
-        // Without O's first parts: O and the length mark.
-        assert!(decompose('\u{0CCB}', &mut |c| c != '\u{0CC6}', &mut out));
-        assert_eq!(out, ['\u{0CCA}', '\u{0CD5}']);
-        out.clear();
-        assert!(!decompose('\u{0C48}', &mut |c| c != '\u{0C56}', &mut out));
-        assert!(out.is_empty());
     }
 }
