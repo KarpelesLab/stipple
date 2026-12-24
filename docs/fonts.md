@@ -681,7 +681,9 @@ in. Both are cached, so a screen of emoji isn't rebuilt every frame.
 An `sbix` glyph comes from the smallest strike at least as big as the
 pixels per em it is drawn at that has it, else from the biggest that has
 it, as Core Text picks (Apple Color Emoji lacks some glyphs in most of its
-strikes), and is scaled from that strike's size.
+strikes), and is scaled from that strike's size. It is drawn where the
+table puts it, on the baseline and an em wide; Core Text draws the
+system's Apple Color Emoji otherwise (see [Limits](#limits)).
 
 ### Emoji sequences
 
@@ -953,11 +955,31 @@ Emoji 17.0.
   (or enlarged) here, where Core Graphics interpolates: its box is Core
   Text's, its pixels are not (Apple Color Emoji's, 3.6 to 6.7 levels a
   channel apart on average).
-- Apple Color Emoji is drawn on the baseline, where its `sbix` table puts
-  it, as macOS's Core Text draws it from the font's file. Core Text draws
-  it lower elsewhere: 0.125 em as macOS's system font (by name, or as the
-  interface font's fallback), and 0.15 em, a pixel to the right, from the
-  file in the iOS 26.3 simulator.
+- Apple Color Emoji is drawn where its `sbix` table puts it: on the
+  baseline, an em wide, advancing an em; macOS's Core Text draws the
+  font's file so too. Core Text draws the system's Apple Color Emoji (the
+  font it falls back to for emoji, or opens by name; the one
+  `CTFontIsAppleColorEmoji` says is the system's) through a transform of
+  its own: from 24 points up an em wide and 1/8 em lower; up to 16 points
+  a quarter bigger and 1/4 em lower; in between, its box growing half a
+  pixel and rising an eighth of a pixel a point; on iOS 0.025 em lower
+  still. Its ascent, descent and advance grow with it, the advance is
+  widened by the font's `trak` tracking and rounded to a whole point, and
+  the box is moved right by part of that tracking (on iOS by half a point
+  from 29 points up). As the interface font's fallback (the collection's
+  `.Apple Color Emoji UI` face, whose tracking is wider) an emoji advances
+  23 px at 17 points, where it advances 17 here, and 69 px at 64. No table
+  of the font says how it is moved or scaled: its `sbix` origins are 0,
+  its `glyf` boxes start on the baseline, iOS's file has macOS's metrics,
+  and macOS draws the file plainly. In the iOS simulator Core Text takes
+  the file for the system's, and draws it so. With no rule but Core
+  Text's own numbers, this isn't done here: in a line of text an emoji
+  sits higher than in native text (5 px at 40 points on macOS) and below
+  24 points is smaller. `tests/apple_emoji.rs` checks the transform: after
+  an H in the interface font at 12 to 64 points, Core Text's emoji is ours
+  drawn at the transform's size and moved down as it says, to a pixel (the
+  same to the bit at 16, 40 and 64 points on macOS, at 40 and 64 in the
+  simulators).
 - OpenType features can't be chosen per text yet (`tnum`, `liga` off for
   code).
 - Variable fonts draw their default instance; weights come from separate

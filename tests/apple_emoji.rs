@@ -64,6 +64,7 @@ unsafe extern "C" {
     static kCTFontAttributeName: Ref;
     fn CTFontManagerCreateFontDescriptorsFromURL(url: Ref) -> Ref;
     fn CTFontCreateWithFontDescriptor(descriptor: Ref, size: f64, matrix: *const c_void) -> Ref;
+    fn CTFontCreateUIFontForLanguage(kind: u32, size: f64, language: Ref) -> Ref;
     fn CTLineCreateWithAttributedString(string: Ref) -> Ref;
     fn CTLineDraw(line: Ref, ctx: Ref);
 }
@@ -138,6 +139,14 @@ fn file_font(file: &Path, size: f64) -> Option<Owned> {
         let face = CFArrayGetValueAtIndex(faces.0, 0);
         Owned::new(CTFontCreateWithFontDescriptor(face, size, std::ptr::null()))
     }
+}
+
+/// The system's interface font at `size` points, as Core Text gives it to
+/// native text (emoji fall back from it to the system's Apple Color Emoji).
+fn interface_font(size: f64) -> Option<Owned> {
+    const SYSTEM: u32 = 2; // kCTFontUIFontSystem
+    // SAFETY: a font Core Text creates, released once.
+    Owned::new(unsafe { CTFontCreateUIFontForLanguage(SYSTEM, size, std::ptr::null()) })
 }
 
 /// `runs` (each text in its font, one after the other in a line) as Core
@@ -231,6 +240,16 @@ fn ink(rgba: &[u8], width: usize) -> Option<(usize, usize, usize, usize)> {
         xs.max()? + 1,
         ys.max()? + 1,
     ))
+}
+
+/// The pixels of image `b` where it differs from image `a`, the others
+/// transparent.
+fn changed(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let (a, b) = (a.as_chunks::<4>().0, b.as_chunks::<4>().0);
+    a.iter()
+        .zip(b)
+        .flat_map(|(p, q)| if p == q { [0; 4] } else { *q })
+        .collect()
 }
 
 /// How wide and high what `rgba` (a `side`-pixel square) draws is, each
@@ -331,8 +350,8 @@ fn on_a_pixel(font: &Font, size: f64) -> (f64, f64) {
 /// keeps it, within one level. On macOS it is where Core Text puts it, on
 /// the baseline as the `sbix` table says. In the iOS simulator, where the
 /// file is the system's font, Core Text draws it as it draws the system's
-/// Apple Color Emoji, lower and to the right (0.15 em and a pixel); that is
-/// only reported.
+/// Apple Color Emoji, lower and to the right (0.15 em, and from 29 points
+/// half a point; see `an_emoji_in_a_line_of_text`); that is only reported.
 #[test]
 fn apple_color_emoji_draws_as_core_text_does() {
     let Some((font, file)) = apple_color_emoji() else {
@@ -442,6 +461,107 @@ fn a_strike_lacking_a_glyph_gives_way_to_a_bigger_one() {
                 a.0, a.1, b.0, b.1
             ));
         }
+    }
+    eprintln!("{}", report.join("\n"));
+}
+
+/// How Core Text draws the system's Apple Color Emoji at `size` points
+/// (the font it falls back to for emoji, or opens by name; on macOS not the
+/// same file opened by its path, which it draws as the `sbix` table says),
+/// measured on macOS 26 and in the iOS 26.3 and 27.1 simulators (where the
+/// file is the system's): how many times bigger than an em, and how many
+/// pixels below the baseline the em's bottom is. A quarter bigger up to 16
+/// points, an em from 24 (in between, the box grows half a pixel a point);
+/// 1/4 em lower up to 16 points, 1/8 em from 24 (in between, it rises an
+/// eighth of a pixel a point); 0.025 em lower still on iOS. No table of the
+/// font says so (iOS's file has macOS's metrics): it is Core Text's.
+fn core_text_emoji(size: f64) -> (f64, f64) {
+    let (em, down) = if size <= 16.0 {
+        (1.25 * size, size / 4.0)
+    } else if size < 24.0 {
+        (20.0 + (size - 16.0) / 2.0, 4.0 - (size - 16.0) / 8.0)
+    } else {
+        (size, size / 8.0)
+    };
+    let ios = if cfg!(target_os = "ios") {
+        0.025 * size
+    } else {
+        0.0
+    };
+    (em / size, down + ios)
+}
+
+/// An emoji after an H in a line of the interface font, as Core Text draws
+/// native text: it is the emoji drawn here at [`core_text_emoji`]'s size
+/// (from the strike for that size, as Core Text takes it), moved down as
+/// that says, to a pixel. Here an emoji is drawn as the font's `sbix` table
+/// says, on the baseline and an em wide; nothing does what Core Text does
+/// for the system's emoji. How much farther right than the H's advance
+/// here Core Text puts it is reported. In the iOS simulator Core Text
+/// doesn't fall back to the system's fonts under `simctl spawn`: the emoji
+/// is given its file, which Core Text takes for the system's there.
+#[test]
+fn an_emoji_in_a_line_of_text() {
+    let Some(font) = Font::system_default() else {
+        eprintln!("skipping: no system font");
+        return;
+    };
+    let file = emoji_file();
+    let mut report = Vec::new();
+    for size in [12usize, 13, 16, 17, 20, 24, 40, 64] {
+        let side = size * 4;
+        let pen = size as f64 / 2.0;
+        let (_, base) = on_a_pixel(&font, size as f64);
+        let (Some(ui), emoji) = (
+            interface_font(size as f64),
+            file.as_deref().and_then(|f| file_font(f, size as f64)),
+        ) else {
+            eprintln!("skipping: no interface font");
+            return;
+        };
+        let runs: Vec<(&str, &Owned)> = match &emoji {
+            Some(emoji) if cfg!(target_os = "ios") => vec![("H", &ui), ("👍", emoji)],
+            _ => vec![("H👍", &ui)],
+        };
+        let (Some(line), Some(h)) = (
+            core_text_draws(&runs, side, pen, base),
+            core_text_draws(&[("H", &ui)], side, pen, base),
+        ) else {
+            eprintln!("skipping: Core Text didn't draw");
+            return;
+        };
+        // Core Text's emoji: where its line differs from its H alone.
+        let theirs = changed(&h, &line);
+        // Ours at the size Core Text draws it, on the same baseline.
+        let (k, down) = core_text_emoji(size as f64);
+        let em = k * size as f64;
+        let ours = stipple_draws(&font, "👍", em, side, pen, base - font.baseline(em));
+        // Resampled two ways, the edges' pixels differ: a drawing's size is
+        // how much of each row and column it covers, and where it is is its
+        // middle, weighted by alpha.
+        let (Some(a), Some(b)) = (extent(&ours, side), extent(&theirs, side)) else {
+            panic!("{size} px: nothing drawn here or by Core Text");
+        };
+        assert!(
+            (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0,
+            "{size} px: {:.1}×{:.1} by Core Text, {:.1}×{:.1} here at {em} px",
+            b.0,
+            b.1,
+            a.0,
+            a.1
+        );
+        let lower = b.3 - a.3;
+        assert!(
+            (lower - down).abs() <= 1.0,
+            "{size} px: Core Text's emoji {lower:.1} px lower than ours at {em} px, not {down}"
+        );
+        let right = b.2 - a.2 - font.measure("H", size as f64).width;
+        let (dx, dy) = ((b.2 - a.2).round() as isize, lower.round() as isize);
+        let (worst, mean, n, same) = compare(&ours, &theirs, side, dx, dy);
+        report.push(format!(
+            "{size} px: drawn {em} px wide, {lower:.2} px lower ({down}), {right:.2} px right of the H's advance; \
+             {same} of {n} pixels equal, channels off by {mean:.2} on average, {worst} at most"
+        ));
     }
     eprintln!("{}", report.join("\n"));
 }

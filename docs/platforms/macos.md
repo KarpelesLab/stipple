@@ -121,8 +121,10 @@ Japanese wraps (#108, #109), and the glyphs of 27 of 33 strings in the
 picked fonts are HarfBuzz's (see [Ligatures and color
 glyphs](../fonts.md#ligatures-and-color-glyphs) for which aren't, and the
 SF fonts' `trak` tracking, which isn't applied). Emoji, flags and ZWJ
-sequences draw from Apple Color Emoji. Older macOS releases have not been
-run.
+sequences draw from Apple Color Emoji, as its `sbix` table places them:
+native text draws the system's Apple Color Emoji 1/8 em lower, and below
+24 points bigger too, which isn't done here (see
+[Limits](../fonts.md#limits)). Older macOS releases have not been run.
 
 ## Debugging
 

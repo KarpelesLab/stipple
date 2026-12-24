@@ -608,9 +608,11 @@ each of its strikes (40, 64, 96 and 160 ppem), came out as Core Text draws
 it, to the bit (see [color glyphs](../fonts.md#checked-on-each-systems-font)).
 The iOS 27.1 simulator's font lacks 154 glyphs at 40 ppem and 20 at 96;
 they are drawn from the smallest bigger strike that has them, scaled, as
-Core Text draws them. Core Text draws them 0.15 em lower and a pixel to
-the right of where they are drawn here, on the baseline as the font's
-`sbix` table says.
+Core Text draws them. Core Text draws the system's Apple Color Emoji
+through a transform of its own, which isn't done here: from 24 points up
+0.15 em lower than where they are drawn here (on the baseline, as the
+font's `sbix` table says), from 29 points half a point to the right too,
+and below 24 points bigger (see [Limits](../fonts.md#limits)).
 
 Run in the iOS 26.3 simulator (iPhone 17 Pro), as a test binary under
 `xcrun simctl spawn`: every script of #110's greetings and two dozen more
@@ -623,9 +625,10 @@ wrapping at 60 px with no line starting with `。`, U+200B taking no width;
 the font, shaping and text unit tests (`render::font`, `render::shaping`,
 `render::text`), which pass there; `tests/apple_emoji.rs`, whose six emoji
 (👍🏽 🇯🇵 👩🏽‍💻 ❤️ 1️⃣ 🚶‍➡️) drawn through a `Scene` at each strike's size are
-Core Text's to the bit; and, spawned likewise, `fontdemo --emoji
---emoji-strict`, whose skin tones, flags, keycaps and ZWJ sequences each
-draw as one emoji, in color, and `fontdemo --check`.
+Core Text's to the bit, and whose emoji after an H is Core Text's moved and
+scaled by its transform, to a pixel; and, spawned likewise, `fontdemo
+--emoji --emoji-strict`, whose skin tones, flags, keycaps and ZWJ sequences
+each draw as one emoji, in color, and `fontdemo --check`.
 `tests/apple_emoji.rs` and both `fontdemo` runs pass in the iOS 27.1
 simulator (iPhone Duo) too, where the six emoji the test keeps that a
 strike lacks cover what Core Text's cover to 0.3 px.
