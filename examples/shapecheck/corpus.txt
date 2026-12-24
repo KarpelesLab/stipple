@@ -26,9 +26,18 @@ latin-combining: Ame\u{301}lie Zoe\u{308} n\u{303} a\u{30A} Vie\u{323}\u{302}t
 latin-stacked: q\u{323}\u{307} x\u{304}\u{301} w\u{31B}
 
 # Letters the font lacks drawn by their parts: Noto Sans CJK has no Czech
-# or Polish letter with an accent.
+# or Polish letter with an accent. Hangul tone marks before their
+# syllable, or on a dotted circle where none comes before, and marks after
+# a syllable in the order of their classes (no space beside the Hangul:
+# HarfBuzz 15.2's `calt` changes it, 8.3's doesn't).
 [NotoSansCJK-Regular.ttc:0 NotoSansCJK-Regular.ttc:1 NotoSerifCJK-Regular.ttc:0]
 latin-parts: Dvořák, Čapek, Łódź, Ćma, Žižkov
+[NotoSansCJK-Regular.ttc:1 NotoSerifCJK-Regular.ttc:1]
+ko-tone: 가〮가〯나
+ko-tone-jamo: \u{1100}\u{1161}\u{11A8}〮노래〯
+ko-tone-alone: 〮
+ko-tone-no-syllable: \u{1100}〮가〮〮
+ko-marks: 가\u{301}\u{323}
 
 # Greek and Cyrillic.
 [DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]

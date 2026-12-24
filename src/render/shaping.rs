@@ -1806,6 +1806,15 @@ impl normalize::Fonts for Faces<'_> {
     fn shaped_by_morx(&mut self, font: u16) -> bool {
         self.info(font).morx.is_some()
     }
+
+    fn zero_width(&mut self, font: u16, c: char) -> bool {
+        let Some(gid) = self.glyph(font, c) else {
+            return false;
+        };
+        let info = self.info(font);
+        info.with_font(self.chain.face(font), |f| f.glyph_advance(gid) == 0)
+            .unwrap_or(false)
+    }
 }
 
 /// Whether `c` has no glyph of its own to show (a joiner, a selector, a

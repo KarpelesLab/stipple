@@ -21,8 +21,10 @@
 //! the horn, whose class is lower (HarfBuzz 15.2; 8.3 left such a letter
 //! decomposed, unless the text had a mark somewhere).
 //!
-//! Conjoining Hangul jamo are composed into their syllable where the font
-//! has it (HarfBuzz's Hangul shaper, which doesn't normalize otherwise).
+//! Hangul goes through HarfBuzz's Hangul shaper first ([`prepare_hangul`]:
+//! jamo composed into their syllable, a syllable the fonts lack decomposed,
+//! tone marks put before their syllable or on a dotted circle), then the
+//! first two rounds alone, a character kept wherever its font has it.
 //!
 //! HarfBuzz normalizes for one font; here each letter and its marks are
 //! normalized for the font that draws the letter ([`Fonts::font_for`]), and
@@ -52,6 +54,9 @@ pub(super) trait Fonts {
     /// `GSUB`: HarfBuzz then normalizes it as it does Latin, whatever the
     /// script (its `_hb_ot_shaper_dumber`).
     fn shaped_by_morx(&mut self, font: u16) -> bool;
+    /// Whether `font` has a glyph for `c` with no advance (HarfBuzz's
+    /// `is_zero_width_char`).
+    fn zero_width(&mut self, font: u16, c: char) -> bool;
 }
 
 /// Which of HarfBuzz's shapers a script goes through, as far as its
@@ -312,9 +317,12 @@ impl<F: Fonts> Normalizer<'_, F> {
     }
 
     /// The shaper's composition of `a` and `b` in `font`
-    /// (`compose_hebrew`, `compose_indic`, `compose_khmer`, `compose_use`).
+    /// (`compose_hebrew`, `compose_indic`, `compose_khmer`, `compose_use`):
+    /// none for Hangul, whose shaper composes nothing but jamo
+    /// (`HB_OT_SHAPE_NORMALIZATION_MODE_NONE`).
     fn composition(&mut self, a: char, b: char, font: u16) -> Option<char> {
         match self.shaper(font) {
+            Shaper::Hangul => None,
             Shaper::Indic | Shaper::Khmer | Shaper::Use if is_mark(a) => None,
             Shaper::Indic if (a, b) == ('\u{09AF}', '\u{09BC}') => Some('\u{09DF}'),
             Shaper::Hebrew => unicode_compose(a, b).or_else(|| {
@@ -388,8 +396,17 @@ pub(super) fn normalize<F: Fonts>(
 ) -> Option<Vec<char>> {
     let script = Shaper::of(script);
     if script == Shaper::Hangul {
-        return compose_jamo(chars, fonts);
+        // The Hangul shaper's jamo and tone marks first, then its
+        // normalization, which composes nothing.
+        let prepared = prepare_hangul(chars, fonts);
+        let text = prepared.as_deref().unwrap_or(chars);
+        return normalize_run(text, script, fonts).or(prepared);
     }
+    normalize_run(chars, script, fonts)
+}
+
+/// [`normalize`] for a run whose shaper is `script`'s.
+fn normalize_run<F: Fonts>(chars: &[char], script: Shaper, fonts: &mut F) -> Option<Vec<char>> {
     let mut n = Normalizer {
         script,
         fonts,
@@ -439,8 +456,11 @@ pub(super) fn normalize<F: Fonts>(
                 // HarfBuzz leaves a cluster with a selector as it is.
                 n.out.extend(cluster.iter().map(|&c| Char { c, font }));
             } else {
+                // As deep as the font has the parts, but in Hangul (whose
+                // shaper keeps what the font has).
+                let shortest = n.shaper(font) == Shaper::Hangul;
                 for &c in cluster {
-                    n.push(c, font, false);
+                    n.push(c, font, shortest);
                 }
             }
         }
@@ -632,71 +652,171 @@ fn is_t(c: char) -> bool {
     matches!(c, '\u{11A8}'..='\u{11FF}' | '\u{D7CB}'..='\u{D7FB}')
 }
 
-/// Conjoining jamo composed into the syllable they spell, where the font
-/// that draws the leading consonant has it, as HarfBuzz's Hangul shaper
-/// composes them (`preprocess_text_hangul`): a leading consonant and a
-/// vowel, with a trailing consonant if one follows, and a syllable of a
-/// consonant and a vowel with a trailing consonant after it. Jamo that
-/// can't be composed whole are left as they are, for the font's `ljmo`,
-/// `vjmo` and `tjmo`. `None` where nothing is composed.
-fn compose_jamo(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
-    let jamo = |c: char| is_l(c) || is_v(c) || is_t(c);
-    if !chars.iter().any(|&c| jamo(c)) {
+/// HarfBuzz's Hangul tone marks, U+302E and U+302F.
+fn is_tone(c: char) -> bool {
+    matches!(c, '\u{302E}' | '\u{302F}')
+}
+
+/// What a tone mark with no syllable before it is drawn on.
+const DOTTED_CIRCLE: char = '\u{25CC}';
+
+/// Hangul as HarfBuzz's Hangul shaper prepares it (`preprocess_text_hangul`),
+/// each syllable for the font that draws it:
+///
+/// - Conjoining jamo are composed into the syllable they spell where the
+///   font that draws the leading consonant has it: a leading consonant and
+///   a vowel, with a trailing consonant if one follows, and a syllable of a
+///   consonant and a vowel with a trailing consonant after it. Jamo that
+///   can't be composed whole are left as they are, for the font's `ljmo`,
+///   `vjmo` and `tjmo`.
+/// - A syllable no font has is decomposed into its jamo where the font of
+///   its leading consonant has them all, and so is one followed by a
+///   trailing consonant it doesn't compose with (Old Hangul), which then
+///   goes with it.
+/// - A tone mark after a syllable (or a dotted circle) is put before it,
+///   where it is drawn, unless its glyph has no advance (it is drawn over
+///   the syllable then). A tone mark after anything else is drawn on a
+///   dotted circle, where its font has one: after it, or before it for a
+///   glyph with no advance.
+///
+/// Not in a font shaped with `morx` alone, which HarfBuzz doesn't shape as
+/// Hangul. `None` where nothing changes.
+fn prepare_hangul(chars: &[char], fonts: &mut impl Fonts) -> Option<Vec<char>> {
+    let hangul = |c: char| is_l(c) || is_v(c) || is_t(c) || is_tone(c) || is_syllable(c);
+    if !chars.iter().any(|&c| hangul(c)) {
         return None;
     }
     let combining = |c: char, base: u32, count: u32| (base..base + count).contains(&(c as u32));
-    let mut out = Vec::with_capacity(chars.len());
+    let combining_t = |c: char| combining(c, T_BASE + 1, T_COUNT - 1);
+    let jamo = |u: u32| char::from_u32(u).unwrap_or(DOTTED_CIRCLE);
+    let mut out = Vec::with_capacity(chars.len() + 1);
     let mut changed = false;
+    // The syllable last put out, `out[start..end]` (none where `start` isn't
+    // below `end`), and the font that draws it.
+    let (mut start, mut end, mut drawn_by) = (0, 0, 0);
     let mut i = 0;
     while i < chars.len() {
         let u = chars[i];
         let next = chars.get(i + 1).copied();
-        let after = chars.get(i + 2).copied();
-        let font = |fonts: &mut _, c| Fonts::font_for(fonts, c);
-        if is_l(u) && next.is_some_and(is_v) {
-            let v = next.unwrap_or_default();
-            let t = after.filter(|&t| is_t(t));
+        if is_tone(u) {
+            if start < end && end == out.len() {
+                let font = match fonts.has(drawn_by, u) {
+                    true => drawn_by,
+                    false => fonts.font_for(u).unwrap_or(drawn_by),
+                };
+                if !fonts.shaped_by_morx(drawn_by) && !fonts.zero_width(font, u) {
+                    out.insert(start, u);
+                    changed = true;
+                } else {
+                    out.push(u);
+                }
+            } else {
+                let font = fonts.font_for(u).unwrap_or(0);
+                if !fonts.shaped_by_morx(font) && fonts.has(font, DOTTED_CIRCLE) {
+                    match fonts.zero_width(font, u) {
+                        true => out.extend([DOTTED_CIRCLE, u]),
+                        false => out.extend([u, DOTTED_CIRCLE]),
+                    }
+                    changed = true;
+                } else {
+                    out.push(u);
+                }
+            }
+            (start, end) = (out.len(), out.len());
+            i += 1;
+            continue;
+        }
+        start = out.len();
+        if is_l(u)
+            && let Some(v) = next.filter(|&v| is_v(v))
+        {
+            let t = chars.get(i + 2).copied().filter(|&t| is_t(t));
             let len = if t.is_some() { 3 } else { 2 };
+            let font = fonts.font_for(u);
+            drawn_by = font.unwrap_or(0);
+            let morx = fonts.shaped_by_morx(drawn_by);
             if combining(u, L_BASE, L_COUNT)
                 && combining(v, V_BASE, V_COUNT)
-                && t.is_none_or(|t| combining(t, T_BASE + 1, T_COUNT - 1))
+                && t.is_none_or(combining_t)
             {
                 let index = t.map_or(0, |t| t as u32 - T_BASE);
                 let s = S_BASE
                     + ((u as u32 - L_BASE) * V_COUNT + (v as u32 - V_BASE)) * T_COUNT
                     + index;
-                if let (Some(s), Some(idx)) = (char::from_u32(s), font(fonts, u))
-                    && !fonts.shaped_by_morx(idx)
-                    && fonts.has(idx, s)
+                if let (Some(s), Some(font)) = (char::from_u32(s), font)
+                    && !morx
+                    && fonts.has(font, s)
                 {
                     out.push(s);
                     changed = true;
+                    end = start + 1;
                     i += len;
                     continue;
                 }
             }
             out.extend_from_slice(&chars[i..i + len]);
+            end = start + len;
             i += len;
             continue;
         }
-        let s = u as u32;
-        if (S_BASE..S_BASE + S_COUNT).contains(&s)
-            && (s - S_BASE).is_multiple_of(T_COUNT)
-            && let Some(t) = next.filter(|&t| combining(t, T_BASE + 1, T_COUNT - 1))
-            && let Some(lvt) = char::from_u32(s + (t as u32 - T_BASE))
-            && let Some(idx) = font(fonts, u)
-            && !fonts.shaped_by_morx(idx)
-            && fonts.has(idx, lvt)
-        {
-            out.push(lvt);
-            changed = true;
-            i += 2;
-            continue;
+        if is_syllable(u) {
+            let s = u as u32 - S_BASE;
+            let (l, v, t) = (
+                s / (V_COUNT * T_COUNT),
+                s % (V_COUNT * T_COUNT) / T_COUNT,
+                s % T_COUNT,
+            );
+            let font = fonts.font_for(u);
+            if font.is_some_and(|font| fonts.shaped_by_morx(font)) {
+                out.push(u);
+                i += 1;
+                continue;
+            }
+            if t == 0
+                && let Some(trailing) = next.filter(|&c| combining_t(c))
+                && let Some(lvt) = char::from_u32(u as u32 + (trailing as u32 - T_BASE))
+                && let Some(by) = font.or_else(|| fonts.font_for(lvt))
+                && fonts.has(by, lvt)
+            {
+                out.push(lvt);
+                changed = true;
+                (end, drawn_by) = (start + 1, by);
+                i += 2;
+                continue;
+            }
+            let old_trailing = t == 0 && next.is_some_and(is_t);
+            if font.is_none() || old_trailing {
+                let parts = [jamo(L_BASE + l), jamo(V_BASE + v), jamo(T_BASE + t)];
+                let parts = &parts[..if t == 0 { 2 } else { 3 }];
+                let by = font.or_else(|| fonts.font_for(parts[0])).unwrap_or(0);
+                if !fonts.shaped_by_morx(by) && parts.iter().all(|&c| fonts.has(by, c)) {
+                    out.extend_from_slice(parts);
+                    changed = true;
+                    i += 1;
+                    if font.is_some() && old_trailing {
+                        // The trailing consonant goes with the syllable.
+                        out.extend(next);
+                        i += 1;
+                    }
+                    (end, drawn_by) = (out.len(), by);
+                    continue;
+                }
+            }
+            if let Some(font) = font {
+                (end, drawn_by) = (start + 1, font);
+            }
+        } else if u == DOTTED_CIRCLE {
+            // A tone mark's base already (HarfBuzz since 15.2).
+            (end, drawn_by) = (start + 1, fonts.font_for(u).unwrap_or(0));
         }
         out.push(u);
         i += 1;
     }
     changed.then_some(out)
+}
+
+fn is_syllable(c: char) -> bool {
+    (S_BASE..S_BASE + S_COUNT).contains(&(c as u32))
 }
 
 #[cfg(test)]
@@ -722,6 +842,11 @@ mod tests {
         }
         fn shaped_by_morx(&mut self, _: u16) -> bool {
             self.1
+        }
+        /// The combining marks of a font that has them have no advance
+        /// (U+302F's, say), the rest have one (U+302E's).
+        fn zero_width(&mut self, font: u16, c: char) -> bool {
+            self.has(font, c) && c != '\u{302E}' && intl::unicode::is_mark(c)
         }
     }
 
@@ -1015,6 +1140,86 @@ mod tests {
                 vec![("\u{1100}가", false)]
             ),
             "가"
+        );
+    }
+
+    /// A syllable no font has is drawn as its jamo where a font has them,
+    /// as HarfBuzz's Hangul shaper draws it; and a syllable followed by a
+    /// trailing consonant it doesn't compose with (Old Hangul's U+11F0) is
+    /// split for the three to be shaped together.
+    #[test]
+    fn a_syllable_no_font_has_is_drawn_as_its_jamo() {
+        let jamo = vec![("\u{1100}\u{1161}\u{11A8}", false)];
+        assert_eq!(norm("각", Script::Hangul, jamo), "\u{1100}\u{1161}\u{11A8}");
+        let both = vec![("\u{1100}\u{1161}\u{11A8}", false), ("각", false)];
+        assert_eq!(norm("각", Script::Hangul, both), "각");
+        let old = vec![("가\u{1100}\u{1161}\u{11F0}", false)];
+        assert_eq!(
+            norm("가\u{11F0}", Script::Hangul, old),
+            "\u{1100}\u{1161}\u{11F0}"
+        );
+    }
+
+    /// A tone mark goes before the syllable it follows, unless its glyph
+    /// has no advance (U+302F in these fonts); after anything else, it is
+    /// drawn on a dotted circle, as HarfBuzz's Hangul shaper draws it.
+    #[test]
+    fn a_tone_mark_goes_before_its_syllable_or_on_a_dotted_circle() {
+        let korean = || vec![("가각\u{1100}\u{302E}\u{302F}\u{25CC}", false)];
+        assert_eq!(norm("가\u{302E}", Script::Hangul, korean()), "\u{302E}가");
+        assert_eq!(norm("가\u{302F}", Script::Hangul, korean()), "가\u{302F}");
+        // A syllable composed from its jamo, then the tone mark before it.
+        assert_eq!(
+            norm("\u{1100}\u{1161}\u{11A8}\u{302E}", Script::Hangul, korean()),
+            "\u{302E}각"
+        );
+        // A dotted circle where no syllable comes before: after the tone
+        // mark, or under it for one with no advance.
+        assert_eq!(
+            norm("\u{302E}", Script::Hangul, korean()),
+            "\u{302E}\u{25CC}"
+        );
+        assert_eq!(
+            norm("\u{302F}", Script::Hangul, korean()),
+            "\u{25CC}\u{302F}"
+        );
+        assert_eq!(
+            norm("\u{1100}\u{302E}", Script::Hangul, korean()),
+            "\u{1100}\u{302E}\u{25CC}"
+        );
+        assert_eq!(
+            norm("가\u{302E}\u{302E}", Script::Hangul, korean()),
+            "\u{302E}가\u{302E}\u{25CC}"
+        );
+        // A dotted circle is a syllable already.
+        assert_eq!(
+            norm("\u{25CC}\u{302E}", Script::Hangul, korean()),
+            "\u{302E}\u{25CC}"
+        );
+        // No dotted circle in the font: left as it is.
+        let bare = vec![("가\u{302E}", false)];
+        assert_eq!(norm("\u{302E}", Script::Hangul, bare), "\u{302E}");
+        // Not in a font shaped by `morx`.
+        let morx = Have(vec![("가\u{302E}\u{25CC}", false)], true);
+        assert_eq!(normalized("가\u{302E}", Script::Hangul, morx), "가\u{302E}");
+    }
+
+    /// Marks after a syllable are put in order of their classes and kept
+    /// as they are where the font has them: HarfBuzz's Hangul shaper
+    /// decomposes only what the font lacks and composes nothing.
+    #[test]
+    fn hangul_marks_are_ordered_but_not_composed() {
+        let font = || vec![("가e\u{301}\u{323}é", false)];
+        assert_eq!(
+            norm("가\u{301}\u{323}", Script::Hangul, font()),
+            "가\u{323}\u{301}"
+        );
+        // A tone mark after a syllable with a mark has no syllable before
+        // it, and its class (224) puts it before the acute.
+        let tone = vec![("가\u{301}\u{302E}\u{25CC}", false)];
+        assert_eq!(
+            norm("가\u{301}\u{302E}", Script::Hangul, tone),
+            "가\u{302E}\u{301}\u{25CC}"
         );
     }
 

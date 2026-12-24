@@ -452,8 +452,13 @@ and composed too, in text that has no other mark, as HarfBuzz 15.2 does
 is drawn as `ò` and a horn, the grave composing past the horn, whose class
 is lower. The vowel signs of the Indic scripts, Khmer and Sinhala
 written in two parts are split into the parts the font has (`ো` as
-`ে` `া`, `ෝ` as `ෙ` `ා` `්`), and not joined again. Conjoining jamo (ᄀ ᅡ ᆨ)
-are composed into their syllable (각) where the font has it. Each letter is
+`ে` `া`, `ෝ` as `ෙ` `ා` `්`), and not joined again. Hangul is prepared as
+HarfBuzz's Hangul shaper prepares it: conjoining jamo (ᄀ ᅡ ᆨ) are composed
+into their syllable (각) where the font has it, and a syllable no face has
+is drawn as its jamo; a tone mark (U+302E, U+302F) goes before the syllable
+it follows, where it is drawn, unless its glyph has no advance, and on a
+dotted circle where no syllable comes before it; marks after a syllable
+are put in order and composed with nothing. Each letter is
 normalized for the face of the chain that draws it: a precomposed letter
 with no mark after it is drawn whole by the first face that has it, and
 decomposed only where no face has it but one has its parts (`ř` in Noto
@@ -1188,8 +1193,7 @@ Emoji 17.0.
   Helvetica's macron over x 45 units of 2048 higher), in a font whose
   `GPOS` places no mark too (SF NS), and it doesn't kern across a mark
   where the font's lookups skip marks (SF NS's T̃o), as HarfBuzz and
-  stipple do. Hangul tone marks (U+302E, U+302F) aren't moved before their
-  syllable.
+  stipple do.
 - Sinhala goes through the chain's own pass (oxideav-scribe 0.1.10), not
   HarfBuzz's Universal Shaping Engine, and so do the other scripts that
   engine shapes.
