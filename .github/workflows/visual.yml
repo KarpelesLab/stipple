@@ -3366,10 +3366,9 @@ jobs:
           grep -q 'xim: ready' visual_output/xim.log
           grep -q 'xim: commit "é"' visual_output/xim.log
           grep -q 'textinput: text="éok" preedit=None' visual_output/xim.log
-          # The preedit for the pending dead key comes from IBus (as long as
-          # its engine shows one, which recent versions do).
-          grep -q 'textinput: text="" preedit=Some("´")' visual_output/xim.log \
-            || echo "::warning::IBus showed no preedit for the dead key"
+          # The preedit for the pending dead key comes from IBus (its
+          # keyboard engine shows one).
+          grep -q 'textinput: text="" preedit=Some("´")' visual_output/xim.log
 
           # --- Mozc: nihon, Space (convert), Return (commit) -> 日本 ---
           # Required: it passed on every run since it was added (informational
