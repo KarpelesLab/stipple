@@ -351,6 +351,38 @@ Text is shaped with the OpenType features other toolkits turn on by default:
 substitutions complex scripts need. Discretionary (`dlig`), historical
 (`hlig`) and stylistic forms stay off, so Roboto doesn't join every "st".
 
+Glyphs are positioned a run of one script at a time, with that script's
+`kern`, `mark`, `mkmk`, `curs`, `dist`, `abvm` and `blwm` lookups, through
+`oxideav-ttf`'s lookup engine (kerning from the `kern` table where `GPOS`
+has none):
+
+- The widths a font offers as alternates stay off. A CJK font's full-width
+  punctuation (`。` `、` `「` `」` `：` `（` `）`) takes its em and an opening
+  bracket is drawn in it: the half-width, proportional and vertical forms
+  (`halt`, `palt`, `vhal`, `vpal`) are for an app to ask for, and can't be
+  asked for yet.
+- A combining mark sits on its base, and a second mark on the first, in
+  left-to-right text as in Arabic and Hebrew: Thai and Lao vowels and tone
+  marks, Latin accents a font has no composed letter for, Khmer and Myanmar
+  signs. A mark takes no room.
+- A font's `ccmp` and `calt` are the ones it lists for the run's script, so
+  a Thai font's lower tone mark over a consonant alone, and its narrower one
+  beside a tall consonant, are chosen. Thai SARA AM (`ำ`) and Lao AM are
+  shaped as the ring and the vowel they stand for, the ring before the tone
+  mark, so the tone mark stacks on the ring.
+
+Checked on Linux against HarfBuzz (`hb-shape`), string by string in font
+units: where both pick the same glyphs the positions are the same, in 94 of
+116 strings over 22 fonts (Latin, Greek, Cyrillic, Hebrew without points,
+Thai, Lao, Khmer, Bengali, Japanese, Korean, emoji; DejaVu, Liberation,
+Noto, Noto Sans CJK JP, the TLWG Thai fonts). The other 22 differ in which
+glyphs are picked, not where they go: a letter and its accent aren't
+composed into the font's one glyph, Arabic joins through presentation forms,
+Hebrew points aren't reordered, some Devanagari, Tamil and Myanmar clusters.
+Unit tests build fonts with these tables by hand, and measure the system's
+CJK and Thai fonts where there are any. Not run on macOS, Windows or
+Android, beyond those unit tests on the CI that has them.
+
 Emoji and other color glyphs draw in their own colors in every format the
 system fonts use: `sbix` bitmaps (Apple Color Emoji), `CBDT` bitmaps (Noto
 Color Emoji), and `COLR`/`CPAL` layers (Segoe UI Emoji, Twemoji), both version
@@ -547,7 +579,8 @@ Emoji 17.0.
 - Shaping consults the fallbacks per character, and the shaper re-parses a
   face's tables for each lookup (oxideav-scribe issue #17), so long fallback
   chains make shaping new strings slower; shaped runs are cached per font and
-  style.
+  style. Positioning doesn't: each face's layout tables are parsed once and
+  kept (a copy of those tables, 0.75 MB of Noto Sans CJK JP's 16).
 - A script has one fallback family: a character that family lacks goes to
   `symbol`, not to a second font for the script. A screen that shows many
   scripts at once (a list of languages, each in its own) grows the chain
@@ -560,6 +593,9 @@ Emoji 17.0.
   `AFontMatcher` and `ASystemFontIterator` (Android 10 and later), isn't
   used, so fonts a system update installed under `/data/fonts` and a
   vendor's `fonts_customization.xml` aren't seen.
+- Kerning stops where the script changes, as it does at a change of font.
+  A mark after a ligature goes on its last part. Text of a right-to-left
+  script forced left to right has its marks placed for right to left.
 - `morx` insertion subtables aren't applied, nor features other than a
   chain's defaults; `kerx` (AAT kerning) isn't read. Which characters are
   emoji is approximated with ranges where shaping picks the color font for

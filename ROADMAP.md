@@ -943,6 +943,21 @@ abstraction is frozen at the end of Phase 2.
   be relative to the text's (`RelativeWidth`). See
   [`docs/text-flow.md`](docs/text-flow.md). *Pieces start-aligned (no
   justification), floats don't avoid placed objects.*
+- ✅ **Glyph positioning by script** (#108, #110): kerning and mark
+  placement through `oxideav-ttf`'s lookup engine, a run of one script at a
+  time, with the default-on features of that script and no others. A CJK
+  font's full-width punctuation keeps its em (its half-width, proportional
+  and vertical alternates were all applied at once, and `。` measured 0);
+  marks sit on their base in left-to-right text (Thai and Lao vowels and
+  tone marks, Latin combining accents, Khmer, Myanmar), not an advance
+  after it; a Thai font's `ccmp` picks its tone mark forms, and SARA AM is
+  split so the tone mark stacks on its ring. *Checked on Linux against
+  HarfBuzz's positions, equal to the font unit wherever both pick the same
+  glyphs (94 of 116 strings over 22 fonts; the rest differ in glyphs: no
+  composing of a letter and its accent, Arabic through presentation forms,
+  some Indic clusters), and in pictures of Noto Sans CJK JP, Noto Sans Thai
+  and the TLWG fonts. Not run on macOS, Windows or Android beyond the unit
+  tests. `palt`, `halt` and other features can't be asked for yet.*
 - ✅ **Line breaking for every script** (#109): lines break where the
   Unicode Line Breaking Algorithm (UAX #14) allows, from the first-party
   `intl` crate (the copy `oxideav-scribe` already brings in, with its
