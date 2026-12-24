@@ -500,7 +500,7 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   others the four forms together. Persian and Urdu letters with no
   Presentation Forms-B character (`ی` `پ` `چ` `گ` `ک` `ہ` `ے` …) join like
   any other. A joiner or other default-ignorable character no lookup changed
-  is drawn as the font's space with no advance, as HarfBuzz draws it. Arabic
+  is drawn as the font's space with no advance (below). Arabic
   in a font with none of those features is joined through the Presentation
   Forms-B characters, as HarfBuzz falls back to. A font with Apple's `morx`
   (Geeza Pro, Al Bayan, Damascus …) joins the letters itself (below).
@@ -559,11 +559,9 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   alone (Noto Sans Tai Tham) is shaped as HarfBuzz's default shaper
   shapes it, nothing reordered. Not done: the Indic scripts in a font
   with HarfBuzz's `dev3`-style tags, which it sends to this engine; and
-  two things of the lookup engine, `oxideav-ttf`: it doesn't skip a ZWJ or
-  ZWNJ in a lookup's context or between a mark and its base, as HarfBuzz
-  does, and keeps a mark's advance at zero where a `GPOS` lookup widens it
-  (HarfBuzz zeroes these scripts' marks before positioning, and keeps the
-  lookup's advance). HarfBuzz 8.3 shaped the scripts new in Unicode 16 and
+  joiners in a substitution's context: HarfBuzz steps over a ZWJ or ZWNJ
+  there, the lookup engine, `oxideav-ttf`, doesn't (positioning steps over
+  them, below). HarfBuzz 8.3 shaped the scripts new in Unicode 16 and
   17 with its default shaper, and took a space for a syllable's base.
 - A font with Apple's `morx` table is shaped with it and not its `GSUB`,
   whatever else it has, as HarfBuzz and Core Text shape it
@@ -593,13 +591,40 @@ below):
   left-to-right text as in Arabic and Hebrew: Thai and Lao vowels and tone
   marks, Latin accents a font has no composed letter for, Khmer and Myanmar
   signs. A mark takes no room, but where HarfBuzz leaves marks theirs: in a
-  run `kerx` kerns, or a `kern` table with a state machine (Geeza Pro). A
+  run `kerx` kerns, or a `kern` table with a state machine (Geeza Pro), and
+  in the Indic scripts, Khmer and Hangul (and in Sinhala, whose marks
+  HarfBuzz zeroes before positioning: no font compared differs). The
+  Universal Shaping Engine's other scripts and Myanmar lose it before
+  positioning, as HarfBuzz's shapers for them do, so a lookup can give it
+  back (Cham's and Siddham's vowel signs):
+  such a run is positioned in a copy of the face's tables whose marks have
+  no advance. The others lose it after. A
   mark stacks on a mark alone: the anchors a mark-to-mark lookup has for a
   glyph that isn't a mark (by the font's `GDEF`, or its characters, below)
   are left out of the copy of `GPOS` shaping keeps, as HarfBuzz stacks a
   mark only on a mark (Liberation Sans classes its combining accents as
   letters, and the acute of x̄́ went onto the macron's anchor, where
-  HarfBuzz leaves it as it is drawn).
+  HarfBuzz leaves it as it is drawn). A ligature of a letter and the marks
+  after it is a letter, as HarfBuzz takes it: a mark after it stacks on the
+  marks it stepped over (a Grantha vowel sign on its AU length mark). Not
+  done: HarfBuzz 15.2 puts a mark stacked on a mark that a later lookup
+  moves where that mark was when stacked (8.3, and stipple, where it ends
+  up); and `oxideav-ttf` takes the advance of a mark a cursive lookup steps
+  over off the advance before it (Noto Sans Kannada's vowel signs), which
+  HarfBuzz doesn't.
+- A default-ignorable character (a ZWJ or ZWNJ, a variation selector, a
+  direction mark, a zero-width space, a word joiner; HarfBuzz's list, which
+  leaves out the Hangul fillers) whose glyph no substitution changed is
+  drawn as the font's space with no advance, as HarfBuzz draws it (as its
+  own glyph in a font with no space, keeping a glyph per character for the
+  caret), and positioning steps over it: a mark after one goes on the
+  letter before it, the letters either side of one are kerned. But for a
+  ZWJ, which HarfBuzz's `mark` and `mkmk` lookups see. A soft hyphen is
+  drawn the same way, but the letters either side of it aren't kerned: the
+  layout draws the hyphen of a line that breaks there after them. HarfBuzz
+  8.3 doesn't step over a CGJ that keeps two marks in order, nor other
+  hidden characters (Mongolian free variation selectors, tags); 15.2, and
+  stipple, do.
 - A font whose `GDEF` classes no glyph (Apple's SF fonts, New York, Avenir
   Next, Hiragino), or that has no `GDEF` (Helvetica, Times, Geneva, Lucida
   Grande, Menlo, SF Mono …), has its glyphs classed by the characters its
@@ -634,7 +659,10 @@ below):
   many parts. The boxes are those of the `glyf` headers, read once per
   face, or of the CFF outlines, a letter's the first time a mark is placed
   on it. A mark that loses its advance and isn't placed moves back by it,
-  as HarfBuzz moves one in a font with neither `GPOS` nor `morx`. Not in
+  as HarfBuzz moves one in a font with neither `GPOS` nor `morx`. A
+  default-ignorable character between a letter and its marks is stepped
+  over, as HarfBuzz 15.2 steps over it (8.3 put the marks after a ZWJ or
+  ZWNJ on its box). Not in
   Thai, Lao and Khmer (in Hangul, as in HarfBuzz since 12.2; 8.3 leaves
   them), nor the Indic scripts, Myanmar and the Universal Shaping Engine's
   in a font with substitutions of their own,
@@ -688,7 +716,8 @@ below):
   need the outlines (no font here has them), and where `GPOS` positions
   the run too, the state machines and cross-stream subtables. A pair is
   looked up in the order its glyphs are drawn, a mark between them skipped
-  where the font's own `GDEF` calls it one, and its value goes to the
+  where the font's own `GDEF` calls it one, and a default-ignorable
+  character always (the state machines see it), and its value goes to the
   advance before the second glyph, as Core Text puts it (HarfBuzz splits it
   between the two: each glyph lands in the same place). In a font that
   classes no glyph, Core Text kerns the pairs a mark is in and none across
