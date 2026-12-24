@@ -340,8 +340,7 @@ bonjour", and these out-of-process checks read its attributes:
 
 `androiddemo`'s caption "Type your name:" and `webdemo`'s "Notes" caption
 are rich, for the Android probe and the web selftest. CI requires the text
-run checks on Linux, Windows, macOS and Android; the web selftest reports
-its runs without failing.
+run checks on all five platforms.
 
 App tests (`src/a11y_range_tests.rs`) set a slider (both directions,
 exactly to its end, a step down) and a number input through those events,

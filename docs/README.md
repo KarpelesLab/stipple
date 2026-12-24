@@ -955,7 +955,7 @@ highlighted matches. They are built only when a bridge asks for them.
   ARIA overlay.
 
 App-tested and unit-tested on every bridge. CI requires the checks on
-Linux, Windows, macOS and Android; the web's is reported. On iOS the speech
+Linux, Windows, macOS, Android and the web. On iOS the speech
 language is build-checked. AT-SPI's `Hypertext`, UIA's `Link` and spelling
 errors remain unsupported. See
 [accessibility.md](accessibility.md#range-values-tables-and-captions).

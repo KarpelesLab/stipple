@@ -4224,9 +4224,8 @@ jobs:
           grep -q "color-scheme: prefers-color-scheme: dark, theme dark" visual_output/web-selftest.txt
           selftest 2 visual_output/web-selftest-light.txt
           # Rich text in the overlay as markup (strong, a href, mark, lang):
-          # a soft check, reported until it has passed steadily.
-          grep -q "soft-ok aria-rich-text" visual_output/web-selftest-light.txt \
-            || echo "::warning::the overlay's rich text markup check failed: $(grep aria-rich-text visual_output/web-selftest-light.txt)"
+          # the selftest reports it without failing, this step requires it.
+          grep -q "soft-ok aria-rich-text" visual_output/web-selftest-light.txt
           grep -q "color-scheme: prefers-color-scheme: light, theme light" visual_output/web-selftest-light.txt
           grep -q "reduced-motion: prefers-reduced-motion: no-preference, app animates" visual_output/web-selftest-light.txt
           # Under prefers-reduced-motion: reduce, the app reduces motion and a
