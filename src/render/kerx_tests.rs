@@ -85,6 +85,28 @@ fn kern(pairs: &[(u16, u16, i16)]) -> Vec<u8> {
     t
 }
 
+/// A `kern` table in Apple's format (version 1.0) of `subtables`, each its
+/// coverage, format and body (what follows the 8-byte header).
+fn apple_kern(subtables: &[(u8, u8, Vec<u8>)]) -> Vec<u8> {
+    let mut t = longs(&[0x0001_0000, subtables.len() as u32]);
+    for (coverage, format, body) in subtables {
+        t.extend(longs(&[8 + body.len() as u32]));
+        t.extend([*coverage, *format, 0, 0]);
+        t.extend(body);
+    }
+    t
+}
+
+/// The body of a format 0 subtable of Apple's `kern`: `pairs`, after their
+/// count and search fields of 16 bits.
+fn apple_format0(pairs: &[(u16, u16, i16)]) -> Vec<u8> {
+    let mut body = words(&[pairs.len() as u16, 6, 0, 0]);
+    for &(left, right, value) in pairs {
+        body.extend(words(&[left, right, value as u16]));
+    }
+    body
+}
+
 /// A `GSUB` or `GPOS` table: the `DFLT` script's default language system
 /// with `feature`, its one lookup of one subtable (`kind`, `subtable`).
 fn layout(feature: &[u8; 4], kind: u16, subtable: Vec<u8>) -> Vec<u8> {
@@ -334,6 +356,50 @@ fn marks_are_skipped() {
     assert_eq!(f.measure("X\u{301}X", 1000.0).width, 1500.0);
 }
 
+/// Apple's `kern` table (Helvetica, Times) is read as `kerx` is: its
+/// format 0 subtables, horizontal and in-stream, not a variation's. It
+/// kerns where `GPOS` has no `kern` feature, and a `kerx` table comes
+/// first. One in Microsoft's format is left to `oxideav-ttf`.
+#[test]
+fn apples_kern_table_is_read() {
+    let pairs = || apple_format0(&[(1, 2, -100), (2, 1, 50)]);
+    let table = apple_kern(&[(0, 0, pairs())]);
+    let f = font(['X', 'Y'], vec![(b"kern", table.clone())]);
+    assert_eq!(
+        advances(&f, "XYXX"),
+        [(1, 700.0), (2, 850.0), (1, 800.0), (1, 800.0)]
+    );
+    // Vertical, cross-stream, variation subtables and other formats.
+    let other = apple_kern(&[
+        (0x80, 0, pairs()),
+        (0x40, 0, pairs()),
+        (0x20, 0, pairs()),
+        (0, 2, vec![0; 8]),
+        (0, 1, vec![0; 10]),
+    ]);
+    assert!(Kerx::parse_apple_kern(&other, 3).is_none());
+    assert!(Kerx::parse_apple_kern(&kern(&[(1, 2, -100)]), 3).is_none());
+    assert!(Kerx::parse_apple_kern(&table[..table.len() - 1], 3).is_none());
+    // `GPOS` kerning comes first, `kerx` too.
+    let gpos = font(
+        ['X', 'Y'],
+        vec![
+            (b"kern", table.clone()),
+            (b"GSUB", gsub()),
+            (b"GPOS", gpos_pair(b"kern", 1, 2, -200)),
+        ],
+    );
+    assert_eq!(advances(&gpos, "XY"), [(1, 600.0), (2, 800.0)]);
+    let with_kerx = font(
+        ['X', 'Y'],
+        vec![
+            (b"kern", table),
+            (b"kerx", kerx(&[(0, 0, format0(&[(1, 2, -10)]))])),
+        ],
+    );
+    assert_eq!(advances(&with_kerx, "XY"), [(1, 790.0), (2, 800.0)]);
+}
+
 /// A face of a font collection on this system, if it is installed.
 fn system_face(path: &str, face: u32) -> Option<Font> {
     let bytes = std::fs::read(path).ok()?;
@@ -361,10 +427,11 @@ fn system_face(path: &str, face: u32) -> Option<Font> {
     Font::from_bytes(out).ok()
 }
 
-/// Helvetica Neue and Helvetica Light (`morx` and `kerx`, no `GPOS`) are
-/// kerned as Core Text kerns them: each glyph's advance as `CTRunGetAdvances`
-/// gives it at the font's units per em (macOS 26). Skipped where the fonts
-/// aren't installed.
+/// Helvetica Neue and Helvetica Light (`morx` and `kerx`, no `GPOS`), and
+/// Helvetica and Times (`morx` and Apple's `kern`), are kerned as Core Text
+/// kerns them: each glyph's advance as `CTRunGetAdvances` gives it at the
+/// font's units per em (macOS 26). Skipped where the fonts aren't
+/// installed.
 #[test]
 fn apple_fonts_are_kerned_as_core_text_kerns_them() {
     let cases: &[(&str, u32, &str, &[f32])] = &[
@@ -401,6 +468,31 @@ fn apple_fonts_are_kerned_as_core_text_kerns_them() {
             4,
             "To",
             &[445.0, 556.0],
+        ),
+        // Helvetica and Times Roman, whose kerning is in Apple's `kern`.
+        (
+            "/System/Library/Fonts/Helvetica.ttc",
+            0,
+            "AVATAR",
+            &[1215.0, 1215.0, 1215.0, 1100.0, 1366.0, 1479.0],
+        ),
+        (
+            "/System/Library/Fonts/Helvetica.ttc",
+            0,
+            "To",
+            &[1024.0, 1139.0],
+        ),
+        (
+            "/System/Library/Fonts/Times.ttc",
+            0,
+            "AVATAR",
+            &[1215.0, 1215.0, 1252.0, 1088.0, 1479.0, 1366.0],
+        ),
+        (
+            "/System/Library/Fonts/Times.ttc",
+            0,
+            "To",
+            &[1108.0, 1024.0],
         ),
     ];
     for &(path, face, text, expected) in cases {

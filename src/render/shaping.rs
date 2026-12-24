@@ -46,7 +46,8 @@
 //! its letters by the tracking the table gives for the text's size
 //! ([`Tracking`]), as HarfBuzz and Core Text do. A font whose kerning is in
 //! Apple's `kerx` table (Helvetica Neue's bold and italic faces, Helvetica
-//! Light) is kerned from it ([`super::kerx`]).
+//! Light) or in Apple's version of the `kern` table (Helvetica, Times) is
+//! kerned from it ([`super::kerx`]).
 //!
 //! Emoji sequences (skin tones, flags, keycaps, ZWJ sequences) are shaped
 //! each on its own, whole, in the color font that has them, so that font's
@@ -142,8 +143,9 @@ struct FaceShaping {
     /// Its `trak` table's tracking, for a font that has one and a `STAT`
     /// table (see [`Tracking`]).
     tracking: Option<Tracking>,
-    /// Its `kerx` table (Apple's kerning), for a font that has one with
-    /// subtables stipple reads (see [`super::kerx`]).
+    /// Its `kerx` table (Apple's kerning), else its `kern` table in Apple's
+    /// format, for a font that has one with subtables stipple reads (see
+    /// [`super::kerx`]).
     kerx: Option<super::kerx::Kerx>,
     /// Whether a feature's lookups would substitute a short sequence of
     /// glyphs, as asked by the Indic shaping ([`indic`]): by script tag,
@@ -713,14 +715,19 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                 color: font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps(),
                 font: layout_font(face),
                 tracking: table(b"STAT").and(table(b"trak")).and_then(Tracking::parse),
-                kerx: table(b"kerx").and_then(|kerx| {
-                    let layout = super::kerx::Layout {
-                        gsub,
-                        gpos: table(b"GPOS").is_some(),
-                        morx: table(b"morx").is_some(),
-                    };
-                    super::kerx::Kerx::parse(kerx, font.glyph_count(), layout)
-                }),
+                kerx: table(b"kerx")
+                    .and_then(|kerx| {
+                        let layout = super::kerx::Layout {
+                            gsub,
+                            gpos: table(b"GPOS").is_some(),
+                            morx: table(b"morx").is_some(),
+                        };
+                        super::kerx::Kerx::parse(kerx, font.glyph_count(), layout)
+                    })
+                    .or_else(|| {
+                        let kern = table(b"kern")?;
+                        super::kerx::Kerx::parse_apple_kern(kern, font.glyph_count())
+                    }),
                 would: Mutex::default(),
             }
         })

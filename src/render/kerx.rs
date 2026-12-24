@@ -28,6 +28,16 @@
 //! A table with nothing stipple reads is as good as none: the font is
 //! kerned as it was (from `GPOS`, else its `kern` table).
 //!
+//! Apple's version of the `kern` table (version 1.0, its subtables with
+//! 32-bit lengths), which `oxideav-ttf` doesn't decode either, is read here
+//! too, its format 0 subtables as `kerx`'s: the kerning of Helvetica (but
+//! its light faces), Times, Optima, Baskerville, Didot, Gill Sans, Hoefler
+//! Text, American Typewriter, Zapfino and Baghdad. It kerns as a `kern`
+//! table does, where `GPOS` has no `kern` feature for the run's script
+//! (and no `kerx` does). Its other formats are left out: 1 (Geeza Pro and
+//! Apple's other Arabic fonts, a state machine), 2 (Apple Chancery), 3
+//! (Skia, a variation font).
+//!
 //! When `kerx` kerns a run is HarfBuzz's rule
 //! (`hb_ot_shape_planner_t::compile`): in place of `GPOS` in a font that
 //! doesn't have both `GSUB` and `GPOS` (Helvetica Neue has `morx` alone),
@@ -73,7 +83,8 @@ pub(crate) struct Layout {
     pub(crate) morx: bool,
 }
 
-/// A face's `kerx` table, the subtables stipple reads, parsed once.
+/// A face's `kerx` table, or its `kern` table in Apple's format, the
+/// subtables stipple reads, parsed once.
 #[derive(Debug)]
 pub(crate) struct Kerx {
     subtables: Vec<Subtable>,
@@ -132,7 +143,9 @@ impl Kerx {
             let body = kerx.get(at..end)?;
             if coverage & (VERTICAL | CROSS_STREAM | BACKWARDS) == 0 && tuples == 0 {
                 match coverage & FORMAT {
-                    0 => subtables.push(Subtable::pairs(body)?),
+                    0 => {
+                        subtables.push(Subtable::pairs(be32(body, 12)? as usize, body.get(28..)?)?)
+                    }
                     2 => subtables.push(Subtable::classes(body)?),
                     _ => {}
                 }
@@ -143,6 +156,49 @@ impl Kerx {
             subtables,
             num_glyphs,
             replaces_gpos: !(layout.gsub && layout.gpos),
+        })
+    }
+
+    /// The format 0 subtables of `kern`, a `kern` table in Apple's format,
+    /// for a font of `num_glyphs` glyphs: horizontal, not cross-stream, not
+    /// a variation's (HarfBuzz skips those too). `None` for a table in
+    /// Microsoft's format (`oxideav-ttf` reads those), one with none of
+    /// them, or one cut short.
+    pub(crate) fn parse_apple_kern(kern: &[u8], num_glyphs: u16) -> Option<Kerx> {
+        /// Coverage bits of an Apple `kern` subtable.
+        const VERTICAL: u8 = 0x80;
+        const CROSS_STREAM: u8 = 0x40;
+        const VARIATION: u8 = 0x20;
+        if be32(kern, 0)? != 0x0001_0000 {
+            return None;
+        }
+        let count = be32(kern, 4)?;
+        let mut subtables = Vec::new();
+        let mut at = 8usize;
+        for i in 0..count {
+            // Its length (32 bits), coverage, format and tuple index.
+            let length = be32(kern, at)? as usize;
+            let (coverage, format) = (*kern.get(at + 4)?, *kern.get(at + 5)?);
+            if length < 8 {
+                return None;
+            }
+            let end = if i + 1 == count {
+                kern.len()
+            } else {
+                at.checked_add(length)?
+            };
+            let body = kern.get(at..end)?;
+            if coverage & (VERTICAL | CROSS_STREAM | VARIATION) == 0 && format == 0 {
+                // `nPairs` and three search fields, 16 bits each.
+                let n = be16(body, 8)?;
+                subtables.push(Subtable::pairs(usize::from(n), body.get(16..)?)?);
+            }
+            at = end;
+        }
+        (!subtables.is_empty()).then_some(Kerx {
+            subtables,
+            num_glyphs,
+            replaces_gpos: false,
         })
     }
 
@@ -202,12 +258,11 @@ impl Kerx {
 }
 
 impl Subtable {
-    /// Format 0 from `body` (the subtable, its 12-byte header first):
-    /// `nPairs` and three search fields (32 bits each), then the pairs,
-    /// each its left and right glyph and its value.
-    fn pairs(body: &[u8]) -> Option<Subtable> {
-        let n = be32(body, 12)? as usize;
-        let (records, _) = body.get(28..28 + n.checked_mul(6)?)?.as_chunks::<6>();
+    /// Format 0: its `n` pairs from `records`, each its left and right
+    /// glyph and its value. In `kerx` they follow `nPairs` and three search
+    /// fields of 32 bits each, in Apple's `kern` of 16.
+    fn pairs(n: usize, records: &[u8]) -> Option<Subtable> {
+        let (records, _) = records.get(..n.checked_mul(6)?)?.as_chunks::<6>();
         let mut pairs: Vec<(u32, i16)> = records
             .iter()
             .map(|r| {
