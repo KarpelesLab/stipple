@@ -771,3 +771,19 @@ fn tracking_widens_each_grapheme_in_a_modern_font() {
     );
     assert_eq!(tracked(false).measure("XX", 100.0).width, 160.0);
 }
+
+/// A Telugu vowel sign with no consonant before it is drawn on a dotted
+/// circle, as HarfBuzz draws it, the circle from the font that draws the
+/// sign (a fallback's here, not the primary font's), and not where that
+/// font has none.
+#[test]
+fn a_vowel_sign_alone_is_drawn_on_the_dotted_circle_of_its_font() {
+    let telugu = font(['\u{25CC}', '\u{C3F}'], Vec::new());
+    assert_eq!(ids(&telugu, "\u{C3F}"), [1, 2]);
+    let latin = font(['\u{25CC}', 'X'], Vec::new());
+    let run = latin.with_fallback(&telugu).shaped("\u{C3F}", 16.0);
+    let faces: Vec<(u16, u16)> = run.iter().map(|g| (g.face_idx, g.glyph_id)).collect();
+    assert_eq!(faces, [(1, 1), (1, 2)], "both from the fallback");
+    let without = font(['క', '\u{C3F}'], Vec::new());
+    assert_eq!(ids(&without, "\u{C3F}"), [2]);
+}

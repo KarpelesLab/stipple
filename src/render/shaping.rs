@@ -1665,15 +1665,17 @@ fn shape_indic(
     let mut props: Vec<(u8, u8)> = chars.iter().map(|&c| indic::props(c)).collect();
     let mut cuts = indic::syllables(&props.iter().map(|p| p.0).collect::<Vec<_>>());
     // A dotted circle before a syllable that has no base, as HarfBuzz puts
-    // one, where a face has one.
-    if cuts.iter().any(|&(_, kind)| kind == indic::BROKEN_CLUSTER)
-        && faces.first_with('\u{25CC}').is_some()
-    {
+    // one, where the face that draws the syllable has one.
+    const DOTTED_CIRCLE: char = '\u{25CC}';
+    if cuts.iter().any(|&(_, kind)| kind == indic::BROKEN_CLUSTER) {
         let mut with: Vec<char> = Vec::with_capacity(chars.len() + 2);
         let mut start = 0;
         for &(end, kind) in &cuts {
-            if kind == indic::BROKEN_CLUSTER {
-                with.push('\u{25CC}');
+            if kind == indic::BROKEN_CLUSTER
+                && let Some((idx, _)) = faces.first_with(chars[start])
+                && faces.glyph(idx, DOTTED_CIRCLE).is_some()
+            {
+                with.push(DOTTED_CIRCLE);
             }
             with.extend(&chars[start..end]);
             start = end;
@@ -1682,12 +1684,16 @@ fn shape_indic(
         props = chars.iter().map(|&c| indic::props(c)).collect();
         cuts = indic::syllables(&props.iter().map(|p| p.0).collect::<Vec<_>>());
     }
-    // Each syllable's characters from the face of its first, where it has
-    // them.
+    // Each syllable's characters from the face of its first (past a dotted
+    // circle put in), where it has them.
     let mut glyphs: Vec<(u16, Glyph)> = Vec::with_capacity(chars.len());
     let mut start = 0;
     for (n, &(end, kind)) in cuts.iter().enumerate() {
-        let main = faces.first_with(chars[start]).map(|(idx, _)| idx);
+        let first = chars[start..end]
+            .iter()
+            .find(|&&c| c != DOTTED_CIRCLE)
+            .unwrap_or(&chars[start]);
+        let main = faces.first_with(*first).map(|(idx, _)| idx);
         for i in start..end {
             let c = chars[i];
             let (idx, gid) = main
