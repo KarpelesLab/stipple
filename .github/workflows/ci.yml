@@ -137,11 +137,10 @@ jobs:
 
   # Gamepads on Linux: a virtual pad made through uinput
   # (.github/scripts/uinput-gamepad.py) must show up in `gamepaddemo --list`,
-  # read through evdev. Non-blocking: runners may lack uinput.
+  # read through evdev.
   gamepad-linux:
     name: Gamepad (evdev, virtual uinput pad)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -211,7 +210,6 @@ jobs:
       # thread calls in under one foreign thread identity, see
       # docs/platforms/linux.md#static-builds.)
       - name: fullrust audiodemo selftest (ALSA through the system's libasound)
-        continue-on-error: true
         run: |
           B="$PWD/target/x86_64-unknown-linux-fullrust/release/examples"
           STIPPLE_AUDIO=null $B/audiodemo --selftest --expect-backend null
@@ -235,7 +233,6 @@ jobs:
             ' "$B"
           fi
       - name: fullrust under PulseAudio (the null output, not libpulse's abort)
-        continue-on-error: true
         run: |
           sudo apt-get install -y -qq pulseaudio libasound2-plugins
           pulseaudio -D --exit-idle-time=-1
