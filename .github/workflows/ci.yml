@@ -109,6 +109,33 @@ jobs:
           cat /proc/asound/cards
           cargo run --example audiodemo -- --selftest --expect-backend alsa
 
+  # Text shaped as HarfBuzz shapes it (examples/shapecheck): every string of
+  # its corpus (two dozen scripts, emoji sequences) in the fonts Ubuntu's
+  # packages install, compared glyph by glyph with hb-shape in font units.
+  # It fails on a difference not in examples/shapecheck/known-differences.txt,
+  # or on one listed there that is gone. Ubuntu 24.04, not -latest: that list
+  # is of these fonts' versions. Non-blocking until its first green run.
+  shapecheck:
+    name: Shaping matches HarfBuzz (Noto, DejaVu, Liberation)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install hb-shape and the fonts
+        run: |
+          bash .github/scripts/apt-update.sh -qq
+          sudo apt-get install -y -qq libharfbuzz-bin fonts-noto-core fonts-noto-cjk \
+            fonts-noto-color-emoji fonts-dejavu-core fonts-liberation
+          hb-shape --version
+          dpkg-query -W libharfbuzz-bin fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
+            fonts-dejavu-core fonts-liberation
+      - name: Build shapecheck
+        run: cargo build --example shapecheck
+      - name: Compare with hb-shape (per-font counts at the end)
+        run: ./target/debug/examples/shapecheck --check --fonts /usr/share/fonts
+
   # Gamepads on Linux: a virtual pad made through uinput
   # (.github/scripts/uinput-gamepad.py) must show up in `gamepaddemo --list`,
   # read through evdev. Non-blocking: runners may lack uinput.
