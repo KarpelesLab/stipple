@@ -903,9 +903,7 @@ jobs:
       # button 7) scrolls them, the header with them, while the frozen "#"
       # column and its header don't move, and the thumb of the bar along
       # the body's bottom (y 483) goes from its left end to its right one.
-      # Non-blocking until it has passed on CI.
       - name: Scroll the table sideways
-        continue-on-error: true
         env:
           DISPLAY: ":99"
         run: |
@@ -2076,9 +2074,8 @@ jobs:
       # compositeAlpha, or an EGL surface whose config has alpha, keeps the
       # frame's premultiplied alpha, so xcompmgr's gray root shows through
       # the background: wholly at 0%, blended at 70% as through the CPU's
-      # frame, not at 100%. Not blocking yet.
+      # frame, not at 100%.
       - name: A transparent window presented with ${{ matrix.api }} (xcompmgr)
-        continue-on-error: true
         env:
           DISPLAY: ":99"
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -2120,10 +2117,8 @@ jobs:
       # The same window with no compositing manager: it is opaque (the
       # root's visual), nothing blends its frame, and ${{ matrix.api }}
       # draws it over the background's own color as the CPU's frame shows
-      # it, not premultiplied over black (173 for 247 at 70%). Not blocking
-      # yet.
+      # it, not premultiplied over black (173 for 247 at 70%).
       - name: A transparent window with no compositing manager, presented with ${{ matrix.api }}
-        continue-on-error: true
         env:
           DISPLAY: ":99"
           LIBGL_ALWAYS_SOFTWARE: "1"
@@ -2538,10 +2533,9 @@ jobs:
 
       # A transparent window's GPU frames go as dma-bufs of a format with
       # alpha (AR24, AB24), the compositor blending them over what is
-      # behind (no screenshot here: the log only). Not blocking yet.
+      # behind (no screenshot here: the log only).
       - name: A transparent window presented with ${{ matrix.api }} through linux-dmabuf
         if: ${{ !cancelled() }}
-        continue-on-error: true
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
           GALLIUM_DRIVER: llvmpipe
@@ -3525,8 +3519,7 @@ jobs:
       # Text attribute runs in-process (uiademo --patterns, above: reported,
       # not failing it): a rich text's runs, each run's values, the mixed
       # value over runs that differ, FindAttribute by run, the Format unit.
-      - name: UI Automation text attribute runs (in-process, non-blocking)
-        continue-on-error: true
+      - name: UI Automation text attribute runs (in-process)
         shell: bash
         run: |
           L=visual_output/uiademo-patterns.log
@@ -3557,10 +3550,8 @@ jobs:
       # Items' place in their set in-process (uiademo --positions): a list
       # item's PositionInSet / SizeOfSet, a flat tree item's among its
       # level's items (the managed System.Windows.Automation client has no
-      # property for them, so it can't read them from outside). Non-blocking
-      # until it has passed on master.
+      # property for them, so it can't read them from outside).
       - name: UI Automation positions in a set
-        continue-on-error: true
         shell: powershell
         run: |
           cargo build --release --example uiademo
@@ -3588,8 +3579,7 @@ jobs:
       # script above reports these, not failing on them): FindAttribute
       # (FontWeight 700) finds "bold", FontWeight over it all is mixed, the
       # link's run by the Format unit, "bonjour"'s IsItalic and Culture.
-      - name: UI Automation text attribute runs (touchdemo, non-blocking)
-        continue-on-error: true
+      - name: UI Automation text attribute runs (touchdemo)
         shell: bash
         run: |
           L=visual_output/uia-ranges.log
@@ -3995,11 +3985,8 @@ jobs:
           if (Select-String -Path visual_output\d3d-window.log -Pattern 'drawing on the CPU' -Quiet) { throw 'fell back to the CPU' }
 
       # Frame pacing: DwmFlush on the CPU path, the swap chain's frame-latency
-      # waitable object on Direct3D 11; idle, no presents and no wakeups. Not
-      # blocking until it has passed on the runners (a virtual display's
-      # compositor may not run at a real rate).
+      # waitable object on Direct3D 11; idle, no presents and no wakeups.
       - name: Frame pacing (CPU and Direct3D 11)
-        continue-on-error: true
         shell: bash
         env:
           STIPPLE_DEBUG_FRAMES: "1"
@@ -4274,9 +4261,8 @@ jobs:
 
       # An open menu's items carry their place in it (aria-posinset /
       # aria-setsize), noted by the selftest where the long press opened the
-      # menu. Non-blocking until it has passed on master.
+      # menu.
       - name: ARIA positions in a set
-        continue-on-error: true
         shell: bash
         run: |
           grep -E 'aria-posinset: "Add ten" [0-9]+ of [0-9]+' visual_output/web-selftest*.txt
@@ -4726,10 +4712,8 @@ jobs:
           ! grep -q "drawing on the CPU" visual_output/metal-window.log
 
       # Frame pacing: CVDisplayLink ticks, a display-synced CAMetalLayer;
-      # idle, no presents and no wakeups. Not blocking until it has passed on
-      # the runners (their virtual display's link may not tick at a real rate).
+      # idle, no presents and no wakeups.
       - name: Frame pacing (CPU and Metal)
-        continue-on-error: true
         env:
           STIPPLE_DEBUG_FRAMES: "1"
         run: |
@@ -5055,9 +5039,8 @@ jobs:
       # printed; CJK punctuation one em wide and inked inside its advance,
       # CJK wrapping, U+200B; Thai and Lao marks on their consonant; Arabic
       # joined (#108, #109, #110). Every script is required: macOS ships a
-      # font for each. Non-blocking until its first green run.
+      # font for each.
       - name: Text in every script through the system's fonts
-        continue-on-error: true
         run: |
           mkdir -p visual_output
           perl -e 'alarm 120; exec @ARGV' ./target/release/examples/fontdemo --scripts --scripts-require all \
@@ -5162,10 +5145,8 @@ jobs:
       # --links): the text field's AXTitleUIElement is its caption "Note",
       # the static text "Rows tapped: N" has its text as its AXValue, and
       # AXPress on "Row 20", scrolled out of the list, scrolls it into view
-      # and presses it (the app logs the tap). New, so it doesn't fail the
-      # job.
-      - name: Title elements, static text values and a press out of view (AX API, non-blocking)
-        continue-on-error: true
+      # and presses it (the app logs the tap).
+      - name: Title elements, static text values and a press out of view (AX API)
         run: |
           ./target/release/examples/touchdemo > visual_output/touchdemo-links.log 2>&1 &
           PID=$!
@@ -5223,8 +5204,7 @@ jobs:
       # The rich line "Rich bold link bonjour" as VoiceOver reads its text
       # attributes (the same axprobe --ranges run, above): its
       # AXAttributedStringForRange runs, a bold face, a link, a language.
-      - name: Text attribute runs from outside the app (AX API, non-blocking)
-        continue-on-error: true
+      - name: Text attribute runs from outside the app (AX API)
         run: |
           L=visual_output/axprobe-ranges.log
           grep 'axprobe: ranges \(attributed\|run\|no AXStaticText\)' $L || true
@@ -5434,11 +5414,8 @@ jobs:
       # too; the
       # "Remember" check box is checked by its action (state and event); and
       # a tap on "Row 2" raises a toast, which arrives as an
-      # object:announcement and a polite live-region notification. Passes
-      # locally (at-spi2-core 2.58); not yet seen on the runner, so it
-      # doesn't fail the job.
+      # object:announcement and a polite live-region notification.
       - name: Scroll panes, a check box and a toast's announcement through AT-SPI (X11)
-        continue-on-error: true
         run: |
           mkdir -p visual_output/depth
           DISPLAY=:99 ATSPI_WALK_DEPTH=1 dbus-run-session -- \
@@ -5459,8 +5436,7 @@ jobs:
       # the walk above reports without failing on them: Text's
       # GetAttributeRun at "bold" (weight 700), "link" (underlined, blue) and
       # "bonjour" (italic, French), GetDefaultAttributes, GetAttributeValue.
-      - name: Text attribute runs through AT-SPI (X11, non-blocking)
-        continue-on-error: true
+      - name: Text attribute runs through AT-SPI (X11)
         run: |
           L=visual_output/ranges/walk.log
           grep 'atspi: text run\|text runs' $L || true
@@ -5469,8 +5445,7 @@ jobs:
       # The reference app (examples/mediabrowser) through AT-SPI: its folder
       # tree, file table (headers, rows, cells), the player's Play button and
       # position slider, and the menu bar, found from outside.
-      - name: The media browser's tree through AT-SPI (X11, non-blocking)
-        continue-on-error: true
+      - name: The media browser's tree through AT-SPI (X11)
         run: |
           cargo build --release --example mediabrowser
           DISPLAY=:99 dbus-run-session -- \
@@ -5493,9 +5468,8 @@ jobs:
       # Items' place in their set (the "posinset" and "setsize" attributes,
       # as GTK and Chromium give them): widgetsdemo's "Format" chips in their
       # radio group, and the media browser's "Music" folder among its
-      # parent's items. Non-blocking until it has passed on master.
+      # parent's items.
       - name: Positions in a set through AT-SPI (X11)
-        continue-on-error: true
         run: |
           DISPLAY=:99 dbus-run-session -- bash .github/scripts/atspi-relations.sh \
             visual_output "places" -- target/release/examples/widgetsdemo
@@ -5897,9 +5871,8 @@ jobs:
       # platform::secure_store in the Keychain: an unsigned binary is refused
       # the data protection keychain and falls back to the login keychain,
       # where `security` finds the item one process stored and another
-      # process reads back. Not blocking until it has passed on CI.
+      # process reads back.
       - name: Secure storage in the Keychain (securestore selftest)
-        continue-on-error: true
         env:
           STIPPLE_DEBUG_SECURE_STORE: "1"
         run: |
@@ -6061,10 +6034,8 @@ jobs:
       # dragged sideways on the slider moves it, a tap on the select opens
       # its UIMenu (performPrimaryAction) and not Stipple's list, and Tab
       # and Shift-Tab, the app view's key commands with priority over the
-      # system's, move the focus out of the UITextField. Non-blocking until
-      # it has passed here a while.
+      # system's, move the focus out of the UITextField.
       - name: Real OS controls, extras (drags on a slider and a select, Tab)
-        continue-on-error: true
         run: |
           DATA=$(xcrun simctl get_app_container "$DEV" com.karpeleslab.stipple data)
           for i in $(seq 1 40); do
@@ -6253,10 +6224,9 @@ jobs:
       # The self-test above also activated a row scrolled out of the list's
       # view through its accessibility element (accessibilityActivate): the
       # list must scroll it into view and the tap land on it there
-      # (access::reveal). Non-blocking until it has passed on master.
+      # (access::reveal).
       - name: Activating a row out of view (touchdemo self-test)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         run: |
           DATA=$(xcrun simctl get_app_container "$DEV" com.karpeleslab.stipple data)
           LOG="$DATA/tmp/touchdemo.log"
@@ -6455,10 +6425,9 @@ jobs:
       # cells inside it, and the "Level" number input labelled by its
       # caption; touchdemo itself logs the data table as VoiceOver reads it
       # (row and column counts, the cell at row 1, its row and column
-      # ranges, column 0's header). Non-blocking until it has passed on master.
+      # ranges, column 0's header).
       - name: A data table and a caption (XCUITest)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 15
         run: |
           xcrun simctl terminate "$DEV" com.karpeleslab.stipple || true
@@ -6859,10 +6828,9 @@ jobs:
       # then reaches it running
       # (scene:openURLContexts:); touchdemo logs each. Universal links need a
       # domain's apple-app-site-association and a signed entitlement, which
-      # the simulator can't check here. Not blocking until it has passed.
-      - name: URLs that open the app (touchdemo, not blocking)
+      # the simulator can't check here.
+      - name: URLs that open the app (touchdemo)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         timeout-minutes: 10
         run: |
           xcrun simctl boot "$DEV" || true
@@ -7165,9 +7133,8 @@ jobs:
       # (android.libraries): androidx.startup's AAR and its dependencies,
       # fetched from Google's Maven repository as a test counterpart. The
       # library's provider merged into the app's, its resources compiled with
-      # an R class of its package, its classes dexed. Not blocking yet.
+      # an R class of its package, its classes dexed.
       - name: Package androidservice with Android libraries (AARs and a jar)
-        continue-on-error: true
         run: |
           examples/androidservice/package-libraries.sh androidservice-libraries
           bt="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
@@ -7296,7 +7263,6 @@ jobs:
       # for test-on-device.sh with LIBRARIES=1.
       - name: Package androidservice with Android libraries for the emulator
         if: matrix.api-level == 34
-        continue-on-error: true
         run: examples/androidservice/package-libraries.sh androidservice-libraries --abi x86_64
 
       # Another app's side of the clipboard (a receiver that copies, an
@@ -7411,9 +7377,8 @@ jobs:
       # Text attribute runs as spans: androiddemo's "Type your name:" reads
       # as a Spanned with LocaleSpan(en-GB) on "Type", StyleSpan(BOLD) on
       # "your" and a URLSpan (underlined) on "name" (the probe logs them).
-      - name: Android text spans (non-blocking)
+      - name: Android text spans
         if: matrix.api-level == 34
-        continue-on-error: true
         run: |
           L=visual_output/a11yprobe.log
           S=$(grep -E 'probe spans text="Type your name:"' $L | tail -1)
