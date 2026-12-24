@@ -79,7 +79,9 @@ to the app, unless the app set its own with `App::font`. Without either, the
 browser console says so and text isn't drawn. `font` can also be a list: the
 first is the app's font and the rest its fallbacks, in order, for characters
 it lacks (`{ font: ["Inter.ttf", "NotoSansJP-Regular.otf"] }` draws Japanese
-from the second).
+from the second). The same goes for every script: there is no system font to
+find an Arabic or a Thai family in, so the page lists one for each script it
+shows.
 
 `start` also adds an invisible element next to the canvas, `.stipple-overlay`,
 fixed over it: the [ARIA mirror](#accessibility) of the app's accessibility

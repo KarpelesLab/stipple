@@ -794,6 +794,37 @@ that answer in `test-on-device.sh`, then runs the purchase path against a
 stand-in for the library (`.github/billing/android/test-billing.sh`). See
 [purchases.md](../purchases.md) for the Play Console side and testing.
 
+## Fonts
+
+`Font::system_default()` is Roboto, from `/system/fonts`. Text in another
+script falls back to the family Android's own text would use: the one
+`/system/etc/fonts.xml` lists for the script, read by hand
+(`src/render/font/fontsxml.rs`), its `compact` design before its `elegant`
+one (Noto Naskh Arabic UI, Noto Sans Thai UI, Noto Sans Devanagari UI), and
+for Han characters the Noto Sans CJK face of the user's language (`ja`, `ko`,
+`zh-Hans`, `zh-Hant`; Simplified Chinese otherwise). A family joins the first
+time text needs it; nothing but the directory's file headers is read before
+(the 208 files of an emulator: 4 to 12 ms, 128 ms the first time after a
+boot). Flags come from
+`NotoColorEmojiFlags.ttf` on Android 13 and later. See
+[fonts](../fonts.md#a-scripts-family).
+
+Seen on the API 30, 33, 34 and 36 emulators: a screen of Arabic, Hebrew,
+Thai, Hindi, Bengali, Tamil, Georgian, Armenian, Amharic, Khmer, Japanese,
+Korean, Chinese, Cherokee, Inuktitut, Tifinagh, Syriac, Javanese, Burmese,
+Lao, Sinhala and Tibetan text, and a flag, drew letters in every row, where
+Arabic and Thai were boxes before. This was a throwaway app looked at by
+hand: no CI job draws it, and no phone has.
+
+`fonts.xml` is not an API: its header warns against reading it, and on
+Android 16 calls it deprecated in favour of `ASystemFontIterator` and
+`AFontMatcher` (Android 10 and later), which Stipple doesn't call yet. The
+file is still there on Android 16. Where it is missing, or names a file the
+device doesn't have (Javanese on the API 30 emulator), the script's family
+is searched for among the installed fonts instead. Fonts a system update
+put under `/data/fonts`, and a vendor's `fonts_customization.xml`, aren't
+read.
+
 ## Calling Android APIs yourself
 
 For the Android APIs Stipple doesn't wrap, `stipple::platform::android`

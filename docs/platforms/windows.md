@@ -128,7 +128,13 @@ conversion and the commit (required).
 ## Fonts
 
 `Font::system_default()` loads Segoe UI, falling back to Arial, with Segoe UI
-Symbol for symbols such as the checkbox's check mark.
+Symbol for symbols such as the checkbox's check mark. Text in another script
+falls back to the installed family that declares the script and has its
+letters, the fonts Windows' own interface uses first (Segoe UI for Arabic
+and Hebrew, Leelawadee UI for Thai, Nirmala UI for the scripts of India,
+Ebrima, Gadugi …: see [a script's family](../fonts.md#a-scripts-family)).
+This compiles for Windows but has not been run there yet; DirectWrite's own
+fallback (`IDWriteFontFallback`) isn't asked.
 
 ## URLs that open the app
 

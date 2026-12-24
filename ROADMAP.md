@@ -877,10 +877,18 @@ abstraction is frozen at the end of Phase 2.
   color). See [`docs/fonts.md`](docs/fonts.md).
 - ✅ **CFF outlines and CJK fallback**: *`.otf` and CFF collections (Noto Sans
   CJK, Hiragino, Source Han) through `oxideav-ttf`'s CFF/CFF2 reader; system
-  CJK, emoji and symbol fallbacks loaded on first need, by default (#48).
-  Linux picks the Noto CJK face for the POSIX locale's region; elsewhere the
-  order is fixed (no per-language choice from the OS locale or Android's
-  fonts.xml yet).*
+  CJK, emoji and symbol fallbacks loaded on first need, by default (#48).*
+- ✅ **A fallback font for every script** (#110): *text in Arabic, Hebrew,
+  Thai, Devanagari or any other Unicode script falls back to the system's
+  family for it, loaded on first need: the one Android's `fonts.xml` lists
+  (read by hand), the one Core Text picks on macOS and iOS, else the
+  installed family that declares the script and has the character. The
+  `cjk` family is the one for the user's language on every system. Seen on
+  Linux and on the API 30, 33, 34 and 36 Android emulators; compiled, not
+  run, on macOS, iOS and Windows. Not done: `AFontMatcher` on Android
+  (Android 16's `fonts.xml` calls itself deprecated), DirectWrite's fallback
+  on Windows, a second family for a script. See
+  [`docs/fonts.md`](docs/fonts.md#a-scripts-family).*
 - ✅ **Rich text** (#61): `RichText`, runs with their own color, weight,
   slant, size and decoration, and inline images (`InlineIcon`, centered on
   the capitals, alt text for copying and screen readers), wrapped and

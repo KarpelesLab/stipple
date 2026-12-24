@@ -592,7 +592,11 @@ been checked on a device, where the app is sandboxed. Bundle a font and load it
 with `Font::from_bytes` to be safe. Japanese, Chinese and Korean text falls
 back to Hiragino Sans, PingFang and Apple SD Gothic Neo (CFF collections in
 `/System/Library/Fonts`), loaded when text first needs them; the same caveat
-applies.
+applies. Text in another script (Arabic, Hebrew, Thai, Devanagari …) falls
+back as on macOS, to the family Core Text picks for it when it is in
+`/System/Library/Fonts` (see
+[a script's family](../fonts.md#a-scripts-family)): compiled for iOS, not
+run there yet, on the simulator or a device.
 
 ## Known gaps
 

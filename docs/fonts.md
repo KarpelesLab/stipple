@@ -35,10 +35,14 @@ let ui = Font::from_bytes(include_bytes!("Inter-Regular.ttf").to_vec())?
 ```
 
 The generic names are `sans-serif`, `serif`, `monospace`, `system-ui`,
-`emoji`, `cjk` and `symbol`. `Font::system_default()` is the sans-serif face
+`emoji`, `cjk` and `symbol`, and every script by its Unicode name, in lower
+case without spaces (`arabic`, `hebrew`, `thai`, `devanagari`,
+`canadianaboriginal` …: [a script's family](#a-scripts-family)).
+`Font::system_default()` is the sans-serif face
 an app draws with when it sets none (it says so on stderr, once, if the
 system has none of the faces it looks for); it falls back to the system's
-CJK, emoji and symbol fonts (see [Fallbacks](#fallbacks)).
+font for each script, and to its CJK, emoji and symbol fonts (see
+[Fallbacks](#fallbacks)).
 
 Outlines can be TrueType (`glyf`) or PostScript (`CFF `, and the variable
 `CFF2`, drawn at its default instance), in a single font (`.ttf`, `.otf`) or
@@ -56,7 +60,8 @@ itself, opening each file only for its header tables (names, weight, slant,
 spacing), and caches the list for the process. The first `from_family` or
 `families` call pays for that scan.
 
-The system fallbacks (the `cjk`, `emoji` and `symbol` families a font
+The system fallbacks (the `cjk`, `emoji` and `symbol` families and each
+script's, which a font
 falls back to for characters it lacks) are found through the same list,
 when text first needs them. Once a text field gets the input method, the
 App's thread stops loading them itself: when its text first needs one, the
@@ -101,12 +106,70 @@ The `cjk` family is, in order of preference:
 | Windows | Microsoft YaHei, Yu Gothic, Malgun Gothic, MS Gothic, SimSun |
 | Web | none: pass a CJK font in `stipple.js`'s `font` list (see [web](platforms/web.md)) |
 
-On Linux and Android, Noto Sans CJK has a face per region (Han characters are
-drawn differently in Japan, Korea, China, Taiwan and Hong Kong); on Linux the
-one for the locale's region (`LC_ALL`, `LC_CTYPE` or `LANG`, say `ja_JP`) comes
-first. Where the `cjk` family has no Hangul (Hiragino, Yu Gothic), the system fallbacks add a
+Han characters are drawn differently in Japan, Korea, China, Taiwan and Hong
+Kong, so the family for the user's language comes first: their first
+language written with Han characters among
+`platform::preferred_languages()` (an app's own choice first), else the POSIX
+locale's (`LC_ALL`, `LC_CTYPE` or `LANG`, say `ja_JP`). That is the Noto Sans
+CJK face for the region on Linux, the family `fonts.xml` tags with the
+language on Android (`ja`, `ko`, `zh-Hans`, `zh-Hant`), Hiragino Sans,
+PingFang SC, TC or HK, or Apple SD Gothic Neo on macOS and iOS, and Yu
+Gothic, Microsoft YaHei, Microsoft JhengHei or Malgun Gothic on Windows.
+With no such language, the order above stands (Simplified Chinese first on
+Android, as the system's own text). Checked on the Android 13 emulator with
+the app's language set to `ja-JP`, `ko-KR`, `zh-TW` and `zh-HK`
+(`cmd locale set-app-locales`), and by unit tests; the macOS, iOS and
+Windows names have not been run there.
+Where the `cjk` family has no Hangul (Hiragino, Yu Gothic), the system fallbacks add a
 Korean family after it (Apple SD Gothic Neo, Malgun Gothic, Noto Sans CJK KR,
 Nanum Gothic).
+
+### A script's family
+
+Text in any other script falls back to that script's family: `arabic`,
+`thai`, `devanagari` and so on, 164 names, one per Unicode script (the
+property comes from `intl`). The family is looked for the first time text
+needs it, with the character that needed it, and kept for the process:
+
+| Platform | A script's family |
+|---|---|
+| Android | the one `/system/etc/fonts.xml` lists for the script (`lang="und-Thai"`), the `compact` design before the `elegant` one (Noto Naskh Arabic UI, Noto Sans Thai UI, as the system's own interface); failing that, the search below |
+| macOS, iOS | the one Core Text falls back to for the character (`CTFontCreateForString`), when it is among the scanned directories; failing that, the search below |
+| Linux, BSDs, Windows | the search below |
+| Web | none: pass a font for the script in `stipple.js`'s `font` list |
+
+The search goes through the installed families that say they are for the
+script: the script's bit is set in their `OS/2` table's Unicode ranges, or
+their name carries the script's (Noto Sans Javanese: the scripts encoded
+since Unicode 5.1 have no bit). They are tried in this order: fontconfig's
+preferences for `sans-serif`; the fonts the platform's own interface falls
+back to (Segoe UI, Leelawadee UI, Nirmala UI, Ebrima … on Windows); a font
+made for the script before one that only covers it; Noto Sans, then the
+rest of Noto; proportional before monospaced. The first whose `cmap` has the
+character is the script's family. Only `cmap` tables are read for this, of
+24 families at most, and no font is loaded before one is chosen.
+
+Latin, Greek and Cyrillic fall back to the system's `sans-serif` (for an app
+font that lacks them), and what belongs to no script (symbols, shared
+punctuation) to `symbol`, which is also where a script's character goes
+when its own family lacks it.
+
+How this was checked:
+
+- Linux: unit tests over small fonts built for them, and, with the fonts of
+  the machine it was written on, Arabic, Hebrew, Thai, Devanagari, Bengali,
+  Tamil, Georgian, Armenian, Ethiopic and Khmer greetings drawn through
+  `Font::system_default()` with every letter a glyph (a script the machine
+  has no font for is skipped; `STIPPLE_DUMP=dir` writes the picture).
+- Android: a screen of those scripts and a dozen more on the API 30, 33, 34
+  and 36 emulators, letters in every row. The `fonts.xml` and the fonts of
+  each were pulled and read on the host: every script the file lists (122
+  on API 33, 34 and 36) resolves to an installed family, but for Javanese
+  on API 30, whose file names a `.ttf` where the image has an `.otf`; the
+  search finds that one, and alone picks a family the file lists for 121
+  of the 122.
+- macOS, iOS and Windows: compiled, not run. On macOS and iOS a failure of
+  the Core Text lookup leaves the search.
 
 ## Bold, italic and other weights
 
@@ -141,9 +204,12 @@ The system's fallbacks (`with_system_fallbacks()`, which
 `Font::system_default()` already has) are loaded only when text needs them: the
 first time a string has a character no face of the font has, the system family
 for it joins the chain (`cjk` for Han, kana and Hangul, then a Korean family
-if that one lacks Hangul; `emoji` for pictographs; `symbol` for the rest),
+if that one lacks Hangul; `emoji` for pictographs; the
+[script's family](#a-scripts-family) for a letter of any other script;
+`symbol` for the rest),
 once per style. An app that never shows Japanese never loads a CJK font, and a
-translated one draws Japanese, Chinese and Korean without asking for it.
+translated one draws Japanese, Chinese, Korean, Arabic, Hebrew, Thai or Hindi
+without asking for it.
 
 ## Fonts on elements
 
@@ -325,7 +391,10 @@ loads the system's `emoji` family. On Windows, Segoe UI Emoji has the letters
 of a country code but lacks national flags. If a sequence still needs a
 fallback, Stipple tries Noto Color Emoji when installed or available via
 `STIPPLE_FONT_DIRS`. Without a font that joins 🇯🇵, it displays as JP.
-The two letters still take a single caret step.
+The two letters still take a single caret step. Android 13 and later keeps
+the flags in a font of their own (`NotoColorEmojiFlags.ttf`, a second emoji
+family in `fonts.xml`), which a flag's letters fall back to after `emoji`
+(seen on the API 34 and 36 emulators).
 
 Text without a pictograph, a regional indicator or a keycap mark skips
 the search for sequences. The shaping cache remembers which runs still
@@ -479,6 +548,18 @@ Emoji 17.0.
   face's tables for each lookup (oxideav-scribe issue #17), so long fallback
   chains make shaping new strings slower; shaped runs are cached per font and
   style.
+- A script has one fallback family: a character that family lacks goes to
+  `symbol`, not to a second font for the script. A screen that shows many
+  scripts at once (a list of languages, each in its own) grows the chain
+  once per text that brings a new one, and each growth reads and parses the
+  faces before it again: 26 to 33 ms a time once the CJK collection is among
+  them (the Android emulator), 0.14 to 0.9 s for a first frame with 25
+  scripts there, 5 to 16 ms for the next.
+- Android 16's `fonts.xml` calls itself deprecated (the file is still
+  there, and the search above answers without it). The supported way,
+  `AFontMatcher` and `ASystemFontIterator` (Android 10 and later), isn't
+  used, so fonts a system update installed under `/data/fonts` and a
+  vendor's `fonts_customization.xml` aren't seen.
 - `morx` insertion subtables aren't applied, nor features other than a
   chain's defaults; `kerx` (AAT kerning) isn't read. Which characters are
   emoji is approximated with ranges where shaping picks the color font for

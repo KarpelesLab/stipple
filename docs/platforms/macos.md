@@ -104,7 +104,12 @@ its own around the focused control.
 ## Fonts
 
 `Font::system_default()` loads San Francisco (`SFNS.ttf`), falling back to
-Helvetica and Arial, with Apple Symbols for symbols.
+Helvetica and Arial, with Apple Symbols for symbols. Text in another script
+(Arabic, Hebrew, Thai, Devanagari …) falls back to the family Core Text
+picks for it (`CTFontCreateForString`), when that family is in the font
+directories Stipple reads, and otherwise to an installed family made for the
+script (see [a script's family](../fonts.md#a-scripts-family)). This compiles
+for macOS but has not been run there yet.
 
 ## Debugging
 

@@ -18,6 +18,11 @@ Sans it finds in the usual `/usr/share/fonts` locations, and adds DejaVu Sans as
 a fallback for glyphs the main font lacks. Japanese, Chinese and Korean text
 draws from Noto Sans CJK (`fonts-noto-cjk`) or another installed CJK family,
 loaded the first time text needs it (see [fonts](../fonts.md#fallbacks)).
+Text in any other script (Arabic, Hebrew, Thai, Devanagari …) draws from the
+installed family that is made for the script and has its letters, found
+among fontconfig's `sans-serif` preferences first
+(see [a script's family](../fonts.md#a-scripts-family)); without one (no
+`fonts-noto-core` or the like), its letters are boxes.
 Shipping apps should bundle their font and load it with `Font::from_bytes`.
 
 ## High-DPI
