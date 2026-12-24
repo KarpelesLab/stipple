@@ -674,6 +674,8 @@ jobs:
   # row is Japanese, Chinese and Korean, which the font draws from the
   # system's CJK fallback: Noto Sans CJK, CFF outlines in a collection
   # (fonts-noto-cjk); `--cjk` requires every character to have a glyph.
+  # `--scripts` draws two dozen scripts through the system's fallbacks and
+  # checks CJK punctuation, wrapping, Thai and Lao marks and Arabic joining.
   # The richtext example checks its styled runs and outlined title off screen.
   # The textflow example checks off screen that text runs on both sides of
   # its ring and never over its flower's petals; on screen, dragging the
@@ -725,6 +727,26 @@ jobs:
         run: |
           ./target/release/examples/fontdemo --emoji --emoji-png visual_output/stipple-x11-emoji.png | tee visual_output/emoji-check.log
           grep -q 'fontdemo: emoji ok' visual_output/emoji-check.log
+
+      # Text in two dozen scripts as an app draws it, through
+      # Font::system_default() and the system's fallbacks (#108, #109,
+      # #110): every letter a glyph, no dotted circle, the family each came
+      # from printed; CJK punctuation one em wide and inked inside its
+      # advance, CJK wrapping, U+200B; Thai and Lao marks on their
+      # consonant; Arabic joined. Required: what this job's fonts cover.
+      # Liberation Sans and DejaVu Sans (fonts-liberation, fonts-dejavu-core)
+      # have Arabic, Hebrew, Greek, Cyrillic, Armenian and Georgian, Noto
+      # Sans CJK (fonts-noto-cjk) Japanese, Chinese and Korean; the other
+      # scripts are skipped where the runner has no font for them, and
+      # reported, not required, where it has. Non-blocking until its first
+      # green run.
+      - name: Text in every script through the system's fonts
+        continue-on-error: true
+        run: |
+          ./target/release/examples/fontdemo --scripts \
+            --scripts-require arabic,hebrew,greek,cyrillic,armenian,georgian,japanese,chinese,korean \
+            --scripts-png visual_output/stipple-x11-scripts.png | tee visual_output/scripts-check.log
+          grep -q 'fontdemo: scripts ok' visual_output/scripts-check.log
 
       - name: Start Xvfb
         run: |
@@ -3892,6 +3914,24 @@ jobs:
           STIPPLE_FONT_DIRS=emoji-fonts timeout 120 ./target/release/examples/fontdemo.exe \
             --emoji --emoji-strict --emoji-png visual_output/stipple-windows-emoji-fallback.png
 
+      # Text in two dozen scripts as an app draws it, through
+      # Font::system_default() (Segoe UI) and the families the search over
+      # the installed fonts finds for each script (Leelawadee UI, Nirmala
+      # UI, Ebrima, Myanmar Text, Microsoft YaHei, Malgun Gothic ...): every
+      # letter a glyph, no dotted circle, the family each came from printed;
+      # CJK punctuation one em wide and inked inside its advance, CJK
+      # wrapping, U+200B; Thai and Lao marks on their consonant; Arabic
+      # joined (#108, #109, #110). Every script is required: Windows 10 and
+      # 11 ship a font for each. Non-blocking until its first green run.
+      - name: Text in every script through the system's fonts
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p visual_output
+          timeout 120 ./target/release/examples/fontdemo.exe --scripts --scripts-require all \
+            --scripts-png visual_output/stipple-windows-scripts.png | tee scripts-check.log
+          grep -q 'fontdemo: scripts ok' scripts-check.log
+
       - name: Screenshot the mirrored UI
         shell: powershell
         run: |
@@ -5010,6 +5050,22 @@ jobs:
           mkdir -p visual_output
           perl -e 'alarm 120; exec @ARGV' ./target/release/examples/fontdemo --emoji --emoji-png visual_output/stipple-macos-emoji.png | tee emoji-check.log
           grep -q 'fontdemo: emoji ok' emoji-check.log
+
+      # Text in two dozen scripts as an app draws it, through
+      # Font::system_default() and the family Core Text falls back to for
+      # each script (.SF Arabic, .ThonburiUI, Kefa III, Hiragino Sans ...):
+      # every letter a glyph, no dotted circle, the family each came from
+      # printed; CJK punctuation one em wide and inked inside its advance,
+      # CJK wrapping, U+200B; Thai and Lao marks on their consonant; Arabic
+      # joined (#108, #109, #110). Every script is required: macOS ships a
+      # font for each. Non-blocking until its first green run.
+      - name: Text in every script through the system's fonts
+        continue-on-error: true
+        run: |
+          mkdir -p visual_output
+          perl -e 'alarm 120; exec @ARGV' ./target/release/examples/fontdemo --scripts --scripts-require all \
+            --scripts-png visual_output/stipple-macos-scripts.png | tee scripts-check.log
+          grep -q 'fontdemo: scripts ok' scripts-check.log
 
       # From outside the app, as VoiceOver reads it: axprobe
       # (.github/a11y/macos/axprobe.swift) reads a running touchdemo's tree
