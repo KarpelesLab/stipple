@@ -342,14 +342,26 @@ impl Font {
     /// neither line. Existing `\n` are hard breaks. A word wider than
     /// `max_width` by itself is cut between two of its characters, wherever
     /// it stops fitting. Returns at least one line.
+    ///
+    /// A word also breaks at a soft hyphen (U+00AD), which otherwise draws
+    /// nothing and takes no room. The line that breaks at one is returned
+    /// with a hyphen after it (U+2010, or U+002D in a font without it) and
+    /// fits `max_width` with it: the one character of the lines that isn't
+    /// in `text`. `"Donau\u{AD}dampf\u{AD}schiff"`, with room for
+    /// "Donaudampf‐" and no more, comes back as
+    /// `["Donau\u{AD}dampf\u{AD}\u{2010}", "schiff"]`.
     pub fn wrap(&self, text: &str, size_px: f64, max_width: f64) -> Vec<String> {
         let styling = Styling::plain(self, size_px);
         let mut out = Vec::new();
         let mut start = 0;
         for hard in text.split('\n') {
             let para = start..start + hard.len();
-            for range in styling.wrap_ranges(text, para, max_width) {
-                out.push(hard[range].to_string());
+            for line in styling.wrap_ranges(text, para, max_width) {
+                let mut shown = hard[line.range].to_string();
+                if line.hyphen {
+                    shown.push_str(self.hyphen(size_px).0);
+                }
+                out.push(shown);
             }
             start += hard.len() + 1;
         }
@@ -496,6 +508,22 @@ impl SpanFace {
             None => self.font.line_width(piece, self.size),
         }
     }
+
+    /// The hyphen that ends a line breaking at a soft hyphen in this look
+    /// (see [`Font::hyphen`]): none in place of an inline image.
+    fn hyphen(&self) -> Option<(&'static str, Arc<Shaped>)> {
+        (self.icon.is_none() && self.size > 0.0).then(|| self.font.hyphen(self.size))
+    }
+}
+
+/// A display line of a wrapped paragraph.
+#[derive(Clone, Debug, PartialEq)]
+struct Wrapped {
+    /// Its bytes, relative to the paragraph.
+    range: Range<usize>,
+    /// Whether it breaks at a soft hyphen (U+00AD): it then ends with a
+    /// hyphen that isn't in the text.
+    hyphen: bool,
 }
 
 /// The looks of a layout's text: [`SpanFace`]s, and from which byte on each
@@ -611,54 +639,89 @@ impl Styling {
         Some(out)
     }
 
-    /// The byte ranges (relative to the paragraph) of the lines the
-    /// paragraph `text[para]` (no `\n`) wraps into: broken where
+    /// The width of the hyphen that ends a line breaking at the soft hyphen
+    /// which ends at byte `end` of the text: in that soft hyphen's look.
+    pub(super) fn hyphen_width(&self, end: usize) -> f64 {
+        self.face_at(end.saturating_sub(1))
+            .hyphen()
+            .map_or(0.0, |(_, shaped)| shaped.width)
+    }
+
+    /// The lines the paragraph `text[para]` (no `\n`) wraps into, their
+    /// byte ranges relative to the paragraph: broken where
     /// [`linebreak`](super::linebreak) allows, and a piece wider than a line
     /// by itself between any two of its characters. The space a line breaks
-    /// at belongs to neither line. Returns at least one (possibly empty)
-    /// range.
-    fn wrap_ranges(&self, text: &str, para: Range<usize>, max_width: f64) -> Vec<Range<usize>> {
+    /// at belongs to neither line. A line that breaks at a soft hyphen ends
+    /// with a hyphen, counted in what fits: with no room for it, the line
+    /// breaks earlier. Returns at least one (possibly empty) line.
+    fn wrap_ranges(&self, text: &str, para: Range<usize>, max_width: f64) -> Vec<Wrapped> {
         // Measure each piece once and accumulate widths (with the space
         // between two of them), rather than re-measuring the growing line.
         let p = &text[para.clone()];
         let w = |r: Range<usize>| self.width(text, para.start + r.start..para.start + r.end);
         let breaks = super::linebreak::breaks(p);
+        let piece_end = |i: usize| breaks.get(i).map_or(p.len(), |b| b.end);
         let mut out = Vec::new();
         let mut line: Option<Range<usize>> = None;
         let mut width = 0.0;
-        // The piece being placed starts at `ts`, after `gap` bytes of space.
-        let (mut ts, mut gap) = (0usize, 0usize);
+        // The piece being placed starts at `ts`, after `gap` bytes of space
+        // or (`soft`) a soft hyphen: the line that ends before it then
+        // shows a hyphen.
+        let (mut ts, mut gap, mut soft) = (0usize, 0usize, false);
         // Pieces with no space between them (a line of Japanese is one
         // piece a character) are measured together: the stretch shaped
         // once, from `stretch.0`, rather than each piece on its own.
         let mut stretch: Option<(usize, Vec<f64>)> = None;
         for i in 0..=breaks.len() {
-            let te = breaks.get(i).map_or(p.len(), |b| b.end);
+            let te = piece_end(i);
             if i == 0 || gap > 0 {
                 let mut j = i;
                 while breaks.get(j).is_some_and(|b| b.gap() == 0) {
                     j += 1;
                 }
-                let end = breaks.get(j).map_or(p.len(), |b| b.end);
+                let end = piece_end(j);
                 stretch = (j > i)
                     .then(|| self.prefix_widths(text, para.start + ts..para.start + end))
                     .flatten()
                     .map(|widths| (ts, widths));
             }
-            let tw = match &stretch {
-                Some((from, widths)) => widths[te - from] - widths[ts - from],
-                None => w(ts..te),
+            // The width of a piece of the stretch, or of one on its own.
+            let piece = |from: usize, to: usize| match &stretch {
+                Some((start, widths)) => widths[to - start] - widths[from - start],
+                None => w(from..to),
             };
+            // Whether a line `width` wide up to break `i` (the end of the
+            // text past the last) can end there, with the hyphen it then
+            // shows, or go on to a break it can end at: a soft hyphen the
+            // line doesn't break at takes no room.
+            let ends = |mut i: usize, mut width: f64| loop {
+                if width > max_width {
+                    break false;
+                }
+                let Some(b) = breaks.get(i).filter(|b| b.hyphenates(p)) else {
+                    break true;
+                };
+                if width + self.hyphen_width(para.start + b.end) <= max_width {
+                    break true;
+                }
+                i += 1;
+                width += piece(b.next, piece_end(i));
+            };
+            let tw = piece(ts, te);
             let space = if gap > 0 { w(ts - gap..ts) } else { 0.0 };
+            let longer = width + (space + tw);
             match &mut line {
                 // A line that so far is empty (a run of spaces keeps
                 // joining it), or one with room for the piece.
-                Some(l) if l.start == l.end || width + space + tw <= max_width => {
+                Some(l) if l.start == l.end || ends(i, longer) => {
                     l.end = te;
-                    width += space + tw;
+                    width = longer;
                 }
                 Some(l) => {
-                    out.push(l.clone());
+                    out.push(Wrapped {
+                        range: l.clone(),
+                        hyphen: soft,
+                    });
                     line = Some(ts..te);
                     width = tw;
                 }
@@ -667,39 +730,55 @@ impl Styling {
                     width = tw;
                 }
             }
-            // A piece too wide for a line of its own: cut where it stops
-            // fitting, and go on with what is left of it.
-            if width > max_width
-                && let Some(l) = &mut line
+            // A piece too wide for a line of its own, or with no room for
+            // its hyphen: cut where it stops fitting, and go on with what
+            // is left of it.
+            if let Some(l) = &mut line
+                && !ends(i, width)
             {
-                let (cuts, rest) = self.cut_to_fit(text, para.start, l.clone(), max_width);
+                let reserve = breaks
+                    .get(i)
+                    .filter(|b| b.hyphenates(p))
+                    .map_or(0.0, |b| self.hyphen_width(para.start + b.end));
+                let (cuts, rest) = self.cut_to_fit(text, para.start, l.clone(), max_width, reserve);
                 if !cuts.is_empty() {
                     width = rest;
                 }
                 for cut in cuts {
-                    out.push(l.start..cut);
+                    out.push(Wrapped {
+                        range: l.start..cut,
+                        hyphen: false,
+                    });
                     l.start = cut;
                 }
             }
             if let Some(b) = breaks.get(i) {
                 ts = b.next;
                 gap = b.gap();
+                soft = b.hyphenates(p);
             }
         }
-        out.push(line.unwrap_or(0..0));
+        out.push(Wrapped {
+            range: line.unwrap_or(0..0),
+            hyphen: false,
+        });
         out
     }
 
     /// Where to cut `r` (bytes of the paragraph that starts at `para_start`
     /// in `text`), which no line of `max_width` holds, so that each part
-    /// fits: between clusters, at least one to a part. Also the width of
-    /// the last part. Nothing to cut when `r` is one cluster.
+    /// fits: between clusters, at least one to a part. The last part also
+    /// leaves `reserve` of room (the hyphen it ends with, when `r` ends at
+    /// a soft hyphen), giving up its last cluster for it if it has to.
+    /// Also the width of the last part. Nothing to cut when `r` is one
+    /// cluster.
     pub(super) fn cut_to_fit(
         &self,
         text: &str,
         para_start: usize,
         r: Range<usize>,
         max_width: f64,
+        reserve: f64,
     ) -> (Vec<usize>, f64) {
         let at = para_start + r.start;
         let piece = &text[at..para_start + r.end];
@@ -707,6 +786,9 @@ impl Styling {
         let mut cuts = Vec::new();
         let mut width = 0.0;
         let mut from = 0;
+        // Where the last cluster that takes room starts, and how wide its
+        // part was before it.
+        let mut last: Option<(usize, f64)> = None;
         for end in crate::render::grapheme::boundaries(piece)
             .into_iter()
             .skip(1)
@@ -721,8 +803,21 @@ impl Styling {
                 cuts.push(r.start + from);
                 width = 0.0;
             }
+            if cw > 0.0 {
+                last = Some((from, width));
+            }
             width += cw;
             from = end;
+        }
+        // No room for the hyphen after the last part: its last cluster
+        // goes on alone, the hyphen after it.
+        if reserve > 0.0
+            && width + reserve > max_width
+            && let Some((start, before)) = last
+            && before > 0.0
+        {
+            cuts.push(r.start + start);
+            width -= before;
         }
         (cuts, width)
     }
@@ -758,14 +853,17 @@ impl Styling {
                 .chain(std::iter::once(para.len()))
                 .collect();
             let char_at = |b: usize| offsets.partition_point(|&o| o < b);
-            let ranges = match max_width {
+            let wrapped = match max_width {
                 Some(w) if w.is_finite() => self.wrap_ranges(text, start..start + para.len(), w),
-                _ => std::iter::once(0..para.len()).collect(),
+                _ => vec![Wrapped {
+                    range: 0..para.len(),
+                    hyphen: false,
+                }],
             };
-            for range in ranges {
+            for Wrapped { range, hyphen } in wrapped {
                 let chars = char_at(range.start)..char_at(range.end);
                 let line_levels = levels.line_levels(chars.clone());
-                let mut runs = self.shape_line(para, start, &offsets, chars, &line_levels);
+                let mut runs = self.shape_line(para, start, &offsets, chars, &line_levels, hyphen);
                 for run in &mut runs {
                     run.range = start + run.range.start..start + run.range.end;
                 }
@@ -810,7 +908,8 @@ impl Styling {
     /// right-to-left runs, rule L4), and place the runs left to right in
     /// visual order (rule L2). `chars` is the line's char range within
     /// `para`, which starts at byte `para_start` of the text; `levels` are
-    /// the line's levels.
+    /// the line's levels. A line that breaks at a soft hyphen (`hyphen`)
+    /// gets its hyphen, a run of its own (see [`hyphenate`](Self::hyphenate)).
     pub(super) fn shape_line(
         &self,
         para: &str,
@@ -818,6 +917,7 @@ impl Styling {
         offsets: &[usize],
         chars: Range<usize>,
         levels: &[u8],
+        hyphen: bool,
     ) -> Vec<GlyphRun> {
         let n = levels.len();
         if n == 0 {
@@ -881,13 +981,54 @@ impl Styling {
         }
         runs.sort_by_key(|(rank, _)| *rank);
         let mut x = 0.0;
-        runs.into_iter()
+        let mut runs: Vec<GlyphRun> = runs
+            .into_iter()
             .map(|(_, mut run)| {
                 run.x = x;
                 x += run.width;
                 run
             })
-            .collect()
+            .collect();
+        if hyphen {
+            self.hyphenate(&mut runs);
+        }
+        runs
+    }
+
+    /// Give a line that breaks at a soft hyphen its hyphen: a run that
+    /// holds no text (so the caret never stops in it, and no selection
+    /// covers it), in the look of the line's last character and next to it
+    /// on the side the text goes on from, the runs past it moved over. That
+    /// is the end of the line; in a line whose last run reads against its
+    /// paragraph (Hebrew ending a line of English), the far end of that
+    /// run. `runs` are placed, left to right.
+    fn hyphenate(&self, runs: &mut Vec<GlyphRun>) {
+        let Some(k) = (0..runs.len()).max_by_key(|&k| runs[k].range.end) else {
+            return;
+        };
+        let last = &runs[k];
+        let Some((hyphen, shaped)) = self.faces[last.face].hyphen() else {
+            return;
+        };
+        let (at, x) = if last.rtl {
+            (k, last.x)
+        } else {
+            (k + 1, last.x + last.width)
+        };
+        let run = GlyphRun {
+            range: last.range.end..last.range.end,
+            rtl: last.rtl,
+            level: last.level,
+            x,
+            width: shaped.width,
+            glyphs: shaped.glyphs.clone(),
+            shaped: hyphen.to_string(),
+            face: last.face,
+        };
+        for moved in &mut runs[at..] {
+            moved.x += run.width;
+        }
+        runs.insert(at, run);
     }
 }
 
@@ -903,6 +1044,20 @@ impl Font {
     /// shaping cache (for [glyph runs](crate::render::GlyphRun)).
     pub(crate) fn shaped(&self, text: &str, size_px: f64) -> Vec<PositionedGlyph> {
         self.shape_cached(text, size_px)
+    }
+
+    /// The hyphen drawn at the end of a line that breaks at a soft hyphen
+    /// (U+00AD), shaped at `size_px`: U+2010 HYPHEN where the font's own
+    /// face has it, else U+002D HYPHEN-MINUS. A fallback's U+2010 would sit
+    /// oddly beside this font's letters, and no system font is loaded for
+    /// the lack of one.
+    pub(crate) fn hyphen(&self, size_px: f64) -> (&'static str, Arc<Shaped>) {
+        const HYPHEN: &str = "\u{2010}";
+        let own = self.variant.shapes.shape(|| self.chain(), HYPHEN, size_px);
+        match own.glyphs.as_slice() {
+            [g] if g.face_idx == 0 && g.glyph_id != 0 => (HYPHEN, own),
+            _ => ("-", self.shaped_run("-", size_px)),
+        }
     }
 
     /// What is synthesized for face `face_idx` of the shaping chain.
@@ -1049,7 +1204,8 @@ pub(super) struct LayoutLine {
     /// Whether the line's paragraph runs right to left.
     pub(super) rtl: bool,
     pub(super) width: f64,
-    /// The line's runs, left to right.
+    /// The line's runs, left to right. A line that breaks at a soft hyphen
+    /// has one more for its hyphen, which holds no text.
     pub(super) runs: Vec<GlyphRun>,
     /// The line's top, below the previous lines.
     pub(super) top: f64,
@@ -1065,10 +1221,19 @@ pub(super) struct LayoutLine {
     pub(super) slot: Option<f64>,
 }
 
+impl LayoutLine {
+    /// Whether the line breaks at a soft hyphen (its range then ends with
+    /// one) and shows a hyphen for it.
+    pub(super) fn hyphenated(&self) -> bool {
+        self.runs.iter().any(|r| r.range.is_empty())
+    }
+}
+
 /// A run of one embedding level and one look, shaped.
 #[derive(Clone, Debug)]
 pub(super) struct GlyphRun {
-    /// Byte range in the layout's text (logical order).
+    /// Byte range in the layout's text (logical order). Empty for the
+    /// hyphen of a line that breaks at a soft hyphen: glyphs for no text.
     pub(super) range: Range<usize>,
     pub(super) rtl: bool,
     /// Resolved embedding level.
@@ -1411,6 +1576,12 @@ impl TextLayout<'_> {
             }
             _ => 0,
         };
+        // At the end of a line that breaks at a soft hyphen (on its hyphen,
+        // or past it): before the soft hyphen, where the caret is drawn at
+        // the end of this line. After it, it is at the start of the next.
+        if carets[v] == line.range.end && line.hyphenated() {
+            return carets[v] - super::linebreak::SOFT_HYPHEN.len_utf8();
+        }
         carets[v]
     }
 
@@ -2310,6 +2481,408 @@ mod tests {
         assert_eq!(layout.line_of(4), 0, "before the space: the first line");
         assert_eq!(layout.line_of(5), 1, "after it: the second");
         assert!(layout.caret_position(4).x > 0.0);
+    }
+
+    /// A German compound with the soft hyphens a translation gives it.
+    const COMPOUND: &str = "Donau\u{AD}dampf\u{AD}schiff\u{AD}fahrts\u{AD}gesell\u{AD}schaft";
+
+    /// On a line, a soft hyphen draws nothing and takes no room, whatever
+    /// the font has for it (Liberation Sans has a hyphen): the text
+    /// measures as the letters around it, and has their ink.
+    #[test]
+    fn a_soft_hyphen_in_a_line_takes_no_room_and_draws_nothing() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let w = |s: &str| font.measure(s, 16.0).width;
+        assert!(w("\u{AD}").abs() < 0.01);
+        assert!((w("Donau\u{AD}dampf") - (w("Donau") + w("dampf"))).abs() < 0.01);
+        // Still a glyph per character: the caret steps over the text's own.
+        assert_eq!(font.shaped("a\u{AD}b", 16.0).len(), 3);
+        // The same pixels as without it (no font kerns an "n" against an
+        // "n", so the letters are where they would be).
+        let (with, without) = (ink(&font, "nn\u{AD}nn", 32.0), ink(&font, "nnnn", 32.0));
+        assert!(inked(&without) > 100);
+        for y in 0..60 {
+            for x in 0..200 {
+                assert_eq!(with.pixel(x, y), without.pixel(x, y), "at {x},{y}");
+            }
+        }
+        // Not wrapped, or wrapped with room for all of it: one line, as
+        // wide as its parts, and no hyphen.
+        let parts: f64 = COMPOUND.split('\u{AD}').map(w).sum();
+        for room in [None, Some(parts + 0.25), Some(10_000.0)] {
+            let layout = font.layout(COMPOUND, 16.0, TextDirection::Auto, room);
+            assert_eq!(layout.lines.len(), 1, "{room:?}");
+            assert!(!layout.lines[0].hyphenated());
+            assert!((layout.size().width - parts).abs() < 0.01, "{room:?}");
+        }
+        assert_eq!(font.wrap(COMPOUND, 16.0, parts + 0.25), [COMPOUND]);
+    }
+
+    /// A word breaks at a soft hyphen, and the line that breaks there ends
+    /// with a hyphen that counts in what fits: with no room for the hyphen,
+    /// the word breaks at the soft hyphen before.
+    #[test]
+    fn a_word_breaks_at_a_soft_hyphen_and_shows_a_hyphen() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let w = |s: &str| font.measure(s, 16.0).width;
+        let (hyphen, shaped) = font.hyphen(16.0);
+        assert!(matches!(hyphen, "\u{2010}" | "-"));
+        assert!(shaped.width > 1.0 && !shaped.missing);
+        // Room for "Donaudampf" and its hyphen, to a quarter of a pixel.
+        let fits = w("Donau") + w("dampf") + shaped.width;
+        let lines = font.wrap(COMPOUND, 16.0, fits + 0.25);
+        assert_eq!(lines[0], format!("Donau\u{AD}dampf\u{AD}{hyphen}"));
+        assert!(lines[1].starts_with("schiff\u{AD}"), "{lines:?}");
+        // "Donaudampf" still fits, its hyphen doesn't: one soft hyphen
+        // earlier.
+        let lines = font.wrap(COMPOUND, 16.0, fits - 0.25);
+        assert_eq!(lines[0], format!("Donau\u{AD}{hyphen}"));
+        assert!(lines[1].starts_with("dampf\u{AD}"), "{lines:?}");
+        // No room for the first part's hyphen either: the part is cut as a
+        // word too wide is, and what is left of it takes the hyphen.
+        let room = w("Donau") + shaped.width / 2.0;
+        let lines = font.wrap(COMPOUND, 16.0, room);
+        assert_eq!(lines[0], "Dona");
+        assert!(lines[1].starts_with("u\u{AD}"), "{lines:?}");
+
+        // Whatever the room (a letter and a hyphen at least): each line
+        // fits with its hyphen, a line has one where it ends with a soft
+        // hyphen and the word goes on, the lines without them are the
+        // word, and the layout has the same lines, as wide.
+        let narrowest = w("m") + shaped.width + 1.0;
+        for step in 0..48 {
+            let room = narrowest + step as f64 * 6.5;
+            let lines = font.wrap(COMPOUND, 16.0, room);
+            let mut whole = String::new();
+            for (i, line) in lines.iter().enumerate() {
+                let text = line.strip_suffix(hyphen).unwrap_or(line);
+                assert_eq!(
+                    text.len() < line.len(),
+                    text.ends_with('\u{AD}') && i + 1 < lines.len(),
+                    "{room}: {lines:?}"
+                );
+                assert!(w(line) <= room + 0.5, "{room}: {line} of {lines:?}");
+                whole.push_str(text);
+            }
+            assert_eq!(whole, COMPOUND, "{room}");
+            let layout = font.layout(COMPOUND, 16.0, TextDirection::Auto, Some(room));
+            assert_eq!(layout.lines.len(), lines.len(), "{room}");
+            for (line, shown) in layout.lines.iter().zip(&lines) {
+                assert_eq!(line.hyphenated(), shown.ends_with(hyphen), "{room}");
+                assert!((line.width - w(shown)).abs() < 0.5, "{room}: {shown}");
+            }
+            assert!(layout.size().width <= room + 0.5, "{room}");
+        }
+    }
+
+    /// Only the break a soft hyphen gives shows a hyphen: not the one after
+    /// a real hyphen, at a zero-width space, in a word cut to fit, nor at a
+    /// space that follows a soft hyphen.
+    #[test]
+    fn other_breaks_show_no_hyphen() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        for text in [
+            "well-known words wrap-around here",
+            "aaaa\u{200B}bbbb\u{200B}cccc\u{200B}dddd",
+            "abcdefghijklmnopqrstuvwxyz",
+            "ab\u{AD} cd\u{AD} ef\u{AD} gh\u{AD} ij",
+            "abcd\u{AD}",
+        ] {
+            for room in [20.0, 34.0, 55.0, 80.0] {
+                let layout = font.layout(text, 16.0, TextDirection::Auto, Some(room));
+                assert!(layout.lines.iter().all(|l| !l.hyphenated()), "{text}");
+                for line in font.wrap(text, 16.0, room) {
+                    assert!(text.contains(&line), "{line:?} of {text:?}");
+                }
+            }
+        }
+    }
+
+    /// The hyphen of a line is no character of the text: the line's range
+    /// ends with the soft hyphen, no caret position is on the hyphen or past
+    /// it, and a click on it lands before the soft hyphen, at the end of
+    /// the line's text.
+    #[test]
+    fn the_caret_keeps_to_the_text_at_a_soft_hyphen_break() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let w = |s: &str| font.measure(s, 16.0).width;
+        let hyphen = font.hyphen(16.0).1.width;
+        let text_end = w("Donau") + w("dampf");
+        let room = text_end + hyphen + 0.25;
+        let layout = font.layout(COMPOUND, 16.0, TextDirection::Auto, Some(room));
+        // Around the second soft hyphen.
+        let (before, after) = (12, 14);
+        assert_eq!(&COMPOUND[before..after], "\u{AD}");
+        let (first, second) = (&layout.lines[0], &layout.lines[1]);
+        assert_eq!(layout.line_range(0), Some(0..after));
+        assert_eq!(second.range.start, after);
+        assert!(first.hyphenated() && !layout.lines.last().unwrap().hyphenated());
+        assert!((first.width - (text_end + hyphen)).abs() < 0.01);
+        // Before the soft hyphen: at the end of the line's text, left of
+        // the hyphen. After it: at the start of the next line.
+        assert_eq!((layout.line_of(before), layout.line_of(after)), (0, 1));
+        let caret = layout.caret_position(before);
+        assert!((caret.x - text_end).abs() < 0.01 && caret.y == first.top);
+        let caret = layout.caret_position(after);
+        assert_eq!((caret.x, caret.y), (0.0, second.top));
+        // A soft hyphen the line doesn't break at: one place on screen.
+        assert_eq!(layout.caret_position(5).x, layout.caret_position(7).x);
+        for i in (0..=COMPOUND.len()).filter(|&i| COMPOUND.is_char_boundary(i)) {
+            let line = &layout.lines[layout.line_of(i)];
+            let text_end = line.width - if line.hyphenated() { hyphen } else { 0.0 };
+            let x = layout.caret_position(i).x;
+            assert!(x <= text_end + 0.01, "{i}: {x} past {text_end}");
+        }
+        // A click on the hyphen, or right of it.
+        let y = first.top + 2.0;
+        for x in [text_end + hyphen / 2.0, text_end + hyphen + 40.0] {
+            assert_eq!(layout.index_at(Point::new(x, y)), before, "{x}");
+        }
+        assert_eq!(layout.index_at(Point::new(0.0, second.top + 2.0)), after);
+        // Selected across the break: the text of both lines, not the hyphen.
+        let rects = layout.selection_rects(0, COMPOUND.len());
+        assert_eq!(rects.len(), layout.lines.len());
+        assert!((rects[0].max_x() - text_end).abs() < 0.01, "{rects:?}");
+    }
+
+    /// The hyphen is drawn: a line that breaks at a soft hyphen has the ink
+    /// of its text and of a hyphen after it, where the text has none.
+    #[test]
+    fn the_hyphen_of_a_soft_hyphen_break_is_drawn() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let w = |s: &str| font.measure(s, 32.0).width;
+        let text = "nnn\u{AD}nnn";
+        let hyphen = font.hyphen(32.0).1.width;
+        let draw = |room: f64| {
+            let layout = font.layout(text, 32.0, TextDirection::Auto, Some(room));
+            let mut scene = Scene::new(Size::new(200.0, 100.0));
+            scene.fill_layout(&layout, Point::new(10.0, 5.0), Color::WHITE);
+            let px = SoftwareRenderer::new()
+                .background(Color::BLACK)
+                .render(scene, ScaleFactor::IDENTITY);
+            (layout.lines.len(), px)
+        };
+        let (lines, px) = draw(w("nnn") + hyphen + 0.25);
+        assert_eq!(lines, 2);
+        // Right of the first line's letters, within the hyphen's advance.
+        let from = (10.0 + w("nnn")).ceil() as u32;
+        let to = (10.0 + w("nnn") + hyphen).floor() as u32;
+        let line = font.line_height(32.0) as u32;
+        let ink_in = |px: &crate::render::Pixmap, ys: std::ops::Range<u32>| {
+            ys.flat_map(|y| (from..to).map(move |x| (x, y)))
+                .filter(|&(x, y)| px.pixel(x, y).is_some_and(|p| p[0] > 127))
+                .count()
+        };
+        assert!(
+            ink_in(&px, 5..5 + line) > 4,
+            "a hyphen after the first line"
+        );
+        assert_eq!(ink_in(&px, 5 + line..100), 0, "none after the second");
+        // On one line, nothing there but the letters that follow.
+        let (lines, px) = draw(1000.0);
+        assert_eq!(lines, 1);
+        let letters = ink(&font, "nnnnnn", 32.0);
+        assert_eq!(inked(&px), inked(&letters));
+    }
+
+    /// Right to left, the hyphen is at the left end of the line, where the
+    /// word goes on from. Hebrew that ends a line of an English paragraph
+    /// has it at its own left, inside the line. The runs still follow one
+    /// another with nothing drawn over anything, and carets and clicks
+    /// keep to the text.
+    #[test]
+    fn a_soft_hyphen_break_in_right_to_left_text() {
+        let Some(font) = hebrew_font() else { return };
+        let w = |s: &str| font.measure(s, 16.0).width;
+        let hyphen = font.hyphen(16.0).1.width;
+        let (head, tail) = ("אנציקלו", "פדיה");
+        let word = format!("{head}\u{AD}{tail}");
+        let sound = |layout: &TextLayout<'_>, text: &str| {
+            for line in &layout.lines {
+                let mut x = 0.0;
+                for run in &line.runs {
+                    assert!((run.x - x).abs() < 0.01, "{:?}", line.runs);
+                    x += run.width;
+                }
+                assert!((x - line.width).abs() < 0.01);
+                for step in 0..60 {
+                    let at = Point::new(step as f64 * 3.0 - 10.0, line.top + 2.0);
+                    let i = layout.index_at(at);
+                    assert!(text.is_char_boundary(i));
+                    assert!(line.range.start <= i && i <= line.range.end, "{at:?}: {i}");
+                }
+            }
+            for i in (0..=text.len()).filter(|&i| text.is_char_boundary(i)) {
+                let x = layout.caret_position(i).x;
+                assert!((-0.01..=layout.align_width + 0.01).contains(&x), "{i}: {x}");
+                layout.selection_rects(0, i);
+            }
+        };
+
+        // A Hebrew paragraph: each word broken at its soft hyphen.
+        let text = format!("{word} {word}");
+        let room = w(head) + hyphen + 0.25;
+        let layout = font
+            .layout(&text, 16.0, TextDirection::Auto, Some(room))
+            .align_width(room);
+        assert_eq!(layout.lines.len(), 4);
+        let first = &layout.lines[0];
+        assert!(first.rtl && first.hyphenated());
+        assert_eq!(first.range, 0..head.len() + 2);
+        assert!((first.width - (w(head) + hyphen)).abs() < 0.01);
+        let leftmost = &first.runs[0];
+        assert!(leftmost.range.is_empty() && leftmost.x == 0.0);
+        // Before the soft hyphen: left of the letters, right of the hyphen.
+        let before = head.len();
+        let left = room - first.width;
+        let caret = layout.caret_position(before);
+        assert!((caret.x - (left + hyphen)).abs() < 0.01, "{caret:?}");
+        assert_eq!(layout.caret_position(before + 2).y, layout.lines[1].top);
+        for x in [left + hyphen / 2.0, -20.0] {
+            assert_eq!(layout.index_at(Point::new(x, first.top + 2.0)), before);
+        }
+        sound(&layout, &text);
+
+        // Hebrew ending a line of English.
+        let text = format!("abc {word} def");
+        let room = w("abc ") + w(head) + hyphen + 0.25;
+        let layout = font.layout(&text, 16.0, TextDirection::Auto, Some(room));
+        let first = &layout.lines[0];
+        assert!(!first.rtl && first.hyphenated());
+        assert_eq!(first.range, 0..4 + head.len() + 2);
+        let [latin, mark, hebrew] = first.runs.as_slice() else {
+            panic!("{:?}", first.runs);
+        };
+        assert!(!latin.rtl && mark.range.is_empty() && hebrew.rtl);
+        assert!((mark.x - w("abc ")).abs() < 0.01 && (mark.width - hyphen).abs() < 0.01);
+        let before = 4 + head.len();
+        let caret = layout.caret_position(before);
+        assert!((caret.x - (w("abc ") + hyphen)).abs() < 0.01, "{caret:?}");
+        for part in [0.25, 0.75] {
+            let at = Point::new(w("abc ") + hyphen * part, first.top + 2.0);
+            assert_eq!(layout.index_at(at), before, "{part}");
+        }
+        sound(&layout, &text);
+
+        // A Latin word broken in a Hebrew paragraph: the hyphen right of
+        // it, as it reads.
+        let text = "אבג Donau\u{AD}dampf";
+        let room = w("אבג ") + w("Donau") + hyphen + 0.25;
+        let layout = font
+            .layout(text, 16.0, TextDirection::Auto, Some(room))
+            .align_width(room);
+        let first = &layout.lines[0];
+        assert!(first.rtl && first.hyphenated());
+        let [latin, mark, _hebrew] = first.runs.as_slice() else {
+            panic!("{:?}", first.runs);
+        };
+        assert!(!latin.rtl && mark.range.is_empty());
+        assert!((mark.x - w("Donau")).abs() < 0.01);
+        sound(&layout, text);
+    }
+
+    /// In rich text the hyphen has the look of its soft hyphen: its font
+    /// and size, which is the room the line keeps for it.
+    #[test]
+    fn the_hyphen_has_the_look_of_its_soft_hyphen() {
+        use crate::render::{RichText, SpanStyle};
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let big = 28.0;
+        let text = RichText::new()
+            .styled("Donau\u{AD}dampf\u{AD}", SpanStyle::new().size(big).bold())
+            .push("schiff");
+        let bold = font.bold();
+        let w = |s: &str| bold.measure(s, big).width;
+        let hyphen = bold.hyphen(big).1.width;
+        assert!(hyphen > font.hyphen(16.0).1.width);
+        let fits = w("Donau") + w("dampf") + hyphen;
+        let layout = text.layout(&font, 16.0, TextDirection::Auto, Some(fits + 0.25));
+        assert_eq!(layout.lines.len(), 2);
+        let first = &layout.lines[0];
+        let [letters, mark] = first.runs.as_slice() else {
+            panic!("{:?}", first.runs);
+        };
+        assert!(mark.range.is_empty() && mark.face == letters.face);
+        assert!((mark.width - hyphen).abs() < 0.01);
+        assert!((first.width - fits).abs() < 0.01);
+        assert!((layout.size().width - fits).abs() < 0.01);
+        // As tall as the big text, not taller for the hyphen.
+        assert_eq!(first.height, bold.line_height(big));
+        // Without the room of the big hyphen, a soft hyphen earlier.
+        let layout = text.layout(&font, 16.0, TextDirection::Auto, Some(fits - 0.25));
+        assert_eq!(layout.line_range(0), Some(0..7));
+        assert!(layout.lines[0].hyphenated());
+    }
+
+    /// A wrapped text element is as wide as its widest line with its
+    /// hyphen, and laid out in the size it measured it has the same lines.
+    #[test]
+    fn a_wrapped_element_measures_its_hyphens() {
+        use crate::core::{Element, layout, leaf_layout, measure};
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let w = |s: &str| font.measure(s, 16.0).width;
+        let el = Element::text(COMPOUND, 16.0, Color::BLACK).wrap();
+        let narrowest = w("m") + font.hyphen(16.0).1.width + 1.0;
+        for step in 0..30 {
+            let room = narrowest + step as f64 * 9.5;
+            let lines = font.wrap(COMPOUND, 16.0, room);
+            let widest = lines.iter().map(|l| w(l)).fold(0.0, f64::max);
+            let size = measure(&el, Size::new(room, 1000.0), Some(&font));
+            assert!((size.width - widest).abs() < 0.01, "{room}: {size:?}");
+            assert_eq!(size.height, font.line_height(16.0) * lines.len() as f64);
+            let node = layout(&el, Rect::new(Point::new(0.0, 0.0), size), Some(&font));
+            let laid = leaf_layout(&node, Some(&font)).expect("a text leaf");
+            assert_eq!(laid.line_count(), lines.len(), "{room}: {lines:?}");
+            for (i, line) in lines.iter().enumerate() {
+                assert!(laid.line_width(i) <= size.width + 0.01, "{room}: {line}");
+            }
+        }
+    }
+
+    /// Text cut to two lines with an ellipsis is cut in the text's own
+    /// characters: what shows is the start of the text, soft hyphens and
+    /// all, then the ellipsis, in lines that fit (the first with its
+    /// hyphen where it breaks at one).
+    #[test]
+    fn an_ellipsis_cuts_the_text_not_its_hyphens() {
+        use crate::core::{Element, layout, leaf_layout};
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let text = format!("Die {COMPOUND} und die {COMPOUND}");
+        let el = Element::text(&text, 16.0, Color::BLACK)
+            .wrap()
+            .max_lines(2)
+            .ellipsis(Ellipsis::End);
+        let mut hyphens = 0;
+        for step in 0..20 {
+            let width = 60.0 + step as f64 * 7.0;
+            let node = layout(&el, Rect::from_xywh(0.0, 0.0, width, 400.0), Some(&font));
+            let laid = leaf_layout(&node, Some(&font)).expect("a text leaf");
+            let shown = laid.text;
+            assert!(shown.ends_with('…'), "{width}: {shown:?}");
+            assert!(text.starts_with(shown.trim_end_matches('…')), "{shown:?}");
+            assert!(laid.line_count() <= 2, "{width}: {shown:?}");
+            for line in &laid.lines {
+                assert!(line.width <= width + 0.01, "{width}: {shown:?}");
+                hyphens += usize::from(line.hyphenated());
+            }
+        }
+        assert!(hyphens > 5, "{hyphens}");
     }
 
     /// Dark pixels in `pm` (glyph ink on white).

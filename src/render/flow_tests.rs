@@ -667,3 +667,68 @@ fn text_without_spaces_flows_between_characters() {
         assert_eq!(at, text.len(), "all of it is laid out");
     }
 }
+
+/// Flowed text breaks at soft hyphens as wrapped text does: the piece that
+/// breaks at one ends with a hyphen and fits its room with it, and a soft
+/// hyphen inside a piece takes no room.
+#[test]
+fn flowed_text_breaks_at_soft_hyphens_with_a_hyphen() {
+    let Some(font) = font() else { return };
+    let word = "Donau\u{AD}dampf\u{AD}schiff\u{AD}fahrts\u{AD}gesell\u{AD}schaft";
+    let text = format!("Die {word} und die {word} und noch eine {word}.");
+    let hyphen = font.hyphen(14.0).1.width;
+    let narrowest = font.measure("m", 14.0).width + hyphen + 1.0;
+    // The pieces of a flow: in order, all of the text, each as wide as its
+    // letters and its hyphen, within its room. How many have a hyphen.
+    let check = |layout: &TextLayout<'_>| {
+        let mut hyphens = 0;
+        let mut at = 0;
+        for (i, line) in layout.lines.iter().enumerate() {
+            let piece = &text[line.range.clone()];
+            assert!(line.range.start >= at, "line {i} goes back");
+            at = line.range.end;
+            let mut width = font.measure(piece, 14.0).width;
+            if line.hyphenated() {
+                hyphens += 1;
+                width += hyphen;
+                assert!(piece.ends_with('\u{AD}'), "{piece:?}");
+                // The word goes on in the next piece.
+                assert_eq!(layout.lines[i + 1].range.start, line.range.end);
+            }
+            assert!((line.width - width).abs() < 0.5, "{piece:?}");
+            let room = line.slot.expect("a flowed line has its room");
+            assert!(
+                line.width <= room + 0.5,
+                "{piece:?}: {} in {room}",
+                line.width
+            );
+        }
+        assert_eq!(at, text.len(), "all of it is laid out");
+        hyphens
+    };
+    // Around a shape, on both sides of it.
+    let at = Rect::from_xywh(120.0, 0.0, 60.0, 70.0);
+    let flow = TextFlow::new(300.0).item(FlowItem::at(at.origin), at.size);
+    let layout = font.layout_flow(&text, 14.0, &flow);
+    assert!(check(&layout) >= 3);
+    assert!(layout.lines[1].slot.unwrap() < 130.0, "beside the shape");
+    // With nothing to flow around, whatever the width: the lines wrapped
+    // text has.
+    let mut hyphens = 0;
+    for step in 0..60 {
+        let width = narrowest + step as f64 * 3.5;
+        let flowed = font.layout_flow(&text, 14.0, &TextFlow::new(width));
+        hyphens += check(&flowed);
+        let plain = font.layout(&text, 14.0, TextDirection::Auto, Some(width));
+        assert_eq!(plain.line_count(), flowed.line_count(), "{width}");
+        for (a, b) in plain.lines.iter().zip(&flowed.lines) {
+            assert_eq!(
+                (&a.range, a.hyphenated()),
+                (&b.range, b.hyphenated()),
+                "{width}"
+            );
+            assert!((a.width - b.width).abs() < 0.01, "{width}");
+        }
+    }
+    assert!(hyphens > 100, "{hyphens}");
+}

@@ -12,6 +12,10 @@
 //! other break has the two lines touch. Each space of a run of them is a
 //! break of its own, so a run too long for its line goes on to the next
 //! rather than hanging past the edge.
+//!
+//! After U+00AD SOFT HYPHEN a word may break, and the line that ends there
+//! shows a hyphen the text doesn't have ([`Break::hyphenates`]): whoever
+//! lays the lines out draws it and counts its width.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -36,7 +40,18 @@ impl Break {
     pub(crate) fn gap(self) -> usize {
         self.next - self.end
     }
+
+    /// Whether the break is the one a soft hyphen of `para` (the paragraph
+    /// the break is of) gives: a line that ends here ends with a hyphen.
+    /// Not when a space follows the soft hyphen: the break is the space's.
+    pub(crate) fn hyphenates(self, para: &str) -> bool {
+        self.next == self.end && para[..self.end].ends_with(SOFT_HYPHEN)
+    }
 }
+
+/// U+00AD SOFT HYPHEN: where a word may break, showing a hyphen if it does
+/// and nothing if it doesn't.
+pub(crate) const SOFT_HYPHEN: char = '\u{AD}';
 
 /// The breaks of the paragraphs that went through the algorithm, by their
 /// text: a paragraph is laid out again on every pass it is on screen for,
@@ -243,6 +258,34 @@ mod tests {
         assert_eq!(pieces("接\u{2060}続"), ["接\u{2060}続"]);
     }
 
+    /// A soft hyphen is a break that shows a hyphen; other breaks show
+    /// none, the one at a space after a soft hyphen included.
+    #[test]
+    fn soft_hyphens_break_and_hyphenate() {
+        let text = "Donau\u{AD}dampf\u{AD}schiff";
+        assert_eq!(pieces(text), ["Donau\u{AD}", "dampf\u{AD}", "schiff"]);
+        assert!(breaks(text).iter().all(|b| b.hyphenates(text)));
+        // Twice in a row is one place to break.
+        assert_eq!(pieces("a\u{AD}\u{AD}b"), ["a\u{AD}\u{AD}", "b"]);
+        // The end of the text is no break.
+        assert_eq!(pieces("ab\u{AD}"), ["ab\u{AD}"]);
+        for (text, hyphens) in [
+            ("well-known", vec![false]),
+            ("a b", vec![false]),
+            ("接続", vec![false]),
+            ("a\u{200B}b", vec![false]),
+            // Before a space the break is the space's.
+            ("ab\u{AD} cd", vec![false]),
+            ("ab\u{AD}cd ef\u{AD}gh", vec![true, false, true]),
+            // Glued by a word joiner: no break at all.
+            ("ab\u{AD}\u{2060}cd", vec![]),
+            ("ab\u{AD}", vec![]),
+        ] {
+            let got: Vec<bool> = breaks(text).iter().map(|b| b.hyphenates(text)).collect();
+            assert_eq!(got, hyphens, "{text:?}");
+        }
+    }
+
     #[test]
     fn breaks_are_in_order_and_on_characters() {
         for text in [
@@ -251,6 +294,7 @@ mod tests {
             "a\u{200B} b - c/d (e) 「あ」 ",
             "👩‍💻 flags 🇯🇵🇫🇷 e\u{301}e\u{301}",
             "👍🏽👨‍👩‍👧‍👦1\u{FE0F}\u{20E3}각\u{1100}\u{1161}\u{11A8}क्षि\r",
+            "Donau\u{AD}dampf\u{AD} schiff\u{AD}\u{AD}fahrt\u{AD}",
         ] {
             // The same from the algorithm and, the second time, as kept.
             assert_eq!(breaks(text).to_vec(), algorithm(text));

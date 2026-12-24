@@ -202,11 +202,14 @@ pub(crate) fn shape(chain: &FaceChain, text: &str, size_px: f32) -> (Vec<Positio
 }
 
 /// The characters that only say where a line may break (U+200B ZERO WIDTH
-/// SPACE) or may not (U+2060 WORD JOINER, U+FEFF ZERO WIDTH NO-BREAK
-/// SPACE): they take no room and draw nothing, whatever a font has for
-/// them, which is often nothing (the missing-glyph box, an em wide).
+/// SPACE, U+00AD SOFT HYPHEN) or may not (U+2060 WORD JOINER, U+FEFF ZERO
+/// WIDTH NO-BREAK SPACE): they take no room and draw nothing, whatever a
+/// font has for them, which is often nothing (the missing-glyph box, an em
+/// wide) and for the soft hyphen often a hyphen. The hyphen of a line that
+/// breaks at a soft hyphen is the layout's to draw (see
+/// [`linebreak`](super::linebreak)).
 fn is_break_control(c: char) -> bool {
-    matches!(c, '\u{200B}' | '\u{2060}' | '\u{FEFF}')
+    matches!(c, '\u{00AD}' | '\u{200B}' | '\u{2060}' | '\u{FEFF}')
 }
 
 /// `text` (no emoji sequence in it, or none a color face has) shaped

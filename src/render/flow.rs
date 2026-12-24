@@ -1086,6 +1086,16 @@ struct Band {
     next: usize,
 }
 
+/// What of a paragraph goes in one of a band's intervals.
+struct Piece {
+    /// Its bytes, relative to the paragraph.
+    range: Range<usize>,
+    /// Where the paragraph goes on after it (past the space it broke at).
+    next: usize,
+    /// Whether it breaks at a soft hyphen, and ends with a hyphen for it.
+    hyphen: bool,
+}
+
 /// A paragraph being laid out.
 struct Para<'p> {
     text: &'p str,
@@ -1539,18 +1549,23 @@ impl Styling {
         if rtl {
             order.reverse();
         }
-        let mut pieces: Vec<(Range<usize>, (f64, f64))> = Vec::new();
+        let mut pieces: Vec<(Piece, (f64, f64))> = Vec::new();
         let mut at = pos;
         if at >= p.text.len() {
-            pieces.push((at..at, order[0]));
+            let empty = Piece {
+                range: at..at,
+                next: at,
+                hyphen: false,
+            };
+            pieces.push((empty, order[0]));
         } else {
             for iv in &order {
                 if at >= p.text.len() {
                     break;
                 }
-                if let Some((r, next)) = self.fill_piece(text, p, at, iv.1 - iv.0, false) {
-                    pieces.push((r, *iv));
-                    at = next;
+                if let Some(piece) = self.fill_piece(text, p, at, iv.1 - iv.0, false) {
+                    at = piece.next;
+                    pieces.push((piece, *iv));
                 }
             }
         }
@@ -1561,17 +1576,19 @@ impl Styling {
             let iv = *order
                 .iter()
                 .max_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)))?;
-            let (r, next) = self.fill_piece(text, p, at, iv.1 - iv.0, true)?;
-            pieces.push((r, iv));
-            at = next;
+            let piece = self.fill_piece(text, p, at, iv.1 - iv.0, true)?;
+            at = piece.next;
+            pieces.push((piece, iv));
         }
         let char_at = |b: usize| p.offsets.partition_point(|&o| o < b);
         let mut lines = Vec::with_capacity(pieces.len());
         let (mut ascent, mut descent) = (0.0_f64, 0.0_f64);
-        for (r, iv) in pieces {
+        for (piece, iv) in pieces {
+            let r = piece.range;
             let chars = char_at(r.start)..char_at(r.end);
             let levels = p.levels.line_levels(chars.clone());
-            let mut runs = self.shape_line(p.text, p.start, &p.offsets, chars, &levels);
+            let mut runs =
+                self.shape_line(p.text, p.start, &p.offsets, chars, &levels, piece.hyphen);
             for run in &mut runs {
                 run.range = p.start + run.range.start..p.start + run.range.end;
             }
@@ -1609,7 +1626,8 @@ impl Styling {
     /// The pieces of the paragraph from byte `pos` that fit in `max` logical
     /// pixels: the range they make and where the text goes on (past the
     /// space it broke at, if it broke at one), both relative to the
-    /// paragraph. `None` when even the first piece doesn't fit, unless
+    /// paragraph. Broken at a soft hyphen, they fit with the hyphen they
+    /// then end with. `None` when even the first piece doesn't fit, unless
     /// `force`d: then as much of that piece as fits, a cluster at least.
     fn fill_piece(
         &self,
@@ -1618,37 +1636,69 @@ impl Styling {
         pos: usize,
         max: f64,
         force: bool,
-    ) -> Option<(Range<usize>, usize)> {
+    ) -> Option<Piece> {
         let s = p.start;
         let w = |a: usize, b: usize| self.width(text, s + a..s + b);
         let len = p.text.len();
+        // What fits, give or take the rounding of the room's edges.
+        let room = max + 1e-6;
         // The first break past `pos`: one that would leave something on
         // the line, or a space to break at.
         let mut i = p.breaks.partition_point(|b| b.next <= pos);
         let piece_end = |i: usize| p.breaks.get(i).map_or(len, |b| b.end);
+        let hyphen_at = |i: usize| p.breaks.get(i).filter(|b| b.hyphenates(p.text));
+        // Whether pieces `width` wide up to break `i` can end there, with
+        // the hyphen they then show, or go on to a break they can end at:
+        // a soft hyphen that isn't broken at takes no room.
+        let ends = |mut i: usize, mut width: f64| loop {
+            if width > room {
+                break false;
+            }
+            let Some(b) = hyphen_at(i) else {
+                break true;
+            };
+            if width + self.hyphen_width(s + b.end) <= room {
+                break true;
+            }
+            i += 1;
+            width += w(b.next, piece_end(i));
+        };
         let first = piece_end(i);
         let mut width = w(pos, first);
-        if width > max + 1e-6 {
+        if !ends(i, width) {
             if !force {
                 return None;
             }
-            let (cuts, _) = self.cut_to_fit(text, s, pos..first, max);
+            let reserve = hyphen_at(i).map_or(0.0, |b| self.hyphen_width(s + b.end));
+            let (cuts, _) = self.cut_to_fit(text, s, pos..first, max, reserve);
             if let Some(&cut) = cuts.first() {
-                return Some((pos..cut, cut));
+                return Some(Piece {
+                    range: pos..cut,
+                    next: cut,
+                    hyphen: false,
+                });
             }
         }
         let mut end = first;
         while let Some(b) = p.breaks.get(i) {
             let next = piece_end(i + 1);
-            let more = w(end, b.next) + w(b.next, next);
-            if width + more > max + 1e-6 {
-                return Some((pos..end, b.next));
+            let longer = width + (w(end, b.next) + w(b.next, next));
+            if !ends(i + 1, longer) {
+                return Some(Piece {
+                    range: pos..end,
+                    next: b.next,
+                    hyphen: b.hyphenates(p.text),
+                });
             }
-            width += more;
+            width = longer;
             end = next;
             i += 1;
         }
-        Some((pos..end, end))
+        Some(Piece {
+            range: pos..end,
+            next: end,
+            hyphen: false,
+        })
     }
 }
 
