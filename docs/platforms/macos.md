@@ -122,7 +122,10 @@ shapes them but for the differences [Ligatures and color
 glyphs](../fonts.md#ligatures-and-color-glyphs) lists. The SF fonts are
 spaced by their `trak` table, and Helvetica, Helvetica Neue, Times and
 Apple's other fonts with a `kerx` table or a `kern` table in Apple's
-format are kerned, as Core Text spaces and kerns them. Emoji, flags and ZWJ
+format are kerned, as Core Text spaces and kerns them. A font with a
+`morx` table (Geeza Pro and Apple's other Arabic fonts, Raanana and its
+other Hebrew fonts, Thonburi, the Indic MN and Sangam MN faces) is shaped
+with it, as Core Text and HarfBuzz shape it. Emoji, flags and ZWJ
 sequences draw from Apple Color Emoji, as its `sbix` table places them:
 native text draws the system's Apple Color Emoji 1/8 em lower, and below
 24 points bigger too, which isn't done here (see
