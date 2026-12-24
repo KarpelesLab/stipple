@@ -878,9 +878,10 @@ the last update was shown.
   `xdg-open` (a logging stand-in).
 - **Windows**: `Shell_NotifyIconW` must take the icon and the balloon, and
   `open_url` must reach a `stipple-selftest:` URL protocol registered in HKCU
-  for the run. Opening a `.txt` is checked, but only warned about.
-- **macOS**: the `NSStatusItem` must exist, `osascript`'s notification succeed,
-  and `open_url` of a `.txt` start TextEdit.
+  for the run, and `open_path` of a `.txt` must show it in an editor's window.
+- **macOS**: the `NSStatusItem` must exist with its button in a window,
+  `osascript`'s notification succeed, and `open_url` of a `.txt` start
+  TextEdit.
 
 On the **iOS** simulator, `touchdemo`'s self-test calls `notify`: it must hand
 the notification over (`Ok`) and the center must report the app's permission

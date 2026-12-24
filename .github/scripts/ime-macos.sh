@@ -69,18 +69,16 @@ wait "$pid" 2>/dev/null || true
 echo "=== ime-macos.log ==="
 cat "$log"
 fail=0
-check() { # pattern [warn]
+check() { # pattern
   if grep -qF -- "$1" "$log"; then
     echo "ok: $1"
-  elif [ "${2:-}" = warn ]; then
-    echo "::warning::missing from ime-macos.log: $1"
   else
     echo "::error::missing from ime-macos.log: $1"
     fail=1
   fi
 }
 check 'textinput: text="" preedit=Some('
-check 'textinput: text="" preedit=Some("にほ' warn
+check 'textinput: text="" preedit=Some("にほ'
 check 'textinput: text="日本" preedit=None'
 if [ "$fail" != 0 ]; then
   if ! grep -q 'preedit=Some(' "$log"; then

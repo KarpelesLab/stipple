@@ -5724,8 +5724,8 @@ jobs:
           grep -q "stipple-selftest:hello/world" url.log
           # The .txt opened in the default editor.
           powershell -NoProfile -Command "Get-Process | Where-Object { \$_.MainWindowTitle -like '*stipple-note*' } | Format-Table -AutoSize ProcessName,MainWindowTitle" | tee editors.txt
-          grep -q stipple-note editors.txt || echo "::warning::open_path didn't show an editor with stipple-note.txt"
           powershell -NoProfile -Command "Get-Process notepad -ErrorAction SilentlyContinue | Stop-Process" || true
+          grep -q stipple-note editors.txt
 
       # App::single_instance over a named mutex and pipe: a second launch hands
       # its arguments to the first and exits.
@@ -5736,14 +5736,14 @@ jobs:
           bash .github/scripts/single-instance.sh target/release/examples/instancedemo.exe
 
       # platform::network on the runner (IP Helper: online through its Ethernet
-      # adapter).
+      # adapter, the transport Ethernet).
       - name: Network status
         shell: bash
         run: |
           cargo build --release --example netstatus
           timeout 60 ./target/release/examples/netstatus.exe --watch 3 2>&1 | tee net.log
           grep -q "netstatus: online=1" net.log
-          grep -q "transport=Ethernet" net.log || echo "::warning::the runner's network isn't Ethernet"
+          grep -q "transport=Ethernet" net.log
       # platform::secure_store through Credential Manager: the example's
       # selftest, then a value stored by one process, listed by cmdkey as a
       # generic credential, read back by another process, and removed.
@@ -5833,8 +5833,7 @@ jobs:
           perl -e 'alarm 60; exec @ARGV' ./target/release/examples/traydemo --selftest 2>&1 | tee tray.log
           grep -q "traydemo: tray shown=true" tray.log
           grep -q "NSStatusItem button=" tray.log
-          grep -q "NSStatusItem button=.* in a window=true" tray.log \
-            || echo "::warning::the status item's button isn't in a window"
+          grep -q "NSStatusItem button=.* in a window=true" tray.log
           grep -q "traydemo: notify -> Ok" tray.log
           grep -q "traydemo: open_url(file:///tmp/stipple-note.txt) -> Ok" tray.log
           grep -q "traydemo: event loop exited" tray.log

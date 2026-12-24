@@ -206,9 +206,10 @@ is only unit-tested. See [bidi.md](bidi.md#mirrored-layouts).
 ²⁶ CI runs `traydemo --selftest`: on Linux against a mock desktop on D-Bus that
 receives the notification and the portal's `OpenURI`, and plays the tray host,
 clicking a `StatusNotifierItem` menu item and the icon; on Windows it checks
-`Shell_NotifyIconW` accepted the icon and the balloon and `ShellExecuteW`
-reached a URL protocol; on macOS that the `NSStatusItem` exists, `osascript`'s
-notification ran and a `.txt` opened in TextEdit. Real tray hosts, and clicks on
+`Shell_NotifyIconW` accepted the icon and the balloon, `ShellExecuteW`
+reached a URL protocol and a `.txt` opened in an editor; on macOS that the
+`NSStatusItem` exists, its button in a window, `osascript`'s notification
+ran and a `.txt` opened in TextEdit. Real tray hosts, and clicks on
 the Windows and macOS icons, aren't exercised. macOS notifications go through
 `osascript`, as the frameworks need an app bundle. See
 [os-integration.md](os-integration.md).
