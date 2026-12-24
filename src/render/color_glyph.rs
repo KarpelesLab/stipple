@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 // Emoji); the tests run everywhere.
 #[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) mod emjc;
+mod sbix;
 
 /// A glyph drawn in its own colors.
 #[derive(Clone, Debug)]
@@ -161,35 +162,35 @@ fn build(
         }
     }
     if font.has_sbix() {
-        return sbix(font, glyph, size, ppem);
+        return sbix(face, font, glyph, size, ppem);
     }
     None
 }
 
-/// The `sbix` strike for `ppem` physical pixels per em: the smallest at
-/// least that big, else the biggest.
-fn sbix(font: &oxideav_ttf::Font<'_>, glyph: u16, size: f64, ppem: f64) -> Option<ColorGlyph> {
-    let strikes = font.sbix_strikes();
-    let strike = strikes
-        .iter()
-        .copied()
-        .find(|&p| p as f64 >= ppem)
-        .or(strikes.last().copied())?;
-    let mut g = font.sbix_glyph_resolved(glyph, strike)?;
-    // `flip`: another glyph's bitmap, mirrored (Apple Color Emoji's people
-    // facing right are those facing left).
-    let flip = &g.graphic_type == b"flip";
-    if flip {
-        let target = u16::from_be_bytes([*g.bytes.first()?, *g.bytes.get(1)?]);
-        g = font.sbix_glyph_resolved(target, strike)?;
-    }
-    let mut pm = match &g.graphic_type {
-        b"png " | b"jpg " => Pixmap::decode(g.bytes).ok()?,
+/// Glyph `glyph`'s `sbix` bitmap at `ppem` physical pixels per em, from
+/// the smallest strike at least that big that has it, else the biggest
+/// that has it (as Core Text picks; see the `sbix` module), scaled from
+/// that strike's size to `size`.
+fn sbix(
+    face: &oxideav_scribe::Face,
+    font: &oxideav_ttf::Font<'_>,
+    glyph: u16,
+    size: f64,
+    ppem: f64,
+) -> Option<ColorGlyph> {
+    let bytes = face.raw_bytes();
+    let header = super::morx::face_header(bytes, face.subfont_index());
+    let table = super::morx::find_table(bytes, header, b"sbix")?;
+    let g = sbix::Sbix::parse(table, font.glyph_count())?.bitmap(glyph, ppem)?;
+    let mut pm = match &g.kind {
+        b"png " | b"jpg " => Pixmap::decode(g.data).ok()?,
         #[cfg(any(target_os = "macos", target_os = "ios", test))]
-        b"emjc" => emjc::decode(g.bytes)?,
+        b"emjc" => emjc::decode(g.data)?,
         _ => return None,
     };
-    if flip {
+    // `flip`: another glyph's bitmap, mirrored (Apple Color Emoji's people
+    // facing right are those facing left).
+    if g.flip {
         let stride = pm.stride();
         for row in pm.as_bytes_mut().chunks_exact_mut(stride) {
             let (pixels, _) = row.as_chunks_mut::<4>();
@@ -202,13 +203,9 @@ fn sbix(font: &oxideav_ttf::Font<'_>, glyph: u16, size: f64, ppem: f64) -> Optio
     }
     // The strike's pixels to logical ones; the offsets are the bitmap's
     // bottom-left corner from the pen, in strike pixels, y up.
-    let k = size / strike as f64;
-    let rect = Rect::from_xywh(
-        g.origin_x as f64 * k,
-        -(g.origin_y as f64 + h) * k,
-        w * k,
-        h * k,
-    );
+    let k = size / g.ppem as f64;
+    let (x, y) = (g.origin.0 as f64, g.origin.1 as f64);
+    let rect = Rect::from_xywh(x * k, -(y + h) * k, w * k, h * k);
     Some(ColorGlyph::Bitmap(Arc::new(pm), rect))
 }
 

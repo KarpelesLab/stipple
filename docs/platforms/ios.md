@@ -606,8 +606,11 @@ Emoji draw from Apple Color Emoji, which on iOS keeps every emoji as an
 26's are PNGs), decoded here. In the iOS 26.3 simulator each of its 4,063 bitmap glyphs, at
 each of its strikes (40, 64, 96 and 160 ppem), came out as Core Text draws
 it, to the bit (see [color glyphs](../fonts.md#checked-on-each-systems-font)).
-Core Text draws them 0.15 em lower and a pixel to the right of where they
-are drawn here, on the baseline as the font's `sbix` table says.
+The iOS 27.1 simulator's font lacks 154 glyphs at 40 ppem and 20 at 96;
+they are drawn from the smallest bigger strike that has them, scaled, as
+Core Text draws them. Core Text draws them 0.15 em lower and a pixel to
+the right of where they are drawn here, on the baseline as the font's
+`sbix` table says.
 
 Run in the iOS 26.3 simulator (iPhone 17 Pro), as a test binary under
 `xcrun simctl spawn`: every script of #110's greetings and two dozen more
@@ -622,10 +625,13 @@ the font, shaping and text unit tests (`render::font`, `render::shaping`,
 (👍🏽 🇯🇵 👩🏽‍💻 ❤️ 1️⃣ 🚶‍➡️) drawn through a `Scene` at each strike's size are
 Core Text's to the bit; and, spawned likewise, `fontdemo --emoji
 --emoji-strict`, whose skin tones, flags, keycaps and ZWJ sequences each
-draw as one emoji, in color. Not run on a device, where the app is
-sandboxed: whether it may read `/System/Library/Fonts` there is unchecked,
-so an app that must draw text bundles a font and loads it with
-`Font::from_bytes`.
+draw as one emoji, in color, and `fontdemo --check`.
+`tests/apple_emoji.rs` and both `fontdemo` runs pass in the iOS 27.1
+simulator (iPhone Duo) too, where the six emoji the test keeps that a
+strike lacks cover what Core Text's cover to 0.3 px.
+Not run on a device, where the app is sandboxed: whether it may read
+`/System/Library/Fonts` there is unchecked, so an app that must draw text
+bundles a font and loads it with `Font::from_bytes`.
 
 ## Known gaps
 

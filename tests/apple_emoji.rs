@@ -20,15 +20,9 @@ unsafe extern "C" {
         encoding: u32,
         external: u8,
     ) -> Ref;
-    fn CFDictionaryCreate(
-        alloc: Ref,
-        keys: *const Ref,
-        values: *const Ref,
-        count: isize,
-        key_callbacks: *const c_void,
-        value_callbacks: *const c_void,
-    ) -> Ref;
-    fn CFAttributedStringCreate(alloc: Ref, string: Ref, attributes: Ref) -> Ref;
+    fn CFAttributedStringCreateMutable(alloc: Ref, max_length: isize) -> Ref;
+    fn CFAttributedStringReplaceString(string: Ref, range: CFRange, replacement: Ref);
+    fn CFAttributedStringSetAttribute(string: Ref, range: CFRange, name: Ref, value: Ref);
     fn CFURLCreateFromFileSystemRepresentation(
         alloc: Ref,
         path: *const u8,
@@ -38,9 +32,13 @@ unsafe extern "C" {
     fn CFArrayGetCount(array: Ref) -> isize;
     fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
     fn CFRelease(cf: Ref);
-    // Structs of function pointers; only their address is used.
-    static kCFTypeDictionaryKeyCallBacks: u8;
-    static kCFTypeDictionaryValueCallBacks: u8;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CFRange {
+    location: isize,
+    length: isize,
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -120,26 +118,12 @@ fn emoji_file() -> Option<PathBuf> {
         })
 }
 
-/// `text` as Core Text draws it in the first face of `file` at `size`
-/// points, into a `side`-pixel square sRGB bitmap (premultiplied RGBA, the
-/// top row first), its baseline's left end `pen` pixels from the left and
-/// `base` from the top.
-fn core_text_draws(
-    file: &Path,
-    text: &str,
-    size: f64,
-    side: usize,
-    pen: f64,
-    base: f64,
-) -> Option<Vec<u8>> {
-    const PREMULTIPLIED_LAST: u32 = 1;
+/// The first face of `file` at `size` points, as Core Text makes it from
+/// the file.
+fn file_font(file: &Path, size: f64) -> Option<Owned> {
     let path = file.as_os_str().as_encoded_bytes();
-    let mut px = vec![0u8; side * side * 4];
-    // SAFETY: each object is checked for null and released once (the
-    // context and the color space by their own calls); the array's item is
-    // borrowed while the array lives; the context draws into `px`, which
-    // outlives it; the dictionary's callbacks are Core Foundation's own, so
-    // it retains its key and value.
+    // SAFETY: each object is checked for null and released once; the
+    // array's item is borrowed while the array lives.
     unsafe {
         let url = Owned::new(CFURLCreateFromFileSystemRepresentation(
             std::ptr::null(),
@@ -152,23 +136,40 @@ fn core_text_draws(
             return None;
         }
         let face = CFArrayGetValueAtIndex(faces.0, 0);
-        let font = Owned::new(CTFontCreateWithFontDescriptor(face, size, std::ptr::null()))?;
-        let keys = [kCTFontAttributeName];
-        let values = [font.0];
-        let attributes = Owned::new(CFDictionaryCreate(
-            std::ptr::null(),
-            keys.as_ptr(),
-            values.as_ptr(),
-            1,
-            (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-            (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-        ))?;
-        let string = cf_string(text)?;
-        let attributed = Owned::new(CFAttributedStringCreate(
-            std::ptr::null(),
-            string.0,
-            attributes.0,
-        ))?;
+        Owned::new(CTFontCreateWithFontDescriptor(face, size, std::ptr::null()))
+    }
+}
+
+/// `runs` (each text in its font, one after the other in a line) as Core
+/// Text draws them into a `side`-pixel square sRGB bitmap (premultiplied
+/// RGBA, the top row first), the line's baseline's left end `pen` pixels
+/// from the left and `base` from the top.
+fn core_text_draws(runs: &[(&str, &Owned)], side: usize, pen: f64, base: f64) -> Option<Vec<u8>> {
+    const PREMULTIPLIED_LAST: u32 = 1;
+    let mut px = vec![0u8; side * side * 4];
+    // SAFETY: each object is checked for null and released once (the
+    // context and the color space by their own calls); the attributed
+    // string retains each font it is given; the ranges are within the
+    // string, in UTF-16 units; the context draws into `px`, which outlives
+    // it.
+    unsafe {
+        let attributed = Owned::new(CFAttributedStringCreateMutable(std::ptr::null(), 0))?;
+        let mut at = 0;
+        for (text, font) in runs {
+            let string = cf_string(text)?;
+            let length = text.encode_utf16().count() as isize;
+            let range = CFRange {
+                location: at,
+                length: 0,
+            };
+            CFAttributedStringReplaceString(attributed.0, range, string.0);
+            let range = CFRange {
+                location: at,
+                length,
+            };
+            CFAttributedStringSetAttribute(attributed.0, range, kCTFontAttributeName, font.0);
+            at += length;
+        }
         let line = Owned::new(CTLineCreateWithAttributedString(attributed.0))?;
         let space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if space.is_null() {
@@ -194,96 +195,253 @@ fn core_text_draws(
     Some(px)
 }
 
-/// The top-left corner of what isn't transparent in `rgba`, `width` wide.
-fn corner(rgba: &[u8], width: usize) -> Option<(usize, usize)> {
-    let opaque = || (0..rgba.len() / 4).filter(|&i| rgba[i * 4 + 3] != 0);
-    Some((opaque().map(|i| i % width).min()?, opaque().next()? / width))
+/// `text` drawn here in `font` at `size` pixels into a `side`-pixel square
+/// (premultiplied RGBA, the top row first, as Core Graphics keeps it), the
+/// text's box's top-left corner at `(pen, top)`.
+fn stipple_draws(font: &Font, text: &str, size: f64, side: usize, pen: f64, top: f64) -> Vec<u8> {
+    let mut scene = Scene::new(Size::new(side as f64, side as f64));
+    scene.fill_text(
+        text,
+        Point::new(pen, top),
+        &TextPaint::new(font, size, Color::BLACK),
+    );
+    let ours = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+    ours.as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|p| {
+            let a = p[3] as u32;
+            [0, 1, 2]
+                .map(|c| ((p[c] as u32 * a + 127) / 255) as u8)
+                .into_iter()
+                .chain([p[3]])
+        })
+        .collect()
+}
+
+/// The box `(left, top, right, bottom)` of what isn't transparent in
+/// `rgba`, `width` wide.
+fn ink(rgba: &[u8], width: usize) -> Option<(usize, usize, usize, usize)> {
+    let inked = || (0..rgba.len() / 4).filter(|&i| rgba[i * 4 + 3] != 0);
+    let (xs, ys) = (inked().map(|i| i % width), inked().map(|i| i / width));
+    Some((
+        xs.clone().min()?,
+        ys.clone().min()?,
+        xs.max()? + 1,
+        ys.max()? + 1,
+    ))
+}
+
+/// How wide and high what `rgba` (a `side`-pixel square) draws is, each
+/// column and row counted for the most it covers (its highest alpha), and
+/// its middle, weighted by alpha.
+fn extent(rgba: &[u8], side: usize) -> Option<(f64, f64, f64, f64)> {
+    let alpha = |x: usize, y: usize| rgba[(y * side + x) * 4 + 3] as f64 / 255.0;
+    let column = |x: usize| (0..side).map(|y| alpha(x, y)).fold(0.0, f64::max);
+    let row = |y: usize| (0..side).map(|x| alpha(x, y)).fold(0.0, f64::max);
+    let (mut total, mut cx, mut cy) = (0.0, 0.0, 0.0);
+    for y in 0..side {
+        for x in 0..side {
+            let a = alpha(x, y);
+            total += a;
+            cx += a * (x as f64 + 0.5);
+            cy += a * (y as f64 + 0.5);
+        }
+    }
+    (total > 0.0).then(|| {
+        (
+            (0..side).map(column).sum(),
+            (0..side).map(row).sum(),
+            cx / total,
+            cy / total,
+        )
+    })
+}
+
+/// Pixel `(x, y)` of `rgba`, a `side`-pixel square, or transparent outside
+/// it.
+fn at(rgba: &[u8], side: usize, x: isize, y: isize) -> [u8; 4] {
+    if (0..side as isize).contains(&x) && (0..side as isize).contains(&y) {
+        let o = (y as usize * side + x as usize) * 4;
+        [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+    } else {
+        [0; 4]
+    }
+}
+
+/// How `ours` differs from `theirs` (two `side`-pixel squares) once moved
+/// by `(dx, dy)`, over every pixel either draws: the most a channel
+/// differs, the mean of each channel's difference, how many pixels were
+/// compared and how many of them are equal.
+fn compare(
+    ours: &[u8],
+    theirs: &[u8],
+    side: usize,
+    dx: isize,
+    dy: isize,
+) -> (u8, f64, usize, usize) {
+    let (mut worst, mut sum, mut compared, mut exact) = (0, 0u64, 0, 0);
+    for y in -dy.abs()..side as isize + dy.abs() {
+        for x in -dx.abs()..side as isize + dx.abs() {
+            let (p, q) = (at(ours, side, x, y), at(theirs, side, x + dx, y + dy));
+            if p[3] == 0 && q[3] == 0 {
+                continue;
+            }
+            let diff = (0..4).map(|c| p[c].abs_diff(q[c])).max().unwrap();
+            sum += (0..4).map(|c| p[c].abs_diff(q[c]) as u64).sum::<u64>();
+            worst = worst.max(diff);
+            compared += 1;
+            exact += (diff == 0) as usize;
+        }
+    }
+    (
+        worst,
+        sum as f64 / (compared.max(1) * 4) as f64,
+        compared,
+        exact,
+    )
+}
+
+/// The emoji font here, and the file Core Text is to draw it from, or
+/// `None` when it isn't Apple Color Emoji.
+fn apple_color_emoji() -> Option<(Font, PathBuf)> {
+    let Ok(font) = Font::from_family("emoji", FontStyle::NORMAL) else {
+        eprintln!("skipping: no emoji font");
+        return None;
+    };
+    let (Some(file), Some("Apple Color Emoji")) = (emoji_file(), font.family_name()) else {
+        eprintln!("skipping: the emoji font is {:?}", font.family_name());
+        return None;
+    };
+    Some((font, file))
+}
+
+/// Where the text's box's top goes for its baseline to be on a pixel's
+/// edge (as the bitmaps' bottom is) near `size / 2` from the top: that
+/// top, and the baseline.
+fn on_a_pixel(font: &Font, size: f64) -> (f64, f64) {
+    let base = (size / 2.0 + font.baseline(size)).round();
+    (base - font.baseline(size), base)
 }
 
 /// Each of a few emoji drawn here at the size of each of the font's
 /// bitmaps, on a transparent background, is the bitmap Core Text draws for
 /// it from the same file: each channel, premultiplied as Core Graphics
 /// keeps it, within one level. On macOS it is where Core Text puts it, on
-/// the baseline as the `sbix` table says; iOS's Core Text draws it lower
-/// (0.15 em in the iOS 26.3 simulator) and a pixel to the right, which is
+/// the baseline as the `sbix` table says. In the iOS simulator, where the
+/// file is the system's font, Core Text draws it as it draws the system's
+/// Apple Color Emoji, lower and to the right (0.15 em and a pixel); that is
 /// only reported.
 #[test]
 fn apple_color_emoji_draws_as_core_text_does() {
-    let Ok(font) = Font::from_family("emoji", FontStyle::NORMAL) else {
-        eprintln!("skipping: no emoji font");
-        return;
-    };
-    let (Some(file), Some("Apple Color Emoji")) = (emoji_file(), font.family_name()) else {
-        eprintln!("skipping: the emoji font is {:?}", font.family_name());
+    let Some((font, file)) = apple_color_emoji() else {
         return;
     };
     let (mut compared, mut exact, mut offsets) = (0, 0, Vec::new());
     for size in [40usize, 64, 96, 160] {
         let side = size * 2;
-        let (pen, top) = (size as f64 / 2.0, size as f64 / 2.0);
-        let base = top + font.baseline(size as f64);
+        let pen = size as f64 / 2.0;
+        let (top, base) = on_a_pixel(&font, size as f64);
+        let Some(theirs_font) = file_font(&file, size as f64) else {
+            eprintln!("skipping: Core Text didn't open {}", file.display());
+            return;
+        };
         // The last, a person walking facing right, is a `flip` of the one
         // facing left.
         for text in ["👍🏽", "🇯🇵", "👩🏽‍💻", "❤️", "1️⃣", "🚶\u{200D}➡️"]
         {
-            let mut scene = Scene::new(Size::new(side as f64, side as f64));
-            scene.fill_text(
-                text,
-                Point::new(pen, top),
-                &TextPaint::new(&font, size as f64, Color::BLACK),
-            );
-            let ours = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
-            let ours: Vec<u8> = ours
-                .as_bytes()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|p| {
-                    let a = p[3] as u32;
-                    [0, 1, 2]
-                        .map(|c| ((p[c] as u32 * a + 127) / 255) as u8)
-                        .into_iter()
-                        .chain([p[3]])
-                })
-                .collect();
-            let Some(theirs) = core_text_draws(&file, text, size as f64, side, pen, base) else {
+            let ours = stipple_draws(&font, text, size as f64, side, pen, top);
+            let Some(theirs) = core_text_draws(&[(text, &theirs_font)], side, pen, base) else {
                 eprintln!("skipping: Core Text didn't draw");
                 return;
             };
-            let (Some(a), Some(b)) = (corner(&ours, side), corner(&theirs, side)) else {
+            let (Some(a), Some(b)) = (ink(&ours, side), ink(&theirs, side)) else {
                 panic!("{text} at {size} px: nothing drawn here or by Core Text");
             };
             // Ours moved onto Core Text's, everything either draws.
-            let at = |px: &[u8], x: isize, y: isize| -> [u8; 4] {
-                if (0..side as isize).contains(&x) && (0..side as isize).contains(&y) {
-                    let o = (y as usize * side + x as usize) * 4;
-                    [px[o], px[o + 1], px[o + 2], px[o + 3]]
-                } else {
-                    [0; 4]
-                }
-            };
             let (dx, dy) = (b.0 as isize - a.0 as isize, b.1 as isize - a.1 as isize);
             if cfg!(target_os = "macos") {
                 assert_eq!((dx, dy), (0, 0), "{text} at {size} px: placed elsewhere");
             }
             offsets.push((size, dx, dy));
-            let mut worst = 0;
-            for y in -dy.abs()..side as isize + dy.abs() {
-                for x in -dx.abs()..side as isize + dx.abs() {
-                    let (p, q) = (at(&ours, x, y), at(&theirs, x + dx, y + dy));
-                    if p[3] == 0 && q[3] == 0 {
-                        continue;
-                    }
-                    let diff = (0..4).map(|c| p[c].abs_diff(q[c])).max().unwrap();
-                    worst = worst.max(diff);
-                    compared += 1;
-                    exact += (diff == 0) as usize;
-                }
-            }
+            let (worst, _, n, same) = compare(&ours, &theirs, side, dx, dy);
+            compared += n;
+            exact += same;
             assert!(worst <= 1, "{text} at {size} px: a channel off by {worst}");
         }
     }
     eprintln!("{exact} of {compared} pixels exactly Core Text's");
     offsets.dedup();
     eprintln!("Core Text's (size, px right, px down) from ours: {offsets:?}");
+}
+
+/// Emoji that a strike lacks at the size they're drawn at (macOS 26's
+/// Apple Color Emoji: 🇩🇴 and 🛞 at 20 ppem, the flags and ⛓️‍💥 at 40,
+/// 🤽‍♂️ at 96; the iOS 27.1 simulator's: the flags at 40, 🤽‍♂️ at 96) are
+/// drawn from another strike, as Core Text draws them: from the smallest
+/// bigger strike that has them (64 for 🇮🇳 at 40, not 32, the nearer),
+/// scaled to the size asked for. How much they cover is Core Text's within
+/// a pixel, and so is where they are on macOS; the pixels differ as two
+/// ways of resampling do (Core Graphics interpolates, this averages).
+/// Below 24 points Core Text draws the system's emoji bigger, which in the
+/// iOS simulator the file is, so 20 is compared on macOS only.
+#[test]
+fn a_strike_lacking_a_glyph_gives_way_to_a_bigger_one() {
+    let Some((font, file)) = apple_color_emoji() else {
+        return;
+    };
+    let sizes: &[usize] = if cfg!(target_os = "macos") {
+        &[20, 40, 96]
+    } else {
+        &[40, 96]
+    };
+    let mut report = Vec::new();
+    for &size in sizes {
+        let side = size * 2;
+        let pen = size as f64 / 2.0;
+        let (top, base) = on_a_pixel(&font, size as f64);
+        let Some(theirs_font) = file_font(&file, size as f64) else {
+            eprintln!("skipping: Core Text didn't open {}", file.display());
+            return;
+        };
+        for text in [
+            "🇩🇴",
+            "🛞",
+            "🇮🇳",
+            "🇨🇶",
+            "⛓\u{FE0F}\u{200D}💥",
+            "🤽\u{200D}♂\u{FE0F}",
+        ] {
+            let ours = stipple_draws(&font, text, size as f64, side, pen, top);
+            let Some(theirs) = core_text_draws(&[(text, &theirs_font)], side, pen, base) else {
+                eprintln!("skipping: Core Text didn't draw");
+                return;
+            };
+            // Resampled two ways, the edges' pixels differ: the drawing's
+            // size is how much of each row and column it covers, and where
+            // it is is its middle, weighted by alpha.
+            let (Some(a), Some(b)) = (extent(&ours, side), extent(&theirs, side)) else {
+                panic!("{text} at {size} px: nothing drawn here or by Core Text");
+            };
+            assert!(
+                (a.0 - b.0).abs() <= 1.0 && (a.1 - b.1).abs() <= 1.0,
+                "{text} at {size} px: {:.1}×{:.1} here, {:.1}×{:.1} by Core Text",
+                a.0,
+                a.1,
+                b.0,
+                b.1
+            );
+            let (dx, dy) = ((b.2 - a.2).round() as isize, (b.3 - a.3).round() as isize);
+            if cfg!(target_os = "macos") {
+                assert_eq!((dx, dy), (0, 0), "{text} at {size} px: placed elsewhere");
+            }
+            let (worst, mean, n, same) = compare(&ours, &theirs, side, dx, dy);
+            report.push(format!(
+                "{text} at {size} px: {:.1}×{:.1} (Core Text {:.1}×{:.1}), {same} of {n} pixels equal, channels off by {mean:.2} on average, {worst} at most",
+                a.0, a.1, b.0, b.1
+            ));
+        }
+    }
+    eprintln!("{}", report.join("\n"));
 }

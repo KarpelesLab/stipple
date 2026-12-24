@@ -678,6 +678,10 @@ layers and version 1's paint graphs (gradients, transforms). A bitmap is
 resampled to the pixels it covers at the window's scale; a layered glyph
 stays vector. Layers in the text's color take the color it is drawn
 in. Both are cached, so a screen of emoji isn't rebuilt every frame.
+An `sbix` glyph comes from the smallest strike at least as big as the
+pixels per em it is drawn at that has it, else from the biggest that has
+it, as Core Text picks (Apple Color Emoji lacks some glyphs in most of its
+strikes), and is scaled from that strike's size.
 
 ### Emoji sequences
 
@@ -860,11 +864,24 @@ Apple Color Emoji's bitmaps were compared with Core Text's drawing of each
 glyph at the size of each of the font's strikes, premultiplied as Core
 Graphics keeps them: in the iOS 26.3 simulator (`emjc`), all 4,063 bitmap
 glyphs at 40, 64, 96 and 160 ppem; on macOS 26 (PNG), all 3,708 at 64 and
-160 ppem, and at 20 and 40 ppem all but those the strike lacks (see
-[Limits](#limits)). They are the same to the bit. `tests/apple_emoji.rs`
-keeps six (👍🏽 🇯🇵 👩🏽‍💻 ❤️ 1️⃣ 🚶‍➡️) at those four sizes, drawn through a
-`Scene` and by Core Text from the same file, on macOS and, as a test binary
-under `xcrun simctl spawn`, in the simulator: equal there too. The `emjc`
+160 ppem, and at its other strikes all but those the strike lacks. They are
+the same to the bit. A strike lacks a glyph 693 times in macOS 26's font
+(96 glyphs at 20 ppem, 99 at 26, 20 at 32, 152 at 40 and 48, 154 at 52, 20
+at 96), and 174 times in the iOS 27.1 simulator's (154 at 40, 20 at 96);
+each of the 693, drawn by Core Text from the font's file at that size, is
+the PNG of the strike picked as above (the smallest bigger one that has
+it) scaled by Core Graphics, to the pixel, where for 194 of them the
+nearest strike is another. `tests/apple_emoji.rs` keeps six emoji
+(👍🏽 🇯🇵 👩🏽‍💻 ❤️ 1️⃣ 🚶‍➡️) at those four sizes, drawn through a `Scene` and by
+Core Text from the same file, on macOS and, as a test binary under `xcrun
+simctl spawn`, in the iOS 26.3 and 27.1 simulators: equal there too. It
+keeps six that strikes lack (🇩🇴 🛞 🇮🇳 🇨🇶 ⛓️‍💥 🤽‍♂️) at 20, 40 and 96 ppem
+(40 and 96 in the simulators): drawn from another strike, each covers
+what Core Text's covers to 0.3 px across and down, in the same place on
+macOS, its channels off by 3.6 to 6.7 levels on average (Core Graphics
+interpolates, this averages); before, they were drawn at the size of the
+strike asked for, 🇩🇴 at 20 ppem 28 px wide where Core Text's is 17, 🇮🇳 at
+40 ppem 28 where it is 35. The `emjc`
 format is Apple's own; the decoder follows cc4966's emjc-decoder and
 PoomSmart's write-up of it (EmojiFonts' `EMJC.md`), with the rounding
 Core Text draws (`src/render/color_glyph/emjc.rs` says where the two
@@ -932,11 +949,10 @@ Emoji 17.0.
   its `init` form at the start of a word.
 - Glyphs in Apple's `hvgl` table aren't drawn (PingFang in `PingFangUI.ttc`
   on macOS 26 and iOS 26: such faces aren't indexed).
-- An `sbix` glyph that the strike for its size lacks is drawn from the
-  nearest strike that has it, but at the scale of the strike asked for, so
-  too big or too small: macOS 26's Apple Color Emoji lacks 20 to 154 of its
-  3,708 bitmap glyphs in each strike but 64 and 160 ppem (the iOS 27.1
-  simulator's, 154 at 40 ppem and 20 at 96; iOS 26.3's has them all).
+- A bitmap glyph drawn at another size than its strike's is averaged down
+  (or enlarged) here, where Core Graphics interpolates: its box is Core
+  Text's, its pixels are not (Apple Color Emoji's, 3.6 to 6.7 levels a
+  channel apart on average).
 - Apple Color Emoji is drawn on the baseline, where its `sbix` table puts
   it, as macOS's Core Text draws it from the font's file. Core Text draws
   it lower elsewhere: 0.125 em as macOS's system font (by name, or as the

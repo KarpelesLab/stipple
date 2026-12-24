@@ -49,24 +49,39 @@ fn sbix_of(kind: &[u8; 4], bitmap: &[u8]) -> Vec<(&'static [u8; 4], Vec<u8>)> {
 /// An `sbix` table with one strike at 10 ppem holding, for glyphs 0 to 2,
 /// the bitmap of each type and data given, its bottom-left corner on the
 /// pen.
-fn sbix_strike(glyphs: [Option<(&[u8; 4], &[u8])>; 3]) -> Vec<(&'static [u8; 4], Vec<u8>)> {
-    // Strike: ppem, ppi, then 4 offsets (3 glyphs + end) from its start.
-    let head = 4 + 4 * 4;
-    let mut data = Vec::new();
-    let mut strike = words(&[10, 72]);
-    for glyph in glyphs.into_iter().map(Some).chain([None]) {
-        strike.extend_from_slice(&((head + data.len()) as u32).to_be_bytes());
-        if let Some(Some((kind, bitmap))) = glyph {
-            data.extend(words(&[0, 0])); // origin offsets
-            data.extend_from_slice(kind);
-            data.extend_from_slice(bitmap);
-        }
-    }
-    strike.extend(data);
+fn sbix_strike(glyphs: SbixGlyphs) -> Vec<(&'static [u8; 4], Vec<u8>)> {
+    sbix_strikes(&[(10, glyphs)])
+}
+
+/// Glyphs 0 to 2's bitmaps in a strike: each one's type and data, or
+/// nothing.
+type SbixGlyphs<'a> = [Option<(&'a [u8; 4], &'a [u8])>; 3];
+
+/// An `sbix` table with a strike at each ppem given holding, for glyphs 0
+/// to 2, the bitmap of each type and data given, its bottom-left corner on
+/// the pen.
+fn sbix_strikes(strikes: &[(i32, SbixGlyphs)]) -> Vec<(&'static [u8; 4], Vec<u8>)> {
     let mut table = words(&[1, 1]); // version, flags
-    table.extend_from_slice(&1u32.to_be_bytes());
-    table.extend_from_slice(&12u32.to_be_bytes());
-    table.extend(strike);
+    table.extend_from_slice(&(strikes.len() as u32).to_be_bytes());
+    let mut body = Vec::new();
+    for (ppem, glyphs) in strikes {
+        table.extend_from_slice(&((8 + 4 * strikes.len() + body.len()) as u32).to_be_bytes());
+        // Strike: ppem, ppi, then 4 offsets (3 glyphs + end) from its start.
+        let head = 4 + 4 * 4;
+        let mut data = Vec::new();
+        let mut strike = words(&[*ppem, 72]);
+        for glyph in glyphs.iter().map(Some).chain([None]) {
+            strike.extend_from_slice(&((head + data.len()) as u32).to_be_bytes());
+            if let Some(Some((kind, bitmap))) = glyph {
+                data.extend(words(&[0, 0])); // origin offsets
+                data.extend_from_slice(*kind);
+                data.extend_from_slice(bitmap);
+            }
+        }
+        body.extend(strike);
+        body.extend(data);
+    }
+    table.extend(body);
     vec![(b"sbix", table)]
 }
 
@@ -138,6 +153,33 @@ fn sbix_bitmaps_fill_their_box() {
     // Glyph 1 has no bitmap: the square outline.
     let (px, base) = render(&font, "X", Color::rgb(0, 0, 255), 1.0);
     assert!(near(px.pixel(15, (base - 65.0) as u32), [0, 0, 255]));
+}
+
+/// A bitmap from another strike than the one for the size (which lacks
+/// the glyph) is scaled from its own strike's size: it fills the em box
+/// still, at 1x and 2x.
+#[test]
+fn a_bitmap_from_another_strike_fills_its_box() {
+    let png = oxideav_png::encode_rgba8(20, 20, &[0, 200, 0, 255].repeat(400), &Default::default())
+        .unwrap();
+    // 100 px text takes the 200 ppem strike, which lacks glyph 2.
+    let x = oxideav_png::encode_rgba8(1, 1, &[200, 0, 0, 255], &Default::default()).unwrap();
+    let tables = sbix_strikes(&[
+        (200, [None, Some((b"png ", &x)), None]),
+        (20, [None, None, Some((b"png ", &png))]),
+    ]);
+    let font = Font::from_bytes(ttf_with("Strike Test", ['X', 'Y'], tables)).unwrap();
+    for scale in [1.0, 2.0] {
+        let (px, base) = render(&font, "Y", Color::BLACK, scale);
+        let at = |x: f64, y: f64| px.pixel((x * scale) as u32, (y * scale) as u32);
+        for (x, y) in [(50.0, 50.0), (5.0, 95.0), (95.0, 5.0)] {
+            let p = at(x, base - y);
+            assert!(near(p, [0, 200, 0]), "({x}, {y}) at {scale}x: {p:?}");
+        }
+        if base > 101.0 {
+            assert!(near(at(50.0, base - 101.0), [255, 255, 255]));
+        }
+    }
 }
 
 /// An `emjc` bitmap (iOS's Apple Color Emoji keeps all its emoji so)
