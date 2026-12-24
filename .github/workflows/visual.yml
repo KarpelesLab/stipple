@@ -6517,11 +6517,16 @@ jobs:
             -only-testing:StippleAXTests/StippleRealTouchTests \
             -derivedDataPath "$RUNNER_TEMP/stipple-ax" > visual_output/xcuitest-touch.log 2>&1 || status=$?
           xcrun simctl io "$DEV" screenshot visual_output/stipple-ios-real-touch.png || true
-          # (pbpaste timed out here once, in the first run that got this far:
-          # up to three tries.)
+          # (pbpaste timed out here once, in the first run that got this far,
+          # and once printed nothing although the test had just seen the
+          # app's copy land: up to three tries, and an empty answer is tried
+          # again. Empty all three times still fails below.)
           pasted='(pbpaste failed)'
           for _ in 1 2 3; do
-            if out=$(limit 30 xcrun simctl pbpaste "$DEV"); then pasted=$out; break; fi
+            if out=$(limit 30 xcrun simctl pbpaste "$DEV"); then
+              pasted=$out
+              [ -n "$out" ] && break
+            fi
             sleep 5
           done
           echo "=== what the test saw ==="
