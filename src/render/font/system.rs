@@ -181,6 +181,12 @@ impl Index {
     /// characters are drawn differently in Japan, Korea, mainland China,
     /// Taiwan and Hong Kong); on Android, the ones `fonts.xml` lists.
     fn system_choice(&self, key: &str) -> Vec<String> {
+        // Android 13 and later keeps the flags in an emoji font of their
+        // own, which a system update replaces alone: of the emoji fonts
+        // listed, the one with the letters flags are written with.
+        if key == "flags" {
+            return self.having(self.listed("Zsye", None), '\u{1F1E6}');
+        }
         let han = (key == "cjk").then(Han::current).flatten();
         // The script `fonts.xml` tags the generic family's fonts with.
         let iso = match key {
@@ -274,6 +280,12 @@ impl Index {
         }
         self.first_having(said.drain(..).map(|n| normalize(&n)), sample)
             .or_else(|| self.covering(script, sample))
+    }
+
+    /// Those of the families `names` that are installed and have `c`.
+    fn having(&self, names: Vec<String>, c: char) -> Vec<String> {
+        let has = |n: &String| self.first_having([normalize(n)], Some(c)).is_some();
+        names.into_iter().filter(has).collect()
     }
 
     /// The first of the families `names` (normalized) that is installed and
@@ -1052,6 +1064,33 @@ mod tests {
             found(&fonts.index, "thai", Some('ฮ')).as_deref(),
             Some("Noto Sans Thai")
         );
+    }
+
+    /// Android 13 keeps the flags apart from the other emoji: of the emoji
+    /// fonts it lists, the flags come from the one that has their letters.
+    #[test]
+    fn the_flags_family_is_the_emoji_one_that_has_them() {
+        let fonts = installed(
+            "flags",
+            &[
+                ("Noto Color Emoji", &[], &['😀']),
+                ("Noto Color Emoji Flags", &[], &['🇦', '🇿']),
+            ],
+            &[],
+        );
+        let listed = [
+            "Noto Color Emoji",
+            "Noto Color Emoji Flags",
+            "Not Installed",
+        ];
+        let listed: Vec<String> = listed.iter().map(|n| n.to_string()).collect();
+        assert_eq!(
+            fonts.index.having(listed.clone(), '🇦'),
+            ["Noto Color Emoji Flags"]
+        );
+        assert_eq!(fonts.index.having(listed, '😀'), ["Noto Color Emoji"]);
+        // No list (any system but Android): no family of their own.
+        assert!(fonts.index.resolve("flags").is_none());
     }
 
     #[test]

@@ -507,6 +507,9 @@ pub(crate) fn system_fallback_for(c: char, tried: &[&str]) -> Option<&'static st
         | 0xFE30..=0xFE4F
         | 0xFF00..=0xFFEF
         | 0x20000..=0x3FFFF => &["cjk"],
+        // The regional indicators flags are written with: in the emoji
+        // family, or in one of their own (Android 13 and later).
+        0x1F1E6..=0x1F1FF => &["emoji", "flags", "symbol"],
         // Pictographs and emoji.
         0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF => &["emoji", "symbol"],
         _ => match script::of(c) {
@@ -1019,6 +1022,9 @@ mod tests {
         assert_eq!(pick('ह', &[]), Some("devanagari"));
         assert_eq!(pick('\u{094D}', &[]), Some("devanagari"), "the virama");
         assert_eq!(pick('ა', &["cjk", "emoji"]), Some("georgian"));
+        // A flag's letters: the emoji family, then the flags' own.
+        assert_eq!(pick('🇯', &[]), Some("emoji"));
+        assert_eq!(pick('🇯', &["emoji"]), Some("flags"));
         // Latin, Greek and Cyrillic are the system's sans-serif's.
         assert_eq!(pick('é', &[]), Some("sans-serif"));
         assert_eq!(pick('ж', &[]), Some("sans-serif"));
