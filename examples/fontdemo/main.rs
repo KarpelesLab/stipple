@@ -21,10 +21,20 @@
 //! `--emoji-sweep FILE` (with `--emoji`) first reports how many sequences
 //! of a Unicode `emoji-test.txt` draw as one emoji.
 //!
+//! `--scripts` checks text in other scripts instead (see `scripts.rs`): a
+//! greeting in each of two dozen scripts drawn through the system's fonts,
+//! every letter a glyph, with the family each came from printed; CJK
+//! punctuation one em wide and never drawn over its neighbor, CJK wrapping
+//! and U+200B; Thai marks over their consonant; Arabic joined. It prints
+//! `fontdemo: scripts ok` and exits. `--scripts-require all|none|LIST` says
+//! which scripts must pass (all of them on Windows and macOS by default),
+//! `--scripts-png PATH` saves a picture of them.
+//!
 //! Rows are `ROW` high, row `k` spanning y = 16 + `ROW`·k, so the CI checks
 //! (the `visual-fonts` job) look at fixed places.
 
 mod emoji;
+mod scripts;
 
 use stipple::prelude::*;
 
@@ -271,6 +281,22 @@ fn main() {
             Ok(()) => println!("fontdemo: emoji ok"),
             Err(e) => {
                 println!("fontdemo: emoji FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--scripts") {
+        let value = |flag: &str| {
+            args.iter()
+                .position(|a| a == flag)
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+        };
+        match scripts::check(value("--scripts-png"), value("--scripts-require")) {
+            Ok(()) => println!("fontdemo: scripts ok"),
+            Err(e) => {
+                println!("fontdemo: scripts FAILED: {e}");
                 std::process::exit(1);
             }
         }
