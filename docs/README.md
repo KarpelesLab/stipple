@@ -691,9 +691,9 @@ CI, required); Wayland's
 folder (navigation, sorting, type-to-select, multi-select, image and Markdown
 previews, a sound played and seeked, the thumbnail grid loading on worker
 threads, French and Arabic) and then in a real window. Passes locally on
-X11/Xvfb, with an AT-SPI walk of its tree; CI requires it on X11, Windows
-(plus a UI Automation walk) and macOS (plus `axprobe`), and runs the AT-SPI
-walk on X11 without failing the job. The web build browses the sample in memory
+X11/Xvfb, with an AT-SPI walk of its tree; CI requires it on X11 (plus the
+AT-SPI walk), Windows (plus a UI Automation walk) and macOS (plus
+`axprobe`). The web build browses the sample in memory
 (checked in headless Chrome locally). See [reference-app.md](reference-app.md).
 ⁸⁶ A long press on a drag source of files or text lifts it out of the app:
 iOS's `UIDragInteraction` (its own long press asks the app for the items:
