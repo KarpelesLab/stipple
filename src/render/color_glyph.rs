@@ -175,13 +175,27 @@ fn sbix(font: &oxideav_ttf::Font<'_>, glyph: u16, size: f64, ppem: f64) -> Optio
         .copied()
         .find(|&p| p as f64 >= ppem)
         .or(strikes.last().copied())?;
-    let g = font.sbix_glyph_resolved(glyph, strike)?;
-    let pm = match &g.graphic_type {
+    let mut g = font.sbix_glyph_resolved(glyph, strike)?;
+    // `flip`: another glyph's bitmap, mirrored (Apple Color Emoji's people
+    // facing right are those facing left).
+    let flip = &g.graphic_type == b"flip";
+    if flip {
+        let target = u16::from_be_bytes([*g.bytes.first()?, *g.bytes.get(1)?]);
+        g = font.sbix_glyph_resolved(target, strike)?;
+    }
+    let mut pm = match &g.graphic_type {
         b"png " | b"jpg " => Pixmap::decode(g.bytes).ok()?,
         #[cfg(any(target_os = "macos", target_os = "ios", test))]
         b"emjc" => emjc::decode(g.bytes)?,
         _ => return None,
     };
+    if flip {
+        let stride = pm.stride();
+        for row in pm.as_bytes_mut().chunks_exact_mut(stride) {
+            let (pixels, _) = row.as_chunks_mut::<4>();
+            pixels.reverse();
+        }
+    }
     let (w, h) = (pm.size().width as f64, pm.size().height as f64);
     if w == 0.0 || h == 0.0 {
         return None;

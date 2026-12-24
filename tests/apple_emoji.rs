@@ -222,7 +222,10 @@ fn apple_color_emoji_draws_as_core_text_does() {
         let side = size * 2;
         let (pen, top) = (size as f64 / 2.0, size as f64 / 2.0);
         let base = top + font.baseline(size as f64);
-        for text in ["👍🏽", "🇯🇵", "👩🏽‍💻", "❤️", "1️⃣"] {
+        // The last, a person walking facing right, is a `flip` of the one
+        // facing left.
+        for text in ["👍🏽", "🇯🇵", "👩🏽‍💻", "❤️", "1️⃣", "🚶\u{200D}➡️"]
+        {
             let mut scene = Scene::new(Size::new(side as f64, side as f64));
             scene.fill_text(
                 text,

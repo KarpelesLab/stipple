@@ -43,14 +43,24 @@ fn sbix() -> Vec<(&'static [u8; 4], Vec<u8>)> {
 /// An `sbix` table with one strike at 10 ppem holding `bitmap` of type
 /// `kind` for glyph 2, its bottom-left corner on the pen.
 fn sbix_of(kind: &[u8; 4], bitmap: &[u8]) -> Vec<(&'static [u8; 4], Vec<u8>)> {
-    let mut data = words(&[0, 0]); // origin offsets
-    data.extend_from_slice(kind);
-    data.extend_from_slice(bitmap);
+    sbix_strike([None, None, Some((kind, bitmap))])
+}
+
+/// An `sbix` table with one strike at 10 ppem holding, for glyphs 0 to 2,
+/// the bitmap of each type and data given, its bottom-left corner on the
+/// pen.
+fn sbix_strike(glyphs: [Option<(&[u8; 4], &[u8])>; 3]) -> Vec<(&'static [u8; 4], Vec<u8>)> {
     // Strike: ppem, ppi, then 4 offsets (3 glyphs + end) from its start.
     let head = 4 + 4 * 4;
+    let mut data = Vec::new();
     let mut strike = words(&[10, 72]);
-    for off in [head, head, head, head + data.len()] {
-        strike.extend_from_slice(&(off as u32).to_be_bytes());
+    for glyph in glyphs.into_iter().map(Some).chain([None]) {
+        strike.extend_from_slice(&((head + data.len()) as u32).to_be_bytes());
+        if let Some(Some((kind, bitmap))) = glyph {
+            data.extend(words(&[0, 0])); // origin offsets
+            data.extend_from_slice(kind);
+            data.extend_from_slice(bitmap);
+        }
     }
     strike.extend(data);
     let mut table = words(&[1, 1]); // version, flags
@@ -147,6 +157,34 @@ fn emjc_bitmaps_fill_their_box() {
             let p = at(50.0, base - y);
             assert!(near(p, rgb), "{y} px over the baseline at {scale}x: {p:?}");
         }
+    }
+}
+
+/// A `flip` bitmap (Apple Color Emoji's people facing right) is another
+/// glyph's, mirrored.
+#[test]
+fn flipped_bitmaps_are_mirrored() {
+    // Glyph 2 red on the left and green on the right; glyph 1 its flip.
+    let rgba: Vec<u8> = (0..100)
+        .flat_map(|i| match i % 10 < 5 {
+            true => [200, 0, 0, 255],
+            false => [0, 200, 0, 255],
+        })
+        .collect();
+    let png = oxideav_png::encode_rgba8(10, 10, &rgba, &Default::default()).unwrap();
+    let flip = be16(2);
+    let tables = sbix_strike([None, Some((b"flip", &flip)), Some((b"png ", &png))]);
+    let font = Font::from_bytes(ttf_with("Flip Test", ['X', 'Y'], tables)).unwrap();
+    let (red, green) = ([200, 0, 0], [0, 200, 0]);
+    for (text, left, right) in [("Y", red, green), ("X", green, red)] {
+        let (px, base) = render(&font, text, Color::BLACK, 1.0);
+        let y = (base - 50.0) as u32;
+        assert!(near(px.pixel(25, y), left), "{text}: {:?}", px.pixel(25, y));
+        assert!(
+            near(px.pixel(75, y), right),
+            "{text}: {:?}",
+            px.pixel(75, y)
+        );
     }
 }
 
