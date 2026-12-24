@@ -75,7 +75,7 @@ fn text_in_a_script_draws_from_the_systems_family_for_it() {
             .expect("write");
     }
     // Ink on every line, right of its label.
-    for row in 0..scripts.len() {
+    for (row, (key, _, _)) in scripts.iter().enumerate() {
         let top = 8 + 44 * row as u32;
         let mut dark = 0;
         for y in top..top + 44 {
@@ -87,7 +87,7 @@ fn text_in_a_script_draws_from_the_systems_family_for_it() {
                 }
             }
         }
-        assert!(dark > 100, "{}: {dark} dark pixels", scripts[row].0);
+        assert!(dark > 100, "{key}: {dark} dark pixels");
     }
 }
 

@@ -353,7 +353,7 @@ impl Family {
             let family = queue[i];
             i += 1;
             if let Some((source, synth)) = family.pick(style)
-                && !has(&seen, &**source)
+                && !has(&seen, source)
                 && let Ok(face) = source.parse()
             {
                 seen.push(&**source);

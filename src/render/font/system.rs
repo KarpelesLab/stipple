@@ -83,6 +83,10 @@ pub(crate) fn normalize(name: &str) -> String {
         .collect()
 }
 
+/// Where a family stands among a script's candidates, lower first (see
+/// [`Index::rank`]).
+type Rank = (usize, u8, u8, bool);
+
 impl Index {
     pub(crate) fn new(faces: Vec<SystemFace>, aliases: HashMap<String, Alias>) -> Self {
         let mut by_family: HashMap<String, Vec<usize>> = HashMap::new();
@@ -118,6 +122,11 @@ impl Index {
     /// installed, else through fontconfig's aliases and this platform's
     /// generic families (`monospace` and so on).
     pub(crate) fn resolve(&self, name: &str) -> Option<(String, Vec<&SystemFace>)> {
+        // No system fonts (the web): nothing to find, and nothing asked of
+        // the platform for it.
+        if self.faces.is_empty() {
+            return None;
+        }
         self.resolve_at(name, 0)
     }
 
@@ -311,7 +320,7 @@ impl Index {
         /// How many families' `cmap`s are read before giving up.
         const TRIED: usize = 24;
         let bit = script.os2_bit();
-        let mut found: Vec<((usize, u8, u8, bool), &String, &SystemFace)> = self
+        let mut found: Vec<(Rank, &String, &SystemFace)> = self
             .by_family
             .iter()
             .filter_map(|(key, ids)| {
@@ -340,13 +349,7 @@ impl Index {
     /// one only named for it, before one that happens to cover it; Noto
     /// Sans, then the rest of Noto, the family made to be a fallback;
     /// proportional before monospaced.
-    fn rank(
-        &self,
-        key: &str,
-        face: &SystemFace,
-        declared: bool,
-        named: bool,
-    ) -> (usize, u8, u8, bool) {
+    fn rank(&self, key: &str, face: &SystemFace, declared: bool, named: bool) -> Rank {
         let place = self
             .preferred
             .iter()
@@ -1021,7 +1024,7 @@ mod tests {
         ("Some Gothic", &[0], &['a']),
     ];
 
-    fn found<'a>(index: &'a Index, key: &str, sample: Option<char>) -> Option<String> {
+    fn found(index: &Index, key: &str, sample: Option<char>) -> Option<String> {
         let script = script::by_key(key).unwrap();
         index.script_family(script, sample).map(|(name, _)| name)
     }

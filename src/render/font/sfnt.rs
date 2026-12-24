@@ -154,7 +154,8 @@ impl Directory {
 
     /// Table `tag`'s bytes.
     fn load(&self, src: &mut impl Source, tag: &[u8; 4]) -> Option<Vec<u8>> {
-        let r = self.records.chunks_exact(16).find(|r| &r[..4] == tag)?;
+        let (records, _) = self.records.as_chunks::<16>();
+        let r = records.iter().find(|r| &r[..4] == tag)?;
         src.read(be32(r, 8)? as u64, be32(r, 12)? as usize)
     }
 }
