@@ -33,6 +33,10 @@ pub(crate) struct FaceInfo {
     /// a font really covers is its `cmap` ([`has_char`]).
     pub ranges: [u32; 4],
     pub metrics: RawMetrics,
+    /// Its glyphs are in Apple's `hvgl` table alone, which isn't drawn
+    /// here: no `glyf`, `CFF `, `CFF2` or bitmaps. PingFang's faces in
+    /// `PingFangUI.ttc` on macOS 26 and iOS 26 are.
+    pub undrawable: bool,
 }
 
 impl FaceInfo {
@@ -152,6 +156,12 @@ impl Directory {
         Some(Self { version, records })
     }
 
+    /// Whether the face has table `tag`.
+    fn has(&self, tag: &[u8; 4]) -> bool {
+        let (records, _) = self.records.as_chunks::<16>();
+        records.iter().any(|r| &r[..4] == tag)
+    }
+
     /// Table `tag`'s bytes.
     fn load(&self, src: &mut impl Source, tag: &[u8; 4]) -> Option<Vec<u8>> {
         let (records, _) = self.records.as_chunks::<16>();
@@ -164,6 +174,10 @@ impl Directory {
 pub(crate) fn read_face(src: &mut impl Source, index: u32) -> Option<FaceInfo> {
     let dir = Directory::read(src, index)?;
     let version = dir.version;
+    let undrawable = dir.has(b"hvgl")
+        && ![b"glyf", b"CFF ", b"CFF2", b"sbix", b"CBDT"]
+            .iter()
+            .any(|tag| dir.has(tag));
     let mut load = |tag: &[u8; 4]| dir.load(src, tag);
     let headt = load(b"head")?;
     let hhea = load(b"hhea");
@@ -175,6 +189,7 @@ pub(crate) fn read_face(src: &mut impl Source, index: u32) -> Option<FaceInfo> {
         weight: 400,
         width: 5,
         cff: version == OTTO,
+        undrawable,
         ..FaceInfo::default()
     };
     let m = &mut info.metrics;
@@ -612,6 +627,33 @@ pub(crate) mod tests {
         );
         assert!(info.cff);
         assert_eq!(info.weight, 400);
+    }
+
+    /// A face with its glyphs in Apple's `hvgl` alone can't be drawn, one
+    /// with `glyf` or `CFF ` as well can.
+    #[test]
+    fn a_face_of_hvgl_glyphs_alone_is_undrawable() {
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let name = || name_table(&[(1, "PingFang SC")]);
+        let face = |tables: &[(&[u8; 4], Vec<u8>)]| {
+            let bytes = build_sfnt(0x0001_0000, tables);
+            read_face(&mut &bytes[..], 0).unwrap()
+        };
+        let hvgl = face(&[
+            (b"head", head.clone()),
+            (b"hvgl", vec![0; 8]),
+            (b"name", name()),
+        ]);
+        assert!(hvgl.undrawable);
+        let both = face(&[
+            (b"glyf", vec![0; 8]),
+            (b"head", head.clone()),
+            (b"hvgl", vec![0; 8]),
+            (b"name", name()),
+        ]);
+        assert!(!both.undrawable);
+        assert!(!face(&[(b"head", head), (b"name", name())]).undrawable);
     }
 
     /// A family named in English in a Mac record alone, and in other

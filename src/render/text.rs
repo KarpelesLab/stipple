@@ -236,6 +236,22 @@ impl Font {
             "C:\\Windows\\Fonts\\seguisym.ttf",
             "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
         ];
+        // macOS and iOS: the files Core Text draws the interface and symbols
+        // with. iOS keeps them elsewhere than the Mac (`Core/SFUI.ttf`), and
+        // the simulator's are under its runtime root, the paths above being
+        // the Mac's there.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let Some(font) = crate::platform::font_match::system_font_file()
+            .and_then(|path| Font::from_file(path).ok())
+        {
+            let symbols = crate::platform::font_match::family_files("Apple Symbols");
+            let fallbacks: Vec<Font> = symbols
+                .first()
+                .and_then(|path| Font::from_file(path).ok())
+                .into_iter()
+                .collect();
+            return Some(font.refamily(&fallbacks, true));
+        }
         let font = CANDIDATES
             .iter()
             .find_map(|path| Font::from_file(path).ok())?;

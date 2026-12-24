@@ -16,6 +16,8 @@ pub(crate) mod sfnt;
 pub(crate) mod system;
 pub(crate) mod warm;
 
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+mod apple_tests;
 #[cfg(test)]
 pub(crate) mod cff_tests;
 #[cfg(test)]

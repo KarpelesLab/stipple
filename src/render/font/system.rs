@@ -7,7 +7,10 @@
 //! - Windows: `%WINDIR%\Fonts` and the per-user
 //!   `%LOCALAPPDATA%\Microsoft\Windows\Fonts`.
 //! - macOS: `/System/Library/Fonts`, `/Library/Fonts`, `~/Library/Fonts`;
-//!   iOS: `/System/Library/Fonts`.
+//!   iOS: `/System/Library/Fonts` (the simulator's own, under its runtime
+//!   root, rather than the Mac's). A family Core Text has elsewhere (macOS
+//!   keeps PingFang in a mobile asset, iOS in a private framework) is read
+//!   from the files Core Text names, when it is asked for by name.
 //! - Android: `/system/fonts` and `/product/fonts`.
 //! - The web: none (the app ships its fonts).
 //!
@@ -18,7 +21,8 @@
 //! system itself falls back to where it says: on Android the family
 //! `fonts.xml` lists for the script ([`fontsxml`](super::fontsxml)), on
 //! macOS and iOS the font Core Text picks for the character
-//! (`platform::font_match`). Everywhere, failing that, it is the
+//! (`platform::font_match`), read from the file Core Text names if the scan
+//! didn't find it. Everywhere, failing that, it is the
 //! installed family that declares the script (its `OS/2` Unicode ranges, or
 //! its name) and whose `cmap` has the character that asked: fontconfig's
 //! preferences for `sans-serif` first, then the platform's own interface
@@ -55,6 +59,28 @@ pub(crate) struct Index {
     /// The family found for each script that text needed so far
     /// (normalized name; `None` for none installed).
     scripts: Mutex<HashMap<&'static str, Option<String>>>,
+    /// Faces read since the scan, from the files the system named (Core
+    /// Text, on macOS and iOS).
+    learned: Mutex<Learned>,
+    /// Whether this is the system's index, which may ask the system about
+    /// its fonts (not one of a test's fonts).
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    system: bool,
+}
+
+/// Faces [`Index`] found after its scan, from files outside the scanned
+/// directories that the system named.
+#[derive(Debug, Default)]
+struct Learned {
+    /// Normalized family name → its faces. A face is leaked: the index lives
+    /// for the process, and its faces are handed out by reference.
+    by_family: HashMap<String, Vec<&'static SystemFace>>,
+    /// The files read, the scanned ones included once something was
+    /// learned.
+    files: std::collections::HashSet<PathBuf>,
+    /// The family names the system was asked for files of.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+    asked: std::collections::HashSet<String>,
 }
 
 /// The process-wide index (see [`index`]).
@@ -66,7 +92,10 @@ static INDEX: OnceLock<Index> = OnceLock::new();
 pub(crate) fn index() -> &'static Index {
     INDEX.get_or_init(|| {
         let (dirs, aliases) = font_dirs();
-        Index::new(scan(&dirs), aliases)
+        Index {
+            system: true,
+            ..Index::new(scan(&dirs), aliases)
+        }
     })
 }
 
@@ -115,6 +144,8 @@ impl Index {
             aliases,
             preferred,
             scripts: Mutex::default(),
+            learned: Mutex::default(),
+            system: false,
         }
     }
 
@@ -158,7 +189,7 @@ impl Index {
         }
         for c in candidates {
             let ck = normalize(c);
-            if let Some(found) = self.family(&ck) {
+            if let Some(found) = self.installed(c, &ck) {
                 return Some(found);
             }
             if ck != key
@@ -176,13 +207,74 @@ impl Index {
 
     /// The installed family whose normalized name is `key`, and its faces.
     fn family(&self, key: &str) -> Option<(String, Vec<&SystemFace>)> {
-        let faces: Vec<&SystemFace> = self
-            .by_family
-            .get(key)?
-            .iter()
-            .map(|&i| &self.faces[i])
-            .collect();
+        let faces = self.faces_of(key)?;
         Some((faces[0].info.family.clone(), faces))
+    }
+
+    /// The faces of the family whose normalized name is `key`: scanned, or
+    /// learned since.
+    fn faces_of(&self, key: &str) -> Option<Vec<&SystemFace>> {
+        if let Some(ids) = self.by_family.get(key) {
+            return Some(ids.iter().map(|&i| &self.faces[i]).collect());
+        }
+        let learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        let faces = learned.by_family.get(key)?;
+        Some(faces.iter().map(|&f| f as &SystemFace).collect())
+    }
+
+    /// [`family`](Self::family) `name` (normalized: `key`), or on macOS and
+    /// iOS the family Core Text has under that name outside the scanned
+    /// directories (PingFang). Generic names aren't asked for.
+    fn installed(&self, name: &str, key: &str) -> Option<(String, Vec<&SystemFace>)> {
+        if let Some(found) = self.family(key) {
+            return Some(found);
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if self.system && !is_generic(key) {
+            let first = {
+                let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+                learned.asked.insert(key.to_string())
+            };
+            if first {
+                for file in crate::platform::font_match::family_files(name) {
+                    self.learn(&file);
+                }
+                return self.family(key);
+            }
+        }
+        let _ = name;
+        None
+    }
+
+    /// Read the faces of `file` into the index, unless it has them.
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", test)),
+        allow(dead_code)
+    )]
+    fn learn(&self, file: &Path) {
+        let mut learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
+        if learned.files.is_empty() {
+            let scanned = self.faces.iter().map(|f| f.path.clone());
+            learned.files.extend(scanned);
+        }
+        if !learned.files.insert(file.to_path_buf()) {
+            return;
+        }
+        let Ok(opened) = std::fs::File::open(file) else {
+            return;
+        };
+        for (index, info) in sfnt::read_faces(&mut FileSource(opened)) {
+            if info.family.is_empty() || info.undrawable {
+                continue;
+            }
+            let key = normalize(&info.family);
+            let face: &'static SystemFace = Box::leak(Box::new(SystemFace {
+                path: file.to_path_buf(),
+                index,
+                info,
+            }));
+            learned.by_family.entry(key).or_default().push(face);
+        }
     }
 
     /// The families this system prefers for the generic family `key`, the
@@ -281,11 +373,20 @@ impl Index {
     /// [`script_family`](Self::script_family)'s search: the normalized name
     /// of the family found.
     fn find_script_family(&self, script: &Script, sample: Option<char>) -> Option<String> {
-        // What the system says: Android's list, Core Text's pick.
+        // What the system says: Android's list, Core Text's pick (read
+        // from its file if the scan didn't have it).
         let mut said = self.listed(script.iso, None);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let Some(c) = sample {
-            said.extend(crate::platform::font_match::family_for(c));
+        if self.system
+            && let Some(c) = sample
+            && let Some(pick) = crate::platform::font_match::font_for(c)
+        {
+            if let Some(file) = &pick.file
+                && self.family(&normalize(&pick.family)).is_none()
+            {
+                self.learn(file);
+            }
+            said.push(pick.family);
         }
         self.first_having(said.drain(..).map(|n| normalize(&n)), sample)
             .or_else(|| self.covering(script, sample))
@@ -305,9 +406,8 @@ impl Index {
         sample: Option<char>,
     ) -> Option<String> {
         names.into_iter().find(|name| {
-            self.by_family
-                .get(name)
-                .is_some_and(|ids| sample.is_none_or(|c| self.has(self.regular(ids), c)))
+            self.faces_of(name)
+                .is_some_and(|faces| sample.is_none_or(|c| self.has(regular(&faces), c)))
         })
     }
 
@@ -324,7 +424,8 @@ impl Index {
             .by_family
             .iter()
             .filter_map(|(key, ids)| {
-                let face = self.regular(ids);
+                let faces: Vec<&SystemFace> = ids.iter().map(|&i| &self.faces[i]).collect();
+                let face = regular(&faces);
                 let declared = bit.is_some_and(|b| face.info.declares(b));
                 let named = named_for(&face.info.family, script);
                 // A name alone is a guess (MS Gothic isn't for the Gothic
@@ -370,26 +471,6 @@ impl Index {
         (place, made_for, noto, face.info.monospace)
     }
 
-    /// The face of a family (its indices in `faces`) that draws regular
-    /// text: of normal width, upright, weight 400, or the nearest to that.
-    fn regular(&self, ids: &[usize]) -> &SystemFace {
-        let off = |f: &SystemFace| (f.info.width as i32 - 5).abs();
-        let nearest = ids.iter().map(|&i| off(&self.faces[i])).min();
-        let faces: Vec<&SystemFace> = ids
-            .iter()
-            .map(|&i| &self.faces[i])
-            .filter(|f| Some(off(f)) == nearest)
-            .collect();
-        let cands: Vec<(u16, bool)> = faces
-            .iter()
-            .map(|f| (f.info.weight, f.info.italic))
-            .collect();
-        match super::best_match(&cands, FontStyle::NORMAL) {
-            Some((i, _)) => faces[i],
-            None => &self.faces[ids[0]],
-        }
-    }
-
     /// Whether `face` has a glyph for `c`, read from its file's `cmap`.
     fn has(&self, face: &SystemFace, c: char) -> bool {
         std::fs::File::open(&face.path)
@@ -422,6 +503,47 @@ impl Index {
         out.sort_by_key(|f| f.name.to_lowercase());
         out
     }
+}
+
+/// The face of a family (`faces`, not empty) that draws regular text: of
+/// normal width, upright, weight 400, or the nearest to that.
+fn regular<'a>(faces: &[&'a SystemFace]) -> &'a SystemFace {
+    let off = |f: &SystemFace| (f.info.width as i32 - 5).abs();
+    let nearest = faces.iter().map(|f| off(f)).min();
+    let normal: Vec<&SystemFace> = faces
+        .iter()
+        .copied()
+        .filter(|f| Some(off(f)) == nearest)
+        .collect();
+    let cands: Vec<(u16, bool)> = normal
+        .iter()
+        .map(|f| (f.info.weight, f.info.italic))
+        .collect();
+    match super::best_match(&cands, FontStyle::NORMAL) {
+        Some((i, _)) => normal[i],
+        None => faces[0],
+    }
+}
+
+/// Whether `key` (normalized) is a generic family name rather than a
+/// family's: what no system has a font file of.
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
+fn is_generic(key: &str) -> bool {
+    matches!(
+        key,
+        "sans-serif"
+            | "sans"
+            | "sansserif"
+            | "serif"
+            | "monospace"
+            | "mono"
+            | "system-ui"
+            | "emoji"
+            | "symbol"
+            | "cjk"
+            | "korean"
+            | "flags"
+    ) || script::by_key(key).is_some()
 }
 
 /// Whether `family` (a font's family name) names `script`: "Noto Sans Tai
@@ -587,18 +709,34 @@ fn fallback_preference() -> &'static [&'static str] {
             "Tahoma",
         ]
     } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+        // What Core Text falls back to on macOS 26 and iOS 26, then the
+        // older interface fonts. Those with OpenType layout tables first:
+        // Geeza Pro and Thonburi have Apple's (`morx`) alone, which
+        // shaping reads for substitutions but not with the script's
+        // rules (Geeza Pro's Arabic joins through presentation forms, with
+        // no LAM ALEF ligature).
         &[
             ".SF Arabic",
             ".SF Hebrew",
             ".SF Armenian",
             ".SF Georgian",
-            "Geeza Pro",
+            ".ThonburiUI",
+            ".SF Devanagari",
+            ".SF Bangla",
+            ".SF Gujarati",
+            ".SF Gurmukhi",
+            ".SF Kannada",
+            ".SF Malayalam",
+            ".SF Odia",
+            ".SF Tamil",
+            ".SF Telugu",
             "Arial Hebrew",
-            "Thonburi",
             "Kohinoor Devanagari",
             "Kohinoor Bangla",
             "Kohinoor Gujarati",
             "Kohinoor Telugu",
+            "Geeza Pro",
+            "Thonburi",
         ]
     } else {
         &[]
@@ -785,7 +923,14 @@ fn font_dirs() -> (Vec<PathBuf>, HashMap<String, Alias>) {
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(PathBuf::from(local).join("Microsoft\\Windows\\Fonts"));
         }
-    } else if cfg!(any(target_os = "macos", target_os = "ios")) {
+    } else if cfg!(target_os = "ios") {
+        // The simulator runs on the Mac's file system, where
+        // `/System/Library/Fonts` is the Mac's: its own fonts (the ones Core
+        // Text draws with there) are under its runtime root.
+        let root =
+            std::env::var_os("SIMULATOR_ROOT").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        dirs.push(root.join("System/Library/Fonts"));
+    } else if cfg!(target_os = "macos") {
         dirs.push("/System/Library/Fonts".into());
         dirs.push("/Library/Fonts".into());
         dirs.push("/Network/Library/Fonts".into());
@@ -822,7 +967,11 @@ pub(crate) fn scan(dirs: &[PathBuf]) -> Vec<SystemFace> {
             continue;
         };
         let mut src = FileSource(file);
+        // A face whose glyphs can't be drawn here is none of the system's.
         for (index, info) in sfnt::read_faces(&mut src) {
+            if info.undrawable {
+                continue;
+            }
             out.push(SystemFace {
                 path: path.clone(),
                 index,
@@ -1067,6 +1216,31 @@ mod tests {
             found(&fonts.index, "thai", Some('ฮ')).as_deref(),
             Some("Noto Sans Thai")
         );
+    }
+
+    /// A family the scan didn't find (macOS keeps PingFang in a mobile
+    /// asset) is read from the file the system names for it, once, and
+    /// resolves like the scanned ones; a scanned file isn't read again.
+    #[test]
+    fn a_family_outside_the_scan_is_learned_from_its_file() {
+        let fonts = installed("learn", &[("Scanned Sans", &[0], &['a'])], &[]);
+        let index = &fonts.index;
+        let elsewhere = fonts.dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let file = elsewhere.join("asset.ttf");
+        let bytes = super::super::sfnt::tests::fake_script_face("Asset Gothic", &[0], &['b']);
+        std::fs::write(&file, bytes).unwrap();
+        assert!(index.resolve("Asset Gothic").is_none());
+        index.learn(&file);
+        index.learn(&file);
+        let (name, faces) = index.resolve("assetgothic").unwrap();
+        assert_eq!((name.as_str(), faces.len()), ("Asset Gothic", 1));
+        assert_eq!(faces[0].path, file);
+        let scanned = index.resolve("Scanned Sans").unwrap().1[0].path.clone();
+        index.learn(&scanned);
+        assert_eq!(index.resolve("Scanned Sans").unwrap().1.len(), 1);
+        // A test's index asks the system nothing: a name it lacks is none.
+        assert!(index.resolve("Helvetica Neue").is_none());
     }
 
     /// Android 13 keeps the flags apart from the other emoji: of the emoji
