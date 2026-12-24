@@ -51,9 +51,10 @@ cans-marks: ᐊ\u{307}ᐱ\u{307}ᑕ\u{307}\u{307}
 # either side of one and puts a mark after one on the letter before it;
 # but for a ZWJ, which `mark` and `mkmk` see. Not before a mark placed by
 # fallback, nor a CGJ: HarfBuzz 8.3 doesn't step over those.
-[DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf]
+[DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]
 ignorable-kern: A\u{200D}V T\u{200C}o W\u{2060}a V\u{200B}A Y\u{FEFF}o
 ignorable-marks: x\u{200C}\u{301} q\u{2060}\u{323} e\u{200D}\u{301} o\u{200E}\u{308} n\u{FE00}\u{303}
+ignorable-stacked: x\u{304}\u{200D}\u{323}\u{301} q\u{303}\u{200D}\u{331}\u{308}
 [NotoSansArabic-Regular.ttf NotoNaskhArabic-Regular.ttf]
 ignorable-arabic: ب\u{200C}\u{650} ك\u{2060}\u{650} ب\u{200D}\u{650}
 [NotoSansHebrew-Regular.ttf]

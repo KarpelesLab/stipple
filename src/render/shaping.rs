@@ -896,13 +896,14 @@ const MKMK_FEATURE: u32 = 1 << 29;
 /// by `mark`, whose lookups look past marks for one and find the ZWJ
 /// (unless the font calls it a mark, which they step over too:
 /// `MarkBasePosFormat1::apply`); one with only what `mkmk`'s lookups step
-/// over between (`mkmk_skips` says, of a mark, whether all of them do:
-/// those that look for marks of a class or set alone) is stacked by
-/// `mkmk` on no mark (`MarkMarkPosFormat1::apply`).
+/// over between (`mkmk_skips` says, of a mark and a glyph before it,
+/// whether all of them that act on the mark do: those that look for marks
+/// of a class or set alone) is stacked by `mkmk` on no mark
+/// (`MarkMarkPosFormat1::apply`).
 fn joiner_masks(
     font: &oxideav_ttf::Font<'_>,
     run: &[(u16, Ignorable)],
-    mkmk_skips: impl Fn(u16) -> bool,
+    mkmk_skips: impl Fn(u16, u16) -> bool,
 ) -> Vec<u32> {
     let both = MARK_FEATURE | MKMK_FEATURE;
     let mut no_base = false;
@@ -920,7 +921,7 @@ fn joiner_masks(
                 let under = run[..i].iter().rev().find_map(|&(g, k)| match k {
                     Ignorable::Zwj => Some(true),
                     Ignorable::Other => None,
-                    Ignorable::No if font.is_mark_glyph(g) && mkmk_skips(g) => None,
+                    Ignorable::No if font.is_mark_glyph(g) && mkmk_skips(gid, g) => None,
                     Ignorable::No => Some(false),
                 });
                 if under == Some(true) {
@@ -1120,22 +1121,23 @@ fn position_in(font: &oxideav_ttf::Font<'_>, run: &Run<'_>, zero_advances: bool)
         let options = positioning(options, zwj);
         let masks = match zwj {
             true => {
-                // What each `mkmk` lookup steps over looking for a mark:
-                // marks of another class or set.
-                let filters: Vec<(u16, Option<u16>)> = font
+                // What each `mkmk` lookup steps over looking for the mark to
+                // stack one on: marks of another class or set.
+                let filters: Vec<(u16, u16, Option<u16>)> = font
                     .gpos_features_for_script(tables.gpos, None)
                     .iter()
                     .filter(|f| f.tag == *b"mkmk")
                     .flat_map(|f| f.lookup_indices.iter())
                     .map(|&i| {
                         let set = font.gpos_lookup_mark_filtering_set(i);
-                        (font.gpos_lookup_flags(i) & 0xFF10, set)
+                        (i, font.gpos_lookup_flags(i) & 0xFF10, set)
                     })
                     .collect();
-                let skips = |gid| {
+                let skips = |mark, gid| {
                     filters
                         .iter()
-                        .all(|&(flags, set)| font.lookup_skips_glyph(flags, set, gid))
+                        .filter(|&&(i, ..)| font.gpos_lookup_covers(i, mark))
+                        .all(|&(_, flags, set)| font.lookup_skips_glyph(flags, set, gid))
                 };
                 let run: Vec<(u16, Ignorable)> = after
                     .iter()
