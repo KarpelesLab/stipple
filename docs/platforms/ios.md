@@ -600,11 +600,14 @@ Chinese falls back to Hiragino Sans too: iOS 26's PingFang is in Apple's
 `hvgl` format alone, which isn't drawn here, so its Han characters are drawn
 the Japanese way; bundle a Chinese font for a Chinese interface.
 
-Emoji draw nothing on iOS 26: its Apple Color Emoji keeps every emoji as an
-`sbix` bitmap in Apple's `emjc` format, which isn't decoded here (macOS 26's
-are PNGs). An app that must show emoji there can give a color emoji font
-of a format drawn here (`CBDT` like Noto Color Emoji's, or `COLR`) as a
-fallback; that hasn't been tried on iOS.
+Emoji draw from Apple Color Emoji, which on iOS keeps every emoji as an
+`sbix` bitmap in Apple's own `emjc` format (LZFSE-compressed; the iOS
+17.5, 26.3 and 27.1 simulators' fonts have no other bitmap format, macOS
+26's are PNGs), decoded here. In the iOS 26.3 simulator each of its 4,063 bitmap glyphs, at
+each of its strikes (40, 64, 96 and 160 ppem), came out as Core Text draws
+it, to the bit (see [color glyphs](../fonts.md#checked-on-each-systems-font)).
+Core Text draws them 0.15 em lower and a pixel to the right of where they
+are drawn here, on the baseline as the font's `sbix` table says.
 
 Run in the iOS 26.3 simulator (iPhone 17 Pro), as a test binary under
 `xcrun simctl spawn`: every script of #110's greetings and two dozen more
@@ -615,7 +618,11 @@ full-width punctuation an em wide and nothing drawn over anything in
 `の「常時」と、V。シ：9` through a text element, `接続しました。接続しました。`
 wrapping at 60 px with no line starting with `。`, U+200B taking no width;
 the font, shaping and text unit tests (`render::font`, `render::shaping`,
-`render::text`), which pass there. Not run on a device, where the app is
+`render::text`), which pass there; `tests/apple_emoji.rs`, whose six emoji
+(👍🏽 🇯🇵 👩🏽‍💻 ❤️ 1️⃣ 🚶‍➡️) drawn through a `Scene` at each strike's size are
+Core Text's to the bit; and, spawned likewise, `fontdemo --emoji
+--emoji-strict`, whose skin tones, flags, keycaps and ZWJ sequences each
+draw as one emoji, in color. Not run on a device, where the app is
 sandboxed: whether it may read `/System/Library/Fonts` there is unchecked,
 so an app that must draw text bundles a font and loads it with
 `Font::from_bytes`.

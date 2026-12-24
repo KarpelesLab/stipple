@@ -210,9 +210,10 @@ How this was checked:
   Georgian`, `.SF Armenian`, Kefa III, Khmer, Lao and Sinhala Sangam MN,
   Noto Sans Myanmar, Kokonor on macOS and Kailasa on iOS for Tibetan, the
   Noto Sans families for the rest. In the simulator they are the
-  simulator's files. Emoji are Apple Color Emoji's glyphs on both, drawn on
-  macOS; iOS 26 keeps their bitmaps in a format not drawn here (see
-  [Limits](#limits)), so there they draw nothing. `fontdemo --scripts --scripts-require all` passes on
+  simulator's files. Emoji are Apple Color Emoji's glyphs on both, and draw
+  on both (PNG bitmaps on macOS, `emjc` ones on iOS; see
+  [Checked on each system's font](#checked-on-each-systems-font)).
+  `fontdemo --scripts --scripts-require all` passes on
   macOS. Unit tests (macOS and iOS only, a missing font skipped) check
   Core Text's files and the system font, that a script is drawn from the
   file of Core Text's pick, and the `cjk` families; they pass in the
@@ -550,11 +551,13 @@ an accent stacked over x̄ in Liberation Sans). CI runs it on Ubuntu 24.04 with
 blocking until it has passed once.
 
 Emoji and other color glyphs draw in their own colors in every format the
-system fonts use: `sbix` bitmaps (Apple Color Emoji), `CBDT` bitmaps (Noto
-Color Emoji), and `COLR`/`CPAL` layers (Segoe UI Emoji, Twemoji), both version
-0's flat layers and version 1's paint graphs (gradients, transforms). A
-bitmap is resampled to the pixels it covers at the window's scale; a layered
-glyph stays vector. Layers in the text's color take the color it is drawn
+system fonts use: `sbix` bitmaps (Apple Color Emoji: PNGs on macOS, Apple's
+own LZFSE-compressed `emjc` on iOS, and `flip`, another glyph's bitmap
+mirrored, for its people facing right), `CBDT` bitmaps (Noto Color Emoji),
+and `COLR`/`CPAL` layers (Segoe UI Emoji, Twemoji), both version 0's flat
+layers and version 1's paint graphs (gradients, transforms). A bitmap is
+resampled to the pixels it covers at the window's scale; a layered glyph
+stays vector. Layers in the text's color take the color it is drawn
 in. Both are cached, so a screen of emoji isn't rebuilt every frame.
 
 ### Emoji sequences
@@ -734,6 +737,23 @@ in one emoji width, 🇯🇵 appears in color and England’s flag differs from
 the plain black flag. With Noto available, the family measured 49.8 px
 at 40 px font size, down from 79.7 px with Segoe alone.
 
+Apple Color Emoji's bitmaps were compared with Core Text's drawing of each
+glyph at the size of each of the font's strikes, premultiplied as Core
+Graphics keeps them: in the iOS 26.3 simulator (`emjc`), all 4,063 bitmap
+glyphs at 40, 64, 96 and 160 ppem; on macOS 26 (PNG), all 3,708 at 64 and
+160 ppem, and at 20 and 40 ppem all but those the strike lacks (see
+[Limits](#limits)). They are the same to the bit. `tests/apple_emoji.rs`
+keeps six (👍🏽 🇯🇵 👩🏽‍💻 ❤️ 1️⃣ 🚶‍➡️) at those four sizes, drawn through a
+`Scene` and by Core Text from the same file, on macOS and, as a test binary
+under `xcrun simctl spawn`, in the simulator: equal there too. The `emjc`
+format is Apple's own; the decoder follows cc4966's emjc-decoder and
+PoomSmart's write-up of it (EmojiFonts' `EMJC.md`), with the rounding
+Core Text draws (`src/render/color_glyph/emjc.rs` says where the two
+differ). It is built for macOS and iOS only, with compcol's LZFSE.
+`fontdemo --emoji --emoji-strict` passes on macOS 26 and in the iOS 26.3
+simulator (under `xcrun simctl spawn`), its sequences drawn there from the
+simulator's Apple Color Emoji.
+
 The unit tests build small color fonts to check fallback order and run
 against installed emoji fonts. `fontdemo --emoji --emoji-sweep emoji-test.txt`
 reports how many sequences of Unicode's list draw as one emoji and take
@@ -787,9 +807,17 @@ Emoji 17.0.
   pixel a letter apart from what Core Text draws at interface sizes (in
   the SF India faces, 20 units of 1000 at 17 pt).
 - Glyphs in Apple's `hvgl` table aren't drawn (PingFang in `PingFangUI.ttc`
-  on macOS 26 and iOS 26: such faces aren't indexed), nor `sbix` bitmaps in
-  Apple's `emjc` format: iOS 26's Apple Color Emoji keeps all its emoji so,
-  and they draw nothing there. macOS 26's are PNGs and draw.
+  on macOS 26 and iOS 26: such faces aren't indexed).
+- An `sbix` glyph that the strike for its size lacks is drawn from the
+  nearest strike that has it, but at the scale of the strike asked for, so
+  too big or too small: macOS 26's Apple Color Emoji lacks 20 to 154 of its
+  3,708 bitmap glyphs in each strike but 64 and 160 ppem (the iOS 27.1
+  simulator's, 154 at 40 ppem and 20 at 96; iOS 26.3's has them all).
+- Apple Color Emoji is drawn on the baseline, where its `sbix` table puts
+  it, as macOS's Core Text draws it from the font's file. Core Text draws
+  it lower elsewhere: 0.125 em as macOS's system font (by name, or as the
+  interface font's fallback), and 0.15 em, a pixel to the right, from the
+  file in the iOS 26.3 simulator.
 - OpenType features can't be chosen per text yet (`tnum`, `liga` off for
   code).
 - Variable fonts draw their default instance; weights come from separate
