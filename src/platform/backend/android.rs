@@ -70,6 +70,9 @@ pub(crate) mod billing;
 mod classes;
 /// Dead keys on hardware keyboards (JVM-free, tested on hosts).
 mod dead_keys;
+/// Where a dex file goes on Android 7, which loads it from a file (JVM-free,
+/// tested on hosts).
+mod dex_file;
 /// Drops from other apps: `onDragEvent` on the host view.
 mod drag;
 /// The system's edit menu over a text field: a floating `ActionMode`.

@@ -8,8 +8,9 @@
 //!
 //! The classes are assembled into a dex file by [`dex`](crate::platform::dex)
 //! (every method `native`, so there is no bytecode beyond the constructors),
-//! loaded with `InMemoryDexClassLoader` on Android 8 and later (from a file,
-//! with `DexClassLoader`, before), and their natives bound to the Rust
+//! loaded with `InMemoryDexClassLoader` on Android 8 and later (from a file
+//! in the app's code cache, with `DexClassLoader`, on Android 7: see
+//! [`loader`]), and their natives bound to the Rust
 //! functions in [`ime`](super::ime), [`a11y`](super::a11y) and here with
 //! `RegisterNatives`. Everything here runs on the main (Java) thread.
 
@@ -18,7 +19,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use super::jni::{self, Env, JObject, JValue, Jni};
-use super::{ANativeActivity, log};
+use super::{ANativeActivity, dex_file, log};
 use crate::platform::dex;
 
 /// A global JNI reference, kept as an address so it can sit in a static.
@@ -126,47 +127,66 @@ fn function(class: &str, name: &str) -> Option<*const c_void> {
     })
 }
 
-/// Load the classes into the process, once. On the main thread.
-fn load(jni: &Jni, activity: &ANativeActivity) -> Option<Loaded> {
-    let parent = jni.call_object(
-        activity.clazz,
-        c"getClassLoader",
-        c"()Ljava/lang/ClassLoader;",
-        &[],
-    )?;
-    let bytes: &'static [u8] = Box::leak(dex::build(&dex::ANDROID_CLASSES).into_boxed_slice());
-    let loader = if activity.sdk_version >= 26 {
-        let buffer = jni.direct_buffer(bytes)?;
-        jni.new_named(
-            c"dalvik/system/InMemoryDexClassLoader",
-            c"(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
-            &[JValue { l: buffer }, JValue { l: parent }],
-        )
-    } else {
-        // Before Android 8, from a file in the app's private storage.
-        let dir = unsafe { std::ffi::CStr::from_ptr(activity.internal_data_path) }
-            .to_str()
-            .ok()?;
-        let path = format!("{dir}/stipple-classes.dex");
-        std::fs::write(&path, bytes).ok()?;
-        let (jpath, jdir) = (jni.string(&path)?, jni.string(dir)?);
+/// A class loader for the dex file `bytes` ([`dex::build`]'s), with
+/// `activity`'s own behind it. `name` is the file's, where it has to be one:
+/// Android 8 and later load the bytes as they are
+/// (`InMemoryDexClassLoader`); Android 7 only loads a file
+/// (`DexClassLoader`), kept in the app's code cache with the runtime's
+/// output for it in a directory of its own (see [`dex_file`] for why). Logs
+/// why when there is none.
+pub(super) fn loader(
+    jni: &Jni,
+    activity: &ANativeActivity,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Option<JObject> {
+    let made = (|| {
+        let parent = jni.call_object(
+            activity.clazz,
+            c"getClassLoader",
+            c"()Ljava/lang/ClassLoader;",
+            &[],
+        )?;
+        if activity.sdk_version >= 26 {
+            let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+            let buffer = jni.direct_buffer(bytes)?;
+            return jni.new_named(
+                c"dalvik/system/InMemoryDexClassLoader",
+                c"(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
+                &[JValue { l: buffer }, JValue { l: parent }],
+            );
+        }
+        let cache =
+            jni.call_object(activity.clazz, c"getCodeCacheDir", c"()Ljava/io/File;", &[])?;
+        let cache = jni.call_object(cache, c"getAbsolutePath", c"()Ljava/lang/String;", &[])?;
+        let place = dex_file::place(&jni.to_rust16(cache)?, name);
+        if let Err(e) = place.store(&bytes) {
+            log(&format!("stipple: can't write {}: {e}", place.dex));
+            return None;
+        }
+        let (dex, optimized) = (jni.string(&place.dex)?, jni.string(&place.optimized)?);
         jni.new_named(
             c"dalvik/system/DexClassLoader",
             c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
             &[
-                JValue { l: jpath },
-                JValue { l: jdir },
+                JValue { l: dex },
+                JValue { l: optimized },
                 JValue {
                     l: std::ptr::null_mut(),
                 },
                 JValue { l: parent },
             ],
         )
-    };
-    let Some(loader) = loader else {
-        jni.failed("creating the class loader");
-        return None;
-    };
+    })();
+    if made.is_none() {
+        log(&format!("stipple: no class loader for {name}.dex"));
+    }
+    made
+}
+
+/// Load the classes into the process, once. On the main thread.
+fn load(jni: &Jni, activity: &ANativeActivity) -> Option<Loaded> {
+    let loader = loader(jni, activity, "classes", dex::build(&dex::ANDROID_CLASSES))?;
     let mut out = [Global::default(); dex::ANDROID_CLASSES.len()];
     for (slot, class) in out.iter_mut().zip(dex::ANDROID_CLASSES) {
         let name = jni.string(&dex::binary_name(class.name))?;

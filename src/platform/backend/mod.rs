@@ -79,6 +79,9 @@ mod macos_ax_plan;
 #[path = "android/dead_keys.rs"]
 mod android_dead_keys;
 #[cfg(all(test, not(target_os = "android")))]
+#[path = "android/dex_file.rs"]
+mod android_dex_file;
+#[cfg(all(test, not(target_os = "android")))]
 #[path = "android/insets.rs"]
 mod android_insets;
 #[cfg(all(test, not(target_os = "android")))]

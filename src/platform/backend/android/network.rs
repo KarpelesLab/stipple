@@ -105,45 +105,8 @@ fn function(name: &str) -> Option<*const c_void> {
 
 /// Load the callback and receiver classes and bind their natives.
 fn load(jni: &Jni, activity: &ANativeActivity) -> Option<[JObject; 2]> {
-    let parent = jni.call_object(
-        activity.clazz,
-        c"getClassLoader",
-        c"()Ljava/lang/ClassLoader;",
-        &[],
-    )?;
-    let bytes: &'static [u8] = Box::leak(dex::build(&[CALLBACK, POLICY]).into_boxed_slice());
-    let loader = if activity.sdk_version >= 26 {
-        let buffer = jni.direct_buffer(bytes)?;
-        jni.new_named(
-            c"dalvik/system/InMemoryDexClassLoader",
-            c"(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
-            &[JValue { l: buffer }, JValue { l: parent }],
-        )
-    } else {
-        // Android 7, from a file in the app's private storage.
-        let dir = unsafe { std::ffi::CStr::from_ptr(activity.internal_data_path) }
-            .to_str()
-            .ok()?;
-        let path = format!("{dir}/stipple-network.dex");
-        std::fs::write(&path, bytes).ok()?;
-        let (jpath, jdir) = (jni.string(&path)?, jni.string(dir)?);
-        jni.new_named(
-            c"dalvik/system/DexClassLoader",
-            c"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
-            &[
-                JValue { l: jpath },
-                JValue { l: jdir },
-                JValue {
-                    l: std::ptr::null_mut(),
-                },
-                JValue { l: parent },
-            ],
-        )
-    };
-    let Some(loader) = loader else {
-        jni.failed("creating the network callback's class loader");
-        return None;
-    };
+    let bytes = dex::build(&[CALLBACK, POLICY]);
+    let loader = super::classes::loader(jni, activity, "network", bytes)?;
     let mut out = [std::ptr::null_mut(); 2];
     for (slot, class) in out.iter_mut().zip([CALLBACK, POLICY]) {
         let name = jni.string(&dex::binary_name(class.name))?;
