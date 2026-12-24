@@ -43,6 +43,8 @@ use oxideav_ttf::{Direction, RunGlyph, ShapeFeature, ShapeOptions, SharedFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[path = "indic.rs"]
+mod indic;
 #[path = "joining.rs"]
 mod joining;
 
@@ -116,6 +118,10 @@ struct FaceShaping {
     /// [`layout_font`]); `None` for a face they can't be had from, which is
     /// shaped from its own bytes instead.
     font: Option<SharedFont>,
+    /// Whether a feature's lookups would substitute a short sequence of
+    /// glyphs, as asked by the Indic shaping ([`indic`]): by script tag,
+    /// feature tag and glyphs.
+    would: Mutex<HashMap<WouldKey, bool>>,
 }
 
 impl FaceShaping {
@@ -128,6 +134,10 @@ impl FaceShaping {
         }
     }
 }
+
+/// What [`FaceShaping::would`] is asked by: a script tag, a feature tag
+/// and up to three glyphs (the rest `u16::MAX`).
+type WouldKey = ([u8; 4], [u8; 4], [u16; 3]);
 
 /// The tables shaping reads, and the ones `oxideav-ttf` opens no font
 /// without, in the order a font lists them. Not the outlines, bitmaps and
@@ -527,6 +537,7 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                 },
                 color: font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps(),
                 font: layout_font(face),
+                would: Mutex::default(),
             }
         })
         .unwrap_or_default();
@@ -650,12 +661,16 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             out.append(&mut run);
             continue;
         }
+        if indic::shapes(run.script)
+            && let Some(mut run) = shape_indic(chain, piece, run.script, size_px)
+        {
+            out.append(&mut run);
+            continue;
+        }
         let split = match run.script {
             Script::Thai | Script::Lao => {
                 split_sara_am(piece, |am, parts| has_parts(chain, am, &parts))
             }
-            // Not Telugu's and Kannada's, whose first part (drawn above the
-            // consonant) the chain would move before it.
             Script::Bengali
             | Script::Oriya
             | Script::Tamil
@@ -1076,16 +1091,24 @@ fn shape_syllables(
 }
 
 /// A glyph of a run whose characters are mapped to glyphs here (the
-/// joining scripts), with what shaping it needs to know
+/// joining scripts, Telugu and Kannada), with what shaping it needs to know
 /// through the substitutions: a glyph a lookup puts in has the fields of
 /// the glyph it comes from (a ligature, its first part's) but its id.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Glyph {
     gid: u16,
     /// The features that act on it (see `RunGlyph::mask`).
     mask: u32,
     /// The index of the character it comes from.
     from: u32,
+    /// Its syllable (Telugu, Kannada): a number, shifted 4 bits, and the
+    /// syllable's kind.
+    syllable: u32,
+    /// Its category and position in its syllable (see [`indic`]).
+    cat: u8,
+    pos: u8,
+    /// Whether it is a ligature: it took the place of the glyphs after it.
+    ligated: bool,
 }
 
 /// `glyphs` after the lookups of `features`, each with its mask (0 for the
@@ -1111,13 +1134,32 @@ fn substitute_glyphs(
                 options.with_masked_feature(tag, mask)
             }
         });
-    font.shape_glyphs(&run, &options)
+    let shaped = font.shape_glyphs(&run, &options);
+    let mut out: Vec<Glyph> = shaped
         .iter()
         .map(|s| Glyph {
             gid: s.glyph_id,
             ..glyphs[s.cluster as usize]
         })
-        .collect()
+        .collect();
+    // A glyph gone from the run was taken into the glyph before it.
+    let same = shaped.len() == glyphs.len()
+        && shaped
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.cluster as usize == i);
+    if !same {
+        let mut kept = vec![false; glyphs.len()];
+        for s in &shaped {
+            kept[s.cluster as usize] = true;
+        }
+        for gone in (0..glyphs.len()).filter(|&i| !kept[i]) {
+            if let Some(j) = shaped.iter().rposition(|s| (s.cluster as usize) < gone) {
+                out[j].ligated = true;
+            }
+        }
+    }
+    out
 }
 
 /// `glyphs` after each of `stages` in turn whose features the font lists
@@ -1345,6 +1387,7 @@ fn shape_joining(
                 gid: mapped[i].1,
                 mask: forms[i].map_or(0, Form::mask),
                 from: i as u32,
+                ..Glyph::default()
             })
             .collect();
         let info = faces.info(face_idx);
@@ -1365,6 +1408,106 @@ fn shape_joining(
                 font, &shaped, last, &tables, &chars, &mapped, kind, size_px, face_idx,
             ))
         })??;
+        out.extend(run);
+        start = end;
+    }
+    Some(out)
+}
+
+/// A run of Telugu or Kannada, its characters mapped to glyphs here (a
+/// vowel sign written in two parts split into them where the font has
+/// them, a dotted circle put before a vowel sign with no consonant), cut
+/// into syllables and shaped as HarfBuzz shapes them ([`indic`]). Each
+/// syllable is drawn by the first face that has its first character.
+fn shape_indic(
+    chain: &FaceChain,
+    piece: &str,
+    script: Script,
+    size_px: f32,
+) -> Option<Vec<PositionedGlyph>> {
+    let mut faces = Faces::new(chain);
+    let src: Vec<char> = piece.chars().collect();
+    let src_faces = map_chars(&mut faces, &src);
+    let mut chars: Vec<char> = Vec::with_capacity(src.len() + 4);
+    for (&c, &(idx, _)) in src.iter().zip(&src_faces) {
+        if !indic::decompose(c, &mut |p| faces.glyph(idx, p).is_some(), &mut chars) {
+            chars.push(c);
+        }
+    }
+    let mut props: Vec<(u8, u8)> = chars.iter().map(|&c| indic::props(c)).collect();
+    let mut cuts = indic::syllables(&props.iter().map(|p| p.0).collect::<Vec<_>>());
+    // A dotted circle before a syllable that has no base, as HarfBuzz puts
+    // one, where a face has one.
+    if cuts.iter().any(|&(_, kind)| kind == indic::BROKEN_CLUSTER)
+        && faces.first_with('\u{25CC}').is_some()
+    {
+        let mut with: Vec<char> = Vec::with_capacity(chars.len() + 2);
+        let mut start = 0;
+        for &(end, kind) in &cuts {
+            if kind == indic::BROKEN_CLUSTER {
+                with.push('\u{25CC}');
+            }
+            with.extend(&chars[start..end]);
+            start = end;
+        }
+        chars = with;
+        props = chars.iter().map(|&c| indic::props(c)).collect();
+        cuts = indic::syllables(&props.iter().map(|p| p.0).collect::<Vec<_>>());
+    }
+    // Each syllable's characters from the face of its first, where it has
+    // them.
+    let mut glyphs: Vec<(u16, Glyph)> = Vec::with_capacity(chars.len());
+    let mut start = 0;
+    for (n, &(end, kind)) in cuts.iter().enumerate() {
+        let main = faces.first_with(chars[start]).map(|(idx, _)| idx);
+        for i in start..end {
+            let c = chars[i];
+            let (idx, gid) = main
+                .and_then(|idx| Some((idx, faces.glyph(idx, c)?)))
+                .or_else(|| faces.first_with(c))
+                .unwrap_or((main.unwrap_or(0), 0));
+            let (cat, pos) = props[i];
+            glyphs.push((
+                idx,
+                Glyph {
+                    gid,
+                    from: i as u32,
+                    syllable: (n as u32) << 4 | kind,
+                    cat,
+                    pos,
+                    ..Glyph::default()
+                },
+            ));
+        }
+        start = end;
+    }
+    let mapped: Vec<(u16, u16)> = glyphs.iter().map(|&(idx, g)| (idx, g.gid)).collect();
+    let kind = RunKind::of(script, piece);
+    let mut out = Vec::with_capacity(glyphs.len());
+    let mut start = 0;
+    while start < glyphs.len() {
+        let face_idx = glyphs[start].0;
+        let end = glyphs[start..]
+            .iter()
+            .position(|g| g.0 != face_idx)
+            .map_or(glyphs.len(), |n| start + n);
+        let run: Vec<Glyph> = glyphs[start..end].iter().map(|g| g.1).collect();
+        let info = faces.info(face_idx);
+        let run = info.with_font(chain.face(face_idx), |font| {
+            let tables = Tables::of(font, kind);
+            let shaped = indic::shape(font, &tables, &info, run, script);
+            finish(
+                font,
+                &shaped,
+                indic::LAST,
+                &tables,
+                &chars,
+                &mapped,
+                kind,
+                size_px,
+                face_idx,
+            )
+        })?;
         out.extend(run);
         start = end;
     }

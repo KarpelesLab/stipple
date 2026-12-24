@@ -42,18 +42,6 @@ NotoSerifDevanagari-Regular.ttf hi-reph glyphs the reph (र्) isn't moved aft
 NotoSerifDevanagari-Regular.ttf hi-conjuncts glyphs द्व stays two glyphs where HarfBuzz forms the font's conjunct
 NotoSansBengali-Regular.ttf bn-two-part glyphs the vowel sign before a word's first consonant doesn't take its `init` form
 NotoSerifBengali-Regular.ttf bn-two-part glyphs the vowel sign before a word's first consonant doesn't take its `init` form
-NotoSansTelugu-Regular.ttf te-hello glyphs the conjunct స్క takes other forms than HarfBuzz's
-NotoSerifTelugu-Regular.ttf te-hello glyphs the conjunct స్క takes other forms than HarfBuzz's
-NotoSansTelugu-Regular.ttf te-telugu glyphs the vowel sign E is moved before its consonant, not joined to it
-NotoSerifTelugu-Regular.ttf te-telugu glyphs the vowel sign E is moved before its consonant, not joined to it
-NotoSansTelugu-Regular.ttf te-vowels glyphs the vowel sign AI is moved before its consonant, not joined to it
-NotoSerifTelugu-Regular.ttf te-vowels glyphs the vowel sign AI is moved before its consonant, not joined to it
-NotoSansKannada-Regular.ttf kn-hello glyphs the conjunct ಸ್ಕ takes other forms than HarfBuzz's
-NotoSerifKannada-Regular.ttf kn-hello glyphs the conjunct ಸ್ಕ takes other forms than HarfBuzz's
-NotoSansKannada-Regular.ttf kn-kannada glyphs the below-base NA of ನ್ನ is moved before its consonant
-NotoSerifKannada-Regular.ttf kn-kannada glyphs the below-base NA of ನ್ನ is moved before its consonant
-NotoSansKannada-Regular.ttf kn-vowels glyphs the two-part vowel signs (ೊ ೋ ೈ) aren't drawn as HarfBuzz draws them
-NotoSerifKannada-Regular.ttf kn-vowels glyphs the two-part vowel signs (ೊ ೋ ೈ) aren't drawn as HarfBuzz draws them
 NotoSansMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's conjunct; HarfBuzz keeps SA, a visible virama and KA
 NotoSerifMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's conjunct; HarfBuzz keeps SA, a visible virama and KA
 NotoSansKhmer-Regular.ttf km-kingdom glyphs the subscript RO (្រ) isn't moved before its consonant

@@ -604,6 +604,55 @@ fn syriac_alaph_takes_its_own_final_form() {
     );
 }
 
+/// Telugu's vowel sign E and Kannada's I are written after their
+/// consonant and drawn above it: they stay after it (the chain's Indic pass
+/// moved them before it, as though drawn on its left).
+#[test]
+fn telugu_and_kannada_vowel_signs_stay_after_their_consonant() {
+    for (chars, text) in [(['క', '\u{C46}'], "కె"), (['ಕ', '\u{CBF}'], "ಕಿ")] {
+        let font = font(chars, Vec::new());
+        assert_eq!(ids(&font, text), [1, 2], "{text}");
+    }
+}
+
+/// Telugu and Kannada in the fonts Core Text falls back to for them on
+/// macOS and iOS, as HarfBuzz shapes them: a vowel sign joined to its
+/// consonant, a consonant stacked under the one before, a reph after the
+/// consonant it is drawn over.
+#[test]
+fn apples_telugu_and_kannada_are_shaped_as_harfbuzz_shapes_them() {
+    if let Some(font) = system_file("/System/Library/Fonts/NotoSansKannada.ttc") {
+        let n = |c| nominal(&font, c);
+        // ಕನ್ನಡ: KA, NA, the NA under it, DDA.
+        let kannada = ids(&font, "ಕನ್ನಡ");
+        assert_eq!(kannada.len(), 4, "{kannada:?}");
+        assert_eq!(
+            [kannada[0], kannada[1], kannada[3]],
+            [n('ಕ'), n('ನ'), n('ಡ')]
+        );
+        assert!(![n('ನ'), n('\u{CCD}')].contains(&kannada[2]), "{kannada:?}");
+        // ಧರ್ಮ: DHA, MA, then the reph.
+        let dharma = ids(&font, "ಧರ್ಮ");
+        assert_eq!(dharma.len(), 3, "{dharma:?}");
+        assert_eq!(&dharma[..2], [n('ಧ'), n('ಮ')]);
+        assert!(![n('ರ'), n('\u{CCD}')].contains(&dharma[2]));
+        // ಕೆ: one glyph, KA with its vowel sign.
+        let ke = ids(&font, "ಕೆ");
+        assert!(ke.len() == 1 && ke[0] != n('ಕ'), "{ke:?}");
+    }
+    if let Some(font) = system_file("/System/Library/Fonts/KohinoorTelugu.ttc") {
+        let n = |c| nominal(&font, c);
+        // తెలుగు: TE, LU, GU, each one glyph.
+        let telugu = ids(&font, "తెలుగు");
+        assert_eq!(telugu.len(), 3, "{telugu:?}");
+        assert!(![n('త'), n('\u{C46}')].contains(&telugu[0]), "{telugu:?}");
+        // నమస్కారం: NA, MA, SA with AA, the KA under it, RA, ANUSVARA.
+        let hello = ids(&font, "నమస్కారం");
+        assert_eq!(hello.len(), 6, "{hello:?}");
+        assert_eq!(&hello[..2], [n('న'), n('మ')]);
+    }
+}
+
 /// Ligature substitution: `first` and `second` become `ligature`.
 fn ligature(first: u16, second: u16, ligature: u16) -> Vec<u8> {
     words(&[1, 18, 1, 8, 1, 4, ligature, 2, second, 1, 1, first])
