@@ -11,6 +11,14 @@
 //!   the loop wakes for timers;
 //! - `androiddemo: cjk 日本語 glyphs=true ink=N` at start: the default
 //!   font draws Japanese, from the system's CJK font;
+//! - `androiddemo: scripts self-test ok ...` (or `FAILED: ...`, with what
+//!   failed) a moment after start, from a thread of its own: Thai, Arabic, Hebrew,
+//!   Devanagari, Bengali, Tamil, Japanese and emoji through the default
+//!   font, each letter from the system's family for its script, the marks
+//!   and punctuation where they belong and Japanese wrapped (see
+//!   `scripts.rs`), with the families found; the *Scripts* chip shows the
+//!   same text (`androiddemo: scripts shown`), and its *Close* button goes
+//!   back (`androiddemo: scripts closed`);
 //! - `androiddemo: tapped N` when the button in the middle of the screen is
 //!   tapped (`adb shell input tap`);
 //! - `androiddemo: text "..."` as the field takes keys (`adb shell input text`,
@@ -96,6 +104,9 @@
 //! works everywhere.
 
 #[cfg(target_os = "android")]
+mod scripts;
+
+#[cfg(target_os = "android")]
 mod app {
     use std::ffi::c_void;
     use std::sync::Mutex;
@@ -108,6 +119,8 @@ mod app {
     };
     use stipple::prelude::*;
 
+    use super::scripts;
+
     struct State {
         taps: u32,
         ticks: u32,
@@ -118,6 +131,8 @@ mod app {
         /// The "Volume" slider (accessibility checks: its RangeInfo and
         /// ACTION_SET_PROGRESS).
         volume: f64,
+        /// Whether the *Scripts* page shows, in place of the demo.
+        scripts: bool,
     }
 
     /// The field's text in the frame last built, to log its changes.
@@ -187,6 +202,10 @@ mod app {
     fn view(state: &State, cx: &mut Cx<State>) -> Element {
         FRAMES.fetch_add(1, Ordering::Relaxed);
         let theme = *cx.theme();
+        if state.scripts {
+            return scripts_page(cx, &theme);
+        }
+        SCRIPTS_SHOWN.store(false, Ordering::Relaxed);
         let field = text_field(cx, &state.name, |s| &mut s.name).width(170.0);
         // Digits only: a number pad, nothing corrected, and Done.
         let code_field = text_field(cx, &state.code, |s| &mut s.code)
@@ -346,9 +365,12 @@ mod app {
         // A strip of chips a sideways swipe scrolls. The last three, out of
         // view until the strip is scrolled, are the system's services: the
         // clipboard and opening a URL (test-services.sh).
-        let mut chips: Vec<Element> = (0..9)
-            .map(|i| button(cx, format!("Chip {i}")).width(90.0))
-            .collect();
+        // The first opens the Scripts page.
+        let mut chips: Vec<Element> = vec![button(cx, "Scripts").width(90.0).on_tap(cx, |s| {
+            s.scripts = true;
+            println!("androiddemo: scripts opened");
+        })];
+        chips.extend((1..9).map(|i| button(cx, format!("Chip {i}")).width(90.0)));
         chips.extend(service_chips(cx));
         let strip_id = cx.register_scroll();
         let strip_offset = cx.scroll_offset(strip_id);
@@ -400,6 +422,85 @@ mod app {
                 pad + safe.left,
             ))
             .grow(1.0)
+    }
+
+    /// Whether the Scripts page was logged as shown since it opened.
+    static SCRIPTS_SHOWN: AtomicBool = AtomicBool::new(false);
+
+    /// Text in each script `scripts::self_test` checks, through the app's
+    /// font: every line in its system family, the mixed line right to
+    /// left, the Japanese paragraph wrapped in a narrow box.
+    fn scripts_page(cx: &mut Cx<State>, theme: &Theme) -> Element {
+        if !SCRIPTS_SHOWN.swap(true, Ordering::Relaxed) {
+            println!("androiddemo: scripts shown");
+        }
+        let ink = theme.palette.text;
+        let close = button(cx, "Close").on_tap(cx, |s| {
+            s.scripts = false;
+            println!("androiddemo: scripts closed");
+        });
+        let mut lines = vec![
+            row(vec![heading(cx, "Scripts").grow(1.0), close]).align(Align::Center, Align::Center),
+        ];
+        lines.extend(
+            scripts::SAMPLES
+                .iter()
+                .map(|(_, text)| Element::text(*text, 22.0, ink)),
+        );
+        lines.push(Element::text(scripts::MIXED, 22.0, ink));
+        lines.push(
+            Element::text(scripts::PARAGRAPH, 16.0, ink)
+                .wrap()
+                .width(scripts::PARAGRAPH_WIDTH)
+                .fill(theme.palette.surface),
+        );
+        let safe = cx.safe_area();
+        let pad = theme.spacing.lg;
+        column(lines)
+            .gap(theme.spacing.sm)
+            .padding(Insets::new(
+                pad + safe.top,
+                pad + safe.right,
+                pad + safe.bottom,
+                pad + safe.left,
+            ))
+            .grow(1.0)
+    }
+
+    /// Run `scripts::self_test` through the default font, and log what it
+    /// found and the family each script's letters came from.
+    fn log_scripts_self_test() {
+        let Some(font) = Font::system_default() else {
+            println!("androiddemo: scripts self-test FAILED: no system font");
+            return;
+        };
+        let started = std::time::Instant::now();
+        let failed = scripts::self_test(&font);
+        let ms = started.elapsed().as_millis();
+        let families: Vec<String> = scripts::SAMPLES
+            .iter()
+            .map(|(key, _)| *key)
+            .chain(["flags"])
+            .map(|key| {
+                let family = Font::from_family(key, FontStyle::NORMAL)
+                    .ok()
+                    .and_then(|f| f.family_name().map(str::to_owned));
+                format!("{key}={family:?}")
+            })
+            .collect();
+        if failed.is_empty() {
+            println!(
+                "androiddemo: scripts self-test ok ({} samples, {ms} ms): {}",
+                scripts::SAMPLES.len(),
+                families.join(" ")
+            );
+        } else {
+            println!(
+                "androiddemo: scripts self-test FAILED: {} -- {}",
+                failed.join("; "),
+                families.join(" ")
+            );
+        }
     }
 
     /// What *Set clip* puts on the clipboard.
@@ -702,6 +803,8 @@ mod app {
             net.online, net.transport, net.metered, net.generation
         );
         log_secure_store();
+        // Off the UI thread: it loads a font for each script.
+        std::thread::spawn(log_scripts_self_test);
         let state = State {
             taps: 0,
             ticks: 0,
@@ -710,15 +813,16 @@ mod app {
             sheet: BottomSheet::new(),
             note: TextInput::from_text("Cafe\u{301}👩‍🚒"),
             volume: 0.5,
+            scripts: false,
         };
         let app = App::new(state, view)
             .theme(theme)
             // Under the status and navigation bars, upright only.
             .edge_to_edge(true)
             .orientations(Orientations::PORTRAIT)
-            // Back resets the count: there is something to go back from
-            // only while it isn't 0.
-            .back_enabled(|s: &State| s.taps > 0)
+            // Back closes the Scripts page, or resets the count: there is
+            // something to go back from only while one of them is there.
+            .back_enabled(|s: &State| s.scripts || s.taps > 0)
             .on_back_progress(|_: &mut State, gesture| match gesture {
                 // The progress once a gesture is a quarter of the way.
                 BackGesture::Progressed { progress } => {
@@ -745,7 +849,11 @@ mod app {
                 println!("androiddemo: restored taps={} name={name:?}", s.taps);
             })
             .on_back(|s: &mut State| {
-                if s.taps > 0 {
+                if s.scripts {
+                    s.scripts = false;
+                    println!("androiddemo: scripts closed by back");
+                    Handled::Yes
+                } else if s.taps > 0 {
                     s.taps = 0;
                     println!("androiddemo: back handled");
                     Handled::Yes

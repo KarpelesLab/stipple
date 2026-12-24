@@ -58,10 +58,15 @@
 # 14. the screen: drawn edge to edge, the app reports a non-zero safe area,
 #    and dumpsys shows its requested portrait orientation and the window's
 #    FLAG_KEEP_SCREEN_ON (reported, not fatal unless
-#    STIPPLE_ANDROID_SCREEN_STRICT=1).
+#    STIPPLE_ANDROID_SCREEN_STRICT=1);
+# 15. text in every script: the app's self-test of the default font's
+#    system fallbacks (Thai, Arabic, Hebrew, Devanagari, Bengali, Tamil,
+#    Japanese, emoji: each letter a glyph, Thai marks on their consonant,
+#    full-width punctuation an em wide, Japanese wrapped; see scripts.rs)
+#    passes, and its Scripts page is screenshot (android-scripts.png).
 #
 # STIPPLE_ANDROID_QUICK=1 runs only what differs between Android releases
-# (1, 2, 5, 6 and 10), as CI does on its older emulators.
+# (1, 2, 5, 6, 10 and 15), as CI does on its older emulators.
 #
 # The edge swipe needs a navigation bar: an emulator made without a device
 # profile has hardware keys instead (`hw.mainKeys=yes` in its config.ini),
@@ -172,6 +177,17 @@ else
   echo "::warning::android: Japanese didn't draw from the system CJK font"
   log | grep "androiddemo: cjk" || echo "android: no CJK line in the log"
 fi
+# Text in every script through the default font, each script's letters
+# from the family the system has for it (fonts.xml), which differ between
+# releases: the app checks where the glyphs land as it starts, on a thread
+# of its own (examples/androiddemo/scripts.rs). Required.
+if ! wait_for "androiddemo: scripts self-test (ok|FAILED)" 60 >/dev/null \
+  || ! log | grep -q "androiddemo: scripts self-test ok"; then
+  echo "android: the scripts self-test failed:" >&2
+  log | grep "androiddemo: scripts self-test" >&2 || true
+  exit 1
+fi
+log | grep "androiddemo: scripts self-test" | tail -1
 wait_for "androiddemo: dirs data=/data/(user/0|data)/$pkg/files cache=/data/(user/0|data)/$pkg/cache temp=/data/(user/0|data)/$pkg/cache/tmp exist=true" 5
 # platform::assets from the APK's assets/ (AAssetManager): the whole file,
 # its size and FNV-1a hash as on disk, listed, an SVG decoded, read after a
@@ -1051,4 +1067,14 @@ if [ "$(adb shell pidof "$pkg" | tr -d '\r')" != "$pid" ]; then
   exit 1
 fi
 echo "android: scheduled notification tapped while the activity runs, its id heard"
+
+# The text the scripts self-test checked, on screen: the Scripts chip
+# opens a page of it, kept as a screenshot; Close goes back to the demo.
+tap_when 'text="Scripts"' 30
+wait_for "androiddemo: scripts shown" 20
+sleep 3
+adb exec-out screencap -p > "$shots/android-scripts.png"
+tap_when 'text="Close"' 20
+wait_for "androiddemo: scripts closed" 20
+echo "android: the scripts page drew (android-scripts.png)"
 echo "android: all checks passed"
