@@ -382,7 +382,7 @@ fn cff_table(cid: bool) -> Vec<u8> {
 }
 
 /// The CFF font: [`common_tables`], a version 0.5 `maxp` and `CFF `.
-fn otf(family: &str, chars: [char; 2], cid: bool) -> Vec<u8> {
+pub(crate) fn otf(family: &str, chars: [char; 2], cid: bool) -> Vec<u8> {
     let mut maxp = 0x0000_5000u32.to_be_bytes().to_vec();
     maxp.extend_from_slice(&be16(3));
     let mut tables = common_tables(family, chars);

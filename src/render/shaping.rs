@@ -434,10 +434,12 @@ const LAYOUT_TABLES: [&[u8; 4]; 10] = [
 /// [`marks::classify`]) as its `GDEF`'s glyph class table. Its `GPOS` has
 /// [mark-to-mark lookups that stop at a base](mark_to_mark_stops_at_bases)
 /// and [stack marks on marks alone](marks::mark_to_mark_on_marks_only).
+/// With `outlines`, it keeps its CFF outlines too, which [fallback mark
+/// positioning](marks::Fallback) reads its bases' boxes from.
 ///
 /// `None` for a face with variation coordinates set, whose advances the
 /// tables left out would change (no face has any today).
-fn layout_font(face: &Face, classes: Option<&marks::Glyphs>) -> Option<SharedFont> {
+fn layout_font(face: &Face, classes: Option<&marks::Glyphs>, outlines: bool) -> Option<SharedFont> {
     if !face.variation_coords().is_empty() {
         return None;
     }
@@ -445,13 +447,15 @@ fn layout_font(face: &Face, classes: Option<&marks::Glyphs>) -> Option<SharedFon
     let header = super::morx::face_header(bytes, face.subfont_index());
     let gdef = super::morx::find_table(bytes, header, b"GDEF");
     let synthesized = classes.and_then(|c| marks::with_glyph_classes(gdef, &c.classes));
-    let tables: Vec<(&[u8; 4], &[u8])> = LAYOUT_TABLES
+    let mut tables: Vec<(&[u8; 4], &[u8])> = LAYOUT_TABLES
         .iter()
+        .chain(outlines.then_some([b"CFF ", b"CFF2"]).iter().flatten())
         .filter_map(|&tag| match (&synthesized, tag) {
             (Some(gdef), b"GDEF") => Some((tag, gdef.as_slice())),
             _ => Some((tag, super::morx::find_table(bytes, header, tag)?)),
         })
         .collect();
+    tables.sort_by_key(|(tag, _)| **tag);
     // Which glyphs are marks, by the classes the copy has.
     let classed = synthesized.is_some() || gdef.is_some_and(marks::has_glyph_classes);
     let is_mark = |gid: u16| match (classes, &synthesized) {
@@ -940,20 +944,31 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
             };
             plan.synthesized = synthesize && glyphs.is_some();
             if fallback && let Some(glyphs) = &glyphs {
+                let outlines = match (table(b"glyf"), table(b"CFF ").or(table(b"CFF2"))) {
+                    (Some(_), _) => Some(marks::Outlines::Glyf),
+                    (None, Some(_)) => Some(marks::Outlines::Cff),
+                    (None, None) => None,
+                };
                 let bbox = |gid| {
-                    let b = font.glyph_bounding_box(gid)?;
+                    let b = match outlines? {
+                        marks::Outlines::Glyf => font.glyph_bounding_box(gid)?,
+                        marks::Outlines::Cff => font.glyph_outline(gid).ok()?.bounds?,
+                    };
                     Some([b.x_min, b.y_min, b.x_max, b.y_max])
                 };
-                let glyf = table(b"glyf").is_some();
-                plan.fallback = marks::Fallback::new(&glyphs.marks, font.glyph_count(), glyf, bbox);
+                plan.fallback =
+                    marks::Fallback::new(&glyphs.marks, font.glyph_count(), outlines, bbox);
             }
+            // A font whose marks are placed against its CFF outlines keeps
+            // them, to read a base's box the first time it is asked for.
+            let outlines = plan.fallback.is_some() && table(b"glyf").is_none();
             FaceShaping {
                 ligatures: positional_ligatures(font),
                 morx: table(b"morx")
                     .filter(|t| super::morx::usable(t))
                     .map(<[u8]>::to_vec),
                 color,
-                font: layout_font(face, glyphs.as_ref().filter(|_| synthesize)),
+                font: layout_font(face, glyphs.as_ref().filter(|_| synthesize), outlines),
                 tracking: table(b"STAT").and(table(b"trak")).and_then(Tracking::parse),
                 kerx: table(b"kerx")
                     .and_then(|kerx| {

@@ -632,7 +632,8 @@ below):
   the one before. On a ligature a mark goes over the part it follows (the
   last for a mark after the ligature), the ligature's advance cut into as
   many parts. The boxes are those of the `glyf` headers, read once per
-  face. A mark that loses its advance and isn't placed moves back by it,
+  face, or of the CFF outlines, a letter's the first time a mark is placed
+  on it. A mark that loses its advance and isn't placed moves back by it,
   as HarfBuzz moves one in a font with neither `GPOS` nor `morx`. Not in
   Thai, Lao, Khmer and Hangul, nor the Indic scripts, Myanmar and the
   Universal Shaping Engine's in a font with substitutions of their own,
@@ -1183,9 +1184,12 @@ Emoji 17.0.
   glyph, where HarfBuzz classes each character: a glyph the `cmap` gives a
   mark and another character is a base (Hiragino's and AquaKana's accents),
   and a mark the font lacks is drawn as its `.notdef`, which takes room,
-  where HarfBuzz places it as a mark. Marks are placed by fallback against
-  each glyph's box in its `glyf` table: in a font with `CFF` outlines and
-  no `GPOS` (on macOS 26, LastResort) they stay where they are drawn.
+  where HarfBuzz places it as a mark (LastResort's marks share their
+  glyphs with letters, and so take room and stay where they are drawn).
+  A box read from CFF outlines is the curves' own, where HarfBuzz's takes
+  their control points in: a mark whose control points stand out of its
+  curve (Makinas's tilde, 488 to 734 units high with them, 556 to 669
+  without) sits that much apart.
   Core Text places the marks of such fonts by a rule of its
   own, which stipple doesn't follow: centered as HarfBuzz centers them, but
   further from the letter (a fifth of the x-height from a lowercase

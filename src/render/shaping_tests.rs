@@ -725,6 +725,27 @@ fn a_mark_placed_by_fallback_goes_over_its_part_of_a_ligature() {
     );
 }
 
+/// A font with CFF outlines and no `GPOS` has its marks placed by
+/// fallback against the boxes its outlines give, a mark's from its box's
+/// left (where in a font with `glyf` it is from its left bearing), as
+/// HarfBuzz reads them.
+#[test]
+fn a_cff_fonts_marks_are_placed_by_fallback() {
+    use crate::render::font::cff_tests::otf;
+    let cff = Font::from_bytes(otf("Fallback in CFF", ['X', '\u{301}'], false)).unwrap();
+    // The arch from 100 to 700, centered over the square's advance: 0 from
+    // the base's origin; a sixteenth of an em over its top.
+    assert_eq!(
+        last_mark(&cff, "X\u{301}"),
+        (vec![1, 2], (0.0, -800.0, -762.0))
+    );
+    let glyf = font(['X', '\u{301}'], Vec::new());
+    assert_eq!(
+        last_mark(&glyf, "X\u{301}"),
+        (vec![1, 2], (0.0, 100.0 - 800.0, -762.0))
+    );
+}
+
 /// A `trak` table, horizontal, with `tracks` (each its value and its
 /// tracking at each of `sizes`, in font units).
 fn trak(sizes: &[i32], tracks: &[(i32, &[i16])]) -> Vec<u8> {

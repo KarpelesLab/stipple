@@ -22,7 +22,8 @@
 //!   (`_hb_ot_shape_fallback_mark_position`): centered over or under the
 //!   base's advance, or at its left or right edge, a sixteenth of an em
 //!   away, each mark of a class stacked on the one before; on a ligature,
-//!   over the part of it the mark follows.
+//!   over the part of it the mark follows. The boxes are the `glyf`
+//!   table's, or the CFF outlines'.
 //! - A mark-to-mark lookup stacks a mark on a mark alone
 //!   ([`mark_to_mark_on_marks_only`]).
 //!
@@ -720,35 +721,65 @@ struct Extents {
     height: i32,
 }
 
-/// What fallback mark positioning reads of a face, from its `glyf` table
-/// once: its marks, each with its box (x min, y min, x max, y max), and
-/// every glyph's bottom and top, the box a base's marks are placed against
-/// (across, a base's advance stands for its box). A glyph with no outline
-/// has a box of zeros, as HarfBuzz reads it.
+/// Where a face's glyph boxes come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Outlines {
+    /// Its `glyf` table, whose headers give them.
+    Glyf,
+    /// Its `CFF ` or `CFF2` table, whose charstrings draw them.
+    Cff,
+}
+
+/// What fallback mark positioning reads of a face: its marks, each with its
+/// box (x min, y min, x max, y max), and every glyph's bottom and top, the
+/// box a base's marks are placed against (across, a base's advance stands
+/// for its box). A glyph with no outline has a box of zeros, as HarfBuzz
+/// reads it.
+///
+/// The boxes of a font with `glyf` are read from it once. Those of a font
+/// with CFF outlines are the outlines' bounds, `oxideav-ttf` drawing them
+/// (a base's the first time a mark is placed on it): HarfBuzz takes a
+/// curve's control points in, where those bounds are the curve's own, so
+/// that a mark whose control points stand out of its curve (Makinas's
+/// tilde, 488 to 734 units high with them and 556 to 669 without) sits
+/// that much apart.
 #[derive(Debug)]
 pub(super) struct Fallback {
     /// The glyphs of mark characters, by glyph.
     marks: Vec<(u16, Mark, [i16; 4])>,
     /// Each glyph's y min and y max.
-    heights: Box<[[i16; 2]]>,
+    heights: Heights,
+}
+
+#[derive(Debug)]
+enum Heights {
+    /// Each glyph's, from `glyf`.
+    Glyf(Box<[[i16; 2]]>),
+    /// Those of the bases marks were placed on so far, from their outlines.
+    Cff(std::sync::Mutex<std::collections::HashMap<u16, [i16; 2]>>),
 }
 
 impl Fallback {
     /// `marks` (see [`Glyphs::marks`]) placed in a font of `num_glyphs`
-    /// glyphs whose `glyf` table `bbox` reads: `None` for a font without
-    /// marks, or with no `glyf`.
+    /// glyphs whose `outlines` `bbox` reads: `None` for a font without
+    /// marks, or without outlines.
     pub(super) fn new(
         marks: &[(u16, Mark)],
         num_glyphs: u16,
-        has_glyf: bool,
+        outlines: Option<Outlines>,
         bbox: impl Fn(u16) -> Option<[i16; 4]>,
     ) -> Option<Fallback> {
-        if marks.is_empty() || !has_glyf {
+        if marks.is_empty() {
             return None;
         }
-        let heights = (0..num_glyphs)
-            .map(|g| bbox(g).map_or([0; 2], |b| [b[1], b[3]]))
-            .collect();
+        let heights = match outlines? {
+            Outlines::Glyf => Heights::Glyf(
+                (0..num_glyphs)
+                    .map(|g| bbox(g).map_or([0; 2], |b| [b[1], b[3]]))
+                    .collect(),
+            ),
+            Outlines::Cff => Heights::Cff(Default::default()),
+        };
         let marks = marks
             .iter()
             .map(|&(g, m)| (g, m, bbox(g).unwrap_or_default()))
@@ -765,10 +796,24 @@ impl Fallback {
         Some((self.marks[i].1, self.marks[i].2))
     }
 
-    /// The extents of base `gid` in `font`, drawn at `x_offset`: its top
-    /// and height from its box, across its advance.
+    /// The extents of base `gid` in `font` (whose outlines a CFF font's
+    /// heights come from), drawn at `x_offset`: its top and height from its
+    /// box, across its advance.
     fn base_extents(&self, font: &Font<'_>, gid: u16, x_offset: i32) -> Option<Extents> {
-        let [y_min, y_max] = self.heights.get(usize::from(gid))?.map(i32::from);
+        let [y_min, y_max] = match &self.heights {
+            Heights::Glyf(heights) => *heights.get(usize::from(gid))?,
+            Heights::Cff(heights) => {
+                if gid >= font.glyph_count() {
+                    return None;
+                }
+                let mut heights = heights.lock().unwrap_or_else(|e| e.into_inner());
+                *heights.entry(gid).or_insert_with(|| {
+                    let bounds = font.glyph_outline(gid).ok().and_then(|o| o.bounds);
+                    bounds.map_or([0; 2], |b| [b.y_min, b.y_max])
+                })
+            }
+        }
+        .map(i32::from);
         Some(Extents {
             // HarfBuzz 15.2's: 8.3 took 0, which a base in a font that
             // places no marks is drawn at anyway.
@@ -779,12 +824,16 @@ impl Fallback {
         })
     }
 
-    /// The extents of mark `gid` in `font` (whose `hmtx` gives its left
-    /// bearing), from its box.
+    /// The extents of mark `gid` in `font`, from its box: across from its
+    /// left bearing in `hmtx` in a font with `glyf`, from its box in one
+    /// with CFF outlines, as HarfBuzz reads them.
     fn mark_extents(&self, font: &Font<'_>, gid: u16) -> Option<Extents> {
         let [x_min, y_min, x_max, y_max] = self.mark_and_box(gid)?.1.map(i32::from);
         Some(Extents {
-            x_bearing: i32::from(font.glyph_lsb(gid)),
+            x_bearing: match self.heights {
+                Heights::Glyf(_) => i32::from(font.glyph_lsb(gid)),
+                Heights::Cff(_) => x_min.min(x_max),
+            },
             y_bearing: y_min.max(y_max),
             width: x_max.max(x_min) - x_min.min(x_max),
             height: y_min.min(y_max) - y_min.max(y_max),
