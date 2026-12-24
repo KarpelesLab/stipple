@@ -728,6 +728,61 @@ pub(crate) fn unicode_text_bytes(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// An update from an input method (Chinese, Japanese and Korean IMEs, and dead
+/// keys and compose sequences, which Stipple runs as a tiny input method on
+/// X11 and Wayland).
+///
+/// While the user composes, the IME sends [`Preedit`](Ime::Preedit) text, which
+/// the focused text field shows underlined at the caret without making it part
+/// of its text; [`Commit`](Ime::Commit) replaces the preedit with final text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Ime {
+    /// The composition in progress. An empty `text` ends it. `cursor` is the
+    /// byte range within `text` the IME highlights (equal ends for a plain
+    /// caret); `None` hides the caret.
+    Preedit {
+        text: String,
+        cursor: Option<(usize, usize)>,
+    },
+    /// Final text: clears the preedit and inserts `text` at the caret.
+    Commit(String),
+    /// Delete `before` bytes before the selection and `after` bytes after it
+    /// (around the caret when nothing is selected; the preedit not counted),
+    /// as Wayland's `text-input-v3` and Android's `deleteSurroundingText`
+    /// have input methods ask. The selection stays, and stays selected: a
+    /// [`Commit`](Self::Commit) that follows replaces it. To delete around
+    /// the caret whatever is selected, place it first with
+    /// [`SetSelection`](Self::SetSelection).
+    /// The field deletes what is asked, widened to whole code points only:
+    /// not to grapheme clusters, which the input method may mean to take
+    /// part of (the platforms' own fields don't widen either).
+    DeleteSurrounding { before: usize, after: usize },
+    /// Select `anchor..caret` (byte indices into the field's text, the caret
+    /// being the moving end; equal for a plain caret), as a keyboard or
+    /// assistive technology asks (AT-SPI's `SetCaretOffset` / `SetSelection`).
+    SetSelection { anchor: usize, caret: usize },
+}
+
+/// A change in the app's life on a mobile platform, delivered as
+/// [`Event::Lifecycle`] and to [`App::on_lifecycle`](crate::App::on_lifecycle).
+///
+/// While in the background the app isn't on screen: the `App` stops asking
+/// for animation frames and doesn't repaint until it comes back, and the
+/// system may end the process without warning, so save what must survive on
+/// [`Background`](Lifecycle::Background).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Lifecycle {
+    /// The app left the screen (the user went home or switched apps).
+    Background,
+    /// The app is back on screen.
+    Foreground,
+    /// The system is short of memory: drop caches and anything that can be
+    /// rebuilt.
+    LowMemory,
+}
+
 #[cfg(test)]
 mod dnd_tests {
     use super::*;
@@ -794,59 +849,4 @@ mod dnd_tests {
         assert!(DragOffer::default().is_empty());
         assert_eq!(DropData::Text("x".into()).kind(), DragOffer::TEXT);
     }
-}
-
-/// An update from an input method (Chinese, Japanese and Korean IMEs, and dead
-/// keys and compose sequences, which Stipple runs as a tiny input method on
-/// X11 and Wayland).
-///
-/// While the user composes, the IME sends [`Preedit`](Ime::Preedit) text, which
-/// the focused text field shows underlined at the caret without making it part
-/// of its text; [`Commit`](Ime::Commit) replaces the preedit with final text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Ime {
-    /// The composition in progress. An empty `text` ends it. `cursor` is the
-    /// byte range within `text` the IME highlights (equal ends for a plain
-    /// caret); `None` hides the caret.
-    Preedit {
-        text: String,
-        cursor: Option<(usize, usize)>,
-    },
-    /// Final text: clears the preedit and inserts `text` at the caret.
-    Commit(String),
-    /// Delete `before` bytes before the selection and `after` bytes after it
-    /// (around the caret when nothing is selected; the preedit not counted),
-    /// as Wayland's `text-input-v3` and Android's `deleteSurroundingText`
-    /// have input methods ask. The selection stays, and stays selected: a
-    /// [`Commit`](Self::Commit) that follows replaces it. To delete around
-    /// the caret whatever is selected, place it first with
-    /// [`SetSelection`](Self::SetSelection).
-    /// The field deletes what is asked, widened to whole code points only:
-    /// not to grapheme clusters, which the input method may mean to take
-    /// part of (the platforms' own fields don't widen either).
-    DeleteSurrounding { before: usize, after: usize },
-    /// Select `anchor..caret` (byte indices into the field's text, the caret
-    /// being the moving end; equal for a plain caret), as a keyboard or
-    /// assistive technology asks (AT-SPI's `SetCaretOffset` / `SetSelection`).
-    SetSelection { anchor: usize, caret: usize },
-}
-
-/// A change in the app's life on a mobile platform, delivered as
-/// [`Event::Lifecycle`] and to [`App::on_lifecycle`](crate::App::on_lifecycle).
-///
-/// While in the background the app isn't on screen: the `App` stops asking
-/// for animation frames and doesn't repaint until it comes back, and the
-/// system may end the process without warning, so save what must survive on
-/// [`Background`](Lifecycle::Background).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Lifecycle {
-    /// The app left the screen (the user went home or switched apps).
-    Background,
-    /// The app is back on screen.
-    Foreground,
-    /// The system is short of memory: drop caches and anything that can be
-    /// rebuilt.
-    LowMemory,
 }

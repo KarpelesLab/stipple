@@ -94,7 +94,7 @@ pub(super) fn preferred(
         .iter()
         .find(|(id, _)| *id == object)?;
     let v = u32::from_le_bytes(args.get(..4)?.try_into().ok()?);
-    (v > 0).then(|| (surface, v as f64 / 120.0))
+    (v > 0).then_some((surface, v as f64 / 120.0))
 }
 
 /// The buffer size for `logical` surface units at `scale`: rounded half away

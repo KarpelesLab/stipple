@@ -138,7 +138,7 @@ fn mode_refresh(mode: &[u8]) -> Option<f64> {
     if flags & MODE_INTERLACE != 0 {
         vtotal /= 2.0;
     }
-    (dot_clock > 0.0 && htotal > 0.0 && vtotal > 0.0).then(|| dot_clock / (htotal * vtotal))
+    (dot_clock > 0.0 && htotal > 0.0 && vtotal > 0.0).then_some(dot_clock / (htotal * vtotal))
 }
 
 #[cfg(test)]

@@ -1069,6 +1069,27 @@ impl<S: 'static> StoreHandle<S> {
     }
 }
 
+/// What an embedded viewport shows: pixels, or an image in another API's
+/// memory that a GPU renderer imports without a copy.
+#[derive(Clone, Debug)]
+pub(crate) enum ViewportContent {
+    Pixels(Pixmap),
+    External(Arc<ExternalImage>),
+}
+
+impl ViewportContent {
+    /// The pixels, read from an external image on the CPU if it is one
+    /// (`None` if it can't be read here).
+    pub(crate) fn pixels(&self) -> Option<std::borrow::Cow<'_, Pixmap>> {
+        match self {
+            ViewportContent::Pixels(p) => Some(std::borrow::Cow::Borrowed(p)),
+            ViewportContent::External(e) => e
+                .pixmap()
+                .map(|p| std::borrow::Cow::Owned(Arc::unwrap_or_clone(p))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,26 +1212,5 @@ mod tests {
         let mut n = 0;
         h.pump(&mut n, crate::platform::time::now());
         assert_eq!(n, 42);
-    }
-}
-
-/// What an embedded viewport shows: pixels, or an image in another API's
-/// memory that a GPU renderer imports without a copy.
-#[derive(Clone, Debug)]
-pub(crate) enum ViewportContent {
-    Pixels(Pixmap),
-    External(Arc<ExternalImage>),
-}
-
-impl ViewportContent {
-    /// The pixels, read from an external image on the CPU if it is one
-    /// (`None` if it can't be read here).
-    pub(crate) fn pixels(&self) -> Option<std::borrow::Cow<'_, Pixmap>> {
-        match self {
-            ViewportContent::Pixels(p) => Some(std::borrow::Cow::Borrowed(p)),
-            ViewportContent::External(e) => e
-                .pixmap()
-                .map(|p| std::borrow::Cow::Owned(Arc::unwrap_or_clone(p))),
-        }
     }
 }
