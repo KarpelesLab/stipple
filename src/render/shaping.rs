@@ -5,11 +5,11 @@
 //! lookup in the font, whatever feature it belongs to, so Roboto's
 //! discretionary `dlig` "st" and the historical `hlig` forms showed up in
 //! running text. Here the chain still picks each character's face (and does
-//! its Arabic joining and Indic reordering), but each face's run then gets
-//! the default-on substitution features alone ([`STAGES`]: `ccmp`, `liga`,
-//! `clig`, `rlig`, `calt`, `rclt`, the presentation forms of the Indic
-//! scripts, Khmer and Myanmar) and the ligatures of the positional features
-//! those scripts need ([`POSITIONAL_FEATURES`]).
+//! the Indic reordering of the scripts not shaped here), but each face's
+//! run then gets the default-on substitution features alone ([`STAGES`]:
+//! `ccmp`, `liga`, `clig`, `rlig`, `calt`, `rclt`, the presentation forms of
+//! the Indic scripts, Khmer and Myanmar) and the ligatures of the
+//! positional features those scripts need ([`POSITIONAL_FEATURES`]).
 //!
 //! The substitutions and positioning go through `oxideav-ttf`'s lookup
 //! engine (`Font::shape_glyphs`), a run of one script at a time, with that
@@ -26,6 +26,25 @@
 //! Cyrillic, Greek and default scripts only, so a Thai font's choice of tone
 //! mark (lower over a consonant alone, narrower beside a tall one) was never
 //! made.
+//!
+//! Some scripts' characters are mapped to glyphs here rather than by the
+//! chain:
+//!
+//! - The joining scripts (Arabic, Syriac, N'Ko, Mongolian, Adlam …): each
+//!   letter's form is worked out from its Unicode `Joining_Type`
+//!   ([`joining`]) and the font's `isol`, `init`, `medi` and `fina` applied
+//!   each to the letters of that form, in HarfBuzz's stages
+//!   ([`shape_joining`]). The chain joins Arabic through the Presentation
+//!   Forms-B characters, which Persian and Urdu letters (FARSI YEH, PEH,
+//!   GAF …) and Syriac, N'Ko and Mongolian don't have.
+//! - Telugu and Kannada, reordered as HarfBuzz's Indic shaper reorders them
+//!   ([`indic`]): the chain moves some of their vowel signs before the
+//!   consonant, and they are drawn above it.
+//! - Myanmar, put in the order it is drawn ([`shape_myanmar`]).
+//!
+//! A font with Apple's `trak` table and a `STAT` table (the SF fonts) spaces
+//! its letters by the tracking the table gives for the text's size
+//! ([`Tracking`]), as HarfBuzz and Core Text do.
 //!
 //! Emoji sequences (skin tones, flags, keycaps, ZWJ sequences) are shaped
 //! each on its own, whole, in the color font that has them, so that font's
@@ -118,6 +137,9 @@ struct FaceShaping {
     /// [`layout_font`]); `None` for a face they can't be had from, which is
     /// shaped from its own bytes instead.
     font: Option<SharedFont>,
+    /// Its `trak` table's tracking, for a font that has one and a `STAT`
+    /// table (see [`Tracking`]).
+    tracking: Option<Tracking>,
     /// Whether a feature's lookups would substitute a short sequence of
     /// glyphs, as asked by the Indic shaping ([`indic`]): by script tag,
     /// feature tag and glyphs.
@@ -133,11 +155,121 @@ impl FaceShaping {
             None => face.with_font(f).ok(),
         }
     }
+
+    /// The tracking a run at `size_px` takes, in font units: none without a
+    /// `trak` table.
+    fn tracking_at(&self, size_px: f32) -> f32 {
+        self.tracking.as_ref().map_or(0.0, |t| t.at(size_px))
+    }
 }
 
 /// What [`FaceShaping::would`] is asked by: a script tag, a feature tag
 /// and up to three glyphs (the rest `u16::MAX`).
 type WouldKey = ([u8; 4], [u8; 4], [u16; 3]);
+
+/// A font's tracking (Apple's `trak` table) for horizontal text, at its
+/// normal track: how much wider (or narrower) each letter's advance is, in
+/// font units, by text size. Core Text and HarfBuzz space a font's letters
+/// so; HarfBuzz only in a font that also has a `STAT` table (one Apple
+/// counts as modern: the SF fonts, New York), and so does this.
+///
+/// The size is the text's size in pixels taken as points, which it is on
+/// macOS and iOS (a point is a pixel of the window's layout), the systems
+/// these fonts are on.
+#[derive(Debug, PartialEq)]
+struct Tracking {
+    /// The sizes the table gives values for, in points, as listed.
+    sizes: Vec<f32>,
+    /// The tracking at each of those sizes, in font units.
+    values: Vec<f32>,
+}
+
+impl Tracking {
+    /// The horizontal tracking of `trak`, at track 0 (the normal one),
+    /// found as HarfBuzz finds it: that track's values, else the
+    /// interpolation between the tracks either side of it, else those of
+    /// the one track there is. `None` for a table that has none.
+    fn parse(trak: &[u8]) -> Option<Tracking> {
+        let word = |at: usize| Some(u16::from_be_bytes(trak.get(at..at + 2)?.try_into().ok()?));
+        let long = |at: usize| Some(u32::from_be_bytes(trak.get(at..at + 4)?.try_into().ok()?));
+        let fixed = |at: usize| Some(long(at)? as i32 as f32 / 65536.0);
+        if long(0)? == 0 {
+            return None; // version 0: no data, HarfBuzz says
+        }
+        let data = usize::from(word(6)?);
+        let (tracks, count) = (usize::from(word(data)?), usize::from(word(data + 2)?));
+        let size_table = long(data + 4)? as usize;
+        if data == 0 || tracks == 0 || count == 0 {
+            return None;
+        }
+        let sizes = (0..count)
+            .map(|k| fixed(size_table + 4 * k))
+            .collect::<Option<Vec<f32>>>()?;
+        // Each track: its value and its tracking at each size.
+        let table = (0..tracks)
+            .map(|t| {
+                let entry = data + 8 + 8 * t;
+                let at = usize::from(word(entry + 6)?);
+                let values = (0..count)
+                    .map(|k| Some(f32::from(word(at + 2 * k)? as i16)))
+                    .collect::<Option<Vec<f32>>>()?;
+                Some((fixed(entry)?, values))
+            })
+            .collect::<Option<Vec<(f32, Vec<f32>)>>>()?;
+        let values = if let [(_, only)] = &table[..] {
+            only.clone()
+        } else {
+            // The tracks either side of 0, as HarfBuzz picks them.
+            let mut i = 0;
+            while i + 1 < table.len() && table[i + 1].0 <= 0.0 {
+                i += 1;
+            }
+            let mut j = table.len() - 1;
+            while j > 0 && table[j - 1].0 >= 0.0 {
+                j -= 1;
+            }
+            let ((t0, a), (t1, b)) = (&table[i], &table[j]);
+            (0..count)
+                .map(|k| {
+                    if i == j {
+                        a[k]
+                    } else if t0 == t1 {
+                        (a[k] + b[k]) * 0.5
+                    } else {
+                        a[k] + (0.0 - t0) / (t1 - t0) * (b[k] - a[k])
+                    }
+                })
+                .collect()
+        };
+        Some(Tracking { sizes, values })
+    }
+
+    /// The tracking at `ptem` points, in font units: the value at the size
+    /// listed, else interpolated linearly between the sizes either side of
+    /// it, else that of the smallest or largest size.
+    fn at(&self, ptem: f32) -> f32 {
+        let (sizes, values) = (&self.sizes, &self.values);
+        let Some(i) = sizes.iter().position(|&s| s >= ptem) else {
+            return values.last().copied().unwrap_or(0.0);
+        };
+        if i == 0 || sizes[i] == ptem {
+            return values[i];
+        }
+        let (mut s0, mut s1, mut v0, mut v1) = (sizes[i - 1], sizes[i], values[i - 1], values[i]);
+        if s1 < s0 {
+            (s0, s1, v0, v1) = (s1, s0, v1, v0);
+        }
+        if ptem < s0 {
+            v0
+        } else if ptem > s1 {
+            v1
+        } else if s0 == s1 {
+            (v0 + v1) * 0.5
+        } else {
+            v0 + (ptem - s0) / (s1 - s0) * (v1 - v0)
+        }
+    }
+}
 
 /// The tables shaping reads, and the ones `oxideav-ttf` opens no font
 /// without, in the order a font lists them. Not the outlines, bitmaps and
@@ -491,6 +623,35 @@ fn position(
     out
 }
 
+/// Widen the first glyph of each grapheme of `run` (as [`position`] gives
+/// it) by `tracking` pixels, the font's [`Tracking`] at the text's size, as
+/// HarfBuzz does: `continues` says, of the index a glyph comes from,
+/// whether it continues the grapheme of the glyph before (it comes from a
+/// mark). The run's first glyph begins one whatever it is.
+///
+/// HarfBuzz places a mark against the advances of the glyphs between it
+/// and its base, tracking included: in left-to-right text a mark on a
+/// widened base moves left with it (in right-to-left text the base's own
+/// advance doesn't count).
+fn track(
+    run: &mut [(PositionedGlyph, usize)],
+    continues: impl Fn(usize) -> bool,
+    tracking: f32,
+    rtl: bool,
+) {
+    if tracking == 0.0 {
+        return;
+    }
+    for (i, (glyph, from)) in run.iter_mut().enumerate() {
+        if i == 0 || !continues(*from) {
+            glyph.x_advance += tracking;
+        } else if !rtl && glyph.x_advance == 0.0 && (glyph.x_offset != 0.0 || glyph.y_offset != 0.0)
+        {
+            glyph.x_offset -= tracking;
+        }
+    }
+}
+
 /// Per face, by its stable id.
 static FACES: Mutex<Option<HashMap<u64, Arc<FaceShaping>>>> = Mutex::new(None);
 
@@ -528,15 +689,17 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
         .with_font(|font| {
             let gsub = !font.gsub_lookup_list().is_empty();
             let header = super::morx::face_header(face.raw_bytes(), face.subfont_index());
+            let table = |tag| super::morx::find_table(face.raw_bytes(), header, tag);
             FaceShaping {
                 ligatures: positional_ligatures(font),
                 morx: if gsub {
                     None
                 } else {
-                    super::morx::find_table(face.raw_bytes(), header, b"morx").map(<[u8]>::to_vec)
+                    table(b"morx").map(<[u8]>::to_vec)
                 },
                 color: font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps(),
                 font: layout_font(face),
+                tracking: table(b"STAT").and(table(b"trak")).and_then(Tracking::parse),
                 would: Mutex::default(),
             }
         })
@@ -686,12 +849,60 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             continue;
         };
         let mapped: Vec<(u16, u16)> = glyphs.iter().map(|g| (g.face_idx, g.glyph_id)).collect();
-        match shape_mapped(chain, &mapped, RunKind::of(run.script, piece), size_px) {
+        let tags = continuation_tags(chain, piece, &mapped);
+        match shape_mapped_tagged(
+            chain,
+            &mapped,
+            &tags,
+            RunKind::of(run.script, piece),
+            size_px,
+        ) {
             Some(mut run) => out.append(&mut run),
             None => out.append(&mut chain.shape(piece, size_px).unwrap_or_default()),
         }
     }
     out
+}
+
+/// Whether a character continues the grapheme of the one before, for
+/// HarfBuzz's spacing of graphemes by a font's [tracking](Tracking): a
+/// mark, a ZERO WIDTH JOINER, an emoji skin tone, a tag character, or a
+/// half-width katakana sound mark (`hb_set_unicode_props`).
+fn continues(c: char) -> bool {
+    intl::unicode::is_mark(c)
+        || matches!(c, '\u{200D}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{FF9E}' | '\u{FF9F}' | '\u{E0020}'..='\u{E007F}')
+}
+
+/// The [tags](shape_syllables) of the glyphs the chain mapped `piece` to,
+/// for the faces with a [tracking](Tracking): [`CONTINUES`] for a glyph
+/// that is a mark's own glyph in that face. Empty where no face has one
+/// (each glyph its own grapheme, which tracking then doesn't ask).
+fn continuation_tags(chain: &FaceChain, piece: &str, mapped: &[(u16, u16)]) -> Vec<u32> {
+    let mut tracked: Vec<u16> = mapped.iter().map(|g| g.0).collect();
+    tracked.sort_unstable();
+    tracked.dedup();
+    tracked.retain(|&idx| face_shaping(chain.face(idx)).tracking.is_some());
+    if tracked.is_empty() || !piece.chars().any(continues) {
+        return Vec::new();
+    }
+    let mut marks: Vec<(u16, u16)> = Vec::new();
+    for &idx in &tracked {
+        let face = chain.face(idx);
+        let info = face_shaping(face);
+        info.with_font(face, |font| {
+            marks.extend(
+                piece
+                    .chars()
+                    .filter(|&c| continues(c))
+                    .filter_map(|c| font.glyph_index(c))
+                    .map(|gid| (idx, gid)),
+            )
+        });
+    }
+    mapped
+        .iter()
+        .map(|g| if marks.contains(g) { CONTINUES } else { 0 })
+        .collect()
 }
 
 /// Thai SARA AM (U+0E33) and Lao AM (U+0EB3) as the two signs each stands
@@ -763,10 +974,10 @@ fn shape_myanmar(chain: &FaceChain, piece: &str, size_px: f32) -> Option<Vec<Pos
                 None => Some(0),
             };
             mapped.push((idx.unwrap_or(0), gid.unwrap_or(0)));
-            syllables.push(n as u32);
+            syllables.push(n as u32 | if continues(c) { CONTINUES } else { 0 });
         }
     }
-    shape_mapped_syllables(chain, &mapped, &syllables, kind, size_px)
+    shape_mapped_tagged(chain, &mapped, &syllables, kind, size_px)
 }
 
 /// `piece` of Myanmar cut into its syllables, each in the order HarfBuzz
@@ -917,14 +1128,15 @@ fn shape_mapped(
     kind: RunKind,
     size_px: f32,
 ) -> Option<Vec<PositionedGlyph>> {
-    shape_mapped_syllables(chain, mapped, &[], kind, size_px)
+    shape_mapped_tagged(chain, mapped, &[], kind, size_px)
 }
 
-/// [`shape_mapped`] with each glyph's syllable (see [`shape_syllables`]).
-fn shape_mapped_syllables(
+/// [`shape_mapped`] with each glyph's tag: its syllable, and whether it
+/// continues a grapheme (see [`shape_syllables`]).
+fn shape_mapped_tagged(
     chain: &FaceChain,
     mapped: &[(u16, u16)],
-    syllables: &[u32],
+    tags: &[u32],
     kind: RunKind,
     size_px: f32,
 ) -> Option<Vec<PositionedGlyph>> {
@@ -939,9 +1151,9 @@ fn shape_mapped_syllables(
         let gids: Vec<u16> = mapped[start..end].iter().map(|g| g.1).collect();
         let face = chain.face(face_idx);
         let info = face_shaping(face);
-        let syllables = syllables.get(start..end).unwrap_or_default();
+        let tags = tags.get(start..end).unwrap_or_default();
         let mut run = info.with_font(face, |font| {
-            shape_syllables(font, &gids, syllables, size_px, face_idx, &info, kind)
+            shape_syllables(font, &gids, tags, size_px, face_idx, &info, kind)
         })?;
         out.append(&mut run);
         start = end;
@@ -1009,13 +1221,21 @@ fn shape_run(
     shape_syllables(font, gids, &[], size_px, face_idx, info, kind)
 }
 
-/// [`shape_run`] with each glyph's syllable (`syllables`, one per glyph, or
-/// empty for no syllables): the ligatures of the positional features are
-/// formed within a syllable, as HarfBuzz forms them.
+/// A glyph's tag (see [`shape_syllables`]) when it continues the grapheme
+/// of the glyph before: it comes from a mark.
+const CONTINUES: u32 = 1 << 31;
+
+/// [`shape_run`] with each glyph's tag (`tags`, one per glyph, or empty for
+/// none): its syllable, in the low bits, and [`CONTINUES`] for a glyph
+/// that continues the grapheme of the one before. The ligatures of the
+/// positional features are formed within a syllable, as HarfBuzz forms
+/// them; the font's [tracking](Tracking) widens a grapheme's first glyph.
+/// A glyph keeps the tag of the one it comes from through the
+/// substitutions (a ligature, its first part's).
 fn shape_syllables(
     font: &oxideav_ttf::Font<'_>,
     gids: &[u16],
-    syllables: &[u32],
+    tags: &[u32],
     size_px: f32,
     face_idx: u16,
     info: &FaceShaping,
@@ -1023,70 +1243,70 @@ fn shape_syllables(
 ) -> Vec<PositionedGlyph> {
     let scale = size_px / font.units_per_em().max(1) as f32;
     let tables = Tables::of(font, kind);
+    let tracking = info.tracking_at(size_px);
     if let Some(morx) = &info.morx {
         let (shaped, _) = super::morx::apply(morx, font.glyph_count(), gids);
         let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-        let run = position(font, &shaped, &[], &tables, kind, scale, face_idx);
+        let mut run = position(font, &shaped, &[], &tables, kind, scale, face_idx);
+        track(&mut run, |_| false, tracking * scale, kind.rtl);
         return run.into_iter().map(|(glyph, _)| glyph).collect();
     }
-    // A stage of features, if the font lists any of them for the script.
-    let stage = |features: &[[u8; 4]], glyphs: Vec<u16>| match &tables.gsub {
+    // A stage of features, if the font lists any of them for the script,
+    // each glyph with the tag of the one it comes from.
+    let stage = |features: &[[u8; 4]], glyphs: Vec<u16>, tags: Vec<u32>| match &tables.gsub {
         Some((script, listed)) if features.iter().any(|f| listed.contains(f)) => {
-            substitute(font, &glyphs, *script, features)
+            if tags.is_empty() {
+                (substitute(font, &glyphs, *script, features), tags)
+            } else {
+                substitute_traced(font, &glyphs, *script, features)
+                    .into_iter()
+                    .map(|(gid, from)| (gid, tags.get(from).copied().unwrap_or(0)))
+                    .unzip()
+            }
         }
-        _ => glyphs,
+        _ => (glyphs, tags),
     };
-    let (mut shaped, mut syllables) = match &tables.gsub {
-        // Each glyph keeps the syllable of the one it comes from.
-        Some((script, listed))
-            if !syllables.is_empty() && STAGES[0].iter().any(|f| listed.contains(f)) =>
-        {
-            substitute_traced(font, gids, *script, STAGES[0])
-                .into_iter()
-                .map(|(gid, from)| (gid, syllables.get(from).copied().unwrap_or(0)))
-                .unzip()
-        }
-        _ => (stage(STAGES[0], gids.to_vec()), syllables.to_vec()),
-    };
+    let (mut shaped, mut tags) = stage(STAGES[0], gids.to_vec(), tags.to_vec());
     if kind.order == Order::Khmer {
-        shaped = stage(KHMER_FEATURES, shaped);
+        (shaped, tags) = stage(KHMER_FEATURES, shaped, tags);
     }
     // Each lookup over the whole run in turn, as OpenType applies them: a
     // later lookup sees an earlier one's ligatures. A ligature doesn't take
     // glyphs of two syllables.
-    let one_syllable = |syllables: &[u32], at: usize, count: usize| {
-        syllables
-            .get(at..at + count)
-            .is_none_or(|of| of.iter().all(|&s| s == of[0]))
+    let one_syllable = |tags: &[u32], at: usize, count: usize| {
+        tags.get(at..at + count)
+            .is_none_or(|of| of.iter().all(|&s| (s ^ of[0]) & !CONTINUES == 0))
     };
     for &lookup in info.ligatures.iter() {
         let mut out = Vec::with_capacity(shaped.len());
-        let mut kept = Vec::with_capacity(syllables.len());
+        let mut kept = Vec::with_capacity(tags.len());
         let mut i = 0;
         while i < shaped.len() {
             if let Some((glyph, count)) = font.gsub_apply_lookup_type_4(lookup, &shaped[i..])
                 && count >= 2
                 && i + count <= shaped.len()
-                && one_syllable(&syllables, i, count)
+                && one_syllable(&tags, i, count)
             {
                 out.push(glyph);
-                kept.extend(syllables.get(i));
+                kept.extend(tags.get(i));
                 i += count;
             } else {
                 out.push(shaped[i]);
-                kept.extend(syllables.get(i));
+                kept.extend(tags.get(i));
                 i += 1;
             }
         }
         shaped = out;
-        syllables = kept;
+        tags = kept;
     }
     // The engine applies a stage's lookups the same way: Segoe UI Emoji
     // forms the emoji heart of U+2764 U+FE0F before the couple it is part
     // of.
-    shaped = stage(STAGES[1], shaped);
+    (shaped, tags) = stage(STAGES[1], shaped, tags);
     let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-    let run = position(font, &shaped, LAST, &tables, kind, scale, face_idx);
+    let mut run = position(font, &shaped, LAST, &tables, kind, scale, face_idx);
+    let continues = |from: usize| tags.get(from).is_some_and(|&t| t & CONTINUES != 0);
+    track(&mut run, continues, tracking * scale, kind.rtl);
     run.into_iter().map(|(glyph, _)| glyph).collect()
 }
 
@@ -1249,7 +1469,7 @@ fn map_chars(faces: &mut Faces<'_>, chars: &[char]) -> Vec<(u16, u16)> {
 /// A run whose characters were mapped here, after all but its last stage
 /// of substitutions (`glyphs`, from `chars`, which `mapped` mapped to
 /// glyphs): its last stage, `last`, and its positioning
-/// ([`position`]), and the characters that show
+/// ([`position`]), the font's tracking, and the characters that show
 /// nothing (joiners, selectors) drawn as the font's space with no advance
 /// where no lookup changed their glyph: what HarfBuzz draws for them
 /// (`hb_ot_hide_default_ignorables`).
@@ -1264,10 +1484,18 @@ fn finish(
     kind: RunKind,
     size_px: f32,
     face_idx: u16,
+    info: &FaceShaping,
 ) -> Vec<PositionedGlyph> {
     let scale = size_px / font.units_per_em().max(1) as f32;
     let input: Vec<(u16, u32)> = glyphs.iter().map(|g| (g.gid, g.mask)).collect();
-    let run = position(font, &input, last, tables, kind, scale, face_idx);
+    let mut run = position(font, &input, last, tables, kind, scale, face_idx);
+    let continues = |at: usize| continues(chars[glyphs[at].from as usize]);
+    track(
+        &mut run,
+        continues,
+        info.tracking_at(size_px) * scale,
+        kind.rtl,
+    );
     let space = font.glyph_index(' ').filter(|&g| g != 0);
     run.into_iter()
         .map(|(mut out, at)| {
@@ -1405,7 +1633,7 @@ fn shape_joining(
             let (last, stages) = stages.split_last()?;
             let shaped = apply_stages(font, &tables, glyphs, stages);
             Some(finish(
-                font, &shaped, last, &tables, &chars, &mapped, kind, size_px, face_idx,
+                font, &shaped, last, &tables, &chars, &mapped, kind, size_px, face_idx, &info,
             ))
         })??;
         out.extend(run);
@@ -1506,6 +1734,7 @@ fn shape_indic(
                 kind,
                 size_px,
                 face_idx,
+                &info,
             )
         })?;
         out.extend(run);

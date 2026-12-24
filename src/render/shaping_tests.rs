@@ -701,3 +701,73 @@ fn a_mark_in_a_ligature_goes_on_the_part_it_follows() {
     // mark's own anchor 100 in, the pen 800 past.
     assert_eq!((run[1].x_offset, run[1].y_offset), (10.0 - 80.0, -70.0));
 }
+
+/// A `trak` table, horizontal, with `tracks` (each its value and its
+/// tracking at each of `sizes`, in font units).
+fn trak(sizes: &[i32], tracks: &[(i32, &[i16])]) -> Vec<u8> {
+    let n = tracks.len();
+    let size_table = 12 + 8 + 8 * n;
+    let mut out = 0x0001_0000u32.to_be_bytes().to_vec();
+    out.extend(words(&[0, 12, 0, 0]));
+    out.extend(words(&[n as u16, sizes.len() as u16]));
+    out.extend((size_table as u32).to_be_bytes());
+    let values = size_table + 4 * sizes.len();
+    for (k, (track, _)) in tracks.iter().enumerate() {
+        out.extend((track << 16).to_be_bytes());
+        out.extend(words(&[256, (values + 2 * sizes.len() * k) as u16]));
+    }
+    for size in sizes {
+        out.extend((size << 16).to_be_bytes());
+    }
+    for (_, at) in tracks {
+        out.extend(at.iter().flat_map(|v| v.to_be_bytes()));
+    }
+    out
+}
+
+/// The tracking at a size is the normal track's (0), interpolated between
+/// the sizes the table lists, as HarfBuzz reads it; between two tracks
+/// either side of 0 where none is 0; the one track a table has.
+#[test]
+fn tracking_is_read_at_the_normal_track_and_the_texts_size() {
+    let table = trak(
+        &[12, 24],
+        &[(-1, &[50, 40]), (0, &[100, -100]), (1, &[150, 0])],
+    );
+    let at = Tracking::parse(&table).unwrap();
+    for (size, expected) in [(12.0, 100.0), (18.0, 0.0), (6.0, 100.0), (30.0, -100.0)] {
+        assert_eq!(at.at(size), expected, "at {size}");
+    }
+    let between = Tracking::parse(&trak(&[12], &[(-1, &[50]), (1, &[150])])).unwrap();
+    assert_eq!(between.at(12.0), 100.0);
+    let one = Tracking::parse(&trak(&[12], &[(-1, &[46])])).unwrap();
+    assert_eq!(one.at(17.0), 46.0);
+}
+
+/// A font with `trak` and `STAT` (Apple's SF fonts) widens each letter by
+/// its tracking at the text's size, but not a mark on it; one without
+/// `STAT` doesn't, as HarfBuzz doesn't.
+#[test]
+fn tracking_widens_each_grapheme_in_a_modern_font() {
+    let stat = words(&[1, 1, 8, 0, 0, 0, 0, 0]);
+    let tracked = |with_stat: bool| {
+        let mut tables = vec![
+            (b"GDEF", gdef()),
+            (b"trak", trak(&[10, 20], &[(0, &[100, 100])])),
+        ];
+        if with_stat {
+            tables.push((b"STAT", stat.clone()));
+        }
+        font(['X', '\u{301}'], tables)
+    };
+    // At 100 px a font unit is a tenth of a pixel: 80 px a letter, and 10
+    // px of tracking.
+    let modern = tracked(true);
+    assert_eq!(modern.measure("XX", 100.0).width, 180.0);
+    assert_eq!(
+        modern.measure("X\u{301}", 100.0).width,
+        90.0,
+        "one grapheme"
+    );
+    assert_eq!(tracked(false).measure("XX", 100.0).width, 160.0);
+}
