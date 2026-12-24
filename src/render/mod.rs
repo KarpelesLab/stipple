@@ -51,6 +51,7 @@ mod software;
 pub(crate) mod sprite;
 pub(crate) mod surface;
 mod text;
+pub(crate) mod words;
 
 pub use bidi::TextDirection;
 pub use blend::BlendMode;

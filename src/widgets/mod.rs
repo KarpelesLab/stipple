@@ -984,6 +984,23 @@ impl EditBuffer {
         self.text[start..i].chars().next().map(char_class)
     }
 
+    /// The word at `at` of `run`, a run of same-class chars: the run, or
+    /// for letters and digits the part of it between text written with
+    /// spaces and text written without ("USB" of "USBメモリ"; see
+    /// [`words`](crate::render::words)).
+    fn word_of_run(
+        &self,
+        class: CharClass,
+        run: std::ops::Range<usize>,
+        at: usize,
+    ) -> std::ops::Range<usize> {
+        if class == CharClass::Word {
+            crate::render::words::word_in(&self.text, run, at)
+        } else {
+            run
+        }
+    }
+
     /// The start of the word at or before `i`: skip whitespace backwards, then
     /// the run of same-class chars (a word, or a run of punctuation).
     fn word_left_of(&self, mut i: usize) -> usize {
@@ -991,9 +1008,11 @@ impl EditBuffer {
             i = self.prev_boundary(i).unwrap_or(0);
         }
         if let Some(class) = self.class_before(i) {
+            let end = i;
             while self.class_before(i) == Some(class) {
                 i = self.prev_boundary(i).unwrap_or(0);
             }
+            i = self.word_of_run(class, i..end, end).start;
         }
         i
     }
@@ -1005,9 +1024,11 @@ impl EditBuffer {
             i = self.next_boundary(i).unwrap_or(self.text.len());
         }
         if let Some(class) = self.class_after(i) {
+            let start = i;
             while self.class_after(i) == Some(class) {
                 i = self.next_boundary(i).unwrap_or(self.text.len());
             }
+            i = self.word_of_run(class, start..i, start).end;
         }
         i
     }
@@ -1015,8 +1036,9 @@ impl EditBuffer {
     /// The byte range `[start, end)` of the word (or run of punctuation, or of
     /// spaces) at byte `i`. A word touching `i` on either side wins over
     /// punctuation, and punctuation over spaces, so a click just past a word's
-    /// last letter still picks the word. Never spans a line break; empty when
-    /// `i` sits between two line breaks.
+    /// last letter still picks the word; of two words that touch at `i`
+    /// ("USB" and "メモリ"), the one that starts there. Never spans a line
+    /// break; empty when `i` sits between two line breaks.
     pub fn word_range_at(&self, i: usize) -> (usize, usize) {
         let i = self.snap(i);
         let sides = [self.class_after(i), self.class_before(i)];
@@ -1034,7 +1056,8 @@ impl EditBuffer {
         while self.class_after(end) == Some(class) {
             end = self.next_boundary(end).unwrap_or(self.text.len());
         }
-        (start, end)
+        let word = self.word_of_run(class, start..end, i);
+        (word.start, word.end)
     }
 
     /// Move the caret to the previous word start, clearing the selection.
@@ -2628,6 +2651,57 @@ mod tests {
         // Between two line breaks there is nothing to select.
         let n = EditBuffer::from_text("a\n\nb");
         assert_eq!(n.word_range_at(2), (2, 2));
+    }
+
+    #[test]
+    fn a_latin_word_in_text_without_spaces_is_a_word() {
+        // Chinese with a name in it: three words to Ctrl+Right, where the
+        // letters and ideographs were one run.
+        let text = "使用Rust编写 x";
+        let mut b = EditBuffer::from_text(text);
+        b.place_caret(0);
+        let mut stops = Vec::new();
+        for _ in 0..4 {
+            b.apply(&KeyInput::WordRight);
+            stops.push(&text[..b.caret()]);
+        }
+        assert_eq!(stops, ["使用", "使用Rust", "使用Rust编写", text]);
+        let mut back = Vec::new();
+        for _ in 0..4 {
+            b.apply(&KeyInput::WordLeft);
+            back.push(&text[b.caret()..]);
+        }
+        assert_eq!(back, ["x", "编写 x", "Rust编写 x", text]);
+        // A double-click takes the word it is in; where two meet, the one
+        // that starts there.
+        let (rust, end) = ("使用".len(), "使用Rust".len());
+        assert_eq!(b.word_range_at(rust + 2), (rust, end));
+        assert_eq!(b.word_range_at(rust), (rust, end));
+        assert_eq!(b.word_range_at(end), (end, "使用Rust编写".len()));
+        assert_eq!(b.word_range_at(3), (0, rust));
+        // Ctrl+Backspace and Ctrl+Delete take one of them.
+        b.place_caret("使用Rust编写".len());
+        b.apply(&KeyInput::DeleteWordBackward);
+        assert_eq!(b.text(), "使用Rust x");
+        b.place_caret(0);
+        b.apply(&KeyInput::DeleteWordForward);
+        assert_eq!(b.text(), "Rust x");
+        // Thai with a price in it, back from the end.
+        let thai = "ราคา100บาท";
+        let mut t = EditBuffer::from_text(thai);
+        let mut back = Vec::new();
+        for _ in 0..3 {
+            t.word_left();
+            back.push(&thai[t.caret()..]);
+        }
+        assert_eq!(back, ["บาท", "100บาท", thai]);
+        // Japanese by itself has no boundary a dictionary wouldn't find:
+        // one run, as before.
+        let mut j = EditBuffer::from_text("東京タワーに行きました。");
+        j.word_left();
+        j.word_left();
+        assert_eq!(j.caret(), 0);
+        assert_eq!(j.word_range_at(6), (0, j.text().len() - "。".len()));
     }
 
     #[test]

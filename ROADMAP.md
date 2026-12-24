@@ -679,7 +679,7 @@ the buffer onto the screen, and the declarative UI toolkit itself.
 | SVG (icons) | `oxideav-svg` |
 | Pixel conversion / blit prep | `oxideav-pixfmt` |
 | Loading system libraries at run time | `dlsym` (first-party; dldota underneath on fullrust) |
-| Unicode and CLDR data and algorithms (line breaking, grapheme clusters, plural rules) | `intl` (first-party, pure Rust; the copy `oxideav-scribe` uses) |
+| Unicode and CLDR data and algorithms (line breaking, grapheme clusters, word boundaries, plural rules) | `intl` (first-party, pure Rust; the copy `oxideav-scribe` uses) |
 | Windowing, input, IME, clipboard | **Stipple, hand-written per OS** |
 | Layout, reactivity, widgets, theming, animation | **Stipple** |
 
@@ -1768,7 +1768,10 @@ Most input only works on X11 today.
   macOS from `NSTextInputClient`. CI types dead keys and a compose sequence on
   X11 (`xdotool`) and Wayland (`wtype` under sway).
 - ✅ Undo and redo, word-wise movement and deletion, double-click to select a word
-  (triple-click selects the line). See [docs/text-editing.md](docs/text-editing.md).
+  (triple-click selects the line). A word in Latin letters or digits inside
+  Japanese, Chinese or Thai text is a word of its own (UAX #29's boundary,
+  from `intl`); the text around it, which only a dictionary divides, is one
+  run. See [docs/text-editing.md](docs/text-editing.md).
 - ✅ Right-to-left and bidirectional text, from `oxideav-scribe`'s bidi support:
   UAX #9 per paragraph (auto-detected or `Element::direction`), runs shaped in
   logical order and placed in visual order, Arabic joining, right-aligned and

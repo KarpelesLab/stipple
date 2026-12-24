@@ -153,6 +153,15 @@ A word is a run of letters and digits (in any script) and underscores; a run of
 punctuation counts as a word of its own, and whitespace separates words. Moving
 right stops at the end of a word, moving left at its start.
 
+Japanese, Chinese, Thai, Lao, Khmer and Myanmar are written without spaces, and
+there a run of letters is a whole clause: finding its words takes a dictionary,
+which Stipple doesn't have. A word in Latin letters or in digits inside such
+text is a word of its own ("Rust" in "使用Rust编写", "100" in "ราคา100บาท"): that
+boundary is UAX #29's, from the [`intl`](https://crates.io/crates/intl) crate
+(`src/render/words.rs`). A double-click in a `text_view` and the word a screen
+reader asks for (AT-SPI's word boundaries, UIA's `TextUnit_Word`) find the same
+words.
+
 ## Undo
 
 Typing a run of characters is one undo step, as is a run of Backspace or Delete

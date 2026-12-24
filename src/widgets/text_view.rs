@@ -458,7 +458,13 @@ impl TextView {
         // letter before it: the word ends after its last letter's cluster.
         let start = grapheme::floor_boundary(text, start);
         let end = grapheme::ceil_boundary(text, end);
-        self.select(LinePos::new(c.line, start), LinePos::new(c.line, end));
+        // And a run of letters may be two words, one of them written
+        // without spaces ("USBメモリ"): the one the caret is in.
+        let word = crate::render::words::word_in(text, start..end, c.byte);
+        self.select(
+            LinePos::new(c.line, word.start),
+            LinePos::new(c.line, word.end),
+        );
     }
 
     /// Move the selection's end by a key (Shift+arrows, Shift+Home/End).
@@ -1270,6 +1276,21 @@ mod tests {
         v.pointer(LinePos::new(0, 2), false);
         v.select_word();
         assert_eq!(v.selected_text().as_deref(), Some("cafe\u{301}"));
+    }
+
+    #[test]
+    fn a_double_click_takes_a_latin_word_out_of_japanese() {
+        let line = "USBメモリを e\u{301}";
+        let word = |byte: usize| {
+            let mut v = TextView::from_text(line);
+            v.pointer(LinePos::new(0, byte), false);
+            v.select_word();
+            v.selected_text()
+        };
+        assert_eq!(word(1).as_deref(), Some("USB"));
+        assert_eq!(word(6).as_deref(), Some("メモリを"));
+        // Where the two meet: the one that starts there.
+        assert_eq!(word(3).as_deref(), Some("メモリを"));
     }
 
     #[test]

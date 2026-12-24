@@ -418,7 +418,9 @@ fn class(c: char) -> Class {
 
 /// Where `text`'s units start, in order, with `len` at the end: a word
 /// starts where a run of letters or of punctuation begins (its spaces belong
-/// to the word before), a line after each newline.
+/// to the word before) and where a run of letters passes between text
+/// written with spaces and text written without (see
+/// [`words`](crate::render::words)), a line after each newline.
 ///
 /// A character (`TextUnit_Character`) is a grapheme cluster, what the caret
 /// steps by: Narrator reading by character, or a client moving a range's
@@ -439,6 +441,14 @@ pub(crate) fn boundaries(text: &[char], unit: Unit) -> Vec<usize> {
     let mut out = boundaries_by_code_point(text, unit);
     if let Some(clusters) = clusters {
         out.retain(|x| clusters.binary_search(x).is_ok());
+        if unit == Unit::Word {
+            // A run of letters is two words where text written with
+            // spaces meets text written without ("USBメモリ"), as it is to
+            // the caret.
+            out.extend(crate::render::words::divisions(text, &clusters));
+            out.sort_unstable();
+            out.dedup();
+        }
     }
     out
 }
@@ -967,6 +977,20 @@ mod tests {
         assert_eq!(expand(&w, 11, ch), (10, 12));
         // Plain text is a code point each, as before.
         assert_eq!(boundaries(&chars("abc"), ch), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_latin_word_in_text_without_spaces_is_a_word() {
+        // "USB" and "メモリ" are two words, as to the caret; the space
+        // after them goes with the second.
+        let t = chars("USBメモリ x");
+        assert_eq!(boundaries(&t, Unit::Word), [0, 3, 7, 8]);
+        assert_eq!(expand(&t, 1, Unit::Word), (0, 3));
+        assert_eq!(enclosing(&t, 4, Unit::Word), (3, 7));
+        assert_eq!(move_range(&t, (0, 3), Unit::Word, 1), ((3, 7), 1));
+        // Japanese by itself is one word, and so is Latin.
+        assert_eq!(boundaries(&chars("東京タワーに行く"), Unit::Word), [0, 8]);
+        assert_eq!(boundaries(&chars("caf\u{e9} noir"), Unit::Word), [0, 5, 9]);
     }
 
     #[test]

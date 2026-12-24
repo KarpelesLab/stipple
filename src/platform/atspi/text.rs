@@ -85,12 +85,26 @@ fn range_at(chars: &[char], edges: &[usize], offset: usize, unit: Unit) -> (usiz
     let ceil = |i: usize| edges[edges.partition_point(|&e| e < i).min(edges.len() - 1)];
     // An offset inside a cluster stands for the cluster (its first code
     // point says what kind of character it is).
-    let (start, end) = units_at(chars, floor(offset.min(chars.len())), unit);
+    let at = floor(offset.min(chars.len()));
+    let (start, end) = units_at(chars, at, unit);
     if start == end {
-        (start, end)
-    } else {
-        (floor(start), ceil(end))
+        return (start, end);
     }
+    let (mut start, mut end) = (floor(start), ceil(end));
+    if matches!(unit, Unit::Word | Unit::WordAndSpace) {
+        // A run of letters is two words where text written with spaces
+        // meets text written without ("USBメモリ"), as it is to the caret:
+        // the one the offset is in.
+        let inside = edges.partition_point(|&e| e < start)..edges.partition_point(|&e| e <= end);
+        for word_end in crate::render::words::divisions(chars, &edges[inside]) {
+            if word_end > at {
+                end = word_end;
+                break;
+            }
+            start = word_end;
+        }
+    }
+    (start, end)
 }
 
 /// [`range_at`], by code points alone.
@@ -385,6 +399,43 @@ mod tests {
         assert_eq!(
             text_at("", 0, BOUNDARY_WORD_START, Which::At),
             ("".into(), 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_latin_word_in_text_without_spaces_is_a_word() {
+        // "USB" and "メモリ" are two words, as to the caret; the space
+        // after them goes with the second.
+        let t = "USBメモリ です";
+        assert_eq!(string_at(t, 1, GRANULARITY_WORD), ("USB".into(), 0, 3));
+        assert_eq!(string_at(t, 4, GRANULARITY_WORD), ("メモリ".into(), 3, 6));
+        assert_eq!(
+            text_at(t, 0, BOUNDARY_WORD_START, Which::At),
+            ("USB".into(), 0, 3)
+        );
+        for offset in [3, 5, 6] {
+            assert_eq!(
+                text_at(t, offset, BOUNDARY_WORD_START, Which::At),
+                ("メモリ ".into(), 3, 7)
+            );
+        }
+        // Reading on by word, and back.
+        assert_eq!(
+            text_at(t, 1, BOUNDARY_WORD_START, Which::After),
+            ("メモリ ".into(), 3, 7)
+        );
+        assert_eq!(
+            text_at(t, 4, BOUNDARY_WORD_START, Which::Before),
+            ("USB".into(), 0, 3)
+        );
+        assert_eq!(
+            text_at(t, 4, BOUNDARY_WORD_START, Which::After),
+            ("です".into(), 7, 9)
+        );
+        // Japanese by itself is one word.
+        assert_eq!(
+            string_at("東京タワーに行く", 3, GRANULARITY_WORD),
+            ("東京タワーに行く".into(), 0, 8)
         );
     }
 
