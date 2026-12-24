@@ -738,10 +738,8 @@ jobs:
       # have Arabic, Hebrew, Greek, Cyrillic, Armenian and Georgian, Noto
       # Sans CJK (fonts-noto-cjk) Japanese, Chinese and Korean; the other
       # scripts are skipped where the runner has no font for them, and
-      # reported, not required, where it has. Non-blocking until its first
-      # green run.
+      # reported, not required, where it has.
       - name: Text in every script through the system's fonts
-        continue-on-error: true
         run: |
           ./target/release/examples/fontdemo --scripts \
             --scripts-require arabic,hebrew,greek,cyrillic,armenian,georgian,japanese,chinese,korean \
@@ -3922,9 +3920,8 @@ jobs:
       # CJK punctuation one em wide and inked inside its advance, CJK
       # wrapping, U+200B; Thai and Lao marks on their consonant; Arabic
       # joined (#108, #109, #110). Every script is required: Windows 10 and
-      # 11 ship a font for each. Non-blocking until its first green run.
+      # 11 ship a font for each.
       - name: Text in every script through the system's fonts
-        continue-on-error: true
         shell: bash
         run: |
           mkdir -p visual_output

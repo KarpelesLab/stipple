@@ -136,7 +136,9 @@ asset, six weights, no bold: Semibold is drawn for it) and Apple SD Gothic
 Neo, each drawing `骨` and full-width punctuation. In the iOS 26.3
 simulator the same, but for Chinese: its PingFang is in `hvgl` alone, so
 the `cjk` family is Hiragino Sans, whose Han characters are drawn the
-Japanese way. Windows' names have not been run.
+Japanese way. On Windows (CI's Windows Server runner, in English) the `cjk`
+family is Microsoft YaHei, the first of the order with no CJK language; the
+names chosen by language have not been run there.
 Where the `cjk` family has no Hangul (Hiragino, Yu Gothic), the system fallbacks add a
 Korean family after it (Apple SD Gothic Neo, Malgun Gothic, Noto Sans CJK KR,
 Nanum Gothic).
@@ -215,7 +217,15 @@ How this was checked:
   Core Text's files and the system font, that a script is drawn from the
   file of Core Text's pick, and the `cjk` families; they pass in the
   simulator too. A failure of the Core Text lookup leaves the search.
-- Windows: compiled, not run.
+- Windows: CI's `fontdemo --scripts` (see [Trying it](#trying-it)), on
+  the Windows Server runner's fonts, draws the 23 scripts through Segoe UI
+  and the search: Segoe UI for Arabic, Hebrew, Greek, Cyrillic, Armenian
+  and Georgian, Ebrima for Ethiopic, Nirmala UI for the Indic scripts and
+  Sinhala, Leelawadee UI for Thai, Lao and Khmer, Myanmar Text, Microsoft
+  YaHei for Japanese and Chinese, Malgun Gothic for Korean. Every letter is
+  a glyph, and the checks of CJK punctuation and wrapping, Thai and Lao
+  marks and Arabic joining pass. Whether an Indic cluster is shaped there
+  as a reference shaper shapes it isn't checked.
 
 ## Bold, italic and other weights
 
@@ -413,8 +423,8 @@ script no font has is skipped and one that has a font is checked and
 reported. CI runs it on Windows and macOS requiring every script, and on X11
 requiring the ones that job's fonts cover (Arabic, Hebrew, Greek, Cyrillic,
 Armenian and Georgian from Liberation Sans and DejaVu Sans; Japanese,
-Chinese and Korean from Noto Sans CJK). None of the three steps blocks the
-build until it has passed once.
+Chinese and Korean from Noto Sans CJK). The Windows and X11 steps block the
+build; the macOS one doesn't until it has passed once in CI.
 
 ## Ligatures and color glyphs
 
