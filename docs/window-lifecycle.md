@@ -617,12 +617,10 @@ for attention and counts the bells in the badge on the app's icon; while
   destroys its own scene session (`requestSceneSessionDestruction:`, the
   path a swipe-away in the app switcher takes): the save as it goes is
   declined, the file is gone while it still runs, and the next launch
-  restores nothing (reported, not required until it passes). The first run
-  failed: UIKit took the request without error but never reported a
-  discard, the next launch connected the same session identifier and
-  restored the saved state, so the backend now drops the state on the
-  request itself, and the step no longer requires a new identifier or a
-  discard (both are logged). A real swipe in the app switcher
+  restores nothing (required). UIKit takes the request without reporting a
+  discard, and the next launch may connect the same session identifier, so
+  the backend drops the state on the request itself; the step doesn't
+  require a new identifier or a discard (both are logged). A real swipe in the app switcher
   isn't scripted: the simulator has no way to drive it short of XCUITest. The recognizer and the saved state's file
   are unit-tested on every host, as is the swipe in front of an `App`.
 - **Web** (headless Chrome): `webdemo`'s `index.html#restore` clicks its
