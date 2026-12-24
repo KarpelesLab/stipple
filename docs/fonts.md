@@ -446,13 +446,18 @@ macOS gives file names and some input methods type, is drawn with the
 font's `é`, and `e` U+0302 U+0323 with its `ệ`; in a font whose `GPOS`
 places no Hebrew marks (Liberation Sans and Serif) a pointed letter is
 drawn with its presentation form (`שׁ` as U+FB2A), which Unicode leaves out
-of composition. The vowel signs of the Indic scripts, Khmer and Sinhala
+of composition. The marks a letter's decomposition brings in are ordered
+and composed too, in text that has no other mark, as HarfBuzz 15.2 does
+(8.3 left them as they came): `ờ` in a font that lacks it and `ơ` (Avenir)
+is drawn as `ò` and a horn, the grave composing past the horn, whose class
+is lower. The vowel signs of the Indic scripts, Khmer and Sinhala
 written in two parts are split into the parts the font has (`ো` as
 `ে` `া`, `ෝ` as `ෙ` `ා` `්`), and not joined again. Conjoining jamo (ᄀ ᅡ ᆨ)
 are composed into their syllable (각) where the font has it. Each letter is
 normalized for the face of the chain that draws it: a precomposed letter
 with no mark after it is drawn whole by the first face that has it, and
-decomposed only where no face has it but one has its parts. A font shaped
+decomposed only where no face has it but one has its parts (`ř` in Noto
+Sans CJK, as `r` and a caron). A font shaped
 with `morx` is normalized as HarfBuzz normalizes it, as Latin (no jamo
 composed, no vowel sign split), but for its Hebrew presentation forms,
 which are the glyphs its `morx` ligatures give. Unicode 17's canonical

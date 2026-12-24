@@ -25,6 +25,11 @@ latin-combining: Ame\u{301}lie Zoe\u{308} n\u{303} a\u{30A} Vie\u{323}\u{302}t
 # Accents no composed glyph exists for: marks on their base.
 latin-stacked: q\u{323}\u{307} x\u{304}\u{301} w\u{31B}
 
+# Letters the font lacks drawn by their parts: Noto Sans CJK has no Czech
+# or Polish letter with an accent.
+[NotoSansCJK-Regular.ttc:0 NotoSansCJK-Regular.ttc:1 NotoSerifCJK-Regular.ttc:0]
+latin-parts: Dvořák, Čapek, Łódź, Ćma, Žižkov
+
 # Greek and Cyrillic.
 [DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]
 greek: Καλημέρα κόσμε, ταχίστη αλώπηξ

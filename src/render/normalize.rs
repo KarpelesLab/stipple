@@ -15,6 +15,12 @@
 //!    leaves out of composition (`שׁ` as U+FB2A). Not the vowel signs the
 //!    first round split.
 //!
+//! The marks a letter's decomposition brings in are ordered and composed
+//! too, in text that had none: `ờ` in a font without it nor `ơ` is `o`,
+//! the horn and the grave, then `ò` and the horn, the grave composing past
+//! the horn, whose class is lower (HarfBuzz 15.2; 8.3 left such a letter
+//! decomposed, unless the text had a mark somewhere).
+//!
 //! Conjoining Hangul jamo are composed into their syllable where the font
 //! has it (HarfBuzz's Hangul shaper, which doesn't normalize otherwise).
 //!
@@ -440,6 +446,13 @@ pub(super) fn normalize<F: Fonts>(
         }
         i = end;
     }
+    // A letter decomposed in text with no mark brings marks in, which are
+    // ordered and composed as any (HarfBuzz since 15.2; 8.3 left them as
+    // they came, so that a letter's glyphs hung on marks elsewhere in the
+    // text).
+    if n.out.len() != chars.len() {
+        all_simple = false;
+    }
     if !all_simple {
         // Second round: the marks after each letter put in order.
         let mut i = 0;
@@ -500,6 +513,12 @@ pub(super) fn normalize<F: Fonts>(
     let out = n.out;
     let changed = out.len() != chars.len() || out.iter().zip(chars).any(|(o, &c)| o.c != c);
     changed.then(|| out.into_iter().map(|o| o.c).collect())
+}
+
+/// Whether `c` decomposes, so that a font that lacks it may draw it by its
+/// parts (see [`normalize`]).
+pub(super) fn decomposes(c: char) -> bool {
+    may_decompose(c) && unicode_decompose(c).is_some()
 }
 
 /// Whether `c` may have a decomposition, by a look at its code point: not
@@ -997,5 +1016,25 @@ mod tests {
             ),
             "가"
         );
+    }
+
+    /// A letter decomposed for a font that lacks it, in text with no mark,
+    /// is composed again as far as the font has the parts, as HarfBuzz 15.2
+    /// does: `ờ` is `ò` and the horn, the grave composing past the horn.
+    #[test]
+    fn a_letter_decomposed_in_text_without_marks_is_composed_again() {
+        let latin = || vec![("Mio\u{31B}\u{300}ò", false)];
+        assert_eq!(norm("Mờ", Script::Latin, latin()), "Mò\u{31B}");
+        assert_eq!(norm("Mời", Script::Latin, latin()), "Mò\u{31B}i");
+        // And ordered: SHIN with DAGESH and SHIN DOT, the dot first.
+        let hebrew = vec![("\u{5E9}\u{5BC}\u{5C1}", true)];
+        assert_eq!(
+            norm("\u{FB2C}", Script::Hebrew, hebrew),
+            "\u{5E9}\u{5C1}\u{5BC}"
+        );
+        // NNNA, split by the Indic shaper, composed again where the font
+        // has it.
+        let nnna = vec![("\u{928}\u{93C}\u{929}", false)];
+        assert_eq!(norm("\u{929}", Script::Devanagari, nnna), "\u{929}");
     }
 }

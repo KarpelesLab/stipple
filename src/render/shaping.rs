@@ -1513,6 +1513,8 @@ fn maps_alone(c: char) -> bool {
 /// alone](maps_alone): each from the first face that has it (the
 /// primary's `.notdef` if none does). That is what the chain's own mapping
 /// gives such text, without the positioning pass that comes with it.
+/// `None` too for a letter no face has that [is drawn by its
+/// parts](normalize::decomposes) (`ř` in Noto Sans CJK, as `r` and a caron).
 fn simple_mapping(chain: &FaceChain, text: &str) -> Option<Vec<(u16, u16)>> {
     if !text.chars().all(maps_alone) {
         return None;
@@ -1529,6 +1531,9 @@ fn simple_mapping(chain: &FaceChain, text: &str) -> Option<Vec<(u16, u16)>> {
                 Ok(_) => {}
                 Err(_) => return None,
             }
+        }
+        if found == (0, 0) && normalize::decomposes(ch) {
+            return None;
         }
         out.push(found);
     }
