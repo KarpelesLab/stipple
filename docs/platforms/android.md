@@ -7,6 +7,11 @@ lacks. There is no dependency on the `ndk` or `android-activity` crates. The
 few Java classes a `NativeActivity` lacks (see [Run-time classes](#run-time-classes))
 are written by the backend itself, as a dex file, when the app starts.
 
+The oldest release it's run on is Android 7.0 (API 24), `cargo-stipple`'s
+default `min-sdk` (see [Android 7](#android-7) for what was checked there).
+What needs a newer release says so where it's described. `min-sdk` can be
+set as low as 21, but no run below API 24 is recorded here.
+
 ## The entry point
 
 Android calls the library's `ANativeActivity_onCreate` on its main thread.
@@ -175,8 +180,8 @@ accessibility services to a view's `AccessibilityNodeProvider`; a
 `NativeActivity` has neither. Rather than ship Java, the backend assembles
 a few tiny classes into a dex file at start-up (`stipple::platform::dex`, a
 hand-written writer) and loads them with `InMemoryDexClassLoader` (Android 8
-and later; before, `DexClassLoader` from a file in the app's private
-storage):
+and later; before, `DexClassLoader` from a file in the app's code cache, see
+[Android 7](#android-7)):
 
 - `org.stipple.android.HostView`, a `View` added on top of the activity's
   content. It draws nothing and takes no input of its own (the native input
@@ -230,6 +235,62 @@ bytecode is each constructor's call to its superclass's. It runs on the main
 queue. If loading fails (logged as `stipple: no host view`), the app runs as
 before: keys only, no accessibility. `adb logcat -s stipple` shows
 `stipple: host view installed` when it works.
+
+### Android 7
+
+Android 7.0 and 7.1 (API 24 and 25) have no `InMemoryDexClassLoader`. There
+each dex is written under `Context.getCodeCacheDir()`, as
+`code_cache/stipple/classes.dex` (and `network.dex`), and loaded with
+`DexClassLoader`, whose `optimizedDirectory` is `code_cache/stipple/opt/`.
+The first start compiles each (`dex2oat`, 25 to 50 ms each on the emulator);
+later starts load what it wrote, and a file that's missing, stale or damaged
+is made again. Android empties the code cache when the app or the system is
+updated, and backups leave it out.
+
+The two directories must differ. Android 7's runtime names its compiled
+output after the dex file (`opt/classes.dex`), and up to Stipple 0.0.11 both
+were the app's `files` directory: the runtime created its output over the
+dex, `dex2oat` read an empty file (`Failed to read magic number from dex
+file`, then `Failed execv(/system/bin/dex2oat ...`), the runtime removed the
+output it couldn't make, and no class loaded (`can't load
+Lorg/stipple/android/HostView;`). So there was no host view (input
+connection, accessibility), no network watch, and no results fragment: a
+permission request or an activity started for a result was answered at once,
+without asking.
+
+Checked on local API 24 and API 25 emulators (`default`, x86_64, December
+2026), where the old build fails as above and the new one logs `host view
+installed` and `network callback registered`:
+
+- `test-on-device.sh` with `STIPPLE_ANDROID_QUICK=1` passes (the tap, the
+  accessibility nodes, Back, the lifecycle and the memory trim, scheduled
+  notifications). Its orientation and keep-awake checks don't find their
+  lines in Android 7's `dumpsys`, which prints the window's flags as a
+  number (`fl=#81810180`, `FLAG_KEEP_SCREEN_ON` among them); they aren't
+  fatal.
+- Typing, by the full script's steps run by hand: the input connection is
+  created, its self-test leaves `Stipple日本!` in the field, and the barcode
+  field's Done key submits it.
+- `examples/intentresult/test-on-device.sh` passes every part: the VPN
+  consent dialog comes up, Cancel is 0, and OK after the activity was
+  recreated under it is -1.
+- A permission prompt: `cameraview`'s *Allow the camera* brings up the
+  system's dialog, and its Allow reaches the callback as `Granted`.
+- The network, by `test-network.sh`'s steps run by hand, since `svc wifi` and
+  `svc data` need root on Android 7 (`adb shell su 0 svc wifi disable` on
+  the emulator): Wi-Fi off is cellular, metered, a new generation; mobile
+  data off too is offline; Wi-Fi on again is Wi-Fi. Android 7's Data Saver
+  only exempts the app in front if it holds `android.permission.INTERNET`,
+  which androiddemo doesn't: over mobile data it's cut off, and reported
+  offline. With the permission added (tried on API 25) it stays online with
+  `constrained=true`, as on later releases.
+
+Not run on Android 7: `test-input.sh` (its drags use `adb shell input
+motionevent`, which Android 7 doesn't have; one slow `input swipe` from the
+greeting gave the same `lifted drag started` and `drop read` lines as on API
+34), the rest of the full `test-on-device.sh` (the pickers, process death),
+`test-services.sh`, `test-drag-apps.sh`, the camera itself (the emulator
+lists no lens there), and a real device.
 
 ## The app's own Java classes
 
@@ -851,7 +912,8 @@ of is 0; the dialog agreed to after the font scale changed under it (which
 recreates the activity, as its manifest leaves `fontScale` out of
 `configChanges`) is -1, heard by the callback through the new activity; and
 `prepare` returns `null` afterwards. CI runs it on the API 34, 33 and 30
-emulators, not blocking yet.
+emulators, not blocking yet; it also passed on local API 24 and 25 emulators
+(see [Android 7](#android-7)).
 
 ## Building
 
@@ -1082,7 +1144,9 @@ there for longer.
 CI runs it on x86_64 emulators (the `visual-android` job): everything on
 API 34, and the quick checks on API 33 (`OnBackInvokedCallback` without
 progress) and API 30 (the Back key and `onBackPressed`), each with
-`hw.mainKeys=no`. By hand:
+`hw.mainKeys=no`. CI has no Android 7 emulator: the quick checks passed on
+local API 24 and 25 ones (`system-images;android-24;default;x86_64` and
+`android-25`'s), see [Android 7](#android-7). By hand:
 
 ```sh
 avdmanager create avd -n stipple -k "system-images;android-34;google_apis;x86_64" -d pixel_6

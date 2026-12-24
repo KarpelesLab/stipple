@@ -1653,7 +1653,9 @@ Most input only works on X11 today.
   assembled at run time by a hand-written dex writer (`platform::dex`: every
   method `native` and bound with `RegisterNatives`, the constructors two
   instructions) and loaded with `InMemoryDexClassLoader` (`DexClassLoader`
-  from a file before Android 8). `setComposingText` / `commitText` /
+  from a file in the app's code cache on Android 7, API 24 and 25, the
+  oldest it's run on: checked on emulators of both).
+  `setComposingText` / `commitText` /
   `finishComposingText` / `deleteSurroundingText[InCodePoints]` /
   `setSelection` feed `Event::Ime`. `setComposingRegion` marks an existing
   word without deleting it until an edit replaces it. Ranges cutting a
