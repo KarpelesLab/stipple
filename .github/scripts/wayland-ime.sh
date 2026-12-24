@@ -155,9 +155,7 @@ check 'textinput: text="" preedit=Some("ni' "$log"
 check 'textinput: text="你好" preedit=None' "$log"
 # The field's text and caret reach the input method (set_surrounding_text,
 # relayed by sway); fcitx5 logs the protocol at this verbosity.
-grep -qF 'surrounding_text("你好", 6, 6)' "$out/fcitx5-pinyin.log" \
-  && echo 'ok: the input method saw the surrounding text' \
-  || echo "::warning::fcitx5's log shows no surrounding text 你好"
+check 'surrounding_text("你好", 6, 6)' "$out/fcitx5-pinyin.log"
 
 # --- 3. Hangul ---------------------------------------------------------------
 start_fcitx hangul "$out/fcitx5-hangul.log"

@@ -383,8 +383,7 @@ engine:
   Escape must cancel the preedit `か` without committing anything.
 - *Pinyin* (fcitx5-chinese-addons): `nihao` shows the syllables `ni hao` as
   the preedit, and Space must commit `你好`. fcitx5's protocol log must show
-  the field's text and caret reaching it (`surrounding_text("你好", 6, 6)`;
-  a warning if not).
+  the field's text and caret reaching it (`surrounding_text("你好", 6, 6)`).
 - *Hangul* (fcitx5-hangul, dubeolsik): `gksrmf` must compose `ㅎ`, `하`, `한`,
   commit `한` when the next syllable starts, compose `글`, and Space must
   commit it.

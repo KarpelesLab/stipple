@@ -2751,14 +2751,14 @@ jobs:
 
           # --- frame pacing: wl_surface.frame paces an animation at the
           # headless output's 60 Hz; idle, the app presents nothing and its
-          # loop never wakes. Not yet seen passing under headless sway, so it
-          # warns instead of failing the job. ---
+          # loop never wakes. ---
           cargo build --release --example framepacing
           STIPPLE_DEBUG_FRAMES=1 timeout 30 ./target/release/examples/framepacing 2>&1 | tee visual_output/wl-framepacing.log || true
           if grep -q 'framepacing: ok' visual_output/wl-framepacing.log && grep -q 'from the display (wl_surface.frame)' visual_output/wl-framepacing.log; then
             echo "ok: frame pacing under sway"
           else
-            echo "::warning::frame pacing under sway didn't pass (see wl-framepacing.log)"
+            echo "::error::frame pacing under sway didn't pass (see wl-framepacing.log)"
+            exit 1
           fi
 
           # --- canvas: only the invalidated rows are re-rasterized. ---
@@ -2799,7 +2799,7 @@ jobs:
           sleep 1
 
           # --- transparency: the glass window's background lets the (black)
-          # output show through at 0%, not at 100%. A warning for now. ---
+          # output show through at 0%, not at 100%. ---
           for o in 0 100; do
             ./target/release/examples/glass --opacity $o > visual_output/wl-glass-$o.log 2>&1 &
             WIN_PID=$!
@@ -2814,7 +2814,8 @@ jobs:
           if [ -n "$clear" ] && [ "$clear" != "$solid" ]; then
             echo "ok: the transparent window shows what is behind it"
           else
-            echo "::warning::the transparent window looked the same at 0% and 100% under sway"
+            echo "::error::the transparent window looked the same at 0% and 100% under sway"
+            exit 1
           fi
 
           # --- input: type into the textinput field via wtype (virtual
@@ -7794,7 +7795,7 @@ jobs:
           t = json.load(open(sys.argv[1]))
           sys.exit(0 if any(n.get("name") == "Stipple lifecycle" and n.get("urgent") for n in walk(t)) else 1)' visual_output/tree.json
           then echo "sway marked the window urgent"
-          else echo "::warning::sway did not mark the window urgent after xdg-activation"
+          else echo "::error::sway did not mark the window urgent after xdg-activation"; exit 1
           fi
           kill "$OTHER"
           sleep 2
@@ -8019,7 +8020,8 @@ jobs:
             grep -q "stipple-readback caption=Preferences modal=true transient=true" visual_output/compositor-app.log
             echo "KWin treats Preferences as a modal transient"
           elif [ "${{ matrix.compositor }}" = kwin ]; then
-            echo "::warning::KWin's script printed nothing to read back"
+            echo "::error::KWin's script printed nothing to read back"
+            exit 1
           fi
 
       - name: Stop ${{ matrix.compositor }}

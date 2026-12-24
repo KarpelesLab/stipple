@@ -573,9 +573,8 @@ for attention and counts the bells in the badge on the app's icon; while
   content's minimum is raised to it (required).
 - **Wayland** (headless sway): the window asks for and gets server-side
   decorations; focus moves to another window and back (`activated`);
-  `swaymsg kill` (`xdg_toplevel.close`) is cancelled, then confirmed. Whether
-  sway marks the window urgent after the activation request is reported, not
-  required.
+  `swaymsg kill` (`xdg_toplevel.close`) is cancelled, then confirmed; sway
+  must mark the window urgent after the activation request (required).
 - **Wayland client-side decorations** (headless Weston, which has no
   decoration manager): the app presents a decorated buffer of the expected
   size, and a screenshot is kept. The buttons, moving and resizing aren't

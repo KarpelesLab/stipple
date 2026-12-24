@@ -454,9 +454,8 @@ blank cursor itself isn't looked at). Wayland, Windows and macOS are
 build-checked only.
 
 CI runs `glass` at 0% and 100% background opacity and checks that the
-background changes. This check is required on Windows and under Xvfb
-with `xcompmgr`. Under sway a mismatch raises a warning. Blur has been
-checked by hand on macOS only.
+background changes, on Windows, under Xvfb with `xcompmgr` and under sway
+(required). Blur has been checked by hand on macOS only.
 
 CI also compares a background pixel drawn by the CPU and GPU renderers.
 OpenGL ES and Vulkan matched the CPU on Linux and Android. Direct3D 11

@@ -1081,10 +1081,10 @@ and the game runs at about 50.
 An idle app logs nothing. The `framepacing` example animates for three
 seconds, then idles for three, and checks the presents came at roughly the
 display's rate and that the idle app presented nothing and never woke. CI
-runs it on Xvfb (CPU, and in `visual-gpu-present` with Vulkan on lavapipe
-and GLES on llvmpipe), under headless sway (CPU) and under sway on `vkms`
-(Vulkan and GLES through `dma-buf`s), and on Windows (CPU and Direct3D
-11) and macOS (CPU and Metal). Run locally on
+requires it on Xvfb (CPU, and in `visual-gpu-present` with Vulkan on
+lavapipe and GLES on llvmpipe), under headless sway (CPU) and under sway on
+`vkms` (Vulkan and GLES through `dma-buf`s), on Windows (CPU and Direct3D
+11) and on macOS (CPU and Metal). Run locally on
 Xvfb with the CPU, GLES and Vulkan: 60 presents a second from Present, none
 and no wakeups idle.
 
