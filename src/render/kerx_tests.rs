@@ -174,7 +174,6 @@ fn gdef() -> Vec<u8> {
 const ALONE: Layout = Layout {
     gsub: false,
     gpos: false,
-    morx: false,
 };
 
 fn font(chars: [char; 2], tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Font {
@@ -274,8 +273,9 @@ fn kerx_is_read_instead_of_kern() {
 
 /// In a font with `GSUB` and `GPOS`, `GPOS` kerns where it has a `kern`
 /// feature, and `kerx` kerns alongside its other features where it hasn't;
-/// in a font with `GPOS` but no `GSUB`, `kerx` kerns in its place; in one
-/// with `GSUB` and `morx`, it doesn't.
+/// in a font with `GPOS` but no `GSUB`, `kerx` kerns in its place; and in
+/// one with `GSUB` and `morx` too, which is shaped with `morx` and not
+/// `GSUB`.
 #[test]
 fn kerx_and_gpos_as_harfbuzz_picks() {
     let kerx = || (b"kerx", kerx(&[(0, 0, format0(&[(1, 2, -100)]))]));
@@ -310,20 +310,18 @@ fn kerx_and_gpos_as_harfbuzz_picks() {
         advances(&no_gsub, "XYX"),
         [(1, 700.0), (2, 800.0), (1, 800.0)]
     );
-    // With `morx` as well as `GSUB`, the font is shaped with `GSUB` and
-    // `GPOS` alone: its `kerx` is for its `morx`.
-    let table = kerx().1;
-    let both = Layout {
-        gsub: true,
-        gpos: true,
-        morx: true,
-    };
-    assert!(Kerx::parse(&table, 3, both, None).is_none());
-    let morx_alone = Layout {
-        gsub: false,
-        ..both
-    };
-    assert!(Kerx::parse(&table, 3, morx_alone, None).is_some());
+    // A `morx` table of no chains: version 2, unused, a count of 0.
+    let morx = (b"morx", words(&[2, 0, 0, 0]));
+    let with_morx = font(
+        ['X', 'Y'],
+        vec![
+            kerx(),
+            (b"GSUB", gsub()),
+            (b"GPOS", gpos_pair(b"kern", 1, 2, -200)),
+            morx,
+        ],
+    );
+    assert_eq!(advances(&with_morx, "XY"), [(1, 700.0), (2, 800.0)]);
 }
 
 /// Pairs are looked up in the order the glyphs are drawn: in Hebrew, the
@@ -721,5 +719,83 @@ fn apple_fonts_are_kerned_as_core_text_kerns_them() {
         };
         let got: Vec<f32> = advances(&font, text).iter().map(|g| g.1).collect();
         assert_eq!(got, expected, "{path} face {face}: {text}");
+    }
+}
+
+/// Apple's fonts shaped with `morx` and kerned with `kerx` or Apple's
+/// `kern`, as Core Text shapes them (macOS 26): each glyph's id and advance
+/// in the text's order, at the font's units per em. Geeza Pro's letters
+/// join through its `morx` and its `kern` state machine kerns them; Kannada
+/// MN, which has `GSUB` too, puts in a glyph with its insertion subtable;
+/// Raanana forms a lamed with its holam; Thonburi draws น้ำ as one glyph;
+/// Apple Chancery's classes are in a `kern` table of format 2. Skipped
+/// where the fonts aren't installed.
+#[test]
+fn apple_fonts_are_shaped_as_core_text_shapes_them() {
+    /// A font file, its face, a text and each glyph's id and advance.
+    type Case = (&'static str, u32, &'static str, &'static [(u16, f32)]);
+    let cases: &[Case] = &[
+        (
+            "/System/Library/Fonts/GeezaPro.ttc",
+            0,
+            "مرحبا",
+            &[
+                (345, 971.0),
+                (273, 902.0),
+                (261, 1157.0),
+                (244, 656.0),
+                (241, 647.0),
+            ],
+        ),
+        (
+            "/System/Library/Fonts/Supplemental/Kannada MN.ttc",
+            0,
+            "ಕೊ",
+            &[(359, 1030.0), (561, 0.0), (176, 1375.0)],
+        ),
+        (
+            "/System/Library/Fonts/Supplemental/Raanana.ttc",
+            0,
+            "אֱלֹהִים",
+            &[
+                (127, 1126.0),
+                (122, 0.0),
+                (104, 856.0),
+                (131, 1069.0),
+                (114, 0.0),
+                (136, 588.0),
+                (140, 1178.0),
+            ],
+        ),
+        (
+            "/System/Library/Fonts/Supplemental/Thonburi.ttc",
+            0,
+            "น้ำ",
+            &[(1092, 2914.0)],
+        ),
+        (
+            "/System/Library/Fonts/Supplemental/Apple Chancery.ttf",
+            0,
+            "AVA ro",
+            &[
+                (36, 1394.0),
+                (57, 1444.0),
+                (36, 1469.0),
+                (3, 569.0),
+                (85, 823.0),
+                (82, 878.0),
+            ],
+        ),
+    ];
+    for &(path, face, text, expected) in cases {
+        let Some(font) = system_face(path, face) else {
+            eprintln!("skipping: no face {face} of {path}");
+            continue;
+        };
+        assert_eq!(
+            advances(&font, text),
+            expected,
+            "{path} face {face}: {text}"
+        );
     }
 }

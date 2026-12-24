@@ -76,6 +76,12 @@ pub(crate) fn find_table<'a>(bytes: &'a [u8], header: usize, tag: &[u8; 4]) -> O
     None
 }
 
+/// Whether `morx` is a `morx` table stipple applies (version 2 or 3), which
+/// then shapes the font in place of its `GSUB`.
+pub(crate) fn usable(morx: &[u8]) -> bool {
+    matches!(be16(morx, 0), Some(2 | 3))
+}
+
 /// Where face `index` of a collection starts (0 for a lone font).
 pub(crate) fn face_header(bytes: &[u8], index: Option<u32>) -> usize {
     match index {

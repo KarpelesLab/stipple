@@ -897,14 +897,25 @@ fn glyphs_a_font_doesnt_class_are_classed_by_their_characters() {
         (1, 0.0, 0.0, 800.0),
     ];
     assert_eq!(units(&classed, "A\u{301}A"), unchanged);
-    // Nor in a font with `morx` and `GSUB`, which stipple shapes with
-    // `GSUB` and HarfBuzz and Core Text with `morx`.
+    // So is a font with `morx` and `GSUB`, which is shaped with `morx` (of
+    // no chains here), as HarfBuzz and Core Text shape it.
     let gsub = layout_table(b"DFLT", &[(b"ccmp", 1, 0, single_subst(2, 2))]);
     let both = font(
         ['A', '\u{301}'],
-        vec![(b"GPOS", kern()), (b"GSUB", gsub), (b"morx", vec![0; 8])],
+        vec![
+            (b"GPOS", kern()),
+            (b"GSUB", gsub),
+            (b"morx", words(&[2, 0, 0, 0])),
+        ],
     );
-    assert_eq!(units(&both, "A\u{301}A"), unchanged);
+    assert_eq!(
+        units(&both, "A\u{301}A"),
+        [
+            (1, 0.0, 0.0, 700.0),
+            (2, 0.0, 0.0, 0.0),
+            (1, 0.0, 0.0, 800.0)
+        ]
+    );
 }
 
 /// In a font with no `GPOS`, marks are placed as HarfBuzz places them

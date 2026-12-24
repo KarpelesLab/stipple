@@ -54,14 +54,17 @@
 //! its letters by the tracking the table gives for the text's size
 //! ([`Tracking`]), as HarfBuzz and Core Text do. A font whose kerning is in
 //! Apple's `kerx` table (Helvetica Neue's bold and italic faces, Helvetica
-//! Light) or in Apple's version of the `kern` table (Helvetica, Times,
-//! Geeza Pro) is kerned from it ([`super::kerx`]).
+//! Light, the Indic MN fonts) or in Apple's version of the `kern` table
+//! (Helvetica, Times, Geeza Pro) is kerned from it ([`super::kerx`]).
 //!
 //! Emoji sequences (skin tones, flags, keycaps, ZWJ sequences) are shaped
 //! each on its own, whole, in the color font that has them, so that font's
-//! ligature forms (see [`emoji_seq`]). A face with Apple's `morx` table and
-//! no `GSUB` (Apple Color Emoji) is shaped through its `morx`
-//! ([`super::morx`]).
+//! ligature forms (see [`emoji_seq`]). A face with Apple's `morx` table
+//! (Apple Color Emoji, Geeza Pro, Apple's Hebrew, Thai and Indic MN fonts)
+//! is shaped through its `morx` and not its `GSUB`, as HarfBuzz and Core
+//! Text shape it ([`super::morx`]): its characters mapped to glyphs as they
+//! come, whatever the script, the font's tables doing the joining and the
+//! reordering ([`shape_aat`]).
 
 use super::emoji_seq;
 use intl::unicode::script::Script;
@@ -138,8 +141,9 @@ struct FaceShaping {
     /// The ligature lookups of the [positional
     /// features](POSITIONAL_FEATURES), in lookup order.
     ligatures: Vec<u16>,
-    /// Its `morx` table, for a font that has no `GSUB` substitutions
-    /// (Apple Color Emoji and other AAT-only fonts).
+    /// Its `morx` table, for a font that has one: such a font is shaped
+    /// with it and not its `GSUB`, as HarfBuzz and Core Text shape it
+    /// (Apple Color Emoji, Geeza Pro, Apple's Indic MN fonts).
     morx: Option<Vec<u8>>,
     /// Whether its glyphs draw in color (`COLR`, `sbix` or `CBDT`).
     color: bool,
@@ -168,12 +172,13 @@ struct FaceShaping {
 /// their advance, and whether they are placed by [fallback](marks::Fallback).
 #[derive(Default)]
 struct MarkPlan {
-    /// A `GSUB`, `GPOS` and `morx` table.
+    /// A `GSUB` table, but in a font shaped with `morx` (see
+    /// [`FaceShaping::morx`]), whose `GSUB` isn't read; a `GPOS` table; a
+    /// `morx` table.
     gsub: bool,
     gpos: bool,
     morx: bool,
-    /// A `kerx` table, but in a font stipple shapes with `GSUB` that has
-    /// `morx` too, whose `kerx` isn't read (see [`super::kerx`]).
+    /// A `kerx` table.
     kerx: bool,
     /// A `kern` table with subtables, and whether one is cross-stream or
     /// a state machine (Apple's format 1).
@@ -189,19 +194,19 @@ struct MarkPlan {
 }
 
 impl MarkPlan {
-    /// The tables of `face`, whose `GSUB` has lookups or not (`gsub`).
-    fn of(face: &Face, gsub_lookups: bool) -> MarkPlan {
+    /// The tables of `face`.
+    fn of(face: &Face) -> MarkPlan {
         let bytes = face.raw_bytes();
         let header = super::morx::face_header(bytes, face.subfont_index());
         let table = |tag| super::morx::find_table(bytes, header, tag);
-        let morx = table(b"morx").is_some();
+        let morx = table(b"morx").is_some_and(super::morx::usable);
         let (kern, kern_cross, kern_machine) =
             table(b"kern").map_or((false, false, false), kern_kind);
         MarkPlan {
-            gsub: table(b"GSUB").is_some(),
+            gsub: table(b"GSUB").is_some() && !morx,
             gpos: table(b"GPOS").is_some(),
             morx,
-            kerx: table(b"kerx").is_some() && !(gsub_lookups && morx),
+            kerx: table(b"kerx").is_some(),
             kern,
             kern_cross,
             kern_machine,
@@ -913,20 +918,14 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
     }
     let info = face
         .with_font(|font| {
-            let gsub = !font.gsub_lookup_list().is_empty();
             let header = super::morx::face_header(face.raw_bytes(), face.subfont_index());
             let table = |tag| super::morx::find_table(face.raw_bytes(), header, tag);
             let color = font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps();
             // Its glyphs classed by their characters, for a font whose
             // `GDEF` classes none, and for one whose marks are placed by
             // fallback (see `marks`).
-            let mut plan = MarkPlan::of(face, gsub);
-            // Not a font with `morx` as well as `GSUB`, which HarfBuzz and
-            // Core Text shape with `morx` and stipple with `GSUB`: its
-            // `GSUB` stays as it was, its ligatures not formed across marks
-            // no `GPOS` would place on them (Damascus's اللَّه).
-            let synthesize =
-                !table(b"GDEF").is_some_and(marks::has_glyph_classes) && !(gsub && plan.morx);
+            let mut plan = MarkPlan::of(face);
+            let synthesize = !table(b"GDEF").is_some_and(marks::has_glyph_classes);
             let fallback = plan.places_no_marks() && !color;
             let glyphs = if synthesize || fallback {
                 table(b"cmap").map(|cmap| marks::classify(cmap, table(b"GSUB"), font.glyph_count()))
@@ -944,27 +943,23 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
             }
             FaceShaping {
                 ligatures: positional_ligatures(font),
-                morx: if gsub {
-                    None
-                } else {
-                    table(b"morx").map(<[u8]>::to_vec)
-                },
+                morx: table(b"morx")
+                    .filter(|t| super::morx::usable(t))
+                    .map(<[u8]>::to_vec),
                 color,
                 font: layout_font(face, glyphs.as_ref().filter(|_| synthesize)),
                 tracking: table(b"STAT").and(table(b"trak")).and_then(Tracking::parse),
                 kerx: table(b"kerx")
                     .and_then(|kerx| {
                         let layout = super::kerx::Layout {
-                            gsub,
-                            gpos: table(b"GPOS").is_some(),
-                            morx: table(b"morx").is_some(),
+                            gsub: plan.gsub,
+                            gpos: plan.gpos,
                         };
                         super::kerx::Kerx::parse(kerx, font.glyph_count(), layout, table(b"ankr"))
                     })
                     .or_else(|| {
                         let kern = table(b"kern")?;
-                        let gpos = table(b"GPOS").is_some();
-                        super::kerx::Kerx::parse_apple_kern(kern, font.glyph_count(), gpos)
+                        super::kerx::Kerx::parse_apple_kern(kern, font.glyph_count(), plan.gpos)
                     }),
                 would: Mutex::default(),
                 marks: plan,
@@ -1080,12 +1075,13 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         let len: usize = chars[run.start..run.end].iter().map(|c| c.len_utf8()).sum();
         let piece = &text[at..at + len];
         at += len;
-        // Thai SARA AM split, then the run normalized for its fonts, as
+        // Thai SARA AM split (not in a font shaped with `morx`, whose
+        // own tables split it), then the run normalized for its fonts, as
         // HarfBuzz does before it looks at the font's lookups.
         let split = match run.script {
-            Script::Thai | Script::Lao => {
-                split_sara_am(piece, |am, parts| has_parts(chain, am, &parts))
-            }
+            Script::Thai | Script::Lao => split_sara_am(piece, |am, parts| {
+                has_parts(chain, am, &parts) && !drawn_by_morx(chain, am)
+            }),
             _ => None,
         };
         let normalized = match &split {
@@ -1096,6 +1092,10 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         }
         .map(String::from_iter);
         let piece = normalized.as_deref().or(split.as_deref()).unwrap_or(piece);
+        if let Some(mut run) = shape_aat(chain, &mut faces, piece, run.script, size_px) {
+            out.append(&mut run);
+            continue;
+        }
         if run.script == Script::Myanmar
             && let Some(mut run) = shape_myanmar(chain, piece, size_px)
         {
@@ -1332,6 +1332,105 @@ fn myanmar_syllables(piece: &str) -> Vec<Vec<char>> {
         at = end;
     }
     out
+}
+
+/// Whether the first face of `chain` that has `c` is shaped with its `morx`
+/// (see [`FaceShaping::morx`]).
+fn drawn_by_morx(chain: &FaceChain, c: char) -> bool {
+    (0..chain.len() as u16)
+        .map(|idx| chain.face(idx))
+        .find(|face| has_glyph(face, c))
+        .is_some_and(|face| face_shaping(face).morx.is_some())
+}
+
+/// A run drawn by faces shaped with Apple's `morx` (see
+/// [`FaceShaping::morx`]) alone: its characters mapped to glyphs as they
+/// come and put through the font's `morx`, which joins, reorders and forms
+/// what the script asks itself, as HarfBuzz shapes such a font (with its
+/// "dumber" shaper, whatever the script) and Core Text does; a joiner's
+/// glyph drawn as the font's space with no advance, as [`finish`] draws
+/// it. `None` where another face draws some of it.
+fn shape_aat(
+    chain: &FaceChain,
+    faces: &mut Faces<'_>,
+    piece: &str,
+    script: Script,
+    size_px: f32,
+) -> Option<Vec<PositionedGlyph>> {
+    // Most text isn't: the face of its first character says so.
+    let first = piece.chars().next()?;
+    let idx = faces.first_with(first).map_or(0, |(idx, _)| idx);
+    faces.info(idx).morx.as_ref()?;
+    let chars: Vec<char> = piece.chars().collect();
+    let mapped = map_chars(faces, &chars);
+    let mut stretches: Vec<(u16, usize, usize)> = Vec::new();
+    for (i, &(idx, _)) in mapped.iter().enumerate() {
+        match stretches.last_mut() {
+            Some((last, _, end)) if *last == idx => *end = i + 1,
+            _ => stretches.push((idx, i, i + 1)),
+        }
+    }
+    if !stretches
+        .iter()
+        .all(|&(idx, ..)| faces.info(idx).morx.is_some())
+    {
+        return None;
+    }
+    let kind = RunKind::of(script, piece);
+    let mut out = Vec::with_capacity(chars.len());
+    for (face_idx, start, end) in stretches {
+        let info = faces.info(face_idx);
+        let run = info.with_font(chain.face(face_idx), |font| {
+            let gids: Vec<u16> = mapped[start..end].iter().map(|g| g.1).collect();
+            let mut run = shape_run(font, &gids, size_px, face_idx, &info, kind);
+            hide_joiners(font, &mut run, &chars[start..end], &mapped[start..end]);
+            run
+        })?;
+        out.extend(run);
+    }
+    Some(out)
+}
+
+/// The glyphs in `run` of the characters of `chars` (mapped to glyphs as
+/// `mapped`) that show nothing, joiners and selectors, drawn as `font`'s
+/// space with no advance, as HarfBuzz draws them
+/// (`hb_ot_hide_default_ignorables`): in a run shaped with `morx`, which
+/// keeps no track of what character a glyph comes from, every glyph the
+/// font maps one of them to (its missing glyph where it has none for them,
+/// and every character it has none for is one).
+fn hide_joiners(
+    font: &oxideav_ttf::Font<'_>,
+    run: &mut [PositionedGlyph],
+    chars: &[char],
+    mapped: &[(u16, u16)],
+) {
+    let missing = || {
+        chars
+            .iter()
+            .zip(mapped)
+            .all(|(&c, &(_, gid))| gid != 0 || is_ignorable(c))
+    };
+    let hidden: Vec<u16> = chars
+        .iter()
+        .zip(mapped)
+        .filter(|&(&c, &(_, gid))| is_ignorable(c) && (gid != 0 || missing()))
+        .map(|(_, &(_, gid))| gid)
+        .collect();
+    if hidden.is_empty() {
+        return;
+    }
+    let Some(space) = font.glyph_index(' ').filter(|&g| g != 0) else {
+        return;
+    };
+    for g in run.iter_mut().filter(|g| hidden.contains(&g.glyph_id)) {
+        *g = PositionedGlyph {
+            glyph_id: space,
+            x_offset: 0.0,
+            y_offset: 0.0,
+            x_advance: 0.0,
+            ..*g
+        };
+    }
 }
 
 /// Whether the face of `chain` that draws `whole` has both `parts` too: a
@@ -1842,11 +1941,10 @@ const USE_STAGES: &[&[([u8; 4], u32)]] = &[
 /// `init`, `medi` and `fina` (and Syriac's `fin2`, `fin3`, `med2`) applied
 /// each to the letters of that form, in HarfBuzz's stages.
 ///
-/// `None` (the chain joins it, through Unicode's Arabic presentation
-/// forms, as HarfBuzz does) for Arabic in a font with none of those
-/// features, and for a font with Apple's `morx` and no `GSUB` (Geeza Pro),
-/// which joins through those forms as it did: its own joining isn't read
-/// right yet.
+/// A font shaped with Apple's `morx` (Geeza Pro) joins the letters through
+/// it instead. `None` (the chain joins it, through Unicode's Arabic
+/// presentation forms, as HarfBuzz does) for Arabic in a font with none of
+/// those features.
 fn shape_joining(
     chain: &FaceChain,
     piece: &str,
@@ -1883,8 +1981,11 @@ fn shape_joining(
         let run = info.with_font(chain.face(face_idx), |font| {
             let tables = Tables::of(font, kind);
             if info.morx.is_some() {
-                // The chain's presentation forms, then the font's `morx`.
-                return None;
+                // Through the font's `morx`, as `shape_aat` shapes it.
+                let gids: Vec<u16> = glyphs.iter().map(|g| g.gid).collect();
+                let mut run = shape_run(font, &gids, size_px, face_idx, &info, kind);
+                hide_joiners(font, &mut run, &chars[start..end], &mapped[start..end]);
+                return Some(run);
             }
             let listed = tables.gsub.as_ref().map_or(&[][..], |(_, l)| &l[..]);
             if script == Script::Arabic && !Form::ALL.iter().any(|f| listed.contains(&f.feature()))

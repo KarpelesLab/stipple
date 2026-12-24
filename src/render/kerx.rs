@@ -40,14 +40,11 @@
 //! no `kerx` does).
 //!
 //! When `kerx` kerns a run is HarfBuzz's rule
-//! (`hb_ot_shape_planner_t::compile`): in place of `GPOS` in a font that
-//! doesn't have both `GSUB` and `GPOS` (Helvetica Neue has `morx` alone),
-//! and alongside `GPOS` where its `GPOS` has no `kern` feature for the run's
-//! script (Hiragino's interface face). The `kern` table is then not read.
-//! But a font with `morx` as well as `GSUB` is shaped by HarfBuzz and Core
-//! Text with `morx` and `kerx`, by stipple with `GSUB` and `GPOS`; such a
-//! font's `kerx` is for its `morx` glyphs, and its `GPOS` may kern them
-//! already (Kannada MN's `dist` has its `kerx` pairs), so it isn't read.
+//! (`hb_ot_shape_planner_t::compile`): in place of `GPOS` in a font whose
+//! `GSUB` doesn't shape it (Helvetica Neue has `morx` alone; a font with
+//! `morx` is shaped with it, whatever else it has), and alongside `GPOS`
+//! where its `GPOS` has no `kern` feature for the run's script (Hiragino's
+//! interface face). The `kern` table is then not read.
 
 use super::morx::{lookup, lookup_sized};
 use oxideav_ttf::{Font, ShapedGlyph};
@@ -86,12 +83,10 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
 /// What else a face has that decides when its `kerx` kerns.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Layout {
-    /// `GSUB` substitutions, which stipple shapes with where it has them.
+    /// A `GSUB` table, which shapes the font where it has no `morx`.
     pub(crate) gsub: bool,
     /// A `GPOS` table.
     pub(crate) gpos: bool,
-    /// A `morx` table.
-    pub(crate) morx: bool,
 }
 
 /// A face's `kerx` table, or its `kern` table in Apple's format, the
@@ -102,7 +97,7 @@ pub(crate) struct Kerx {
     /// The font's glyph count, which bounds a format 0 lookup table.
     num_glyphs: u16,
     /// Whether it kerns in place of `GPOS`: the font hasn't both `GSUB`
-    /// and `GPOS`.
+    /// (that shapes it) and `GPOS`.
     replaces_gpos: bool,
     /// Whether the font has `GPOS`, which positions a run alongside where
     /// this doesn't replace it.
@@ -177,17 +172,13 @@ enum Kind {
 impl Kerx {
     /// The subtables of `kerx` stipple reads, for a font of `num_glyphs`
     /// glyphs with the other tables of `layout` and its `ankr` table.
-    /// `None` for a table that has none of them or is cut short, and for a
-    /// font stipple shapes with `GSUB` that has `morx` too.
+    /// `None` for a table that has none of them or is cut short.
     pub(crate) fn parse(
         kerx: &[u8],
         num_glyphs: u16,
         layout: Layout,
         ankr: Option<&[u8]>,
     ) -> Option<Kerx> {
-        if layout.gsub && layout.morx {
-            return None;
-        }
         if be16(kerx, 0)? < 2 {
             return None; // versions 2, 3 and 4 are the extended table
         }
