@@ -537,7 +537,8 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   Arabic and Syriac) are mapped to glyphs by stipple and shaped as that
   engine shapes them (`src/render/universal.rs`): cut into syllables by
   its grammar over each character's category (HarfBuzz's table, kept as
-  843 ranges), a dotted circle put in a syllable with no base; `locl`,
+  843 ranges), a dotted circle put in a syllable with no base and between
+  a vowel and a vowel sign that would look like another vowel; `locl`,
   `ccmp`, `nukt`, `akhn`, then `rphf` on a syllable's first glyphs,
   `pref`, and the other basic features, each syllable on its own; then
   the repha `rphf` formed moved after the base (Kaithi's 𑂩𑂹𑂧), what is

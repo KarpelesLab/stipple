@@ -221,3 +221,28 @@ fn syllables_join_as_harfbuzz_joins_them() {
         [isol, isol, isol]
     );
 }
+
+/// Khudawadi's A, then its vowel sign AA, which together would look like
+/// AA: a dotted circle between them (past a ZWJ), as HarfBuzz puts one.
+#[test]
+fn a_dotted_circle_goes_between_vowels_that_look_like_another() {
+    let mut chars: Vec<char> = "\u{112B0}\u{112E0}\u{112C4}".chars().collect();
+    split_lookalikes(&mut chars);
+    assert_eq!(
+        chars,
+        ['\u{112B0}', DOTTED_CIRCLE, '\u{112E0}', '\u{112C4}']
+    );
+    let mut chars: Vec<char> = "\u{112B0}\u{200D}\u{112E0}".chars().collect();
+    split_lookalikes(&mut chars);
+    assert_eq!(chars, ['\u{112B0}', '\u{200D}', DOTTED_CIRCLE, '\u{112E0}']);
+    // Khojki's AA after A gets one; the E after that AA, then, doesn't.
+    let mut chars: Vec<char> = "\u{11200}\u{1122C}\u{11230}".chars().collect();
+    split_lookalikes(&mut chars);
+    assert_eq!(
+        chars,
+        ['\u{11200}', DOTTED_CIRCLE, '\u{1122C}', '\u{11230}']
+    );
+    let mut chars: Vec<char> = "\u{11208}\u{1122C}".chars().collect();
+    split_lookalikes(&mut chars);
+    assert_eq!(chars.len(), 2);
+}

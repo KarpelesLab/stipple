@@ -6,7 +6,9 @@
 //! …), and the joining scripts but Arabic and Syriac (N'Ko, Mongolian,
 //! Adlam …).
 //!
-//! The text is cut into syllables by HarfBuzz's grammar
+//! A dotted circle is put between a vowel and a vowel sign that would look
+//! like another vowel together ([`split_lookalikes`]). The text is then
+//! cut into syllables by HarfBuzz's grammar
 //! (`hb-ot-shaper-use-machine.rl`, see [`syllables`]) over each
 //! character's category ([`category`], HarfBuzz's own table), and in each
 //! face that draws it:
@@ -505,6 +507,51 @@ fn topographical(cats: &[u8], cuts: &[(usize, u32)]) -> Vec<u32> {
 /// The dotted circle put in a syllable with no base.
 const DOTTED_CIRCLE: char = '\u{25CC}';
 
+/// The vowels (and vowel signs) that look like another vowel when a vowel
+/// sign follows them, and the vowel signs that do it, in order: Sinhala's,
+/// Brahmi's, Khojki's, Khudawadi's, Tirhuta's, Modi's and Takri's
+/// (Microsoft's `IndicShapingInvalidCluster.txt`).
+#[rustfmt::skip]
+const LOOKALIKES: [(u32, u32); 41] = [
+    (0x0D85, 0x0DCF), (0x0D85, 0x0DD0), (0x0D85, 0x0DD1), (0x0D8B, 0x0DDF),
+    (0x0D8D, 0x0DD8), (0x0D8F, 0x0DDF), (0x0D91, 0x0DCA), (0x0D91, 0x0DD9),
+    (0x0D91, 0x0DDA), (0x0D91, 0x0DDC), (0x0D91, 0x0DDD), (0x0D91, 0x0DDE),
+    (0x0D94, 0x0DDF), (0x11005, 0x11038), (0x1100B, 0x1103E), (0x1100F, 0x11042),
+    (0x11200, 0x1122C), (0x11200, 0x11231), (0x11200, 0x11233), (0x11206, 0x1122C),
+    (0x1122C, 0x11230), (0x1122C, 0x11231), (0x11240, 0x1122E), (0x112B0, 0x112E0),
+    (0x112B0, 0x112E5), (0x112B0, 0x112E6), (0x112B0, 0x112E7), (0x112B0, 0x112E8),
+    (0x11481, 0x114B0), (0x1148B, 0x114BA), (0x1148D, 0x114BA), (0x114AA, 0x114B5),
+    (0x114AA, 0x114B6), (0x11600, 0x11639), (0x11600, 0x1163A), (0x11601, 0x11639),
+    (0x11601, 0x1163A), (0x11680, 0x116AD), (0x11680, 0x116B4), (0x11680, 0x116B5),
+    (0x11686, 0x116B2),
+];
+
+/// A dotted circle put between a vowel and a vowel sign after it (past
+/// the default ignorables between them) that would look like another
+/// vowel together, as HarfBuzz puts one before it shapes the text
+/// (`_hb_preprocess_text_vowel_constraints`): a vowel sign so put after a
+/// vowel is shown on a dotted circle. The vowel sign is then not the
+/// first of another pair.
+pub(super) fn split_lookalikes(chars: &mut Vec<char>) {
+    let ignorable = intl::unicode::is_default_ignorable;
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        let next = (i + 1..chars.len()).find(|&j| !ignorable(chars[j]));
+        let pair = next.map(|j| (chars[i] as u32, chars[j] as u32));
+        i += 1;
+        while i < chars.len() && ignorable(chars[i]) {
+            i += 1;
+        }
+        if pair.is_some_and(|pair| LOOKALIKES.binary_search(&pair).is_ok()) {
+            chars.insert(i, DOTTED_CIRCLE);
+            i += 2;
+            while i < chars.len() && ignorable(chars[i]) {
+                i += 1;
+            }
+        }
+    }
+}
+
 /// A run of a USE script (normalized), shaped as HarfBuzz's Universal
 /// Shaping Engine shapes it: each syllable drawn by the first face that
 /// has its first character, a dotted circle put in a syllable that has no
@@ -524,6 +571,7 @@ pub(super) fn shape(
     size_px: f32,
 ) -> Option<Vec<PositionedGlyph>> {
     let mut chars: Vec<char> = piece.chars().collect();
+    split_lookalikes(&mut chars);
     let kind = RunKind::of(script, piece);
     let mut faces = Faces::new(chain);
     let letter = chars
@@ -562,10 +610,13 @@ pub(super) fn shape(
     let mut start = 0;
     for (n, &(end, cut)) in cuts.iter().enumerate() {
         let syllable = (n as u32) << 4 | cut;
-        // The face of the first character a face has, else of the
-        // syllable before (a ZWNJ on its own).
+        // The face of the first character a face has (past a dotted
+        // circle put between two vowels), else of the syllable before (a
+        // ZWNJ on its own).
         let main = chars[start..end]
             .iter()
+            .filter(|&&c| c != DOTTED_CIRCLE)
+            .chain(&chars[start..end])
             .find_map(|&c| faces.first_with(c))
             .map_or(glyphs.last().map_or(idx, |g| g.0), |(idx, _)| idx);
         if cut == BROKEN
