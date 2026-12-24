@@ -6322,11 +6322,12 @@ jobs:
           grep -qE "touchdemo: notification permission [a-z_]+" "$LOG"
           # A scheduled one (an hour on) went to the center, whose pending
           # list answered; its completion handler says whether it took it
-          # (with the permission prompt unanswered, it may refuse).
+          # (with the permission prompt unanswered, it may refuse), on the
+          # app's stderr, which the first launch sent to
+          # touchdemo-stderr.log.
           grep -q "touchdemo: scheduled Ok" "$LOG"
           grep -qE "touchdemo: pending \[" "$LOG"
-          grep -E "stipple: scheduled notification (request accepted|refused)" "$LOG" \
-            || echo "warning: no answer from addNotificationRequest in the log"
+          grep -E "stipple: scheduled notification (request accepted|refused)" visual_output/touchdemo-stderr.log
           grep -q "touchdemo: phase 2 passed" "$LOG"
 
       # Process death: going to the background saves the app's state (the
