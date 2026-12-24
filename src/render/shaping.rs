@@ -5,7 +5,7 @@
 //! lookup in the font, whatever feature it belongs to, so Roboto's
 //! discretionary `dlig` "st" and the historical `hlig` forms showed up in
 //! running text. Here the chain still picks each character's face (and does
-//! the Indic reordering of the scripts not shaped here), but each face's
+//! the reordering of Sinhala and the other scripts not shaped here), but each face's
 //! run then gets the default-on substitution features alone ([`STAGES`]:
 //! `ccmp`, `liga`, `clig`, `rlig`, `calt`, `rclt`, the presentation forms of
 //! the Indic scripts, Khmer and Myanmar) and the ligatures of the
@@ -37,10 +37,18 @@
 //!   ([`shape_joining`]). The chain joins Arabic through the Presentation
 //!   Forms-B characters, which Persian and Urdu letters (FARSI YEH, PEH,
 //!   GAF …) and Syriac, N'Ko and Mongolian don't have.
-//! - Telugu and Kannada, reordered as HarfBuzz's Indic shaper reorders them
-//!   ([`indic`]): the chain moves some of their vowel signs before the
-//!   consonant, and they are drawn above it.
+//! - The nine Indic scripts, reordered as HarfBuzz's Indic shaper reorders
+//!   them ([`indic`]): the chain moved some vowel signs drawn above the
+//!   consonant before it (Telugu's, Kannada's), not a reph after the
+//!   consonant it is drawn over (Devanagari's), and gave no `init` form.
+//! - Khmer, reordered as HarfBuzz's Khmer shaper reorders it ([`khmer`]):
+//!   a subscript RO before its consonant.
 //! - Myanmar, put in the order it is drawn ([`shape_myanmar`]).
+//!
+//! Before any of that, each run is normalized for the fonts that draw it
+//! ([`normalize`]): a letter and its accents written apart composed into the
+//! font's letter for both, marks put in HarfBuzz's order, two-part vowel
+//! signs split, conjoining jamo composed into their syllable.
 //!
 //! A font with Apple's `trak` table and a `STAT` table (the SF fonts) spaces
 //! its letters by the tracking the table gives for the text's size
@@ -69,6 +77,8 @@ use std::sync::{Arc, Mutex};
 mod indic;
 #[path = "joining.rs"]
 mod joining;
+#[path = "khmer.rs"]
+mod khmer;
 #[path = "normalize.rs"]
 mod normalize;
 
@@ -97,13 +107,6 @@ const LAST: &[([u8; 4], u32)] = &[
     (*b"clig", 0),
     (*b"mset", 0),
 ];
-
-/// Khmer's positional features, which act on every glyph of a syllable but
-/// its first: applied in a stage of their own between the first of
-/// [`STAGES`] and the second, as the whole run's. What their lookups
-/// substitute (a subscript consonant after its coeng, the form a vowel
-/// takes on its consonant) never begins a syllable.
-const KHMER_FEATURES: &[[u8; 4]] = &[*b"pref", *b"blwf", *b"abvf", *b"pstf", *b"cfar"];
 
 /// Features that act on some positions of a syllable alone (Indic, Khmer,
 /// Myanmar, Hangul jamo), which the chain's own Indic pass applies where it
@@ -405,20 +408,6 @@ struct RunKind {
     /// as marks): elsewhere a mark has no advance, whatever the font's
     /// metrics say.
     spacing_marks: bool,
-    /// Khmer takes its substitutions in an order of its own (see
-    /// [`shape_run`]).
-    order: Order,
-}
-
-/// The order a run's substitutions are made in.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Order {
-    /// [`STAGES`], the ligatures of the [positional
-    /// features](POSITIONAL_FEATURES) after the first.
-    Common,
-    /// Khmer: its [positional features](KHMER_FEATURES), whole, after the
-    /// first stage.
-    Khmer,
 }
 
 impl RunKind {
@@ -427,7 +416,6 @@ impl RunKind {
         tags: &[*b"latn"],
         rtl: false,
         spacing_marks: false,
-        order: Order::Common,
     };
 
     /// An emoji sequence: no script.
@@ -435,7 +423,6 @@ impl RunKind {
         tags: &[*b"DFLT"],
         rtl: false,
         spacing_marks: false,
-        order: Order::Common,
     };
 
     /// `piece`, a run of `script`.
@@ -460,11 +447,6 @@ impl RunKind {
                     | Script::Khmer
                     | Script::Hangul
             ),
-            order: if script == Script::Khmer {
-                Order::Khmer
-            } else {
-                Order::Common
-            },
         }
     }
 }
@@ -649,7 +631,8 @@ fn position(
 /// HarfBuzz places a mark against the advances of the glyphs between it
 /// and its base, tracking included: in left-to-right text a mark on a
 /// widened base moves left with it (in right-to-left text the base's own
-/// advance doesn't count).
+/// advance doesn't count). So does a glyph attached as a mark that begins
+/// a grapheme of its own, as a reph does (from a RA), and it is widened too.
 fn track(
     run: &mut [(PositionedGlyph, usize)],
     continues: impl Fn(usize) -> bool,
@@ -660,11 +643,12 @@ fn track(
         return;
     }
     for (i, (glyph, from)) in run.iter_mut().enumerate() {
+        let attached = glyph.x_advance == 0.0 && (glyph.x_offset != 0.0 || glyph.y_offset != 0.0);
+        if i > 0 && !rtl && attached {
+            glyph.x_offset -= tracking;
+        }
         if i == 0 || !continues(*from) {
             glyph.x_advance += tracking;
-        } else if !rtl && glyph.x_advance == 0.0 && (glyph.x_offset != 0.0 || glyph.y_offset != 0.0)
-        {
-            glyph.x_offset -= tracking;
         }
     }
 }
@@ -871,8 +855,9 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             out.append(&mut run);
             continue;
         }
-        if indic::shapes(run.script)
-            && let Some(mut run) = shape_indic(chain, piece, run.script, size_px)
+        let before = run.start.checked_sub(1).map(|at| chars[at]);
+        if (indic::shapes(run.script) || run.script == Script::Khmer)
+            && let Some(mut run) = shape_indic(chain, piece, run.script, size_px, before)
         {
             out.append(&mut run);
             continue;
@@ -1259,9 +1244,6 @@ fn shape_syllables(
         _ => (glyphs, tags),
     };
     let (mut shaped, mut tags) = stage(STAGES[0], gids.to_vec(), tags.to_vec());
-    if kind.order == Order::Khmer {
-        (shaped, tags) = stage(KHMER_FEATURES, shaped, tags);
-    }
     // Each lookup over the whole run in turn, as OpenType applies them: a
     // later lookup sees an earlier one's ligatures. A ligature doesn't take
     // glyphs of two syllables.
@@ -1322,6 +1304,8 @@ struct Glyph {
     pos: u8,
     /// Whether it is a ligature: it took the place of the glyphs after it.
     ligated: bool,
+    /// Whether its syllable starts a word (see [`indic`]).
+    word_start: bool,
 }
 
 /// `glyphs` after the lookups of `features`, each with its mask (0 for the
@@ -1445,7 +1429,6 @@ impl normalize::Fonts for Faces<'_> {
             tags: &[*b"hebr"],
             rtl: true,
             spacing_marks: false,
-            order: Order::Common,
         };
         let info = self.info(font);
         info.with_font(self.chain.face(font), |f| {
@@ -1669,30 +1652,52 @@ fn shape_joining(
     Some(out)
 }
 
-/// A run of Telugu or Kannada (normalized: a vowel sign written in two
-/// parts split into them where the font has them), its characters mapped to
-/// glyphs here (a dotted circle put before a vowel sign with no consonant), cut
-/// into syllables and shaped as HarfBuzz shapes them ([`indic`]). Each
-/// syllable is drawn by the first face that has its first character.
+/// A run of an Indic script or Khmer (normalized: a vowel sign written in
+/// two parts split into them where the font has them), its characters
+/// mapped to glyphs here (a dotted circle put before a vowel sign with no
+/// consonant), cut into syllables and shaped as HarfBuzz shapes them
+/// ([`indic`], [`khmer`]). Each
+/// syllable is drawn by the first face that has its first character;
+/// `before` is the character before the run, if any. A face with `morx` and
+/// no `GSUB` is shaped through its `morx` alone.
 fn shape_indic(
     chain: &FaceChain,
     piece: &str,
     script: Script,
     size_px: f32,
+    before: Option<char>,
 ) -> Option<Vec<PositionedGlyph>> {
     let mut faces = Faces::new(chain);
     let mut chars: Vec<char> = piece.chars().collect();
-    let mut props: Vec<(u8, u8)> = chars.iter().map(|&c| indic::props(c)).collect();
-    let mut cuts = indic::syllables(&props.iter().map(|p| p.0).collect::<Vec<_>>());
+    let khmer = script == Script::Khmer;
+    let props_of = |c: char| match khmer {
+        true => (khmer::category(c), 0),
+        false => indic::props(c),
+    };
+    let cut = |props: &[(u8, u8)]| {
+        let cats: Vec<u8> = props.iter().map(|p| p.0).collect();
+        match khmer {
+            true => khmer::syllables(&cats),
+            false => indic::syllables(&cats),
+        }
+    };
+    let broken = if khmer {
+        khmer::BROKEN_CLUSTER
+    } else {
+        indic::BROKEN_CLUSTER
+    };
+    let mut props: Vec<(u8, u8)> = chars.iter().map(|&c| props_of(c)).collect();
+    let mut cuts = cut(&props);
     // A dotted circle before a syllable that has no base, as HarfBuzz puts
     // one, where the face that draws the syllable has one.
     const DOTTED_CIRCLE: char = '\u{25CC}';
-    if cuts.iter().any(|&(_, kind)| kind == indic::BROKEN_CLUSTER) {
+    if cuts.iter().any(|&(_, kind)| kind == broken) {
         let mut with: Vec<char> = Vec::with_capacity(chars.len() + 2);
         let mut start = 0;
         for &(end, kind) in &cuts {
-            if kind == indic::BROKEN_CLUSTER
+            if kind == broken
                 && let Some((idx, _)) = faces.first_with(chars[start])
+                && faces.info(idx).morx.is_none()
                 && faces.glyph(idx, DOTTED_CIRCLE).is_some()
             {
                 with.push(DOTTED_CIRCLE);
@@ -1701,8 +1706,8 @@ fn shape_indic(
             start = end;
         }
         chars = with;
-        props = chars.iter().map(|&c| indic::props(c)).collect();
-        cuts = indic::syllables(&props.iter().map(|p| p.0).collect::<Vec<_>>());
+        props = chars.iter().map(|&c| props_of(c)).collect();
+        cuts = cut(&props);
     }
     // Each syllable's characters from the face of its first (past a dotted
     // circle put in), where it has them.
@@ -1714,6 +1719,30 @@ fn shape_indic(
             .find(|&&c| c != DOTTED_CIRCLE)
             .unwrap_or(&chars[start]);
         let main = faces.first_with(*first).map(|(idx, _)| idx);
+        // A word starts after what is no letter, mark or format character
+        // (HarfBuzz's test for `init`).
+        let word_start = start
+            .checked_sub(1)
+            .map(|at| chars[at])
+            .or(before)
+            .is_none_or(|c| {
+                use intl::unicode::GeneralCategory as Gc;
+                !matches!(
+                    intl::unicode::general_category(c),
+                    Gc::Format
+                        | Gc::Unassigned
+                        | Gc::PrivateUse
+                        | Gc::Surrogate
+                        | Gc::LowercaseLetter
+                        | Gc::ModifierLetter
+                        | Gc::OtherLetter
+                        | Gc::TitlecaseLetter
+                        | Gc::UppercaseLetter
+                        | Gc::SpacingMark
+                        | Gc::EnclosingMark
+                        | Gc::NonspacingMark
+                )
+            });
         for i in start..end {
             let c = chars[i];
             let (idx, gid) = main
@@ -1729,6 +1758,7 @@ fn shape_indic(
                     syllable: (n as u32) << 4 | kind,
                     cat,
                     pos,
+                    word_start,
                     ..Glyph::default()
                 },
             ));
@@ -1748,19 +1778,19 @@ fn shape_indic(
         let run: Vec<Glyph> = glyphs[start..end].iter().map(|g| g.1).collect();
         let info = faces.info(face_idx);
         let run = info.with_font(chain.face(face_idx), |font| {
+            if info.morx.is_some() {
+                // Through the font's `morx`, which puts the syllables in
+                // order itself, as HarfBuzz shapes such a font.
+                let gids: Vec<u16> = run.iter().map(|g| g.gid).collect();
+                return shape_run(font, &gids, size_px, face_idx, &info, kind);
+            }
             let tables = Tables::of(font, kind);
-            let shaped = indic::shape(font, &tables, &info, run, script);
+            let (shaped, last) = match khmer {
+                true => (khmer::shape(font, &tables, run), khmer::LAST),
+                false => (indic::shape(font, &tables, &info, run, script), indic::LAST),
+            };
             finish(
-                font,
-                &shaped,
-                indic::LAST,
-                &tables,
-                &chars,
-                &mapped,
-                kind,
-                size_px,
-                face_idx,
-                &info,
+                font, &shaped, last, &tables, &chars, &mapped, kind, size_px, face_idx, &info,
             )
         })?;
         out.extend(run);

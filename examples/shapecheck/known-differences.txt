@@ -10,16 +10,7 @@
 # 20230817, fonts-noto-color-emoji 2.047, fonts-dejavu-core 2.37,
 # fonts-liberation 2.1.5), which CI installs.
 
-# An accent stacked on another where the font has no anchor for the pair.
+# An accent stacked on another, in a font whose GDEF classes its combining
+# marks as base glyphs: HarfBuzz stacks a mark only on a glyph GDEF calls a
+# mark, oxideav-ttf's engine on any its mark-to-mark lookup covers.
 LiberationSans-Regular.ttf latin-stacked positions the acute over x̄ is moved (-249,-10); HarfBuzz finds no anchor for it there and leaves it
-
-# Indic and Khmer clusters.
-NotoSansDevanagari-Regular.ttf hi-reph glyphs the reph (र्) isn't moved after the consonant it is drawn over
-NotoSerifDevanagari-Regular.ttf hi-reph glyphs the reph (र्) isn't moved after the consonant it is drawn over
-NotoSerifDevanagari-Regular.ttf hi-conjuncts glyphs द्व stays two glyphs where HarfBuzz forms the font's conjunct
-NotoSansBengali-Regular.ttf bn-two-part glyphs the vowel sign before a word's first consonant doesn't take its `init` form
-NotoSerifBengali-Regular.ttf bn-two-part glyphs the vowel sign before a word's first consonant doesn't take its `init` form
-NotoSansMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's conjunct; HarfBuzz keeps SA, a visible virama and KA
-NotoSerifMalayalam-Regular.ttf ml-hello glyphs സ്ക is drawn as the font's conjunct; HarfBuzz keeps SA, a visible virama and KA
-NotoSansKhmer-Regular.ttf km-kingdom glyphs the subscript RO (្រ) isn't moved before its consonant
-NotoSerifKhmer-Regular.ttf km-kingdom glyphs the subscript RO (្រ) isn't moved before its consonant

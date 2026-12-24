@@ -814,3 +814,40 @@ fn conjoining_jamo_are_composed_into_their_syllable() {
     let jamo = font(['\u{1100}', '\u{1161}'], Vec::new());
     assert_eq!(ids(&jamo, "\u{1100}\u{1161}"), [1, 2]);
 }
+
+/// A Bengali vowel sign drawn before its consonant goes before it, and
+/// takes the font's `init` form at the start of a word only.
+#[test]
+fn a_bengali_vowel_sign_first_in_a_word_takes_its_initial_form() {
+    // KA glyph 1, E glyph 2; `init` makes E glyph 0.
+    let gsub = layout_table(b"bng2", &[(b"init", 1, 0, single_subst(2, 0))]);
+    let font = font(['\u{995}', '\u{9C7}'], vec![(b"GSUB", gsub)]);
+    assert_eq!(ids(&font, "\u{995}\u{9C7}"), [0, 1]);
+    assert_eq!(ids(&font, "\u{995}\u{995}\u{9C7}"), [1, 2, 1]);
+}
+
+/// Khmer's COENG RO goes before its consonant, as `pref` alone acts on it
+/// there, and not on a RO that begins a syllable.
+#[test]
+fn a_khmer_subscript_ro_goes_before_its_consonant() {
+    // COENG glyph 1, RO glyph 2; `pref` makes RO glyph 1. KA is missing.
+    let gsub = layout_table(b"khmr", &[(b"pref", 1, 0, single_subst(2, 1))]);
+    let font = font(['\u{17D2}', '\u{179A}'], vec![(b"GSUB", gsub)]);
+    assert_eq!(ids(&font, "\u{1780}\u{17D2}\u{179A}"), [1, 1, 0]);
+    assert_eq!(ids(&font, "\u{179A}"), [2]);
+}
+
+/// Devanagari's reph in the font Core Text falls back to on macOS, as
+/// HarfBuzz shapes it: after the consonant it is drawn over (धर्म: DHA, MA,
+/// the reph).
+#[test]
+fn apples_devanagari_reph_follows_its_consonant() {
+    let Some(font) = system_file("/System/Library/Fonts/Kohinoor.ttc") else {
+        return;
+    };
+    let n = |c| nominal(&font, c);
+    let dharma = ids(&font, "धर्म");
+    assert_eq!(dharma.len(), 3, "{dharma:?}");
+    assert_eq!(&dharma[..2], [n('ध'), n('म')]);
+    assert!(![n('र'), n('\u{94D}')].contains(&dharma[2]), "{dharma:?}");
+}

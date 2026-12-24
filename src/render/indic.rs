@@ -1,21 +1,19 @@
-//! Telugu and Kannada, shaped as HarfBuzz's Indic shaper shapes them
-//! (`hb-ot-shaper-indic.cc`): text cut into syllables, each syllable's
-//! characters put in the order the font's lookups expect (the base
-//! consonant found, the vowel signs after it and before the consonants
-//! stacked under it, a reph kept at the start), the positional features
-//! applied one at a time to the glyphs at their positions, the reph then
-//! moved to the end of its syllable, and the presentation forms applied
-//! last.
-//!
-//! The chain's own Indic pass takes Telugu's vowel signs E, EE and AI and
-//! Kannada's I, E, EE and AI for signs drawn before the consonant and
-//! moves them there; they are drawn above it, after it in the text. None
-//! of these two scripts' vowel signs is written before its consonant.
+//! The Indic scripts (Devanagari, Bengali, Gurmukhi, Gujarati, Oriya,
+//! Tamil, Telugu, Kannada, Malayalam), shaped as HarfBuzz's Indic shaper
+//! shapes them (`hb-ot-shaper-indic.cc`): text cut into syllables, each
+//! syllable's characters put in the order the font's lookups expect (the
+//! base consonant found, the vowel signs drawn before it moved before the
+//! syllable, the others after it, a reph kept at the start), the positional
+//! features applied one at a time to the glyphs at their positions, then
+//! the vowel sign drawn before moved back after the half forms, the reph
+//! moved to where its script draws it, and the presentation forms applied
+//! last (with `init` on a vowel sign drawn first at the start of a word).
 //!
 //! A character's category and position are HarfBuzz's (its
 //! `gen-indic-table.py` over Unicode's `IndicSyllabicCategory.txt` and
 //! `IndicPositionalCategory.txt`, which `intl` keeps), the syllables those
-//! of its Ragel machine (`hb-ot-shaper-indic-machine.rl`).
+//! of its Ragel machine (`hb-ot-shaper-indic-machine.rl`), each script's
+//! virama, reph and below-base forms its `indic_configs`.
 
 use super::{FaceShaping, Glyph, Tables, substitute_glyphs};
 use intl::unicode::script::Script;
@@ -60,7 +58,9 @@ const ABOVE_C: u8 = 6;
 const BEFORE_SUB: u8 = 7;
 const BELOW_C: u8 = 8;
 const AFTER_SUB: u8 = 9;
+const BEFORE_POST: u8 = 10;
 const POST_C: u8 = 11;
+const AFTER_POST: u8 = 12;
 const SMVD: u8 = 13;
 const END: u8 = 14;
 
@@ -119,10 +119,54 @@ pub(super) const LAST: &[([u8; 4], u32)] = &[
 
 /// Whether `script` is shaped here.
 pub(super) fn shapes(script: Script) -> bool {
-    matches!(script, Script::Telugu | Script::Kannada)
+    config(script).is_some()
 }
 
-/// The category and position of `c` in a Telugu or Kannada syllable.
+/// How a script's reph is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RephMode {
+    /// RA, VIRAMA.
+    Implicit,
+    /// RA, VIRAMA, ZWJ (Telugu).
+    Explicit,
+    /// A character of its own, in the order it is read (Malayalam's DOT
+    /// REPH).
+    Logical,
+}
+
+/// What differs between the scripts (HarfBuzz's `indic_configs`).
+#[derive(Clone, Copy, Debug)]
+struct Config {
+    virama: char,
+    /// Where the reph goes, once formed: a position.
+    reph_pos: u8,
+    reph_mode: RephMode,
+    /// Whether `blwf` acts on the consonants before the base too.
+    blwf_before_base: bool,
+}
+
+fn config(script: Script) -> Option<Config> {
+    let (virama, reph_pos, reph_mode, blwf_before_base) = match script {
+        Script::Devanagari => ('\u{094D}', BEFORE_POST, RephMode::Implicit, true),
+        Script::Bengali => ('\u{09CD}', AFTER_SUB, RephMode::Implicit, true),
+        Script::Gurmukhi => ('\u{0A4D}', BEFORE_SUB, RephMode::Implicit, true),
+        Script::Gujarati => ('\u{0ACD}', BEFORE_POST, RephMode::Implicit, true),
+        Script::Oriya => ('\u{0B4D}', AFTER_MAIN, RephMode::Implicit, true),
+        Script::Tamil => ('\u{0BCD}', AFTER_POST, RephMode::Implicit, true),
+        Script::Telugu => ('\u{0C4D}', AFTER_POST, RephMode::Explicit, false),
+        Script::Kannada => ('\u{0CCD}', AFTER_POST, RephMode::Implicit, false),
+        Script::Malayalam => ('\u{0D4D}', AFTER_MAIN, RephMode::Logical, true),
+        _ => return None,
+    };
+    Some(Config {
+        virama,
+        reph_pos,
+        reph_mode,
+        blwf_before_base,
+    })
+}
+
+/// The category and position of `c` in an Indic syllable.
 pub(super) fn props(c: char) -> (u8, u8) {
     let isc = indic_syllabic_category(c);
     let ipc = indic_positional_category(c);
@@ -156,23 +200,32 @@ pub(super) fn props(c: char) -> (u8, u8) {
         cat = SMPST;
     }
     cat = match c {
-        '\u{0C30}' | '\u{0CB0}' => RA,
-        '\u{0C80}' => PLACEHOLDER,
+        '\u{0930}' | '\u{09B0}' | '\u{09F0}' | '\u{0A30}' | '\u{0AB0}' | '\u{0B30}'
+        | '\u{0BB0}' | '\u{0C30}' | '\u{0CB0}' | '\u{0D30}' => RA,
+        '\u{0953}' | '\u{0954}' => SM,
+        '\u{0AFB}' | '\u{0B55}' => N,
+        '\u{0C80}' | '\u{0D04}' => PLACEHOLDER,
+        '\u{0CF1}'..='\u{0CF3}' => CS,
         '\u{25CC}' => DOTTED_CIRCLE,
         _ => cat,
     };
-    let side = match ipc {
-        Ipc::NotApplicable => END,
-        Ipc::Left => PRE_C,
-        Ipc::Top | Ipc::TopAndLeft => ABOVE_C,
-        Ipc::Bottom | Ipc::TopAndBottom | Ipc::TopAndBottomAndLeft => BELOW_C,
-        Ipc::Overstruck => AFTER_MAIN,
-        Ipc::VisualOrderLeft => PRE_M,
-        _ => POST_C,
+    let side = match (c, ipc) {
+        ('\u{0A51}', _) => BELOW_C,
+        (_, ipc) => match ipc {
+            Ipc::NotApplicable => END,
+            Ipc::Left => PRE_C,
+            Ipc::Top | Ipc::TopAndLeft => ABOVE_C,
+            Ipc::Bottom | Ipc::TopAndBottom | Ipc::TopAndBottomAndLeft => BELOW_C,
+            Ipc::Overstruck => AFTER_MAIN,
+            Ipc::VisualOrderLeft => PRE_M,
+            _ => POST_C,
+        },
     };
     let pos = match cat {
         C | CS | RA | CM | V | PLACEHOLDER | DOTTED_CIRCLE => BASE_C,
         M | MPST => matra_position(c, side),
+        // Oriya's CANDRABINDU goes where a vowel sign above would.
+        SM if c == '\u{0B01}' => BEFORE_SUB,
         SM | SMPST | A | SYMBOL => SMVD,
         RS | H => side,
         _ => END,
@@ -180,22 +233,34 @@ pub(super) fn props(c: char) -> (u8, u8) {
     (cat, pos)
 }
 
-/// Where a vowel sign written on `side` of its consonant goes: after the
-/// base consonant and before the consonants stacked under it, but
-/// Telugu's vowel signs R and RR and Kannada's from R to LENGTH MARK,
-/// which go after those (HarfBuzz's `matra_pos_*`).
+/// Where a vowel sign written on `side` of its consonant goes, by script
+/// (HarfBuzz's `matra_position_indic`): one written on the left before the
+/// syllable, the others after the base, the consonants below it or those
+/// after it.
 fn matra_position(c: char, side: u8) -> u8 {
     let u = c as u32;
+    let (deva, beng, guru, gujr, orya, taml, telu, knda, mlym) = (
+        0x0900, 0x0980, 0x0A00, 0x0A80, 0x0B00, 0x0B80, 0x0C00, 0x0C80, 0x0D00,
+    );
+    let block = u & !0x7F;
     match side {
         PRE_C => PRE_M,
-        POST_C => match u {
-            0x0C00..=0x0C7F if u > 0x0C42 => AFTER_SUB,
-            0x0C80..=0x0CFF if (0x0CC3..=0x0CD6).contains(&u) => AFTER_SUB,
-            0x0C00..=0x0CFF => BEFORE_SUB,
+        POST_C => match block {
+            b if b == deva => AFTER_SUB,
+            b if [beng, guru, gujr, orya, taml, mlym].contains(&b) => AFTER_POST,
+            b if b == telu && u <= 0x0C42 => BEFORE_SUB,
+            b if b == knda && !(0x0CC3..=0x0CD6).contains(&u) => BEFORE_SUB,
             _ => AFTER_SUB,
         },
-        ABOVE_C | BELOW_C => match u {
-            0x0C00..=0x0CFF => BEFORE_SUB,
+        ABOVE_C => match block {
+            b if b == guru => AFTER_POST,
+            b if b == orya => AFTER_MAIN,
+            b if b == telu || b == knda => BEFORE_SUB,
+            _ => AFTER_SUB,
+        },
+        BELOW_C => match block {
+            b if [guru, gujr, taml, mlym].contains(&b) => AFTER_POST,
+            b if b == telu || b == knda => BEFORE_SUB,
             _ => AFTER_SUB,
         },
         side => side,
@@ -410,11 +475,9 @@ impl Machine<'_> {
 
 /// How a font shapes the script, as far as the reordering needs to know.
 struct Plan {
-    kannada: bool,
-    /// Telugu's reph is formed of RA, VIRAMA and ZWJ only; Kannada's of
-    /// RA and VIRAMA.
-    explicit_reph: bool,
-    /// The font's script tag is the first Indic spec's (`telu`, `knda`).
+    script: Script,
+    config: Config,
+    /// The font's script tag is the first Indic spec's (`deva`, `knda` …).
     old_spec: bool,
     rphf: bool,
     pref: bool,
@@ -436,7 +499,7 @@ fn is_halant(g: &Glyph) -> bool {
     is_one_of(g, &[H])
 }
 
-/// The glyphs of `glyphs` substituted for a Telugu or Kannada run in
+/// The glyphs of `glyphs` substituted for a run of an Indic script in
 /// `font` (`glyphs` carrying each character's [props] and syllable, see
 /// [`syllables`]), all but the [`LAST`] features.
 pub(super) fn shape(
@@ -446,6 +509,9 @@ pub(super) fn shape(
     mut glyphs: Vec<Glyph>,
     script: Script,
 ) -> Vec<Glyph> {
+    let Some(config) = config(script) else {
+        return glyphs;
+    };
     // A font with no substitutions for the script still has its syllables
     // put in order.
     let (tag, listed) = match &tables.gsub {
@@ -454,8 +520,8 @@ pub(super) fn shape(
     };
     let has = |feature: &[u8; 4]| listed.contains(feature);
     let plan = Plan {
-        kannada: script == Script::Kannada,
-        explicit_reph: script == Script::Telugu,
+        script,
+        config,
         old_spec: !matches!(tag[3], b'2' | b'3'),
         rphf: has(b"rphf"),
         pref: has(b"pref"),
@@ -472,11 +538,7 @@ pub(super) fn shape(
     };
     glyphs = stage(glyphs, FIRST);
     // Which consonants the font gives a form below or after the base.
-    let virama = match script {
-        Script::Kannada => '\u{0CCD}',
-        _ => '\u{0C4D}',
-    };
-    if let Some(virama) = font.glyph_index(virama).filter(|&g| g != 0) {
+    if let Some(virama) = font.glyph_index(config.virama).filter(|&g| g != 0) {
         for g in glyphs.iter_mut().filter(|g| g.pos == BASE_C) {
             let (before, after) = ([virama, g.gid], [g.gid, virama]);
             let either = |feature: &[u8; 4]| would(*feature, &before) || would(*feature, &after);
@@ -547,9 +609,10 @@ fn would_substitute(
 /// (`initial_reordering_consonant_syllable`).
 fn initial_reordering(gl: &mut [Glyph], plan: &Plan, would: &impl Fn([u8; 4], &[u16]) -> bool) {
     let end = gl.len();
+    let kannada = plan.script == Script::Kannada;
     // Kannada's RA, VIRAMA, ZWJ is taken for RA, ZWJ, VIRAMA, as Windows
     // takes it.
-    if plan.kannada
+    if kannada
         && end >= 3
         && is_one_of(&gl[0], &[RA])
         && is_one_of(&gl[1], &[H])
@@ -562,12 +625,14 @@ fn initial_reordering(gl: &mut [Glyph], plan: &Plan, would: &impl Fn([u8; 4], &[
     let mut base = end;
     let mut has_reph = false;
     let mut limit = 0;
+    let mode = plan.config.reph_mode;
     if plan.rphf
         && end >= 3
-        && ((!plan.explicit_reph && !is_joiner(&gl[2])) || (plan.explicit_reph && gl[2].cat == ZWJ))
+        && ((mode == RephMode::Implicit && !is_joiner(&gl[2]))
+            || (mode == RephMode::Explicit && gl[2].cat == ZWJ))
     {
         let ra_h = [gl[0].gid, gl[1].gid, gl[2].gid];
-        if would(*b"rphf", &ra_h[..2]) || (plan.explicit_reph && would(*b"rphf", &ra_h)) {
+        if would(*b"rphf", &ra_h[..2]) || (mode == RephMode::Explicit && would(*b"rphf", &ra_h)) {
             limit = 2;
             while limit < end && is_joiner(&gl[limit]) {
                 limit += 1;
@@ -575,6 +640,13 @@ fn initial_reordering(gl: &mut [Glyph], plan: &Plan, would: &impl Fn([u8; 4], &[
             base = 0;
             has_reph = true;
         }
+    } else if mode == RephMode::Logical && gl[0].cat == REPHA {
+        limit = 1;
+        while limit < end && is_joiner(&gl[limit]) {
+            limit += 1;
+        }
+        base = 0;
+        has_reph = true;
     }
     let mut i = end;
     let mut seen_below = false;
@@ -614,7 +686,7 @@ fn initial_reordering(gl: &mut [Glyph], plan: &Plan, would: &impl Fn([u8; 4], &[
         && let Some(i) = (base + 1..end).find(|&i| gl[i].cat == H)
     {
         let mut j = end - 1;
-        while j > i && !(is_consonant(&gl[j]) || (plan.kannada && gl[j].cat == H)) {
+        while j > i && !(is_consonant(&gl[j]) || (kannada && gl[j].cat == H)) {
             j -= 1;
         }
         if gl[j].cat != H && j > i {
@@ -655,16 +727,53 @@ fn initial_reordering(gl: &mut [Glyph], plan: &Plan, would: &impl Fn([u8; 4], &[
         }
     }
     gl.sort_by_key(|g| g.pos);
-    let base = gl.iter().position(|g| g.pos == BASE_C).unwrap_or(end);
+    // The base again; vowel signs written before it, more than one, in the
+    // order they are read.
+    let mut base = end;
+    let (mut first_left, mut last_left) = (end, end);
+    for (i, g) in gl.iter().enumerate() {
+        if g.pos == BASE_C {
+            base = i;
+            break;
+        } else if g.pos == PRE_M {
+            first_left = first_left.min(i);
+            last_left = i;
+        }
+    }
+    if first_left < last_left {
+        gl[first_left..=last_left].reverse();
+        let mut i = first_left;
+        for j in first_left..=last_left {
+            if matches!(gl[j].cat, M | MPST) {
+                gl[i..=j].reverse();
+                i = j + 1;
+            }
+        }
+    }
     // The features that act at some positions.
     for g in gl.iter_mut().take_while(|g| g.pos == RA_TO_BECOME_REPH) {
         g.mask |= RPHF;
     }
+    let before_base = if !plan.old_spec && plan.config.blwf_before_base {
+        HALF | BLWF
+    } else {
+        HALF
+    };
     for g in &mut gl[..base] {
-        g.mask |= HALF;
+        g.mask |= before_base;
     }
     for g in gl.iter_mut().skip(base + 1) {
         g.mask |= BLWF | ABVF | PSTF;
+    }
+    // The first spec's Devanagari fonts draw a RA, VIRAMA before the base
+    // below it (but before a ZWJ, which asks for the eyelash RA).
+    if plan.old_spec && plan.script == Script::Devanagari {
+        for i in 0..base.saturating_sub(1) {
+            if gl[i].cat == RA && gl[i + 1].cat == H && (i + 2 == base || gl[i + 2].cat != ZWJ) {
+                gl[i].mask |= BLWF;
+                gl[i + 1].mask |= BLWF;
+            }
+        }
     }
     if plan.pref && base + 2 < end {
         for i in base + 1..end - 1 {
@@ -693,12 +802,16 @@ fn initial_reordering(gl: &mut [Glyph], plan: &Plan, would: &impl Fn([u8; 4], &[
     }
 }
 
-/// One syllable after the basic features: a reph moved to the end, after
-/// the consonants after the base, and a pre-base form before the base
-/// (`final_reordering_syllable_indic`). Neither script has a vowel sign
-/// drawn before its consonant to move.
+/// One syllable after the basic features (`final_reordering_syllable_indic`):
+/// a vowel sign drawn before the base moved after the half forms before it,
+/// a reph moved to where the script draws it, a pre-base form before the
+/// base, and `init` asked of a vowel sign drawn first at the start of a
+/// word.
 fn final_reordering(gl: &mut [Glyph], plan: &Plan) {
     let end = gl.len();
+    // Malayalam and Tamil have no half forms: a vowel sign goes before the
+    // base, after the chillus and viramas the font formed.
+    let no_half = matches!(plan.script, Script::Malayalam | Script::Tamil);
     let mut try_pref = plan.pref;
     let mut base = 0;
     while base < end {
@@ -720,6 +833,28 @@ fn final_reordering(gl: &mut [Glyph], plan: &Plan) {
                     break;
                 }
             }
+            // Malayalam: past the consonants below the base the font gave
+            // no form to.
+            if plan.script == Script::Malayalam {
+                let mut i = base + 1;
+                while i < end {
+                    while i < end && is_joiner(&gl[i]) {
+                        i += 1;
+                    }
+                    if i == end || !is_halant(&gl[i]) {
+                        break;
+                    }
+                    i += 1;
+                    while i < end && is_joiner(&gl[i]) {
+                        i += 1;
+                    }
+                    if i < end && is_consonant(&gl[i]) && gl[i].pos == BELOW_C {
+                        base = i;
+                        gl[base].pos = BASE_C;
+                    }
+                    i += 1;
+                }
+            }
             if base > 0 && gl[base].pos > BASE_C {
                 base -= 1;
             }
@@ -735,21 +870,78 @@ fn final_reordering(gl: &mut [Glyph], plan: &Plan) {
             base -= 1;
         }
     }
-    // The reph, where it ligated, goes after the consonants after the
-    // base: after a VIRAMA left between it and the base, else at the end
-    // of the syllable, before its syllable modifiers (and before a final
-    // VIRAMA that follows a vowel sign).
-    if end > 1 && gl[0].pos == RA_TO_BECOME_REPH && ((gl[0].cat == REPHA) ^ gl[0].ligated) {
-        let mut to = 1;
-        while to < base && !is_halant(&gl[to]) {
-            to += 1;
+    // A vowel sign drawn before the base: after the last VIRAMA left before
+    // the base (the half forms the font formed are before it), not one a
+    // ZWJ follows.
+    if end > 1 && base > 0 {
+        let mut to = if base == end { base - 2 } else { base - 1 };
+        if !no_half {
+            loop {
+                while to > 0 && !is_one_of(&gl[to], &[M, MPST, H]) {
+                    to -= 1;
+                }
+                if is_halant(&gl[to]) && gl[to].pos != PRE_M {
+                    if to + 1 < end && gl[to + 1].cat == ZWJ && to > 0 {
+                        to -= 1;
+                        continue;
+                    }
+                } else {
+                    to = 0;
+                }
+                break;
+            }
         }
-        if to < base && is_halant(&gl[to]) {
-            if to + 1 < base && is_joiner(&gl[to + 1]) {
+        if to > 0 && gl[to].pos != PRE_M {
+            for i in (1..=to).rev() {
+                if gl[i - 1].pos == PRE_M {
+                    let from = i - 1;
+                    if from < base && base <= to {
+                        base -= 1;
+                    }
+                    gl[from..=to].rotate_left(1);
+                    to -= 1;
+                }
+            }
+        }
+    }
+    // The reph, where it ligated (or Malayalam's DOT REPH, where it
+    // didn't).
+    if end > 1 && gl[0].pos == RA_TO_BECOME_REPH && ((gl[0].cat == REPHA) ^ gl[0].ligated) {
+        // After the first VIRAMA left between it and the base.
+        let after_virama = |gl: &[Glyph]| {
+            let mut to = 1;
+            while to < base && !is_halant(&gl[to]) {
                 to += 1;
             }
+            (to < base && is_halant(&gl[to]))
+                .then(|| to + usize::from(to + 1 < base && is_joiner(&gl[to + 1])))
+        };
+        let reph_pos = plan.config.reph_pos;
+        let mut to = if reph_pos == AFTER_POST {
+            None
         } else {
-            to = end - 1;
+            after_virama(gl)
+        };
+        // After the main consonant and what goes with it.
+        if to.is_none() && reph_pos == AFTER_MAIN {
+            let mut at = base;
+            while at + 1 < end && gl[at + 1].pos <= AFTER_MAIN {
+                at += 1;
+            }
+            to = (at < end).then_some(at);
+        }
+        // Before the first post-base consonant, vowel sign or modifier.
+        if to.is_none() && reph_pos == AFTER_SUB {
+            let mut at = base;
+            while at + 1 < end && !matches!(gl[at + 1].pos, POST_C | AFTER_POST | SMVD) {
+                at += 1;
+            }
+            to = (at < end).then_some(at);
+        }
+        let to = to.or_else(|| after_virama(gl)).unwrap_or_else(|| {
+            // The end of the syllable, before its modifiers (and before a
+            // VIRAMA after a vowel sign).
+            let mut to = end - 1;
             while to > 0 && gl[to].pos == SMVD {
                 to -= 1;
             }
@@ -762,26 +954,35 @@ fn final_reordering(gl: &mut [Glyph], plan: &Plan) {
                     i += 1;
                 }
             }
-        }
+            to
+        });
         gl[..=to].rotate_left(1);
         if base > 0 && base <= to {
             base -= 1;
         }
     }
-    // A pre-base form that ligated goes before the base.
+    // A pre-base form that ligated goes before the base, after a VIRAMA
+    // left there.
     if try_pref
         && base + 1 < end
         && let Some(i) = (base + 1..end).find(|&i| gl[i].mask & PREF != 0)
         && gl[i].ligated
     {
         let mut to = base;
-        while to > 0 && !is_one_of(&gl[to - 1], &[M, MPST, H]) {
-            to -= 1;
+        if !no_half {
+            while to > 0 && !is_one_of(&gl[to - 1], &[M, MPST, H]) {
+                to -= 1;
+            }
         }
         if to > 0 && is_halant(&gl[to - 1]) && to < end && is_joiner(&gl[to]) {
             to += 1;
         }
         gl[to..=i].rotate_right(1);
+    }
+    // A vowel sign drawn first, at the start of a word, takes its initial
+    // form.
+    if gl[0].pos == PRE_M && gl[0].word_start {
+        gl[0].mask |= INIT;
     }
 }
 
@@ -856,19 +1057,15 @@ mod tests {
         glyphs.iter().map(|g| g.from).collect()
     }
 
-    const TELUGU: Plan = Plan {
-        kannada: false,
-        explicit_reph: true,
-        old_spec: false,
-        rphf: true,
-        pref: false,
-    };
-
-    const KANNADA: Plan = Plan {
-        kannada: true,
-        explicit_reph: false,
-        ..TELUGU
-    };
+    fn plan(script: Script) -> Plan {
+        Plan {
+            script,
+            config: config(script).unwrap(),
+            old_spec: false,
+            rphf: true,
+            pref: false,
+        }
+    }
 
     /// స్కా: the vowel sign AA goes after SA, the base, and before the KA
     /// stacked under it (whose form the font gives below the base), with its
@@ -877,14 +1074,14 @@ mod tests {
     fn a_vowel_sign_goes_between_the_base_and_the_consonants_under_it() {
         let mut gl = syllable("స్కా");
         gl[2].pos = BELOW_C;
-        initial_reordering(&mut gl, &TELUGU, &|_, _| false);
+        initial_reordering(&mut gl, &plan(Script::Telugu), &|_, _| false);
         assert_eq!(order(&gl), [0, 3, 1, 2]);
         assert_eq!(gl[0].mask, 0, "the base");
         assert!(gl[1..].iter().all(|g| g.mask & BLWF != 0));
         // Kannada's vowel sign I (above) goes there too, not before the
         // consonant.
         let mut gl = syllable("ಕಿ");
-        initial_reordering(&mut gl, &KANNADA, &|_, _| false);
+        initial_reordering(&mut gl, &plan(Script::Kannada), &|_, _| false);
         assert_eq!(order(&gl), [0, 1]);
     }
 
@@ -895,17 +1092,83 @@ mod tests {
     fn a_reph_is_formed_first_and_moved_to_the_end() {
         let mut gl = syllable("ರ್ಮಾ");
         let would = |feature: [u8; 4], gids: &[u16]| &feature == b"rphf" && gids == [0, 1];
-        initial_reordering(&mut gl, &KANNADA, &would);
+        initial_reordering(&mut gl, &plan(Script::Kannada), &would);
         assert_eq!(order(&gl), [0, 1, 2, 3]);
         assert_eq!((gl[0].pos, gl[0].mask & RPHF), (RA_TO_BECOME_REPH, RPHF));
         // `rphf` ligates RA and VIRAMA.
         gl.remove(1);
         gl[0].ligated = true;
-        final_reordering(&mut gl, &KANNADA);
+        final_reordering(&mut gl, &plan(Script::Kannada));
         assert_eq!(order(&gl), [2, 3, 0]);
         // Telugu: no ZWJ, no reph.
         let mut gl = syllable("ర్మ");
-        initial_reordering(&mut gl, &TELUGU, &would);
+        initial_reordering(&mut gl, &plan(Script::Telugu), &would);
         assert_ne!(gl[0].pos, RA_TO_BECOME_REPH);
+    }
+
+    /// `glyphs` with the one at `at` taken as a ligature of it and the next
+    /// (as `rphf` or `half` forms one).
+    fn ligate(mut gl: Vec<Glyph>, at: usize) -> Vec<Glyph> {
+        gl.remove(at + 1);
+        gl[at].ligated = true;
+        gl
+    }
+
+    /// Devanagari's reph goes after the consonant it is drawn over (कर्म's
+    /// र्म: MA, then the reph), as in Kannada; Malayalam's DOT REPH, written
+    /// on its own and not formed by a ligature, after the consonant too.
+    #[test]
+    fn a_reph_goes_where_its_script_draws_it() {
+        let rphf = |feature: [u8; 4], gids: &[u16]| &feature == b"rphf" && gids == [0, 1];
+        let mut gl = syllable("र्म");
+        initial_reordering(&mut gl, &plan(Script::Devanagari), &rphf);
+        assert_eq!(gl[0].pos, RA_TO_BECOME_REPH);
+        let mut gl = ligate(gl, 0);
+        final_reordering(&mut gl, &plan(Script::Devanagari));
+        assert_eq!(order(&gl), [2, 0]);
+        let mut gl = syllable("\u{D4E}\u{D15}");
+        initial_reordering(&mut gl, &plan(Script::Malayalam), &|_, _| false);
+        assert_eq!(gl[0].pos, RA_TO_BECOME_REPH);
+        final_reordering(&mut gl, &plan(Script::Malayalam));
+        assert_eq!(order(&gl), [1, 0]);
+    }
+
+    /// A vowel sign drawn before its consonant goes before the syllable,
+    /// then back after a VIRAMA the font left visible (स्ति: SA, VIRAMA, I,
+    /// TA), and stays first where the font formed a half form; at the start
+    /// of a word it takes `init` (Bengali's কে), elsewhere not.
+    #[test]
+    fn a_vowel_sign_drawn_before_goes_after_the_half_forms() {
+        let mut gl = syllable("स्ति");
+        initial_reordering(&mut gl, &plan(Script::Devanagari), &|_, _| false);
+        assert_eq!(order(&gl), [3, 0, 1, 2]);
+        let half = ligate(gl.clone(), 1);
+        let mut visible = gl;
+        final_reordering(&mut visible, &plan(Script::Devanagari));
+        assert_eq!(order(&visible), [0, 1, 3, 2]);
+        let mut half = half;
+        final_reordering(&mut half, &plan(Script::Devanagari));
+        assert_eq!(order(&half), [3, 0, 2]);
+        for word_start in [true, false] {
+            let mut gl = syllable("কে");
+            gl.iter_mut().for_each(|g| g.word_start = word_start);
+            initial_reordering(&mut gl, &plan(Script::Bengali), &|_, _| false);
+            final_reordering(&mut gl, &plan(Script::Bengali));
+            assert_eq!(order(&gl), [1, 0]);
+            assert_eq!(gl[0].mask & INIT != 0, word_start);
+        }
+    }
+
+    #[test]
+    fn each_script_has_its_ra_and_vowel_sign_positions() {
+        for ra in [
+            '\u{930}', '\u{9B0}', '\u{A30}', '\u{AB0}', '\u{B30}', '\u{BB0}', '\u{D30}',
+        ] {
+            assert_eq!(props(ra), (RA, BASE_C), "{ra:?}");
+        }
+        assert_eq!(props('\u{93F}'), (M, PRE_M), "Devanagari I");
+        assert_eq!(props('\u{940}'), (M, AFTER_SUB), "Devanagari II");
+        assert_eq!(props('\u{9BE}'), (M, AFTER_POST), "Bengali AA");
+        assert_eq!(props('\u{D4E}').0, REPHA, "Malayalam DOT REPH");
     }
 }
