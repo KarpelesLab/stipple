@@ -445,9 +445,14 @@ pair and no ligature across it, and Arabic letters don't join across it.
 This holds in `Font::wrap`, wrapped text elements, rich text and text
 flowing around shapes, checked by the tests beside each (`src/render/text.rs`,
 `flow_tests.rs`, `linebreak.rs`) on the system font: the widths with and
-without the hyphen's room, the pixels of a line with a soft hyphen inside
-against the same line without, where carets and clicks land around the
-break, and Hebrew broken at one.
+without the hyphen's room, a line that goes on past a soft hyphen it has no
+room to break at, the pixels of a line with a soft hyphen inside against
+the same line without, where carets and clicks land around the break, text
+cut to two lines with an ellipsis, and Hebrew broken at one. Copy and
+accessibility ranges have no test of their own with soft hyphens: they read
+the text, which the hyphen isn't in. Text with no soft hyphen wraps at the
+cost it had (`bench`'s `text_layout` and `text_layout_cjk` rows, and the
+instructions callgrind counts for them).
 
 ### Checked on each system's font
 
