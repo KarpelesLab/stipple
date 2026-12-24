@@ -81,53 +81,7 @@ impl Shaper {
             Script::Khmer => Shaper::Khmer,
             Script::Myanmar => Shaper::Myanmar,
             Script::Hangul => Shaper::Hangul,
-            Script::Sinhala
-            | Script::Tibetan
-            | Script::Balinese
-            | Script::Batak
-            | Script::Buginese
-            | Script::Buhid
-            | Script::Chakma
-            | Script::Cham
-            | Script::Hanunoo
-            | Script::Javanese
-            | Script::KayahLi
-            | Script::Kharoshthi
-            | Script::Lepcha
-            | Script::Limbu
-            | Script::Mongolian
-            | Script::NewTaiLue
-            | Script::Rejang
-            | Script::Saurashtra
-            | Script::Sundanese
-            | Script::SylotiNagri
-            | Script::Tagalog
-            | Script::Tagbanwa
-            | Script::TaiLe
-            | Script::TaiTham
-            | Script::TaiViet
-            | Script::Brahmi
-            | Script::Grantha
-            | Script::Kaithi
-            | Script::MeeteiMayek
-            | Script::Sharada
-            | Script::Takri
-            | Script::Tirhuta
-            | Script::Newa
-            | Script::Siddham
-            | Script::Modi
-            | Script::Khojki
-            | Script::Khudawadi
-            | Script::Mahajani
-            | Script::Dogra
-            | Script::Nandinagari
-            | Script::ZanabazarSquare
-            | Script::Soyombo
-            | Script::MasaramGondi
-            | Script::GunjalaGondi
-            | Script::Bhaiksuki
-            | Script::Marchen
-            | Script::Ahom => Shaper::Use,
+            s if super::universal::shapes(s) => Shaper::Use,
             _ => Shaper::Default,
         }
     }

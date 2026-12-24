@@ -617,9 +617,6 @@ impl RunKind {
                 normalize::Shaper::Indic | normalize::Shaper::Myanmar | normalize::Shaper::Use => {
                     FallbackMarks::WithoutScript
                 }
-                // The joining scripts but Arabic and Syriac are the
-                // Universal Shaping Engine's.
-                _ if universal::shapes(script) => FallbackMarks::WithoutScript,
                 _ => FallbackMarks::Yes,
             },
         }
