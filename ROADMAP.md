@@ -679,7 +679,7 @@ the buffer onto the screen, and the declarative UI toolkit itself.
 | SVG (icons) | `oxideav-svg` |
 | Pixel conversion / blit prep | `oxideav-pixfmt` |
 | Loading system libraries at run time | `dlsym` (first-party; dldota underneath on fullrust) |
-| Unicode data and algorithms (line breaking, grapheme clusters) | `intl` (first-party, pure Rust; the copy `oxideav-scribe` uses) |
+| Unicode and CLDR data and algorithms (line breaking, grapheme clusters, plural rules) | `intl` (first-party, pure Rust; the copy `oxideav-scribe` uses) |
 | Windowing, input, IME, clipboard | **Stipple, hand-written per OS** |
 | Layout, reactivity, widgets, theming, animation | **Stipple** |
 
@@ -2259,7 +2259,8 @@ Most input only works on X11 today.
   and `platform::set_preferred_languages` for an in-app language setting.
   `stipple::locale` formats numbers, percentages, currencies, dates and times
   from a built-in CLDR subset (18 languages, the common regional variants),
-  picks CLDR plural categories (30-odd languages), negotiates languages, and
+  picks CLDR plural categories (every language CLDR has rules for, from the
+  `intl` crate), negotiates languages, and
   loads a small message `Catalog` with plural forms and fallbacks. The layout
   direction follows the language shown (`App::languages`) unless the theme
   sets one; message boxes' default "OK" and iOS's accessibility values follow

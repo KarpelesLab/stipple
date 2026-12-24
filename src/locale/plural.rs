@@ -1,5 +1,12 @@
 //! CLDR's cardinal plural rules: which form of a word a number takes ("1
 //! item", "2 items"; Russian's "1 файл", "2 файла", "5 файлов").
+//!
+//! The rules are the `intl` crate's (`intl::plural`), compiled from CLDR's
+//! own table: every language CLDR has rules for, with its one regional
+//! variant (European Portuguese). What is kept here is what a language
+//! CLDR has no rules for gets: English's, the commonest.
+
+use intl::plural::{PluralCategory as Cldr, PluralOperands, plural_category};
 
 /// The plural category a number falls in, in a language: CLDR's six.
 /// Every language uses [`Other`](Self::Other); English uses `One` too,
@@ -80,276 +87,64 @@ impl Operands {
         Self::parse(&format!("{}", n.abs()))
     }
 
-    /// `n` when it is a whole number (no nonzero fraction digit).
-    fn n(&self) -> Option<u64> {
-        (self.f == 0).then_some(self.i)
+    /// The operands as `intl` takes them.
+    fn cldr(self) -> PluralOperands {
+        let Self { i, v, f, t } = self;
+        // The fraction digits that aren't trailing zeros (`w`).
+        let (mut w, mut digits) = (v, f);
+        while w > 0 && digits % 10 == 0 {
+            digits /= 10;
+            w -= 1;
+        }
+        PluralOperands {
+            n: i as f64 + f as f64 / 10f64.powi(v as i32),
+            i,
+            v,
+            w,
+            f,
+            t,
+            c: 0,
+        }
     }
 }
 
-fn within(x: Option<u64>, lo: u64, hi: u64) -> bool {
-    x.is_some_and(|x| (lo..=hi).contains(&x))
-}
+/// The languages CLDR gives one form for every number (no rule tells 1
+/// from 2 in Japanese). `intl` answers "other" for them, as it does for a
+/// language it has no rules for: this list tells the two apart.
+const ONE_FORM: &[&str] = &[
+    "ja", "zh", "ko", "vi", "th", "id", "ms", "lo", "my", "km", "yue", "bo", "jv", "jw", "su",
+    "yo", "ig", "to", "wo", "ii", "sah", "bm", "dz", "hnj", "jbo", "kde", "kea", "lkt", "nqo",
+    "osa", "ses", "sg", "tpi",
+];
 
 /// The category of `o` in `lang` (a lowercase primary language subtag;
 /// `region` tells European Portuguese from Brazilian).
 pub(crate) fn category(lang: &str, region: Option<&str>, o: Operands) -> PluralCategory {
-    use PluralCategory::*;
-    let Operands { i, v, f, t } = o;
-    let n = o.n();
-    let n_is = |k: u64| n == Some(k);
-    // fr, es, it, pt, ca: "1 million de", "1 millón de".
-    let millions = || v == 0 && i != 0 && i % 1_000_000 == 0;
-    match lang {
-        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" | "lo" | "my" | "km" | "yue" | "bo"
-        | "jv" | "su" | "yo" | "ig" | "to" | "wo" | "ii" | "sah" => Other,
-        "en" | "de" | "nl" | "sv" | "fi" | "et" | "ur" | "sw" | "gl" | "nn" | "yi" | "ji"
-        | "fy" | "ia" | "io" | "lb" | "sc" => {
-            if i == 1 && v == 0 {
-                One
-            } else {
-                Other
-            }
+    let ops = o.cldr();
+    // `intl` looks the whole tag up, then the language alone.
+    let mut tag = [0u8; 16];
+    let cldr = match region {
+        Some(region) if lang.len() + 1 + region.len() <= tag.len() => {
+            let len = lang.len() + 1 + region.len();
+            tag[..lang.len()].copy_from_slice(lang.as_bytes());
+            tag[lang.len()] = b'-';
+            tag[lang.len() + 1..len].copy_from_slice(region.as_bytes());
+            plural_category(std::str::from_utf8(&tag[..len]).unwrap_or(lang), &ops)
         }
-        "it" | "ca" => {
-            if i == 1 && v == 0 {
-                One
-            } else if millions() {
-                Many
-            } else {
-                Other
-            }
-        }
-        "pt" if region == Some("PT") => {
-            if i == 1 && v == 0 {
-                One
-            } else if millions() {
-                Many
-            } else {
-                Other
-            }
-        }
-        "fr" | "pt" => {
-            if i <= 1 {
-                One
-            } else if millions() {
-                Many
-            } else {
-                Other
-            }
-        }
-        "es" => {
-            if n_is(1) {
-                One
-            } else if millions() {
-                Many
-            } else {
-                Other
-            }
-        }
-        "tr" | "el" | "hu" | "nb" | "no" | "bg" | "az" | "ka" | "kk" | "ky" | "ta" | "te"
-        | "ml" | "uz" | "eu" | "sq" | "mn" | "ne" | "ps" | "tk" | "ug" | "af" | "or" => {
-            if n_is(1) {
-                One
-            } else {
-                Other
-            }
-        }
-        "da" => {
-            if n_is(1) || (t != 0 && i <= 1) {
-                One
-            } else {
-                Other
-            }
-        }
-        "is" => {
-            if (t == 0 && i % 10 == 1 && i % 100 != 11) || (t % 10 == 1 && t % 100 != 11) {
-                One
-            } else {
-                Other
-            }
-        }
-        "hi" | "bn" | "fa" | "gu" | "kn" | "zu" | "am" | "as" => {
-            if i == 0 || n_is(1) {
-                One
-            } else {
-                Other
-            }
-        }
-        "mr" => {
-            if n_is(1) {
-                One
-            } else {
-                Other
-            }
-        }
-        "ru" | "uk" => {
-            if v != 0 {
-                Other
-            } else if i % 10 == 1 && i % 100 != 11 {
-                One
-            } else if (2..=4).contains(&(i % 10)) && !(12..=14).contains(&(i % 100)) {
-                Few
-            } else {
-                Many
-            }
-        }
-        "be" => {
-            let m10 = n.map(|n| n % 10);
-            let m100 = n.map(|n| n % 100);
-            if m10 == Some(1) && m100 != Some(11) {
-                One
-            } else if within(m10, 2, 4) && !within(m100, 12, 14) {
-                Few
-            } else if m10 == Some(0) || within(m10, 5, 9) || within(m100, 11, 14) {
-                Many
-            } else {
-                Other
-            }
-        }
-        "pl" => {
-            if v != 0 {
-                Other
-            } else if i == 1 {
-                One
-            } else if (2..=4).contains(&(i % 10)) && !(12..=14).contains(&(i % 100)) {
-                Few
-            } else {
-                Many
-            }
-        }
-        "cs" | "sk" => {
-            if v != 0 {
-                Many
-            } else if i == 1 {
-                One
-            } else if (2..=4).contains(&i) {
-                Few
-            } else {
-                Other
-            }
-        }
-        "hr" | "sr" | "bs" | "sh" => {
-            let ends_one = |x: u64| x % 10 == 1 && x % 100 != 11;
-            let ends_few = |x: u64| (2..=4).contains(&(x % 10)) && !(12..=14).contains(&(x % 100));
-            if (v == 0 && ends_one(i)) || ends_one(f) {
-                One
-            } else if (v == 0 && ends_few(i)) || ends_few(f) {
-                Few
-            } else {
-                Other
-            }
-        }
-        "sl" => {
-            if v == 0 && i % 100 == 1 {
-                One
-            } else if v == 0 && i % 100 == 2 {
-                Two
-            } else if (v == 0 && (3..=4).contains(&(i % 100))) || v != 0 {
-                Few
-            } else {
-                Other
-            }
-        }
-        "lt" => {
-            let m10 = n.map(|n| n % 10);
-            let teen = within(n.map(|n| n % 100), 11, 19);
-            if m10 == Some(1) && !teen {
-                One
-            } else if within(m10, 2, 9) && !teen {
-                Few
-            } else if f != 0 {
-                Many
-            } else {
-                Other
-            }
-        }
-        "lv" => {
-            let m10 = n.map(|n| n % 10);
-            let m100 = n.map(|n| n % 100);
-            if m10 == Some(0) || within(m100, 11, 19) || (v == 2 && (11..=19).contains(&(f % 100)))
-            {
-                Zero
-            } else if (m10 == Some(1) && m100 != Some(11))
-                || (v == 2 && f % 10 == 1 && f % 100 != 11)
-                || (v != 2 && f % 10 == 1)
-            {
-                One
-            } else {
-                Other
-            }
-        }
-        "ro" | "mo" => {
-            if i == 1 && v == 0 {
-                One
-            } else if v != 0 || n_is(0) || (n != Some(1) && within(n.map(|n| n % 100), 2, 19)) {
-                Few
-            } else {
-                Other
-            }
-        }
-        "ar" => {
-            let m100 = n.map(|n| n % 100);
-            if n_is(0) {
-                Zero
-            } else if n_is(1) {
-                One
-            } else if n_is(2) {
-                Two
-            } else if within(m100, 3, 10) {
-                Few
-            } else if within(m100, 11, 99) {
-                Many
-            } else {
-                Other
-            }
-        }
-        "he" | "iw" => {
-            if (i == 1 && v == 0) || (i == 0 && v != 0) {
-                One
-            } else if i == 2 && v == 0 {
-                Two
-            } else {
-                Other
-            }
-        }
-        "ga" => {
-            if n_is(1) {
-                One
-            } else if n_is(2) {
-                Two
-            } else if within(n, 3, 6) {
-                Few
-            } else if within(n, 7, 10) {
-                Many
-            } else {
-                Other
-            }
-        }
-        "cy" => match n {
-            Some(0) => Zero,
-            Some(1) => One,
-            Some(2) => Two,
-            Some(3) => Few,
-            Some(6) => Many,
-            _ => Other,
-        },
-        "fil" | "tl" => {
-            let bad = |x: u64| matches!(x % 10, 4 | 6 | 9);
-            if (v == 0 && (1..=3).contains(&i)) || (v == 0 && !bad(i)) || (v != 0 && !bad(f)) {
-                One
-            } else {
-                Other
-            }
-        }
-        // English's rule is the commonest; a language without one of its own
-        // gets it.
-        _ => {
-            if i == 1 && v == 0 {
-                One
-            } else {
-                Other
-            }
-        }
+        _ => plural_category(lang, &ops),
+    };
+    match cldr {
+        Cldr::Zero => PluralCategory::Zero,
+        Cldr::One => PluralCategory::One,
+        Cldr::Two => PluralCategory::Two,
+        Cldr::Few => PluralCategory::Few,
+        Cldr::Many => PluralCategory::Many,
+        // Every language CLDR has rules for puts 1 in "one": "other" for 1
+        // is a language with one form, or one CLDR has no rules for.
+        // English's rule is the commonest; a language without one of its
+        // own gets it.
+        Cldr::Other if o.i == 1 && o.v == 0 && !ONE_FORM.contains(&lang) => PluralCategory::One,
+        Cldr::Other => PluralCategory::Other,
     }
 }
 
@@ -437,5 +232,88 @@ mod tests {
         }
         assert_eq!(cat("tr", "1"), One);
         assert_eq!(cat("tr", "2"), Other);
+    }
+
+    #[test]
+    fn what_cldr_s_table_has_and_the_rules_kept_by_hand_did_not() {
+        // "1.0" is singular where the rule is "n is 1" (Luxembourgish,
+        // Nynorsk), not "one and no decimals" (English).
+        for lang in ["lb", "nn"] {
+            assert_eq!(cat(lang, "1"), One);
+            assert_eq!(cat(lang, "1.0"), One);
+            assert_eq!(cat(lang, "2"), Other);
+        }
+        // Romanian: 101 takes the form 2 to 19 take, not 120's.
+        assert_eq!(cat("ro", "1"), One);
+        assert_eq!(cat("ro", "19"), Few);
+        assert_eq!(cat("ro", "101"), Few);
+        assert_eq!(cat("ro", "120"), Other);
+        // Languages that had English's rule for want of their own.
+        assert_eq!(cat("hy", "0"), One); // Armenian: 0 and 1
+        assert_eq!(cat("mk", "21"), One); // Macedonian: 1, 21, 31
+        assert_eq!(cat("mk", "11"), Other);
+        assert_eq!(cat("mt", "5"), Few); // Maltese: 2 to 10
+        assert_eq!(cat("mt", "15"), Many);
+        assert_eq!(cat("gd", "2"), Two); // Scottish Gaelic: 2 and 12
+        assert_eq!(cat("gd", "12"), Two);
+        assert_eq!(cat("gd", "3"), Few);
+        assert_eq!(cat("dsb", "102"), Two); // Lower Sorbian
+        assert_eq!(cat("br", "1000000"), Many); // Breton
+        assert_eq!(cat("kw", "0"), Zero); // Cornish
+    }
+
+    #[test]
+    fn a_language_cldr_has_no_rules_for_gets_english_s() {
+        // Latin, Klingon, a private tag: "1 item", "2 items".
+        for lang in ["la", "tlh", "x", ""] {
+            assert_eq!(cat(lang, "1"), One, "{lang}");
+            assert_eq!(cat(lang, "1.0"), Other, "{lang}");
+            assert_eq!(cat(lang, "0"), Other, "{lang}");
+            assert_eq!(cat(lang, "2"), Other, "{lang}");
+        }
+        // A language with one form isn't one of them.
+        for lang in ["ja", "zh", "ko", "vi", "th", "id", "ms", "yue"] {
+            for n in ["0", "1", "2", "1.5"] {
+                assert_eq!(cat(lang, n), Other, "{lang} {n}");
+            }
+        }
+        // And every language that has rules has "one" for 1 (what tells an
+        // unknown language's "other" from a known one's), whichever way
+        // its rule is written.
+        for lang in [
+            "en", "fr", "ru", "pl", "cs", "sl", "lt", "lv", "ro", "ar", "he", "ga", "cy", "fil",
+            "is", "da", "hi", "si", "mk", "mt", "gd", "gv", "br", "kw", "se", "dsb", "tzm", "ksh",
+            "lag", "shi", "ceb", "prg", "sgs", "iu", "naq", "ak", "ti",
+        ] {
+            assert_eq!(cat(lang, "1"), One, "{lang}");
+        }
+    }
+
+    #[test]
+    fn the_region_matters_to_portuguese_alone() {
+        let with = |lang, region, n| category(lang, Some(region), Operands::parse(n));
+        // Brazilian: 0 and 1.5 are singular; European: 1 alone.
+        assert_eq!(with("pt", "BR", "0"), One);
+        assert_eq!(with("pt", "PT", "0"), Other);
+        assert_eq!(with("pt", "PT", "1"), One);
+        assert_eq!(with("pt", "PT", "1000000"), Many);
+        assert_eq!(with("en", "GB", "1"), One);
+        assert_eq!(with("ru", "UA", "3"), Few);
+        assert_eq!(with("ja", "JP", "1"), Other);
+        // A region too long to be one is left out.
+        assert_eq!(with("fr", "a-very-long-subtag", "0"), One);
+    }
+
+    #[test]
+    fn the_operands_intl_is_given() {
+        let o = Operands::parse("1.50").cldr();
+        assert_eq!((o.n, o.i, o.v, o.w, o.f, o.t), (1.5, 1, 2, 1, 50, 5));
+        let o = Operands::parse("3").cldr();
+        assert_eq!((o.n, o.i, o.v, o.w, o.f, o.t), (3.0, 3, 0, 0, 0, 0));
+        let o = Operands::parse("0.00").cldr();
+        assert_eq!((o.n, o.i, o.v, o.w, o.f, o.t), (0.0, 0, 2, 0, 0, 0));
+        let o = Operands::parse("12.305").cldr();
+        assert_eq!((o.i, o.v, o.w, o.f, o.t), (12, 3, 3, 305, 305));
+        assert!((o.n - 12.305).abs() < 1e-9);
     }
 }

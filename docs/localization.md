@@ -136,7 +136,10 @@ is the richer choice for message catalogs.
 `Few`, `Many` or `Other`. English uses `One` and `Other`; French puts 0 and 1.5
 in `One`; Russian and Ukrainian have `One` (1, 21), `Few` (2–4, 22) and `Many`
 (5–20, 11); Arabic uses all six; Japanese, Chinese and Korean only `Other`.
-The rules cover about forty languages. `plural_fixed(n, digits)` matches
+The rules are CLDR's own, from the [`intl`](https://crates.io/crates/intl)
+crate's table of them: every language CLDR has plural rules for (190
+entries, European Portuguese apart from Brazilian). A language CLDR has
+none for gets English's. `plural_fixed(n, digits)` matches
 `format_fixed`: "1.0 stars" is plural in English.
 
 ## Message catalogs
