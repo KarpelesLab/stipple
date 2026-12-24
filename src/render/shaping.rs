@@ -827,6 +827,40 @@ impl Ignorable {
     }
 }
 
+/// Whether the ligatures the lookup engine formed of `run` in `shaped`
+/// (each glyph's cluster its place in what `run` comes from) are each of a
+/// letter and the marks after it, or of marks, and it formed one. HarfBuzz
+/// takes the one for a letter and the other for a mark, neither with parts
+/// (`ligate_input`), so that the marks after it stack on those it stepped
+/// over; `oxideav-ttf` (0.1.11) gives one that isn't a mark a part for
+/// each glyph it took, and stacks no mark after it on a mark that went with
+/// the letter (a Grantha vowel sign on the AU length mark of the letter
+/// its vowel sign I joined). Then the last substitutions are applied in a
+/// call of their own, which tells positioning nothing of the parts, as
+/// HarfBuzz has none.
+fn letters_and_marks_only(
+    font: &oxideav_ttf::Font<'_>,
+    run: &[RunGlyph],
+    shaped: &[ShapedGlyph],
+) -> bool {
+    if shaped.len() >= run.len() {
+        return false;
+    }
+    let end = run
+        .iter()
+        .map(|g| g.cluster as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut kept = vec![false; end];
+    for g in shaped {
+        if let Some(k) = kept.get_mut(g.cluster as usize) {
+            *k = true;
+        }
+    }
+    let mut taken = run.iter().filter(|g| !kept[g.cluster as usize]).peekable();
+    taken.peek().is_some() && taken.all(|g| font.is_mark_glyph(g.glyph_id))
+}
+
 /// Whether HarfBuzz's shaper for a run of `kind` positioned with `tables`
 /// takes its marks' advances away before positioning
 /// (`HB_OT_SHAPE_ZERO_WIDTH_MARKS_BY_GDEF_EARLY`, `hb_ot_position_plan`):
@@ -1005,7 +1039,7 @@ fn position_in(font: &oxideav_ttf::Font<'_>, run: &Run<'_>, zero_advances: bool)
     let deleted: Vec<u32> = (0..glyphs.len() as u32)
         .filter(|&i| glyphs[i as usize].0 == super::morx::DELETED)
         .collect();
-    let mut run: Vec<RunGlyph> = glyphs
+    let run: Vec<RunGlyph> = glyphs
         .iter()
         .enumerate()
         .filter(|(_, g)| g.0 != super::morx::DELETED)
@@ -1047,28 +1081,29 @@ fn position_in(font: &oxideav_ttf::Font<'_>, run: &Run<'_>, zero_advances: bool)
     };
     // Each glyph of the run positioned that positioning steps over, if any.
     let mut hidden: Vec<bool> = Vec::new();
+    let substituted = |run: &[RunGlyph], script: [u8; 4]| -> Vec<RunGlyph> {
+        font.shape_glyphs(run, &with_last(ShapeOptions::new(script)))
+            .iter()
+            .map(|g| RunGlyph::new(g.glyph_id, g.cluster))
+            .collect()
+    };
     let mut shaped = if ignorable.iter().all(|&k| k == Ignorable::No) {
-        options = positioning(options, false);
+        let options = positioning(options, false);
         match gsub {
-            Some(script) if script == tables.gpos => options = with_last(options),
-            Some(script) => {
-                run = font
-                    .shape_glyphs(&run, &with_last(ShapeOptions::new(script)))
-                    .iter()
-                    .map(|g| RunGlyph::new(g.glyph_id, g.cluster))
-                    .collect();
+            Some(script) if script == tables.gpos => {
+                let shaped = font.shape_glyphs(&run, &with_last(options.clone()));
+                match letters_and_marks_only(font, &run, &shaped) {
+                    true => font.shape_glyphs(&substituted(&run, script), &options),
+                    false => shaped,
+                }
             }
-            None => {}
+            Some(script) => font.shape_glyphs(&substituted(&run, script), &options),
+            None => font.shape_glyphs(&run, &options),
         }
-        font.shape_glyphs(&run, &options)
     } else {
         // The last substitutions see every glyph.
         let after: Vec<RunGlyph> = match gsub {
-            Some(script) => font
-                .shape_glyphs(&run, &with_last(ShapeOptions::new(script)))
-                .iter()
-                .map(|g| RunGlyph::new(g.glyph_id, g.cluster))
-                .collect(),
+            Some(script) => substituted(&run, script),
             None => run.clone(),
         };
         let kinds: Vec<Ignorable> = after
@@ -1158,7 +1193,8 @@ fn position_in(font: &oxideav_ttf::Font<'_>, run: &Run<'_>, zero_advances: bool)
                     && visible.iter().enumerate().all(|(i, v)| {
                         let g = &one[logical(i)];
                         (g.glyph_id, g.cluster) == (v.glyph_id, v.cluster)
-                    });
+                    })
+                    && !letters_and_marks_only(font, &without, &one);
                 match same {
                     true => one,
                     false => font.shape_glyphs(&visible, &options),

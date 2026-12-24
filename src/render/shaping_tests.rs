@@ -1240,3 +1240,32 @@ fn a_lookup_gives_a_mark_of_the_universal_engine_an_advance() {
         [(1, 0.0, 0.0, 800.0), (2, 50.0, 0.0, 0.0)]
     );
 }
+
+/// A ligature of a letter and the marks after it is a letter to HarfBuzz,
+/// with no parts, and one of marks keeps none: positioning is then told
+/// nothing of their parts (see [`letters_and_marks_only`]). Not one of two
+/// letters, which has.
+#[test]
+fn a_ligature_of_a_letter_and_marks_has_no_parts() {
+    let shape = |parts: [u16; 2], glyphs: &[u16]| {
+        let liga = ligature(parts[0], parts[1], 1);
+        let gsub = layout_table(b"DFLT", &[(b"liga", 4, 0, liga)]);
+        let bytes = ttf_with(
+            "Ligatures",
+            ['X', '\u{301}'],
+            vec![(b"GDEF", gdef()), (b"GSUB", gsub)],
+        );
+        let font = oxideav_ttf::Font::from_bytes(&bytes).unwrap();
+        let run: Vec<RunGlyph> = glyphs
+            .iter()
+            .enumerate()
+            .map(|(i, &g)| RunGlyph::new(g, i as u32))
+            .collect();
+        let options = ShapeOptions::new(*b"DFLT").with_feature(*b"liga");
+        letters_and_marks_only(&font, &run, &font.shape_glyphs(&run, &options))
+    };
+    assert!(shape([1, 2], &[1, 2, 2]), "X and its accent");
+    assert!(shape([2, 2], &[1, 2, 2]), "two accents");
+    assert!(!shape([1, 1], &[1, 1, 2]), "two letters");
+    assert!(!shape([1, 2], &[2, 1]), "no ligature");
+}

@@ -80,6 +80,10 @@ use-mark-advance: 𑖠𑖳
 use-mark-advance: 𑲌𑲠𑲲𑲩
 [NotoSerifTibetan-Regular.ttf]
 use-mark-advance: ཪྩ ཚྫྷཹ
+# A ligature of a letter and the vowel sign after it is a letter: a mark
+# after it stacks on the mark the ligature stepped over.
+[NotoSansGrantha-Regular.ttf NotoSerifGrantha-Regular.ttf]
+grantha-ligature-marks: 𑌜𑍗𑌿𑍄 𑌕𑍗𑌿𑍄
 
 # Greek and Cyrillic.
 [DejaVuSans.ttf LiberationSans-Regular.ttf NotoSans-Regular.ttf NotoSerif-Regular.ttf]
