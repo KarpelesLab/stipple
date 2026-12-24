@@ -117,10 +117,12 @@ Run on macOS 26 (Apple silicon): every script of
 `fontdemo --scripts --scripts-require all` draws from Core Text's pick
 (`.SF Arabic`, `.ThonburiUI`, the SF India faces, Khmer, Lao and Sinhala
 Sangam MN, Noto Sans Myanmar …), full-width punctuation takes its em and
-Japanese wraps (#108, #109), and the glyphs of 27 of 33 strings in the
-picked fonts are HarfBuzz's (see [Ligatures and color
-glyphs](../fonts.md#ligatures-and-color-glyphs) for which aren't, and the
-SF fonts' `trak` tracking, which isn't applied). Emoji, flags and ZWJ
+Japanese wraps (#108, #109), and the picked fonts are shaped as HarfBuzz
+shapes them but for the differences [Ligatures and color
+glyphs](../fonts.md#ligatures-and-color-glyphs) lists. The SF fonts are
+spaced by their `trak` table, and Helvetica, Helvetica Neue, Times and
+Apple's other fonts with a `kerx` table or a `kern` table in Apple's
+format are kerned, as Core Text spaces and kerns them. Emoji, flags and ZWJ
 sequences draw from Apple Color Emoji, as its `sbix` table places them:
 native text draws the system's Apple Color Emoji 1/8 em lower, and below
 24 points bigger too, which isn't done here (see
