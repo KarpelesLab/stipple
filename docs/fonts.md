@@ -388,6 +388,8 @@ Breaking Algorithm (UAX #14) allows, whatever the script:
   punctuation (`。` `、` `」` `）`), a small kana or the long vowel mark
   `ー`, nor after an opening bracket; between Korean syllables;
 - at U+200B ZERO WIDTH SPACE, which draws nothing and takes no room;
+- at U+00AD SOFT HYPHEN, inside a word, with a hyphen drawn at the end of
+  the line (see [below](#soft-hyphens));
 - never at U+00A0 NO-BREAK SPACE or U+2060 WORD JOINER (`Bonjour !` with a
   plain space stays whole too: nothing breaks before `!`, `?` or `:` after
   a space).
@@ -399,8 +401,8 @@ where a line may break (`สวัสดี\u{200B}ครับ`).
 
 A word wider than its line (a long URL, a German compound on a phone) is
 cut between two characters, wherever it stops fitting, rather than run out
-of its box. There is no hyphenation, and a soft hyphen (U+00AD) is a place
-to break that shows no hyphen.
+of its box. Stipple doesn't hyphenate by itself (it has no dictionaries):
+a text says where its long words may break with soft hyphens.
 
 Where a line breaks with no space, the end of the line and the start of
 the next are the same place in the text: the caret there is drawn at the
@@ -408,6 +410,44 @@ start of the next line.
 
 The break opportunities come from the [`intl`](https://crates.io/crates/intl)
 crate (`src/render/linebreak.rs`).
+
+#### Soft hyphens
+
+A soft hyphen (U+00AD) marks a place where a word may break:
+`Donau\u{AD}dampf\u{AD}schiff\u{AD}fahrt`. German, Dutch, Finnish and
+Turkish translations carry them in the long words that don't fit a phone's
+width.
+
+- In a line it draws nothing and takes no room, whatever the font has for
+  it (often a hyphen): in wrapped text and in text on one line alike (a
+  label, a button, a text field), and `Font::measure` counts it as 0.
+- Where a line breaks at one, the line ends with a hyphen: U+2010 HYPHEN
+  from the font's own face, or U+002D where the face has none. It is drawn
+  in the look of the text there (its font, size, color, underline and
+  background in rich text) and counts in what fits: a line with no room
+  for its hyphen breaks at the place before, and a part with no earlier
+  place is cut as a word too wide is.
+- The hyphen is not a character of the text. Carets, selection, copy,
+  accessibility ranges and the ellipsis keep to the text's own indices, and
+  no caret position is on the hyphen: before the soft hyphen the caret is
+  at the end of the line, left of the hyphen (where a click on the hyphen
+  puts it), after it at the start of the next line. `Font::wrap`, which
+  returns strings, returns that line with its hyphen after it.
+- Right to left, the hyphen is at the left end of the line. A word of the
+  other direction than its paragraph's (Hebrew ending a line of English)
+  has it on the side the word goes on from.
+- A break at a space after a soft hyphen is the space's, and shows no
+  hyphen.
+
+The letters on either side of a soft hyphen are shaped apart: no kerning
+pair and no ligature across it, and Arabic letters don't join across it.
+
+This holds in `Font::wrap`, wrapped text elements, rich text and text
+flowing around shapes, checked by the tests beside each (`src/render/text.rs`,
+`flow_tests.rs`, `linebreak.rs`) on the system font: the widths with and
+without the hyphen's room, the pixels of a line with a soft hyphen inside
+against the same line without, where carets and clicks land around the
+break, and Hebrew broken at one.
 
 ### Checked on each system's font
 

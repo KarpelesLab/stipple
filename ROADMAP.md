@@ -947,8 +947,13 @@ abstraction is frozen at the end of Phase 2.
   flowing around shapes (`src/render/linebreak.rs`). U+200B, U+2060 and
   U+FEFF take no room, whatever the font has for them. Where a line breaks
   with no space, the caret at that position is drawn at the start of the
-  next line. *No dictionary for Thai, Lao and Khmer, no hyphenation, and a
-  soft hyphen (U+00AD) breaks without showing a hyphen.*
+  next line. A soft hyphen (U+00AD) draws nothing and takes no room in a
+  line, wrapped or not; where a line breaks at one, the line ends with a
+  hyphen (U+2010 from the font's own face, else U+002D) in the look of the
+  text there, counted in what fits, and no character of the text: carets,
+  selection, copy and accessibility ranges keep to the text's indices (see
+  [`docs/fonts.md`](docs/fonts.md#soft-hyphens)). *No dictionary for Thai,
+  Lao and Khmer, and no hyphenation without soft hyphens.*
 - ✅ **Rich text editor**: `rich_editor` editing a `RichEditor` (a
   `RichDocument`: paragraphs, H1–H3, bulleted and numbered list items,
   quotes and code lines holding text with bold, italic, underline,
