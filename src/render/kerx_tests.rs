@@ -178,7 +178,12 @@ const ALONE: Layout = Layout {
 };
 
 fn font(chars: [char; 2], tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Font {
-    Font::from_bytes(ttf_with("Kerx Test", chars, tables)).unwrap()
+    // Faces are cached by their size and leading bytes: a name of its own
+    // length for each font.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("Kerx {}", "x".repeat(n));
+    Font::from_bytes(ttf_with(&name, chars, tables)).unwrap()
 }
 
 /// Each glyph's id and advance, in font units, in the text's order.
@@ -217,6 +222,7 @@ fn classes_are_kerned_and_subtables_add_up() {
         &kerx(&[(2, 0, format2(&[(1, 1)], &[(2, 1)], &[&[0, 0], &[0, -40]]))]),
         3,
         ALONE,
+        None,
     )
     .unwrap();
     assert_eq!(parsed.kerning(1, 2), -40);
@@ -224,9 +230,10 @@ fn classes_are_kerned_and_subtables_add_up() {
     assert_eq!(parsed.kerning(2, 2), 0, "glyph 2 has no row");
 }
 
-/// Vertical, cross-stream and variation subtables, a simple subtable
-/// marked to run backwards and the state machines aren't read: a table of
-/// only those is none, and the font keeps the kerning of its `kern` table.
+/// Vertical and variation subtables, a pair subtable marked to run
+/// backwards or across the line, and subtables whose offsets lead nowhere
+/// aren't read: a table of only those is none, and the font keeps the
+/// kerning of its `kern` table.
 #[test]
 fn subtables_not_read_leave_the_kern_table() {
     let pair = || format0(&[(1, 2, -100)]);
@@ -236,10 +243,11 @@ fn subtables_not_read_leave_the_kern_table() {
         (0x1000_0000, 0, pair()),
         (0x2000_0000, 1, pair()),
         (1, 0, vec![0; 20]),
+        (2, 0, vec![0; 20]),
         (4, 0, vec![0; 20]),
         (6, 0, vec![0; 24]),
     ]);
-    assert!(Kerx::parse(&table, 3, ALONE).is_none());
+    assert!(Kerx::parse(&table, 3, ALONE, None).is_none());
     let f = font(
         ['X', 'Y'],
         vec![(b"kerx", table), (b"kern", kern(&[(1, 2, -300)]))],
@@ -247,7 +255,7 @@ fn subtables_not_read_leave_the_kern_table() {
     assert_eq!(advances(&f, "XY"), [(1, 500.0), (2, 800.0)]);
     // A table cut short is none either.
     let whole = kerx(&[(0, 0, pair())]);
-    assert!(Kerx::parse(&whole[..whole.len() - 1], 3, ALONE).is_none());
+    assert!(Kerx::parse(&whole[..whole.len() - 1], 3, ALONE, None).is_none());
 }
 
 /// `kerx` is read instead of the `kern` table, as HarfBuzz and Core Text
@@ -310,12 +318,12 @@ fn kerx_and_gpos_as_harfbuzz_picks() {
         gpos: true,
         morx: true,
     };
-    assert!(Kerx::parse(&table, 3, both).is_none());
+    assert!(Kerx::parse(&table, 3, both, None).is_none());
     let morx_alone = Layout {
         gsub: false,
         ..both
     };
-    assert!(Kerx::parse(&table, 3, morx_alone).is_some());
+    assert!(Kerx::parse(&table, 3, morx_alone, None).is_some());
 }
 
 /// Pairs are looked up in the order the glyphs are drawn: in Hebrew, the
@@ -370,17 +378,19 @@ fn apples_kern_table_is_read() {
         advances(&f, "XYXX"),
         [(1, 700.0), (2, 850.0), (1, 800.0), (1, 800.0)]
     );
-    // Vertical, cross-stream, variation subtables and other formats.
+    // Vertical, cross-stream, variation subtables and other formats, and
+    // subtables whose offsets lead nowhere.
     let other = apple_kern(&[
         (0x80, 0, pairs()),
         (0x40, 0, pairs()),
         (0x20, 0, pairs()),
         (0, 2, vec![0; 8]),
         (0, 1, vec![0; 10]),
+        (0, 4, vec![0; 10]),
     ]);
-    assert!(Kerx::parse_apple_kern(&other, 3).is_none());
-    assert!(Kerx::parse_apple_kern(&kern(&[(1, 2, -100)]), 3).is_none());
-    assert!(Kerx::parse_apple_kern(&table[..table.len() - 1], 3).is_none());
+    assert!(Kerx::parse_apple_kern(&other, 3, false).is_none());
+    assert!(Kerx::parse_apple_kern(&kern(&[(1, 2, -100)]), 3, false).is_none());
+    assert!(Kerx::parse_apple_kern(&table[..table.len() - 1], 3, false).is_none());
     // `GPOS` kerning comes first, `kerx` too.
     let gpos = font(
         ['X', 'Y'],
@@ -401,12 +411,220 @@ fn apples_kern_table_is_read() {
     assert_eq!(advances(&with_kerx, "XY"), [(1, 790.0), (2, 800.0)]);
 }
 
+/// Each glyph's id, advance and offsets (y up), in font units, in the
+/// text's order.
+fn placed(font: &Font, text: &str) -> Vec<(u16, f32, f32, f32)> {
+    font.shaped_in_font_units(text)
+        .iter()
+        .map(|g| (g.1, g.2, g.3, g.4))
+        .collect()
+}
+
+/// The class lookup of the state machines below (format 2): X class 4, Y
+/// class 5.
+fn classes() -> Vec<u8> {
+    let mut t = words(&[2, 6, 2, 12, 1, 0]);
+    t.extend(words(&[1, 1, 4, 2, 2, 5]));
+    t
+}
+
+/// The body of a format 1 subtable of Apple's `kern` (after its 8-byte
+/// header): a state machine that pushes each X and Y, and on a Y kerns
+/// what it pushed with `values`, the last pushed first, the last value's
+/// low bit set.
+fn apple_format1(values: &[i16]) -> Vec<u8> {
+    // Its header (with the value table's offset), the classes (a trimmed
+    // array of bytes), two rows of six classes and three entries.
+    let (class_at, states_at) = (10u16, 16u16);
+    let entries_at = states_at + 12;
+    let values_at = entries_at + 12;
+    let mut b = words(&[6, class_at, states_at, entries_at, values_at]);
+    b.extend(words(&[1, 2]));
+    b.extend([4, 5]);
+    for _ in 0..2 {
+        b.extend([0, 0, 0, 0, 1, 2]);
+    }
+    b.extend(words(&[
+        states_at,
+        0,
+        states_at,
+        0x8000,
+        states_at,
+        0x8000 | values_at,
+    ]));
+    b.extend(values.iter().flat_map(|v| v.to_be_bytes()));
+    b
+}
+
+/// The body of a `kerx` format 1 subtable (after its 12-byte header): the
+/// same machine, its values a list that 0xFFFF ends.
+fn kerx_format1(values: &[i16]) -> Vec<u8> {
+    let class_at = 20u32;
+    let states_at = class_at + classes().len() as u32;
+    let entries_at = states_at + 24;
+    let actions_at = entries_at + 18;
+    let mut b = longs(&[6, class_at, states_at, entries_at, actions_at]);
+    b.extend(classes());
+    for _ in 0..2 {
+        b.extend(words(&[0, 0, 0, 0, 1, 2]));
+    }
+    b.extend(words(&[0, 0, 0xFFFF, 0, 0x8000, 0xFFFF, 0, 0x8000, 0]));
+    b.extend(values.iter().flat_map(|v| v.to_be_bytes()));
+    b.extend(words(&[0xFFFF]));
+    b
+}
+
+/// Apple's `kern` format 1: a pushed glyph kerned moves with the glyphs
+/// after it, on the advance before it (the first glyph by its own offset);
+/// across the line, each shift is carried on to the glyphs after it until
+/// a value of 0x8000 puts one back on the baseline.
+#[test]
+fn apples_state_machine_kerns_what_it_pushed() {
+    let along = apple_kern(&[(0, 1, apple_format1(&[-100, 1]))]);
+    let f = font(['X', 'Y'], vec![(b"kern", along)]);
+    assert_eq!(advances(&f, "XY"), [(1, 700.0), (2, 800.0)]);
+    assert_eq!(advances(&f, "XYY"), [(1, 700.0), (2, 700.0), (2, 800.0)]);
+    assert_eq!(
+        placed(&f, "YX"),
+        [(2, 700.0, -100.0, 0.0), (1, 800.0, 0.0, 0.0)]
+    );
+    let across = apple_kern(&[(0x40, 1, apple_format1(&[200, 1]))]);
+    let f = font(['X', 'Y'], vec![(b"kern", across.clone())]);
+    let ys = |f: &Font, text| -> Vec<f32> { placed(f, text).iter().map(|g| g.3).collect() };
+    assert_eq!(ys(&f, "XYXYX"), [0.0, 200.0, 200.0, 400.0, 400.0]);
+    assert_eq!(advances(&f, "XY"), [(1, 800.0), (2, 800.0)]);
+    // A second subtable puts each Y back on the baseline.
+    let reset = apple_format1(&[(0x8000u16 | 1) as i16]);
+    let both = apple_kern(&[(0x40, 1, apple_format1(&[200, 1])), (0x40, 1, reset)]);
+    let f = font(['X', 'Y'], vec![(b"kern", both)]);
+    assert_eq!(ys(&f, "XYXYX"), [0.0, 0.0, 0.0, 0.0, 0.0]);
+    // Alongside `GPOS`, the state machine isn't read.
+    let gpos = font(
+        ['X', 'Y'],
+        vec![
+            (b"kern", apple_kern(&[(0, 1, apple_format1(&[-100, 1]))])),
+            (b"GSUB", gsub()),
+            (b"GPOS", gpos_pair(b"dist", 2, 1, 30)),
+        ],
+    );
+    assert_eq!(advances(&gpos, "XY"), [(1, 800.0), (2, 800.0)]);
+}
+
+/// `kerx` format 1: the glyphs pushed are walked back through for each list
+/// of values, which 0xFFFF ends.
+#[test]
+fn kerx_state_machine_kerns_what_it_pushed() {
+    let table = kerx(&[(1, 0, kerx_format1(&[-100]))]);
+    let f = font(['X', 'Y'], vec![(b"kerx", table)]);
+    assert_eq!(advances(&f, "XY"), [(1, 700.0), (2, 800.0)]);
+    assert_eq!(advances(&f, "XYY"), [(1, 700.0), (2, 700.0), (2, 800.0)]);
+    // Two values: the Y, then the X before it.
+    let table = kerx(&[(1, 0, kerx_format1(&[-100, -50]))]);
+    let f = font(['X', 'Y'], vec![(b"kerx", table)]);
+    assert_eq!(
+        placed(&f, "XY"),
+        [(1, 650.0, -50.0, 0.0), (2, 800.0, 0.0, 0.0)]
+    );
+}
+
+/// `kerx` format 4: an X is marked, and a Y after it attached to it where
+/// their anchor points (from `ankr`) meet; neither loses its advance.
+#[test]
+fn anchors_attach_a_glyph_to_the_marked_one() {
+    // The machine: X marks (entry 1), Y takes action 0 (entry 2).
+    let class_at = 20u32;
+    let states_at = class_at + classes().len() as u32;
+    let entries_at = states_at + 24;
+    let data_at = entries_at + 18;
+    let mut body = longs(&[6, class_at, states_at, entries_at, 1 << 30 | data_at]);
+    body.extend(classes());
+    for _ in 0..2 {
+        body.extend(words(&[0, 0, 0, 0, 1, 2]));
+    }
+    body.extend(words(&[0, 0, 0xFFFF, 0, 0x8000, 0xFFFF, 0, 0, 0]));
+    // Action 0: the marked glyph's anchor 0 meets the current one's 1.
+    body.extend(words(&[0, 1]));
+    // `ankr`: X's anchors at 0 of its data, Y's at 8.
+    let mut ankr = words(&[0, 0]);
+    let lookup = segments(&[(1, 0), (2, 8)]);
+    ankr.extend(longs(&[12, 12 + lookup.len() as u32]));
+    ankr.extend(lookup);
+    ankr.extend(longs(&[1]));
+    ankr.extend(words(&[300, 600]));
+    ankr.extend(longs(&[2]));
+    ankr.extend(words(&[0, 0, 100, 50]));
+    let f = font(
+        ['X', 'Y'],
+        vec![(b"kerx", kerx(&[(4, 0, body)])), (b"ankr", ankr)],
+    );
+    // Y's anchor 1 (100, 50) on X's anchor 0 (300, 600): Y's origin at
+    // (200, 550) from X's, which is 800 before Y's pen.
+    assert_eq!(
+        placed(&f, "XY"),
+        [(1, 800.0, 0.0, 0.0), (2, 800.0, -600.0, 550.0)]
+    );
+    assert_eq!(
+        placed(&f, "YX"),
+        [(2, 800.0, 0.0, 0.0), (1, 800.0, 0.0, 0.0)]
+    );
+}
+
+/// Apple's `kern` format 2 (each glyph's row and column in a 16-bit trimmed
+/// array, adding up to the value's offset from the subtable's start) and
+/// format 3 (classes by glyph, the value by an index for each pair of
+/// classes); `kerx` format 6 (row and column indices from lookup tables).
+#[test]
+fn class_formats_are_kerned() {
+    // Format 2: rows 0 and 1, X in row 1, Y in row 0; X in column 0, Y in
+    // column 1. The array starts at 32.
+    let mut f2 = words(&[4, 16, 24, 32]);
+    f2.extend(words(&[1, 2, 32 + 4, 32]));
+    f2.extend(words(&[1, 2, 0, 2]));
+    f2.extend(words(&[0, 0, 0, (-120i16) as u16]));
+    // Format 3: three glyphs, two values, two classes each side.
+    let mut f3 = words(&[3]);
+    f3.extend([2, 2, 2, 0]);
+    f3.extend(words(&[0, (-150i16) as u16]));
+    f3.extend([0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+    for (format, body, kerning) in [(2, f2, 680.0), (3, f3, 650.0)] {
+        let f = font(
+            ['X', 'Y'],
+            vec![(b"kern", apple_kern(&[(0, format, body)]))],
+        );
+        assert_eq!(
+            advances(&f, "XYX"),
+            [(1, kerning), (2, 800.0), (1, 800.0)],
+            "format {format}"
+        );
+    }
+    // `kerx` format 6, short values: X's row index 2, Y's 0 (two columns
+    // each); X's column 0, Y's 1.
+    let rows = segments(&[(1, 2), (2, 0)]);
+    let columns = segments(&[(1, 0), (2, 1)]);
+    let rows_at = 12 + 24;
+    let columns_at = rows_at + rows.len() as u32;
+    let array_at = columns_at + columns.len() as u32;
+    let mut f6 = longs(&[0]);
+    f6.extend(words(&[2, 2]));
+    f6.extend(longs(&[rows_at, columns_at, array_at, 0]));
+    f6.extend(rows);
+    f6.extend(columns);
+    f6.extend(words(&[0, 0, 0, (-80i16) as u16]));
+    let f = font(['X', 'Y'], vec![(b"kerx", kerx(&[(6, 0, f6)]))]);
+    assert_eq!(advances(&f, "XYX"), [(1, 720.0), (2, 800.0), (1, 800.0)]);
+}
+
 /// A face of a font collection on this system, if it is installed.
 fn system_face(path: &str, face: u32) -> Option<Font> {
     let bytes = std::fs::read(path).ok()?;
     let be32 = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
     let be16 = |at: usize| Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?));
-    if bytes.get(0..4)? != b"ttcf" || face >= be32(8)? {
+    if bytes.get(0..4)? != b"ttcf" {
+        return (face == 0)
+            .then(|| Font::from_bytes(bytes.clone()).ok())
+            .flatten();
+    }
+    if face >= be32(8)? {
         return None;
     }
     // The face's table directory, then each of its tables, copied.

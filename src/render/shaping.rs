@@ -54,8 +54,8 @@
 //! its letters by the tracking the table gives for the text's size
 //! ([`Tracking`]), as HarfBuzz and Core Text do. A font whose kerning is in
 //! Apple's `kerx` table (Helvetica Neue's bold and italic faces, Helvetica
-//! Light) or in Apple's version of the `kern` table (Helvetica, Times) is
-//! kerned from it ([`super::kerx`]).
+//! Light) or in Apple's version of the `kern` table (Helvetica, Times,
+//! Geeza Pro) is kerned from it ([`super::kerx`]).
 //!
 //! Emoji sequences (skin tones, flags, keycaps, ZWJ sequences) are shaped
 //! each on its own, whole, in the color font that has them, so that font's
@@ -743,7 +743,10 @@ fn position(
     info: &FaceShaping,
 ) -> Vec<(PositionedGlyph, usize)> {
     // A glyph `morx` deleted (a ligature's other parts) is none to the
-    // lookup engine.
+    // lookup engine; `kerx` and Apple's `kern` see where it was.
+    let deleted: Vec<u32> = (0..glyphs.len() as u32)
+        .filter(|&i| glyphs[i as usize].0 == super::morx::DELETED)
+        .collect();
     let mut run: Vec<RunGlyph> = glyphs
         .iter()
         .enumerate()
@@ -820,7 +823,7 @@ fn position(
         }
     }
     if let Some(kerx) = kerx {
-        kerx.kern(font, &mut shaped, kind.rtl, !plan.synthesized);
+        kerx.kern(font, &mut shaped, kind.rtl, !plan.synthesized, &deleted);
     }
     let mut out: Vec<(PositionedGlyph, usize)> = shaped
         .iter()
@@ -956,11 +959,12 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                             gpos: table(b"GPOS").is_some(),
                             morx: table(b"morx").is_some(),
                         };
-                        super::kerx::Kerx::parse(kerx, font.glyph_count(), layout)
+                        super::kerx::Kerx::parse(kerx, font.glyph_count(), layout, table(b"ankr"))
                     })
                     .or_else(|| {
                         let kern = table(b"kern")?;
-                        super::kerx::Kerx::parse_apple_kern(kern, font.glyph_count())
+                        let gpos = table(b"GPOS").is_some();
+                        super::kerx::Kerx::parse_apple_kern(kern, font.glyph_count(), gpos)
                     }),
                 would: Mutex::default(),
                 marks: plan,

@@ -89,22 +89,32 @@ pub(crate) fn face_header(bytes: &[u8], index: Option<u32>) -> usize {
 /// An AAT lookup table (formats 0, 2, 4, 6, 8 and 10) at the start of `t`:
 /// the value for `glyph`, if the table has one.
 pub(crate) fn lookup(t: &[u8], glyph: u16, num_glyphs: u16) -> Option<u16> {
+    lookup_sized(t, glyph, num_glyphs, 2).map(|v| v as u16)
+}
+
+/// [`lookup`] for a table whose values are `size` bytes long (2 or 4; in
+/// format 10, whatever the table says).
+pub(crate) fn lookup_sized(t: &[u8], glyph: u16, num_glyphs: u16, size: usize) -> Option<u32> {
     let format = be16(t, 0)?;
     let g = glyph as usize;
+    let value = |at: usize| match size {
+        4 => be32(t, at),
+        _ => be16(t, at).map(u32::from),
+    };
     match format {
         // Simple array, one value per glyph.
         0 => {
             if glyph >= num_glyphs {
                 return None;
             }
-            be16(t, 2 + g * 2)
+            value(2 + g * size)
         }
         // Segments mapping a range to one value (2), or to an array of
         // values (4).
         2 | 4 => {
             let unit = be16(t, 2)? as usize;
             let n = be16(t, 4)? as usize;
-            if unit < 6 {
+            if unit < 4 + if format == 2 { size } else { 2 } {
                 return None;
             }
             let (mut lo, mut hi) = (0usize, n);
@@ -121,11 +131,11 @@ pub(crate) fn lookup(t: &[u8], glyph: u16, num_glyphs: u16) -> Option<u16> {
                     if last == 0xFFFF && first == 0xFFFF {
                         return None; // the terminating segment
                     }
-                    let v = be16(t, rec + 4)?;
                     return if format == 2 {
-                        Some(v)
+                        value(rec + 4)
                     } else {
-                        be16(t, v as usize + (glyph - first) as usize * 2)
+                        let at = be16(t, rec + 4)? as usize;
+                        value(at + (glyph - first) as usize * size)
                     };
                 }
             }
@@ -135,7 +145,7 @@ pub(crate) fn lookup(t: &[u8], glyph: u16, num_glyphs: u16) -> Option<u16> {
         6 => {
             let unit = be16(t, 2)? as usize;
             let n = be16(t, 4)? as usize;
-            if unit < 4 {
+            if unit < 2 + size {
                 return None;
             }
             let (mut lo, mut hi) = (0usize, n);
@@ -147,7 +157,7 @@ pub(crate) fn lookup(t: &[u8], glyph: u16, num_glyphs: u16) -> Option<u16> {
                     std::cmp::Ordering::Greater => lo = mid + 1,
                     std::cmp::Ordering::Less => hi = mid,
                     std::cmp::Ordering::Equal => {
-                        return if at == 0xFFFF { None } else { be16(t, rec + 2) };
+                        return if at == 0xFFFF { None } else { value(rec + 2) };
                     }
                 }
             }
@@ -161,9 +171,9 @@ pub(crate) fn lookup(t: &[u8], glyph: u16, num_glyphs: u16) -> Option<u16> {
             if i >= count {
                 return None;
             }
-            be16(t, 6 + i as usize * 2)
+            value(6 + i as usize * size)
         }
-        // The same, with values of 1, 2, 4 or 8 bytes (only the low 16
+        // The same, with values of 1, 2, 4 or 8 bytes (only the low 32
         // bits are wanted here).
         10 => {
             let size = be16(t, 2)? as usize;
@@ -179,7 +189,7 @@ pub(crate) fn lookup(t: &[u8], glyph: u16, num_glyphs: u16) -> Option<u16> {
             for &b in bytes {
                 v = (v << 8) | b as u64;
             }
-            Some(v as u16)
+            Some(v as u32)
         }
         _ => None,
     }
