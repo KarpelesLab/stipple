@@ -92,6 +92,8 @@ mod marks;
 mod normalize;
 #[path = "universal.rs"]
 mod universal;
+#[path = "vowels.rs"]
+mod vowels;
 
 /// The default-on substitution features applied to the whole of a run,
 /// stage by stage, each stage's lookups (of whatever type) in the font's
@@ -1579,7 +1581,7 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             Script::Thai | Script::Lao => split_sara_am(piece, |am, parts| {
                 has_parts(chain, am, &parts) && !drawn_by_morx(chain, am)
             }),
-            _ => None,
+            _ => constrained(chain, &chars[run.start..run.end], run.script),
         };
         let normalized = match &split {
             Some(split) => {
@@ -1641,6 +1643,22 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
         }
     }
     out
+}
+
+/// `chars`, a run of `script`, with its vowels [constrained](vowels) as
+/// HarfBuzz's Indic shaper and its Universal Shaping Engine constrain them
+/// before they normalize the text, but in a font shaped with `morx`.
+/// `None` where nothing changes.
+fn constrained(chain: &FaceChain, chars: &[char], script: Script) -> Option<String> {
+    use normalize::Shaper;
+    if !matches!(normalize::Shaper::of(script), Shaper::Indic | Shaper::Use)
+        || chars.first().is_some_and(|&c| drawn_by_morx(chain, c))
+    {
+        return None;
+    }
+    let mut out = chars.to_vec();
+    vowels::constrain(&mut out, script);
+    (out.len() != chars.len()).then(|| out.into_iter().collect())
 }
 
 /// Whether a character continues the grapheme of the one before, for
