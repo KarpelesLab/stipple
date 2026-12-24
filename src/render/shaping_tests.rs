@@ -354,3 +354,35 @@ fn thai_marks_sit_on_their_consonant() {
     assert!(am_top < top - size * 0.05, "ring {am_top}, letters {top}");
     assert!(tone_top < am_top - size * 0.05, "{tone_top} over {am_top}");
 }
+
+/// A mark stacks on the mark before it after the same base, and not on
+/// the marks of the base before, though its mark-to-mark lookup skips
+/// bases (`IgnoreBaseGlyphs`, as Noto Sans Thai's does): in ที่นี่ the
+/// vowel of นี่ sat on the tone mark of ที่, over the ท.
+#[test]
+fn a_mark_stacks_on_the_marks_of_its_own_base_only() {
+    let gpos = layout_table(
+        b"DFLT",
+        &[
+            (b"mark", 4, 0, mark_to_base(1, 2, (400, 700), (100, 0))),
+            // (A mark-to-mark subtable is laid out as a mark-to-base one.)
+            (b"mkmk", 6, 0x0002, mark_to_base(2, 2, (100, 300), (100, 0))),
+        ],
+    );
+    let font = font(['X', 'Y'], vec![(b"GDEF", gdef()), (b"GPOS", gpos)]);
+    // On its base: 300 units right of its origin and 700 up, the pen past
+    // the base's 800.
+    let on_base = (30.0 - 80.0, -70.0);
+    let run = font.shaped("XYXY", 100.0);
+    let at = |g: &PositionedGlyph| (g.x_offset, g.y_offset);
+    assert_eq!(at(&run[1]), on_base);
+    assert_eq!(at(&run[3]), on_base, "{run:?}");
+    // Two marks after one base: the second 300 units over the first.
+    let stacked = font.shaped("XYY", 100.0);
+    assert_eq!(at(&stacked[1]), on_base);
+    assert_eq!(
+        at(&stacked[2]),
+        (on_base.0, on_base.1 - 30.0),
+        "{stacked:?}"
+    );
+}

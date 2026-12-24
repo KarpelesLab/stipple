@@ -108,6 +108,9 @@ const LAYOUT_TABLES: [&[u8; 4]; 10] = [
 /// it is these tables and not the whole font: 0.75 MB of Noto Sans CJK JP's
 /// 16, 0.07 MB of Noto Color Emoji's 10.7.
 ///
+/// Its `GPOS` has [mark-to-mark lookups that stop at a
+/// base](mark_to_mark_stops_at_bases).
+///
 /// `None` for a face with variation coordinates set, whose advances the
 /// tables left out would change (no face has any today).
 fn layout_font(face: &Face) -> Option<SharedFont> {
@@ -132,11 +135,62 @@ fn layout_font(face: &Face) -> Option<SharedFont> {
         out.extend_from_slice(&u32::try_from(table.len()).ok()?.to_be_bytes());
         at += table.len().next_multiple_of(4);
     }
-    for (_, table) in &tables {
+    for (tag, table) in &tables {
+        let start = out.len();
         out.extend_from_slice(table);
+        if *tag == b"GPOS" {
+            mark_to_mark_stops_at_bases(&mut out[start..]);
+        }
         out.resize(out.len().next_multiple_of(4), 0);
     }
     SharedFont::from_bytes(out).ok()
+}
+
+/// Clear `IgnoreBaseGlyphs` and `IgnoreLigatures` from the flags of each
+/// mark-to-mark lookup in `gpos` (LookupType 6, or an extension of one),
+/// so that the mark a mark stacks on is looked for among the marks after
+/// its own base only.
+///
+/// `oxideav-ttf` (0.1.11) looks back from the mark for the one to stack it
+/// on with the lookup's own flags, and stacks it on the first mark that
+/// covers. Where those flags skip bases, as Noto Sans Thai's do (`0x0206`),
+/// that steps over the mark's base to the marks of the one before: in
+/// ที่นี่ the vowel and tone mark of นี่ were drawn over the ท, above the ท's
+/// own. HarfBuzz looks back with the lookup's ignore flags off and stacks
+/// a mark only on a mark it finds that way (`MarkMarkPosFormat1::apply`):
+/// the base ends the search. Here it ends it too, a base being in no
+/// lookup's coverage of the marks to stack on. The two flags do nothing
+/// else in such a lookup, whose glyphs are marks. (`IgnoreMarks`, which
+/// HarfBuzz also clears for the search, is left: a lookup with it never
+/// acts on a mark.)
+fn mark_to_mark_stops_at_bases(gpos: &mut [u8]) {
+    /// LookupFlag's `IgnoreBaseGlyphs | IgnoreLigatures`, in its low byte.
+    const IGNORE_BASES_AND_LIGATURES: u8 = 0x06;
+    let word = |gpos: &[u8], at: usize| {
+        let b = gpos.get(at..at.checked_add(2)?)?;
+        Some(usize::from(u16::from_be_bytes([b[0], b[1]])))
+    };
+    let Some(list) = word(gpos, 8).filter(|&at| at > 0) else {
+        return;
+    };
+    for k in 0..word(gpos, list).unwrap_or(0) {
+        let Some(lookup) = word(gpos, list + 2 + 2 * k).map(|at| list + at) else {
+            return;
+        };
+        let kind = match word(gpos, lookup) {
+            // An extension lookup: the type of the subtable it points to.
+            Some(9) => word(gpos, lookup + 4)
+                .filter(|&subtables| subtables > 0)
+                .and_then(|_| word(gpos, lookup + 6))
+                .and_then(|sub| word(gpos, lookup + sub + 2)),
+            kind => kind,
+        };
+        if kind == Some(6)
+            && let Some(flag) = gpos.get_mut(lookup + 3)
+        {
+            *flag &= !IGNORE_BASES_AND_LIGATURES;
+        }
+    }
 }
 
 /// The positioning features applied: the ones the OpenType feature registry
