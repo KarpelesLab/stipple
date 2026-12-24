@@ -746,6 +746,17 @@ fn a_cff_fonts_marks_are_placed_by_fallback() {
     );
 }
 
+/// A mark after a Hangul syllable is placed by fallback too, as HarfBuzz's
+/// Hangul shaper places it since 12.2 (8.3 left it its room).
+#[test]
+fn a_hangul_syllables_mark_is_placed_by_fallback() {
+    let font = font(['가', '\u{301}'], Vec::new());
+    assert_eq!(
+        last_mark(&font, "가\u{301}"),
+        (vec![1, 2], (0.0, 100.0 - 800.0, -762.0))
+    );
+}
+
 /// A `trak` table, horizontal, with `tracks` (each its value and its
 /// tracking at each of `sizes`, in font units).
 fn trak(sizes: &[i32], tracks: &[(i32, &[i16])]) -> Vec<u8> {

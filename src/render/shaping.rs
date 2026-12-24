@@ -566,13 +566,13 @@ struct RunKind {
 /// (its `fallback_position`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FallbackMarks {
-    /// The default shaper's scripts, Arabic's and Hebrew's.
+    /// The default shaper's scripts, Arabic's, Hebrew's and Hangul's.
     Yes,
     /// The Indic scripts, Myanmar and the Universal Shaping Engine's: only
     /// in a font without substitutions of the script's own, which HarfBuzz
     /// shapes with the default shaper.
     WithoutScript,
-    /// Thai, Lao, Khmer, Hangul.
+    /// Thai, Lao, Khmer.
     No,
 }
 
@@ -617,7 +617,9 @@ impl RunKind {
             ),
             fallback_marks: match normalize::Shaper::of(script) {
                 _ if matches!(script, Script::Thai | Script::Lao) => FallbackMarks::No,
-                normalize::Shaper::Khmer | normalize::Shaper::Hangul => FallbackMarks::No,
+                normalize::Shaper::Khmer => FallbackMarks::No,
+                // Hangul's since HarfBuzz 12.2 (8.3 placed none).
+                normalize::Shaper::Hangul => FallbackMarks::Yes,
                 normalize::Shaper::Indic | normalize::Shaper::Myanmar | normalize::Shaper::Use => {
                     FallbackMarks::WithoutScript
                 }

@@ -635,8 +635,9 @@ below):
   face, or of the CFF outlines, a letter's the first time a mark is placed
   on it. A mark that loses its advance and isn't placed moves back by it,
   as HarfBuzz moves one in a font with neither `GPOS` nor `morx`. Not in
-  Thai, Lao, Khmer and Hangul, nor the Indic scripts, Myanmar and the
-  Universal Shaping Engine's in a font with substitutions of their own,
+  Thai, Lao and Khmer (in Hangul, as in HarfBuzz since 12.2; 8.3 leaves
+  them), nor the Indic scripts, Myanmar and the Universal Shaping Engine's
+  in a font with substitutions of their own,
   whose marks HarfBuzz's shapers for them don't place; and not in
   right-to-left text, where Core Text leaves the points and vowels of
   Apple's Hebrew and Arabic fonts without `GPOS` (Raanana, New Peninim,
