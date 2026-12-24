@@ -851,3 +851,93 @@ fn apples_devanagari_reph_follows_its_consonant() {
     assert_eq!(&dharma[..2], [n('ध'), n('म')]);
     assert!(![n('र'), n('\u{94D}')].contains(&dharma[2]), "{dharma:?}");
 }
+
+/// Each glyph of `font`'s shaping of `text` at 1000 px, one pixel per font
+/// unit: its id, offsets (y up) and advance.
+fn units(font: &Font, text: &str) -> Vec<(u16, f32, f32, f32)> {
+    let run = font.shaped(text, 1000.0);
+    run.iter()
+        .map(|g| (g.glyph_id, g.x_offset, -g.y_offset, g.x_advance))
+        .collect()
+}
+
+/// A `GDEF` of version 1.0 that classes no glyph.
+fn gdef_without_classes() -> Vec<u8> {
+    words(&[1, 0, 0, 0, 0, 0])
+}
+
+/// A font that doesn't class its glyphs has them classed by their
+/// characters, as HarfBuzz classes them: a kerning lookup that skips marks
+/// kerns the letters either side of one, and a mark takes no room. A font
+/// that classes them keeps its classes.
+#[test]
+fn glyphs_a_font_doesnt_class_are_classed_by_their_characters() {
+    let kern = || layout_table(b"DFLT", &[(b"kern", 2, 0x0008, pair(1, 1, -100))]);
+    let none = font(['A', '\u{301}'], vec![(b"GPOS", kern())]);
+    let unclassed = font(
+        ['A', '\u{301}'],
+        vec![(b"GDEF", gdef_without_classes()), (b"GPOS", kern())],
+    );
+    for font in [&none, &unclassed] {
+        assert_eq!(
+            units(font, "A\u{301}A"),
+            [
+                (1, 0.0, 0.0, 700.0),
+                (2, 0.0, 0.0, 0.0),
+                (1, 0.0, 0.0, 800.0)
+            ]
+        );
+    }
+    // `GDEF` says the accent is a base: it isn't skipped, and keeps its room.
+    let bases = words(&[1, 0, 12, 0, 0, 0, 2, 1, 1, 2, 1]);
+    let classed = font(['A', '\u{301}'], vec![(b"GDEF", bases), (b"GPOS", kern())]);
+    let unchanged = [
+        (1, 0.0, 0.0, 800.0),
+        (2, 0.0, 0.0, 800.0),
+        (1, 0.0, 0.0, 800.0),
+    ];
+    assert_eq!(units(&classed, "A\u{301}A"), unchanged);
+    // Nor in a font with `morx` and `GSUB`, which stipple shapes with
+    // `GSUB` and HarfBuzz and Core Text with `morx`.
+    let gsub = layout_table(b"DFLT", &[(b"ccmp", 1, 0, single_subst(2, 2))]);
+    let both = font(
+        ['A', '\u{301}'],
+        vec![(b"GPOS", kern()), (b"GSUB", gsub), (b"morx", vec![0; 8])],
+    );
+    assert_eq!(units(&both, "A\u{301}A"), unchanged);
+}
+
+/// HarfBuzz leaves marks their advance where `kerx` kerns, and where a
+/// `kern` table with a state machine does.
+#[test]
+fn marks_lose_their_room_where_harfbuzz_takes_it() {
+    let plan = |f: fn(&mut MarkPlan)| {
+        let mut plan = MarkPlan::default();
+        f(&mut plan);
+        plan
+    };
+    let gpos_kern = || true;
+    let no_gpos_kern = || false;
+    assert!(plan(|_| {}).zeroes_marks(no_gpos_kern));
+    assert!(!plan(|p| p.kerx = true).zeroes_marks(no_gpos_kern));
+    // `kerx` beside `GSUB` and `GPOS` kerns where `GPOS` doesn't.
+    let beside = plan(|p| (p.kerx, p.gsub, p.gpos) = (true, true, true));
+    assert!(beside.zeroes_marks(gpos_kern));
+    assert!(!beside.zeroes_marks(no_gpos_kern));
+    let machine = plan(|p| (p.kern, p.kern_machine) = (true, true));
+    assert!(!machine.zeroes_marks(no_gpos_kern));
+    let with_gpos = plan(|p| (p.kern, p.kern_machine, p.gpos) = (true, true, true));
+    assert!(with_gpos.zeroes_marks(gpos_kern));
+    // The tables' bits: Microsoft's, Apple's and its state machine.
+    let ms = words(&[0, 1, 0, 6, 0x0005]);
+    assert_eq!(kern_kind(&ms), (true, false));
+    let apple = [
+        0x0001_0000u32.to_be_bytes(),
+        1u32.to_be_bytes(),
+        8u32.to_be_bytes(),
+    ]
+    .concat();
+    let apple = [apple, vec![0x00, 0x01, 0, 0]].concat();
+    assert_eq!(kern_kind(&apple), (true, true));
+    assert_eq!(kern_kind(&words(&[0, 0])), (false, false));
+}

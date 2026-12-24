@@ -79,6 +79,8 @@ mod indic;
 mod joining;
 #[path = "khmer.rs"]
 mod khmer;
+#[path = "marks.rs"]
+mod marks;
 #[path = "normalize.rs"]
 mod normalize;
 
@@ -156,6 +158,101 @@ struct FaceShaping {
     /// glyphs, as asked by the Indic shaping ([`indic`]): by script tag,
     /// feature tag and glyphs.
     would: Mutex<HashMap<WouldKey, bool>>,
+    /// What decides whether its marks take room (see [`marks`]).
+    marks: MarkPlan,
+}
+
+/// Which of a face's tables position its glyphs, as HarfBuzz decides it
+/// (`hb_ot_shape_planner_t::compile`), for its marks: whether they lose
+/// their advance.
+#[derive(Default)]
+struct MarkPlan {
+    /// A `GSUB` and a `GPOS` table.
+    gsub: bool,
+    gpos: bool,
+    /// A `kerx` table, but in a font stipple shapes with `GSUB` that has
+    /// `morx` too, whose `kerx` isn't read (see [`super::kerx`]).
+    kerx: bool,
+    /// A `kern` table with subtables, and whether one is a state machine
+    /// (Apple's format 1).
+    kern: bool,
+    kern_machine: bool,
+    /// Whether its glyph classes were made from its characters (see
+    /// [`marks::classify`]), its `GDEF` having none.
+    synthesized: bool,
+}
+
+impl MarkPlan {
+    /// The tables of `face`, whose `GSUB` has lookups or not (`gsub`).
+    fn of(face: &Face, gsub_lookups: bool) -> MarkPlan {
+        let bytes = face.raw_bytes();
+        let header = super::morx::face_header(bytes, face.subfont_index());
+        let table = |tag| super::morx::find_table(bytes, header, tag);
+        let morx = table(b"morx").is_some();
+        let (kern, kern_machine) = table(b"kern").map_or((false, false), kern_kind);
+        MarkPlan {
+            gsub: table(b"GSUB").is_some(),
+            gpos: table(b"GPOS").is_some(),
+            kerx: table(b"kerx").is_some() && !(gsub_lookups && morx),
+            kern,
+            kern_machine,
+            synthesized: false,
+        }
+    }
+
+    /// Whether `kerx` kerns a run whose script's `GPOS` features have
+    /// `kern` or not (`gpos_kern`): in place of `GPOS` in a font that
+    /// hasn't both `GSUB` and `GPOS`, else where `GPOS` doesn't kern.
+    fn kerx_kerns(&self, gpos_kern: impl FnOnce() -> bool) -> bool {
+        self.kerx && (!(self.gsub && self.gpos) || !gpos_kern())
+    }
+
+    /// Whether a run's marks lose their advance, in a script whose marks
+    /// would (HarfBuzz's `zero_marks`): not where `kerx` kerns, nor where
+    /// a `kern` table with a state machine does.
+    fn zeroes_marks(&self, gpos_kern: impl Fn() -> bool) -> bool {
+        if !self.kerx && !self.kern_machine {
+            return true;
+        }
+        let kerx = self.kerx_kerns(&gpos_kern);
+        let kern = !kerx && self.kern && (!self.gpos || !gpos_kern());
+        !kerx && !(kern && self.kern_machine)
+    }
+}
+
+/// Whether a `kern` table has subtables, and whether one is a state
+/// machine, in Microsoft's format (version 0) or Apple's.
+fn kern_kind(kern: &[u8]) -> (bool, bool) {
+    let be16 = |at: usize| {
+        kern.get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+    };
+    let be32 = |at: usize| {
+        kern.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (mut any, mut machine) = (false, false);
+    if be16(0) == Some(0) {
+        let mut at = 4;
+        for _ in 0..be16(2).unwrap_or(0) {
+            let Some(length) = be16(at + 2) else {
+                break;
+            };
+            any = true;
+            at += usize::from(length.max(6));
+        }
+    } else if be32(0) == Some(0x0001_0000) {
+        let mut at = 8;
+        for _ in 0..be32(4).unwrap_or(0) {
+            let (Some(length), Some(&format)) = (be32(at), kern.get(at + 5)) else {
+                break;
+            };
+            any = true;
+            machine |= format == 1;
+            at += (length as usize).max(8);
+        }
+    }
+    (any, machine)
 }
 
 impl FaceShaping {
@@ -301,20 +398,26 @@ const LAYOUT_TABLES: [&[u8; 4]; 10] = [
 /// it is these tables and not the whole font: 0.75 MB of Noto Sans CJK JP's
 /// 16, 0.07 MB of Noto Color Emoji's 10.7.
 ///
-/// Its `GPOS` has [mark-to-mark lookups that stop at a
-/// base](mark_to_mark_stops_at_bases).
+/// A font whose `GDEF` classes no glyph gets `classes` (see
+/// [`marks::classify`]) as its `GDEF`'s glyph class table. Its `GPOS` has
+/// [mark-to-mark lookups that stop at a base](mark_to_mark_stops_at_bases).
 ///
 /// `None` for a face with variation coordinates set, whose advances the
 /// tables left out would change (no face has any today).
-fn layout_font(face: &Face) -> Option<SharedFont> {
+fn layout_font(face: &Face, classes: Option<&marks::Glyphs>) -> Option<SharedFont> {
     if !face.variation_coords().is_empty() {
         return None;
     }
     let bytes = face.raw_bytes();
     let header = super::morx::face_header(bytes, face.subfont_index());
+    let gdef = super::morx::find_table(bytes, header, b"GDEF");
+    let synthesized = classes.and_then(|c| marks::with_glyph_classes(gdef, &c.classes));
     let tables: Vec<(&[u8; 4], &[u8])> = LAYOUT_TABLES
         .iter()
-        .filter_map(|&tag| Some((tag, super::morx::find_table(bytes, header, tag)?)))
+        .filter_map(|&tag| match (&synthesized, tag) {
+            (Some(gdef), b"GDEF") => Some((tag, gdef.as_slice())),
+            _ => Some((tag, super::morx::find_table(bytes, header, tag)?)),
+        })
         .collect();
     let mut out = Vec::new();
     out.extend_from_slice(bytes.get(header..header + 4)?); // the kind of font
@@ -528,9 +631,10 @@ fn substitute_traced(
 /// the font's metrics, then its [default positioning
 /// features](POSITION_FEATURES) for the run's script, lookup by lookup in
 /// the font's order (kerning from the `kern` table where `GPOS` has none),
-/// and the kerning of its `kerx` table (`kerx`) where HarfBuzz would kern
-/// from that (see [`super::kerx`]). Marks are attached to their base, and
-/// to each other, against final positions.
+/// and the kerning of its `kerx` table where HarfBuzz would kern from that
+/// (see [`super::kerx`]). Marks are attached to their base, and to each
+/// other, against final positions. A mark has no advance but where
+/// HarfBuzz leaves it one (see [`MarkPlan::zeroes_marks`]).
 ///
 /// The last substitutions and the positioning are one call to
 /// `oxideav-ttf`'s lookup engine, which then knows which part of a
@@ -554,14 +658,21 @@ fn position(
     kind: RunKind,
     scale: f32,
     face_idx: u16,
-    kerx: Option<&super::kerx::Kerx>,
+    info: &FaceShaping,
 ) -> Vec<(PositionedGlyph, usize)> {
     let mut run: Vec<RunGlyph> = glyphs
         .iter()
         .enumerate()
         .map(|(i, &(gid, mask))| RunGlyph::new(gid, i as u32).with_mask(mask))
         .collect();
-    let mut options = ShapeOptions::new(tables.gpos).with_zero_mark_advances(!kind.spacing_marks);
+    let plan = &info.marks;
+    let gpos_kern = || {
+        font.gpos_features_for_script(tables.gpos, None)
+            .iter()
+            .any(|f| f.tag == *b"kern")
+    };
+    let zero_marks = !kind.spacing_marks && plan.zeroes_marks(gpos_kern);
+    let mut options = ShapeOptions::new(tables.gpos).with_zero_mark_advances(zero_marks);
     // Where each glyph of `run` comes from in `glyphs`.
     let mut from: Option<Vec<usize>> = None;
     match &tables.gsub {
@@ -589,7 +700,10 @@ fn position(
     if kind.rtl {
         options = options.with_direction(Direction::RightToLeft);
     }
-    let kerx = kerx.filter(|kerx| kerx.applies(font, tables.gpos));
+    let kerx = info
+        .kerx
+        .as_ref()
+        .filter(|kerx| kerx.applies(font, tables.gpos));
     for &feature in POSITION_FEATURES {
         if kerx.is_none_or(|kerx| kerx.keeps(feature)) {
             options = options.with_feature(feature);
@@ -598,7 +712,7 @@ fn position(
     let px = |units: i32| units as f32 * scale;
     let mut shaped = font.shape_glyphs(&run, &options);
     if let Some(kerx) = kerx {
-        kerx.kern(font, &mut shaped, kind.rtl);
+        kerx.kern(font, &mut shaped, kind.rtl, !plan.synthesized);
     }
     let mut out: Vec<(PositionedGlyph, usize)> = shaped
         .iter()
@@ -691,6 +805,20 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
             let gsub = !font.gsub_lookup_list().is_empty();
             let header = super::morx::face_header(face.raw_bytes(), face.subfont_index());
             let table = |tag| super::morx::find_table(face.raw_bytes(), header, tag);
+            // Its glyphs classed by their characters, for a font whose
+            // `GDEF` classes none (see `marks`); not a font with `morx` as
+            // well as `GSUB`, which HarfBuzz and Core Text shape with
+            // `morx` and stipple with `GSUB`: its `GSUB` stays as it was,
+            // its ligatures not formed across marks no `GPOS` would place
+            // on them (Damascus's اللَّه).
+            let mut plan = MarkPlan::of(face, gsub);
+            let synthesize = !table(b"GDEF").is_some_and(marks::has_glyph_classes)
+                && !(gsub && table(b"morx").is_some());
+            let glyphs = synthesize
+                .then(|| table(b"cmap"))
+                .flatten()
+                .map(|cmap| marks::classify(cmap, table(b"GSUB"), font.glyph_count()));
+            plan.synthesized = glyphs.is_some();
             FaceShaping {
                 ligatures: positional_ligatures(font),
                 morx: if gsub {
@@ -699,7 +827,7 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                     table(b"morx").map(<[u8]>::to_vec)
                 },
                 color: font.has_color_layers() || font.has_sbix() || font.has_color_bitmaps(),
-                font: layout_font(face),
+                font: layout_font(face, glyphs.as_ref()),
                 tracking: table(b"STAT").and(table(b"trak")).and_then(Tracking::parse),
                 kerx: table(b"kerx")
                     .and_then(|kerx| {
@@ -715,6 +843,7 @@ fn face_shaping(face: &Face) -> Arc<FaceShaping> {
                         super::kerx::Kerx::parse_apple_kern(kern, font.glyph_count())
                     }),
                 would: Mutex::default(),
+                marks: plan,
             }
         })
         .unwrap_or_default();
@@ -1223,8 +1352,7 @@ fn shape_syllables(
     if let Some(morx) = &info.morx {
         let (shaped, _) = super::morx::apply(morx, font.glyph_count(), gids);
         let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-        let kerx = info.kerx.as_ref();
-        let mut run = position(font, &shaped, &[], &tables, kind, scale, face_idx, kerx);
+        let mut run = position(font, &shaped, &[], &tables, kind, scale, face_idx, info);
         track(&mut run, |_| false, tracking * scale, kind.rtl);
         return run.into_iter().map(|(glyph, _)| glyph).collect();
     }
@@ -1278,8 +1406,7 @@ fn shape_syllables(
     // of.
     (shaped, tags) = stage(STAGES[1], shaped, tags);
     let shaped: Vec<(u16, u32)> = shaped.into_iter().map(|gid| (gid, 0)).collect();
-    let kerx = info.kerx.as_ref();
-    let mut run = position(font, &shaped, LAST, &tables, kind, scale, face_idx, kerx);
+    let mut run = position(font, &shaped, LAST, &tables, kind, scale, face_idx, info);
     let continues = |from: usize| tags.get(from).is_some_and(|&t| t & CONTINUES != 0);
     track(&mut run, continues, tracking * scale, kind.rtl);
     run.into_iter().map(|(glyph, _)| glyph).collect()
@@ -1497,8 +1624,7 @@ fn finish(
 ) -> Vec<PositionedGlyph> {
     let scale = size_px / font.units_per_em().max(1) as f32;
     let input: Vec<(u16, u32)> = glyphs.iter().map(|g| (g.gid, g.mask)).collect();
-    let kerx = info.kerx.as_ref();
-    let mut run = position(font, &input, last, tables, kind, scale, face_idx, kerx);
+    let mut run = position(font, &input, last, tables, kind, scale, face_idx, info);
     let continues = |at: usize| continues(chars[glyphs[at].from as usize]);
     track(
         &mut run,

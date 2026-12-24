@@ -1,0 +1,540 @@
+//! Glyphs a font doesn't class, classed by their characters as HarfBuzz
+//! classes them.
+//!
+//! A font whose `GDEF` classes no glyph (Apple's SF fonts), or that has no
+//! `GDEF` (Helvetica, Geneva, Lucida Grande, Menlo …), has its glyphs
+//! classed by the characters its `cmap` maps to them ([`classify`]), as
+//! HarfBuzz classes them in such a font (`hb_synthesize_glyph_classes`): a
+//! nonspacing mark's glyph is a mark (but a default-ignorable one's: a
+//! variation selector, the COMBINING GRAPHEME JOINER), any other a base. A
+//! glyph no character maps to, that a substitution puts in, has the class of
+//! the glyph it takes the place of, as HarfBuzz gives it
+//! (`_set_glyph_class`): a ligature of bases is a ligature, of marks a mark,
+//! of a base and the marks after it a base. The classes go into stipple's
+//! copy of the font's layout tables as a `GDEF` glyph class table
+//! ([`with_glyph_classes`]), so that a lookup that skips marks skips them (a
+//! kerning pair with an accent between its letters is kerned) and a mark
+//! takes no room.
+//!
+//! The classes are per glyph, where HarfBuzz's are per character: a glyph
+//! the `cmap` maps both a mark and another character to (Hiragino's acute
+//! is U+0301 and U+00B4, its low line U+0332 and U+005F) is a base here, so
+//! that the spacing character keeps its room.
+
+use intl::unicode::GeneralCategory;
+
+/// `GDEF`'s glyph classes.
+pub(super) const BASE: u8 = 1;
+pub(super) const LIGATURE: u8 = 2;
+pub(super) const MARK: u8 = 3;
+
+fn be16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(
+        b.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// The 16-bit word at `at`, as an offset or a count.
+fn word(b: &[u8], at: usize) -> Option<usize> {
+    be16(b, at).map(usize::from)
+}
+
+/// What the characters a font's glyphs come from make them.
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Glyphs {
+    /// Each glyph's class ([`BASE`], [`LIGATURE`] or [`MARK`]).
+    pub(super) classes: Vec<u8>,
+}
+
+impl Glyphs {
+    #[cfg(test)]
+    pub(super) fn class(&self, gid: u16) -> u8 {
+        self.classes.get(usize::from(gid)).copied().unwrap_or(BASE)
+    }
+}
+
+/// Whether `gdef`, a font's `GDEF` table, classes any glyph (HarfBuzz's
+/// `has_glyph_classes`: its glyph class table lists one).
+pub(super) fn has_glyph_classes(gdef: &[u8]) -> bool {
+    let Some(at) = word(gdef, 4).filter(|&at| at > 0) else {
+        return false;
+    };
+    match be16(gdef, at) {
+        Some(1) => word(gdef, at + 4).is_some_and(|n| n > 0),
+        Some(2) => {
+            let n = word(gdef, at + 2).unwrap_or(0);
+            (0..n).any(|r| {
+                let range = at + 4 + 6 * r;
+                matches!((be16(gdef, range), be16(gdef, range + 2)), (Some(a), Some(b)) if a <= b)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The class `gdef`'s glyph class table gives `gid` (0 for none).
+#[cfg(test)]
+pub(super) fn gdef_class(gdef: &[u8], gid: u16) -> u16 {
+    word(gdef, 4)
+        .filter(|&at| at > 0)
+        .and_then(|at| class_of(gdef.get(at..)?, gid))
+        .unwrap_or(0)
+}
+
+/// The class a ClassDef table gives `gid`.
+#[cfg(test)]
+fn class_of(class_def: &[u8], gid: u16) -> Option<u16> {
+    match be16(class_def, 0)? {
+        1 => {
+            let start = be16(class_def, 2)?;
+            let i = gid.checked_sub(start)?;
+            if usize::from(i) >= word(class_def, 4)? {
+                return Some(0);
+            }
+            be16(class_def, 6 + 2 * usize::from(i))
+        }
+        2 => {
+            let n = word(class_def, 2)?;
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let range = 4 + 6 * mid;
+                let (first, last) = (be16(class_def, range)?, be16(class_def, range + 2)?);
+                if gid < first {
+                    hi = mid;
+                } else if gid > last {
+                    lo = mid + 1;
+                } else {
+                    return be16(class_def, range + 4);
+                }
+            }
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
+/// Each character `cmap` maps, and its glyph, from the subtable
+/// `oxideav-ttf` looks characters up in (the same ranking: a 32-bit
+/// Unicode subtable, else a 16-bit one, …). Nothing for a subtable of a
+/// format no font here uses for text (2, 8, 13).
+fn mappings(cmap: &[u8], mut each: impl FnMut(u32, u16)) {
+    let mut best: Option<(u32, usize)> = None;
+    for i in 0..word(cmap, 2).unwrap_or(0) {
+        let rec = 4 + 8 * i;
+        let (Some(platform), Some(encoding), Some(at)) =
+            (be16(cmap, rec), be16(cmap, rec + 2), be32(cmap, rec + 4))
+        else {
+            return;
+        };
+        let at = at as usize;
+        let format_score = match be16(cmap, at) {
+            Some(12) => 400,
+            Some(8) => 350,
+            Some(4) => 300,
+            Some(10) => 250,
+            Some(6) => 200,
+            Some(0) => 100,
+            Some(2) => 60,
+            Some(13) => 50,
+            _ => continue,
+        };
+        let platform_score = match (platform, encoding) {
+            (0, _) => 30,
+            (3, 10) => 25,
+            (3, 1) => 20,
+            _ => 5,
+        };
+        let rank = format_score + platform_score;
+        if best.is_none_or(|(r, _)| rank > r) {
+            best = Some((rank, at));
+        }
+    }
+    let Some((_, at)) = best else {
+        return;
+    };
+    let Some(sub) = cmap.get(at..) else {
+        return;
+    };
+    let mut emit = |c: u32, g: u32| {
+        if let Ok(g) = u16::try_from(g)
+            && g != 0
+        {
+            each(c, g);
+        }
+    };
+    match be16(sub, 0) {
+        Some(0) => {
+            for c in 0..256 {
+                emit(c, u32::from(*sub.get(6 + c as usize).unwrap_or(&0)));
+            }
+        }
+        Some(4) => {
+            let segs = word(sub, 6).unwrap_or(0) / 2;
+            let (ends, starts, deltas, ranges) = (14, 16 + 2 * segs, 16 + 4 * segs, 16 + 6 * segs);
+            for s in 0..segs {
+                let (Some(end), Some(start), Some(delta), Some(range)) = (
+                    be16(sub, ends + 2 * s),
+                    be16(sub, starts + 2 * s),
+                    be16(sub, deltas + 2 * s),
+                    be16(sub, ranges + 2 * s),
+                ) else {
+                    return;
+                };
+                for c in start..=end.min(0xFFFE) {
+                    let g = if range == 0 {
+                        c.wrapping_add(delta)
+                    } else {
+                        let at = ranges + 2 * s + usize::from(range) + 2 * usize::from(c - start);
+                        match be16(sub, at) {
+                            Some(0) | None => 0,
+                            Some(g) => g.wrapping_add(delta),
+                        }
+                    };
+                    emit(u32::from(c), u32::from(g));
+                }
+            }
+        }
+        Some(6) => {
+            let (first, n) = (be16(sub, 6).unwrap_or(0), word(sub, 8).unwrap_or(0));
+            for k in 0..n {
+                emit(
+                    u32::from(first) + k as u32,
+                    be16(sub, 10 + 2 * k).map_or(0, u32::from),
+                );
+            }
+        }
+        Some(10) => {
+            let (first, n) = (
+                be32(sub, 12).unwrap_or(0),
+                be32(sub, 16).unwrap_or(0) as usize,
+            );
+            for k in 0..n.min(0x11_0000) {
+                emit(first + k as u32, be16(sub, 20 + 2 * k).map_or(0, u32::from));
+            }
+        }
+        Some(12) => {
+            for k in 0..be32(sub, 12).unwrap_or(0) as usize {
+                let group = 16 + 12 * k;
+                let (Some(start), Some(end), Some(glyph)) =
+                    (be32(sub, group), be32(sub, group + 4), be32(sub, group + 8))
+                else {
+                    return;
+                };
+                for c in start..=end.min(0x10_FFFF) {
+                    emit(c, glyph + (c - start));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// What substitutions put in for the glyphs they take, but where the glyph
+/// they put in is one a character maps to (whose class is that of the
+/// character).
+#[derive(Default)]
+struct Edges {
+    /// A glyph for one: a single substitution, and each glyph of a
+    /// multiple substitution (`true`).
+    ones: Vec<(u16, u16, bool)>,
+    /// A ligature: where its parts start in `parts`, how many, and the
+    /// glyph it puts in.
+    ligatures: Vec<(u32, u16, u16)>,
+    parts: Vec<u16>,
+}
+
+/// The glyphs of a coverage table, in coverage order.
+fn coverage(table: &[u8]) -> Vec<u16> {
+    match be16(table, 0) {
+        Some(1) => (0..word(table, 2).unwrap_or(0))
+            .map_while(|i| be16(table, 4 + 2 * i))
+            .collect(),
+        Some(2) => {
+            let mut out = Vec::new();
+            for r in 0..word(table, 2).unwrap_or(0) {
+                let (Some(first), Some(last)) = (be16(table, 4 + 6 * r), be16(table, 6 + 6 * r))
+                else {
+                    break;
+                };
+                out.extend(first..=last.max(first));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Every substitution of `gsub`'s lookups (but the contextual ones, whose
+/// substitutions are lookups of their own, and the alternates), whatever
+/// feature lists them, that puts in a glyph `wanted` says is wanted.
+fn edges(gsub: &[u8], wanted: &dyn Fn(u16) -> bool) -> Edges {
+    let mut out = Edges::default();
+    let Some(list) = word(gsub, 8).filter(|&at| at > 0) else {
+        return out;
+    };
+    for k in 0..word(gsub, list).unwrap_or(0) {
+        let Some(lookup) = word(gsub, list + 2 + 2 * k).map(|at| list + at) else {
+            break;
+        };
+        let kind = word(gsub, lookup).unwrap_or(0);
+        for s in 0..word(gsub, lookup + 4).unwrap_or(0) {
+            let Some(mut sub) = word(gsub, lookup + 6 + 2 * s).map(|at| lookup + at) else {
+                break;
+            };
+            let mut kind = kind;
+            if kind == 7 {
+                // An extension: the type and the 32-bit offset of the
+                // subtable it stands for.
+                let (Some(real), Some(at)) = (word(gsub, sub + 2), be32(gsub, sub + 4)) else {
+                    continue;
+                };
+                kind = real;
+                sub += at as usize;
+            }
+            if let Some(table) = gsub.get(sub..) {
+                subtable_edges(table, kind, wanted, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn subtable_edges(t: &[u8], kind: usize, wanted: &dyn Fn(u16) -> bool, out: &mut Edges) {
+    let covered = || {
+        word(t, 2)
+            .and_then(|at| t.get(at..))
+            .map(coverage)
+            .unwrap_or_default()
+    };
+    // The table at the offset in the array at `at`, for coverage index `i`.
+    let item = |at: usize, i: usize| word(t, at + 2 * i).and_then(|o| t.get(o..));
+    match (kind, be16(t, 0)) {
+        (1, Some(1)) => {
+            let delta = be16(t, 4).unwrap_or(0);
+            for from in covered() {
+                let to = from.wrapping_add(delta);
+                if wanted(to) {
+                    out.ones.push((from, to, false));
+                }
+            }
+        }
+        (1, Some(2)) => {
+            for (i, from) in covered().into_iter().enumerate() {
+                if let Some(to) = be16(t, 6 + 2 * i).filter(|&to| wanted(to)) {
+                    out.ones.push((from, to, false));
+                }
+            }
+        }
+        // Not alternate substitutions (3), which no default feature uses
+        // (Hiragino's `aalt` and `jp78` have 50,000 of them).
+        (2, Some(1)) => {
+            for (i, from) in covered().into_iter().enumerate() {
+                let Some(seq) = item(6, i) else { break };
+                for k in 0..word(seq, 0).unwrap_or(0) {
+                    if let Some(to) = be16(seq, 2 + 2 * k).filter(|&to| wanted(to)) {
+                        out.ones.push((from, to, true));
+                    }
+                }
+            }
+        }
+        (4, Some(1)) => {
+            for (i, first) in covered().into_iter().enumerate() {
+                let Some(set) = item(6, i) else { break };
+                for l in 0..word(set, 0).unwrap_or(0) {
+                    let Some(lig) = word(set, 2 + 2 * l).and_then(|o| set.get(o..)) else {
+                        break;
+                    };
+                    let (Some(to), Some(n)) = (be16(lig, 0), word(lig, 2)) else {
+                        break;
+                    };
+                    let parts: Option<Vec<u16>> = (1..n).map(|c| be16(lig, 2 + 2 * c)).collect();
+                    if let (true, Some(parts), Ok(len)) =
+                        (wanted(to), parts, u16::try_from(n.max(1)))
+                    {
+                        let start = u32::try_from(out.parts.len()).unwrap_or(u32::MAX);
+                        out.parts.push(first);
+                        out.parts.extend(parts);
+                        out.ligatures.push((start, len, to));
+                    }
+                }
+            }
+        }
+        (8, Some(1)) => {
+            // Reverse chaining single substitution: its substitutes come
+            // after the backtrack and lookahead coverage tables.
+            let back = word(t, 4).unwrap_or(0);
+            let ahead_at = 6 + 2 * back;
+            let ahead = word(t, ahead_at).unwrap_or(0);
+            let subst = ahead_at + 2 + 2 * ahead;
+            for (i, from) in covered().into_iter().enumerate() {
+                if let Some(to) = be16(t, subst + 2 + 2 * i).filter(|&to| wanted(to)) {
+                    out.ones.push((from, to, false));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `u` is among the ideographs, syllables and private use
+/// characters, none of them a mark: their category isn't looked up.
+fn no_marks(u: u32) -> bool {
+    matches!(u,
+        0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xAC00..=0xD7A3
+        | 0xE000..=0xF8FF
+        | 0x2_0000..=0x3_FFFF
+        | 0xF_0000..)
+}
+
+/// Each glyph of a font of `num_glyphs` glyphs classed from the characters
+/// its `cmap` maps to it, and the substitutions of its `gsub` that put in
+/// the glyphs no character maps to (see the module's docs).
+pub(super) fn classify(cmap: &[u8], gsub: Option<&[u8]>, num_glyphs: u16) -> Glyphs {
+    let n = usize::from(num_glyphs);
+    // 0: no character maps to it (yet).
+    let mut class = vec![0u8; n];
+    mappings(cmap, |c, g| {
+        let g = usize::from(g);
+        let Some(c) = char::from_u32(c).filter(|_| g < n) else {
+            return;
+        };
+        let mark = !no_marks(c as u32)
+            && intl::unicode::general_category(c) == GeneralCategory::NonspacingMark
+            && !intl::unicode::is_default_ignorable(c);
+        let synthesized = if mark { MARK } else { BASE };
+        class[g] = match class[g] {
+            0 => synthesized,
+            was => was.min(synthesized),
+        };
+    });
+    // The glyphs substitutions put in: each the class of what it takes
+    // the place of. A glyph reached more than one way is a base if any
+    // makes it one, then a ligature: the classes only fall.
+    let edges = match gsub {
+        Some(gsub) => {
+            let mapped: Vec<bool> = class.iter().map(|&c| c != 0).collect();
+            edges(gsub, &|to| mapped.get(usize::from(to)) == Some(&false))
+        }
+        None => Edges::default(),
+    };
+    // What a glyph reached so far is: its class (0 if not reached).
+    let reached = |class: &[u8], g: u16| class.get(usize::from(g)).copied().filter(|&c| c != 0);
+    // `to` reached as `c`: whether that changed its class.
+    let merge = |class: &mut [u8], to: u16, c: u8| {
+        let to = usize::from(to);
+        let new = match class[to] {
+            0 => c,
+            was => was.min(c),
+        };
+        let changed = new != class[to];
+        class[to] = new;
+        changed
+    };
+    for _ in 0..16 {
+        let mut changed = false;
+        for &(from, to, multiple) in &edges.ones {
+            let Some(c) = reached(&class, from) else {
+                continue;
+            };
+            let c = if multiple && c == LIGATURE { BASE } else { c };
+            changed |= merge(&mut class, to, c);
+        }
+        for &(start, len, to) in &edges.ligatures {
+            let parts = &edges.parts[start as usize..start as usize + usize::from(len)];
+            let Some(first) = reached(&class, parts[0]) else {
+                continue;
+            };
+            let mut rest_marks = true;
+            if !parts[1..].iter().all(|&g| {
+                let c = reached(&class, g);
+                rest_marks &= c == Some(MARK);
+                c.is_some()
+            }) {
+                continue;
+            }
+            let c = match first {
+                BASE if rest_marks => BASE,
+                MARK if rest_marks => MARK,
+                _ => LIGATURE,
+            };
+            changed |= merge(&mut class, to, c);
+        }
+        if !changed {
+            break;
+        }
+    }
+    for c in &mut class {
+        if *c == 0 {
+            *c = BASE;
+        }
+    }
+    Glyphs { classes: class }
+}
+
+/// `gdef` (a font's `GDEF` table, or none) with `classes` as its glyph
+/// class table: the table's header, the class table, then the rest of the
+/// table, each offset in the header moved past the class table. `None`
+/// where an offset would then not fit.
+pub(super) fn with_glyph_classes(gdef: Option<&[u8]>, classes: &[u8]) -> Option<Vec<u8>> {
+    // ClassDef format 2: a range for each run of glyphs of one class.
+    let mut ranges: Vec<[u16; 3]> = Vec::new();
+    for (g, &c) in classes.iter().enumerate() {
+        let g = u16::try_from(g).ok()?;
+        match ranges.last_mut() {
+            Some(r) if r[2] == u16::from(c) && r[1] + 1 == g => r[1] = g,
+            _ if c != 0 => ranges.push([g, g, u16::from(c)]),
+            _ => {}
+        }
+    }
+    let mut class_def = Vec::with_capacity(4 + 6 * ranges.len());
+    class_def.extend(2u16.to_be_bytes());
+    class_def.extend(u16::try_from(ranges.len()).ok()?.to_be_bytes());
+    for r in &ranges {
+        r.iter().for_each(|v| class_def.extend(v.to_be_bytes()));
+    }
+    let Some(gdef) = gdef else {
+        // Version 1.0, its class table right after the header.
+        let mut out = vec![0, 1, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0];
+        out.extend(class_def);
+        return Some(out);
+    };
+    let minor = be16(gdef, 2)?;
+    let (header, short, long): (usize, &[usize], Option<usize>) = match minor {
+        0 | 1 => (12, &[6, 8, 10], None),
+        2 => (14, &[6, 8, 10, 12], None),
+        _ => (18, &[6, 8, 10, 12], Some(14)),
+    };
+    let shift = class_def.len();
+    let mut out = gdef.get(..header)?.to_vec();
+    out[4..6].copy_from_slice(&u16::try_from(header).ok()?.to_be_bytes());
+    for &at in short {
+        let offset = word(gdef, at)?;
+        if offset > 0 {
+            let moved = u16::try_from(offset + shift).ok()?;
+            out[at..at + 2].copy_from_slice(&moved.to_be_bytes());
+        }
+    }
+    if let Some(at) = long {
+        let offset = be32(gdef, at)?;
+        if offset > 0 {
+            let moved = offset.checked_add(u32::try_from(shift).ok()?)?;
+            out[at..at + 4].copy_from_slice(&moved.to_be_bytes());
+        }
+    }
+    out.extend(class_def);
+    out.extend_from_slice(gdef.get(header..)?);
+    Some(out)
+}
+
+#[cfg(test)]
+#[path = "marks_tests.rs"]
+mod tests;

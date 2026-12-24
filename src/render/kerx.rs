@@ -238,11 +238,23 @@ impl Kerx {
     /// left, the second's marks come before it and move with it, so it is
     /// the first's. HarfBuzz splits the kerning between the pair, the
     /// second moved back by its half: each glyph lands where it does here.
-    pub(crate) fn kern(&self, font: &Font<'_>, glyphs: &mut [ShapedGlyph], rtl: bool) {
+    ///
+    /// A mark is a glyph `font`'s `GDEF` classes as one, but where the
+    /// classes were made from the characters (`own_classes` false): Core
+    /// Text, Apple's tables' own shaper, kerns a pair with a mark in it,
+    /// and a pair a mark comes between not (Malayalam MN kerns its vowel
+    /// signs, Helvetica's V́A isn't kerned), where HarfBuzz skips the marks.
+    pub(crate) fn kern(
+        &self,
+        font: &Font<'_>,
+        glyphs: &mut [ShapedGlyph],
+        rtl: bool,
+        own_classes: bool,
+    ) {
         let mut first: Option<usize> = None;
         for i in 0..glyphs.len() {
             let gid = glyphs[i].glyph_id;
-            if font.is_mark_glyph(gid) {
+            if own_classes && font.is_mark_glyph(gid) {
                 continue;
             }
             if let Some(f) = first {

@@ -333,8 +333,9 @@ fn right_to_left_pairs_are_kerned_as_drawn() {
     assert_eq!(f.measure("אב", 1000.0).width, 1500.0);
 }
 
-/// A mark is skipped: its base is kerned with the letter after it, which
-/// moves while the mark stays on its base.
+/// A mark the font's `GDEF` classes is skipped: its base is kerned with
+/// the letter after it, which moves while the mark stays on its base. It
+/// keeps its advance, as HarfBuzz leaves marks theirs where `kerx` kerns.
 #[test]
 fn marks_are_skipped() {
     let f = font(
@@ -352,8 +353,8 @@ fn marks_are_skipped() {
     assert_eq!(ids, [1, 2, 1]);
     // The kerning goes to the advance before the second X, the mark's.
     assert_eq!(shaped[0].2, 800.0);
-    assert_eq!((shaped[1].2, shaped[1].3), (-100.0, 0.0));
-    assert_eq!(f.measure("X\u{301}X", 1000.0).width, 1500.0);
+    assert_eq!((shaped[1].2, shaped[1].3), (700.0, 0.0));
+    assert_eq!(f.measure("X\u{301}X", 1000.0).width, 2300.0);
 }
 
 /// Apple's `kern` table (Helvetica, Times) is read as `kerx` is: its
