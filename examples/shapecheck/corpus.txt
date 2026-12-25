@@ -303,3 +303,56 @@ nko-marks: ߊ߫ߓߊ߲
 mong-word: ᠮᠣᠩᠭᠣᠯ
 [NotoSansAdlam-Regular.ttf]
 adlm-word: 𞤀𞤣𞤞𞤤
+
+# A vowel sign that would look like another vowel with the vowel before it
+# goes on a dotted circle in the Indic scripts and the Universal Shaping
+# Engine's, the text read before it is normalized (Malayalam's E with its
+# sign O, split into E, E and AA, takes none). Nothing between the two: 8.3
+# reads no pair across a default-ignorable character, 15.2 does.
+[NotoSansDevanagari-Regular.ttf NotoSerifDevanagari-Regular.ttf]
+deva-lookalike: अाेखन आे उुदय ऎे
+deva-ra-virama-i: र्इ
+[NotoSansBengali-Regular.ttf NotoSerifBengali-Regular.ttf]
+beng-lookalike: অাম ঋৃ
+[NotoSansGurmukhi-Regular.ttf NotoSerifGurmukhi-Regular.ttf]
+guru-lookalike: ਅਾਪ ੲਿ ੳੁ
+[NotoSansGujarati-Regular.ttf NotoSerifGujarati-Regular.ttf]
+gujr-lookalike: અાવ અૅ અૅા
+[NotoSansOriya-Regular.ttf]
+orya-lookalike: ଅାମ ଏୗ
+[NotoSansTamil-Regular.ttf NotoSerifTamil-Regular.ttf]
+taml-lookalike: அூ
+[NotoSansTelugu-Regular.ttf NotoSerifTelugu-Regular.ttf]
+telu-lookalike: ఒౌ ఒౕ
+[NotoSansKannada-Regular.ttf NotoSerifKannada-Regular.ttf]
+knda-lookalike: ಉಾ ಒೌ
+[NotoSansMalayalam-Regular.ttf NotoSerifMalayalam-Regular.ttf]
+mlym-lookalike: ഇൗ എെ ഒാ
+mlym-split-sign: എൊ എൌ
+[NotoSansSinhala-Regular.ttf NotoSerifSinhala-Regular.ttf]
+sinh-lookalike: අා ඔෟ
+# HarfBuzz's own categories over Unicode's (Bengali's VEDIC ANUSVARA a
+# placeholder, Gurmukhi's UDAAT a vowel sign below, IRI and URA
+# consonants); a syllable's features within it (Gurmukhi's RA below,
+# Telugu's halant forms, whose lookup steps over a vowel sign); a dotted
+# circle after Malayalam's DOT REPH.
+[NotoSansBengali-Regular.ttf NotoSerifBengali-Regular.ttf]
+beng-vedic-anusvara: কৼ ৼ্য
+[NotoSansGurmukhi-Regular.ttf NotoSerifGurmukhi-Regular.ttf]
+guru-udaat: ਧੂੑ ਦੂੑ
+guru-iri-ura: ੲੀ ੳੂ
+guru-halant-ra: ਸਾ੍ਰ੍ਮ
+[NotoSansTelugu-Regular.ttf NotoSerifTelugu-Regular.ttf]
+telu-halant-form: కకె్ అఱౢఫ్హ్ఛె్
+[NotoSansMalayalam-Regular.ttf NotoSerifMalayalam-Regular.ttf]
+mlym-dot-reph-broken: ൎെള
+# A Khmer robat after a vowel sign, or alone, on a dotted circle; after a
+# digit, with it.
+[NotoSansKhmer-Regular.ttf NotoSerifKhmer-Regular.ttf]
+khmr-robat-after-vowel: ថិ៊
+khmr-robat-alone: ៊
+khmr-robat-digit: ៣៌ែ
+# The vowel signs of a font that lists its script under the default script
+# alone, with nothing before them: its default shaper's, no dotted circle.
+[NotoSansZanabazarSquare-Regular.ttf]
+zanb-marks-alone: 𑨇
