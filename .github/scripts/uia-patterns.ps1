@@ -14,17 +14,30 @@
 # SetValue to the maximum and to the middle, Value read back each time),
 # the list really moving (the app's offset, a row's BoundingRectangle and
 # the list's ScrollPattern percent) and the bar's RangeValue.Value
-# property-changed event. CI runs it in a step of its own ("UI Automation
-# scroll bars' range actions" in .github/workflows/visual.yml), required.
+# property-changed event; then the strip of chips' horizontal ScrollBar the
+# same way (SetValue to its maximum and to the middle: the app's strip
+# offset, "Chip 11" moving left and back by half, the strip's
+# HorizontalScrollPercent, the event). CI runs it in a step of its own ("UI
+# Automation scroll bars' range actions" in .github/workflows/visual.yml),
+# required.
+#
+# With -Table it checks a table that scrolls both ways (tabledemo, -Exe
+# naming it): its DataGrid's Scroll pattern is horizontally and vertically
+# scrollable, SetScrollPercent(100, NoScroll) scrolls its columns to the
+# end (the last column's header comes in, the frozen "#" stays put, the
+# HorizontalScrollPercent reads 100 and its property-changed event comes),
+# Scroll(LargeDecrement, NoAmount) pages back; its sideways ScrollBar's
+# SetValue to the maximum and to the middle moves the columns there.
 param(
   [string]$Exe = ".\target\release\examples\touchdemo.exe",
   [string]$Out = "visual_output",
   [string]$Title = "Stipple Touch",
-  [switch]$ScrollBars
+  [switch]$ScrollBars,
+  [switch]$Table
 )
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
-$part = if ($ScrollBars) { "uia-scrollbars" } else { "uia-patterns" }
+$part = if ($Table) { "uia-table" } elseif ($ScrollBars) { "uia-scrollbars" } else { "uia-patterns" }
 $log = Join-Path $Out "$part-app.log"
 $proc = Start-Process -FilePath $Exe -PassThru -RedirectStandardOutput $log `
   -RedirectStandardError (Join-Path $Out "$part-app.err")
@@ -39,14 +52,18 @@ using System;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
 public static class Seen {
-  public static int Properties, Structure, Ranges;
-  public static string Last = "", LastRange = "";
+  public static int Properties, Structure, Ranges, Sideways;
+  public static string Last = "", LastRange = "", LastSideways = "";
   public static void OnProperty(object s, AutomationPropertyChangedEventArgs e) {
     System.Threading.Interlocked.Increment(ref Properties);
     Last = e.Property.ProgrammaticName + "=" + e.NewValue;
     if (e.Property == RangeValuePattern.ValueProperty) {
       LastRange = "" + e.NewValue;
       System.Threading.Interlocked.Increment(ref Ranges);
+    }
+    if (e.Property == ScrollPattern.HorizontalScrollPercentProperty) {
+      LastSideways = "" + e.NewValue;
+      System.Threading.Interlocked.Increment(ref Sideways);
     }
   }
   // Which kinds came (ChildAdded, ChildrenInvalidated, ...), for the log.
@@ -92,7 +109,13 @@ function Await-Log($pattern, [int]$tries = 20) {
 }
 function FindWindow() {
   for ($i = 0; $i -lt 40; $i++) {
-    [IntPtr]$h = [Seen]::FindWindowW([NullString]::Value, $Title)
+    if ($Title) {
+      [IntPtr]$h = [Seen]::FindWindowW([NullString]::Value, $Title)
+    } else {
+      # No title given: the process's main window.
+      $proc.Refresh()
+      [IntPtr]$h = $proc.MainWindowHandle
+    }
     $owner = [uint32]0
     if ($h -ne [IntPtr]::Zero) { [void][Seen]::GetWindowThreadProcessId($h, [ref]$owner) }
     if ($h -ne [IntPtr]::Zero -and $owner -eq $proc.Id) { return $A::FromHandle($h) }
@@ -232,27 +255,30 @@ function PatternChecks {
   }
 }
 
-# The list's vertical scroll bar, found afresh, and its RangeValue pattern.
-function VerticalBar() {
+# The first scroll bar of that orientation, found afresh (the list's
+# vertical one; the strip's, or the table's, horizontal one).
+function Bar([bool]$horizontal) {
+  $want = if ($horizontal) { [System.Windows.Automation.OrientationType]::Horizontal } else { [System.Windows.Automation.OrientationType]::Vertical }
   $cond = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::ScrollBar)
   foreach ($e in $script:win.FindAll($T::Descendants, $cond)) {
-    if ($e.Current.Orientation -eq [System.Windows.Automation.OrientationType]::Vertical) {
-      return $e
-    }
+    if ($e.Current.Orientation -eq $want) { return $e }
   }
   $null
 }
+# The list's vertical scroll bar, found afresh, and its RangeValue pattern.
+function VerticalBar() { Bar $false }
 function RangeOf($bar) { Pattern $bar ([System.Windows.Automation.RangeValuePattern]::Pattern) }
-# The offset the app last logged ("touchdemo: scrolled to N"), or -1.
-function LoggedOffset() {
-  $m = Select-String -Path $log -Pattern '^touchdemo: scrolled to (\d+)$' | Select-Object -Last 1
+# The offset the app last logged ("touchdemo: scrolled to N", or the
+# strip's "touchdemo: strip scrolled to N"), or -1.
+function LoggedOffset([string]$what = 'scrolled to') {
+  $m = Select-String -Path $log -Pattern "^touchdemo: $what (\d+)$" | Select-Object -Last 1
   if ($m -eq $null) { return -1 }
   [double]$m.Matches[0].Groups[1].Value
 }
 # Wait for the app to log an offset within a pixel of $want.
-function Await-Offset([double]$want) {
+function Await-Offset([double]$want, [string]$what = 'scrolled to') {
   for ($i = 0; $i -lt 40; $i++) {
-    if ([math]::Abs((LoggedOffset) - $want) -le 1) { return $true }
+    if ([math]::Abs((LoggedOffset $what) - $want) -le 1) { return $true }
     Start-Sleep -Milliseconds 250
   }
   $false
@@ -262,8 +288,13 @@ function RowTop($name) {
   if ($row -eq $null) { return [double]::NaN }
   $row.Current.BoundingRectangle.Top
 }
+function ChipLeft($name) {
+  $chip = Find $C::Button "^$name$"
+  if ($chip -eq $null) { return [double]::NaN }
+  $chip.Current.BoundingRectangle.Left
+}
 
-# ON TRIAL (see the top): the list's scroll bar, set through RangeValue.
+# The list's scroll bar, set through RangeValue.
 function ScrollBarChecks {
   $bar = VerticalBar
   $range = RangeOf $bar
@@ -328,6 +359,148 @@ function ScrollBarChecks {
   Check $refused "SetValue past the maximum is refused"
 }
 
+# The strip of chips' horizontal scroll bar, set through RangeValue the
+# same way: to its maximum, then to the middle.
+function SidewaysBarChecks {
+  $range = RangeOf (Bar $true)
+  Check ($range -ne $null) "a horizontal ScrollBar (the strip's) with the RangeValue pattern"
+  if ($range -eq $null) { return }
+  $r = $range.Current
+  Write-Host "uia: the strip's bar: Value $($r.Value) in $($r.Minimum)..$($r.Maximum), SmallChange $($r.SmallChange), LargeChange $($r.LargeChange)"
+  $max = $r.Maximum
+  Check ($r.Minimum -eq 0 -and $max -gt 0 -and $r.Value -eq 0 -and -not $r.IsReadOnly) "it ranges from 0 to the strip's largest offset ($max), at 0, settable"
+  $left0 = ChipLeft "Chip 11"
+  Write-Host "uia: Chip 11's left at $left0"
+  $moves = @()
+  $was = 0.0
+  $left = $left0
+  foreach ($step in @(@{ Want = $max; Percent = 100; What = "the maximum" }, @{ Want = $max / 2; Percent = 50; What = "the middle" })) {
+    $want = $step.Want
+    $before = [Seen]::Ranges
+    $range = RangeOf (Bar $true)
+    try {
+      $range.SetValue($want)
+      $set = $true
+    } catch {
+      $set = $false
+      Write-Host "uia: SetValue($want) on the strip's bar threw: $($_.Exception.Message)"
+    }
+    Check $set "SetValue($want), $($step.What), on the strip's bar is taken"
+    Check (Await-Offset $want 'strip scrolled to') "the app scrolled the strip to $([math]::Round($want)) (logged $(LoggedOffset 'strip scrolled to'))"
+    Start-Sleep -Milliseconds 500
+    $range = RangeOf (Bar $true)
+    $value = if ($range -eq $null) { -1 } else { $range.Current.Value }
+    Check ([math]::Abs($value - $want) -le 1) "the strip's bar reads $value again (asked $want)"
+    $scroll = Pattern (Pane $true) ([System.Windows.Automation.ScrollPattern]::Pattern)
+    $percent = if ($scroll -eq $null) { -1 } else { $scroll.Current.HorizontalScrollPercent }
+    Check ([math]::Abs($percent - $step.Percent) -le 1) "the strip's HorizontalScrollPercent reads $percent ($($step.Percent) wanted)"
+    $now = ChipLeft "Chip 11"
+    $moves += , @(($left - $now), ($want - $was))
+    Write-Host "uia: Chip 11's left at $now (moved $($left - $now) on screen for $($want - $was) logical pixels)"
+    for ($i = 0; $i -lt 20 -and [Seen]::Ranges -le $before; $i++) { Start-Sleep -Milliseconds 250 }
+    Check ([Seen]::Ranges -gt $before) "a RangeValue.Value property-changed event came from the strip's bar (last: $([Seen]::LastRange))"
+    $left = $now
+    $was = $want
+  }
+  $out = $moves[0][0]
+  $back = $moves[1][0]
+  Check ($out -gt 0) "Chip 11 moved left as the bar went to the maximum ($out)"
+  Check ($out -gt 0 -and $back -lt 0 -and [math]::Abs(-$back / $out - 0.5) -lt 0.05) "it moved back right by half as much as the bar went to the middle ($back of $out)"
+}
+
+# A column header's left edge, NaN when it isn't built (out of view).
+function HeaderLeft($name) {
+  $h = Find $C::HeaderItem "^$name$"
+  if ($h -eq $null) { return [double]::NaN }
+  $h.Current.BoundingRectangle.Left
+}
+function GridScroll() {
+  Pattern (Find $C::DataGrid) ([System.Windows.Automation.ScrollPattern]::Pattern)
+}
+# Wait for the table's HorizontalScrollPercent to be within a point of
+# $want; what it read last.
+function Await-Sideways([double]$want) {
+  $h = -2
+  for ($i = 0; $i -lt 20; $i++) {
+    $s = GridScroll
+    if ($s -ne $null) { $h = $s.Current.HorizontalScrollPercent }
+    if ([math]::Abs($h - $want) -le 1) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $h
+}
+
+# A table scrolling both ways (tabledemo): its DataGrid's Scroll pattern
+# both ways, then its sideways ScrollBar.
+function TableChecks {
+  $scroll = GridScroll
+  Check ($scroll -ne $null) "a DataGrid (the table) with the Scroll pattern"
+  if ($scroll -eq $null) { return }
+  $s = $scroll.Current
+  Write-Host "uia: the table scrolls h=$($s.HorizontalScrollPercent) v=$($s.VerticalScrollPercent), view $($s.HorizontalViewSize)% x $($s.VerticalViewSize)%, scrollable $($s.HorizontallyScrollable) $($s.VerticallyScrollable)"
+  Check ($s.HorizontallyScrollable -and $s.VerticallyScrollable) "it scrolls both ways"
+  Check ($s.HorizontalScrollPercent -eq 0 -and $s.HorizontalViewSize -gt 0 -and $s.HorizontalViewSize -lt 100) "sideways at 0, part of its columns in view ($($s.HorizontalViewSize)%)"
+  $v0 = $s.VerticalScrollPercent
+  $number0 = HeaderLeft "#"
+  $name0 = HeaderLeft "Name"
+  Check ([double]::IsNaN((HeaderLeft "Checksum"))) "the last column (Checksum) isn't built, out of view"
+  Write-Host "uia: headers: # at $number0, Name at $name0"
+
+  # SetScrollPercent(100, NoScroll): the columns to the end, rows left.
+  $before = [Seen]::Sideways
+  $scroll.SetScrollPercent(100, [System.Windows.Automation.ScrollPattern]::NoScroll)
+  $h = Await-Sideways 100
+  Check ([math]::Abs($h - 100) -le 1) "SetScrollPercent(100, NoScroll) scrolled its columns to the end: HorizontalScrollPercent $h"
+  $v = (GridScroll).Current.VerticalScrollPercent
+  Check ([math]::Abs($v - $v0) -le 0.5) "its rows stayed (VerticalScrollPercent $v, was $v0)"
+  $last = HeaderLeft "Checksum"
+  $number = HeaderLeft "#"
+  $name = HeaderLeft "Name"
+  Write-Host "uia: headers: # at $number, Name at $name, Checksum at $last"
+  Check (-not [double]::IsNaN($last)) "the last column's header (Checksum) came into view"
+  Check ($number -eq $number0) "the frozen # column stayed put ($number, was $number0)"
+  Check ([double]::IsNaN($name) -or $name -lt $name0) "the Name column moved left or out of view ($name, was $name0)"
+  for ($i = 0; $i -lt 20 -and [Seen]::Sideways -le $before; $i++) { Start-Sleep -Milliseconds 250 }
+  Check ([Seen]::Sideways -gt $before) "a HorizontalScrollPercent property-changed event came (last: $([Seen]::LastSideways))"
+
+  # Scroll(LargeDecrement, NoAmount): a page back sideways.
+  (GridScroll).Scroll([System.Windows.Automation.ScrollAmount]::LargeDecrement, [System.Windows.Automation.ScrollAmount]::NoAmount)
+  Start-Sleep -Milliseconds 500
+  $h = (GridScroll).Current.HorizontalScrollPercent
+  Check ($h -ge 0 -and $h -lt 99) "Scroll(LargeDecrement, NoAmount) paged its columns back: HorizontalScrollPercent $h"
+
+  # Its sideways ScrollBar: SetValue to the maximum, then the middle.
+  $range = RangeOf (Bar $true)
+  Check ($range -ne $null) "a horizontal ScrollBar (the table's) with the RangeValue pattern"
+  if ($range -eq $null) { return }
+  $max = $range.Current.Maximum
+  Write-Host "uia: the table's sideways bar: Value $($range.Current.Value) in $($range.Current.Minimum)..$max"
+  $lefts = @()
+  foreach ($step in @(@{ Want = $max; Percent = 100; What = "the maximum" }, @{ Want = $max / 2; Percent = 50; What = "the middle" })) {
+    $want = $step.Want
+    $before = [Seen]::Ranges
+    $range = RangeOf (Bar $true)
+    try {
+      $range.SetValue($want)
+      $set = $true
+    } catch {
+      $set = $false
+      Write-Host "uia: SetValue($want) on the table's bar threw: $($_.Exception.Message)"
+    }
+    Check $set "SetValue($want), $($step.What), on the table's sideways bar is taken"
+    $h = Await-Sideways $step.Percent
+    Check ([math]::Abs($h - $step.Percent) -le 1) "its columns scrolled there: HorizontalScrollPercent $h ($($step.Percent) wanted)"
+    $range = RangeOf (Bar $true)
+    $value = if ($range -eq $null) { -1 } else { $range.Current.Value }
+    Check ([math]::Abs($value - $want) -le 1) "the table's bar reads $value again (asked $want)"
+    for ($i = 0; $i -lt 20 -and [Seen]::Ranges -le $before; $i++) { Start-Sleep -Milliseconds 250 }
+    Check ([Seen]::Ranges -gt $before) "a RangeValue.Value property-changed event came from the table's bar (last: $([Seen]::LastRange))"
+    $lefts += , (HeaderLeft "Kind")
+  }
+  Write-Host "uia: the Kind header's left at the end, then the middle: $($lefts -join ', ')"
+  Check ([double]::IsNaN($lefts[0]) -or $lefts[1] -gt $lefts[0]) "the columns moved back right as the bar went to the middle"
+}
+
 try {
   $win = FindWindow
   if ($win -eq $null) { throw "no '$Title' window for process $($proc.Id) through UIA" }
@@ -337,18 +510,26 @@ try {
     [System.Windows.Automation.ValuePattern]::ValueProperty,
     $A::NameProperty,
     [System.Windows.Automation.ScrollPattern]::VerticalScrollPercentProperty,
+    [System.Windows.Automation.ScrollPattern]::HorizontalScrollPercentProperty,
     [System.Windows.Automation.RangeValuePattern]::ValueProperty
   )
   [Seen]::Watch($win, [System.Windows.Automation.AutomationProperty[]]$props)
-  if ($ScrollBars) { ScrollBarChecks } else { PatternChecks }
+  if ($Table) {
+    TableChecks
+  } elseif ($ScrollBars) {
+    ScrollBarChecks
+    SidewaysBarChecks
+  } else {
+    PatternChecks
+  }
 }
 finally {
   [System.Windows.Automation.Automation]::RemoveAllEventHandlers()
   Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 1
-  Write-Host "=== touchdemo log ==="
+  Write-Host "=== app log ==="
   Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 30
 }
-$what = if ($ScrollBars) { "UIA scroll bar checks" } else { "UIA pattern checks" }
+$what = if ($Table) { "UIA table scroll checks" } elseif ($ScrollBars) { "UIA scroll bar checks" } else { "UIA pattern checks" }
 if ($failures.Count -gt 0) { throw "$what failed: $($failures -join '; ')" }
 Write-Host "$what passed"

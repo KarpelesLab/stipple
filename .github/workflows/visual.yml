@@ -3616,7 +3616,9 @@ jobs:
       # own): SetValue on the list's vertical ScrollBar to its maximum, then
       # to the middle; each time the app logs the offset, Value reads it
       # back, the list's VerticalScrollPercent follows, "Row 29" moves on
-      # screen by as much and a RangeValue.Value property change comes.
+      # screen by as much and a RangeValue.Value property change comes. Then
+      # the strip of chips' horizontal ScrollBar the same way (the strip's
+      # offset, "Chip 11" moving left, its HorizontalScrollPercent).
       - name: UI Automation scroll bars' range actions
         shell: powershell
         run: |
@@ -3638,6 +3640,21 @@ jobs:
             Write-Host "::error title=UIA scroll bars::$($failed -join ', ') failed"
             throw "UIA scroll bar checks failed: $($failed -join ', ')"
           }
+
+      # A table scrolling both ways, from outside (uia-patterns.ps1 -Table,
+      # tabledemo): its DataGrid's Scroll pattern is horizontally and
+      # vertically scrollable; SetScrollPercent(100, NoScroll) scrolls its
+      # columns to the end (the last header comes in, the frozen "#" stays,
+      # HorizontalScrollPercent reads 100, its property change comes) and
+      # leaves its rows; Scroll(LargeDecrement, NoAmount) pages back; its
+      # sideways ScrollBar's SetValue to the maximum and the middle moves
+      # the columns there, Value reads it back.
+      - name: UI Automation a table's sideways scrolling
+        shell: powershell
+        run: |
+          cargo build --release --example tabledemo
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .github\scripts\uia-patterns.ps1 -Exe .\target\release\examples\tabledemo.exe -Title "" -Out visual_output -Table
 
       # Relations in-process (uiademo --relations): a combo box's ControllerFor
       # names its list, a flat tree's item has its Level, and an Invoke on a

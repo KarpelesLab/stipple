@@ -347,8 +347,10 @@ try {
     "sideways: frozen column $frozen and its header $frozenHead unchanged, the other headers $head and the body $body changed"
   $after = @(Scroll-Percents $app)
   Write-Host "scroll patterns after sideways: $($after -join '; ')"
-  Check ((($percents -match ' h=0 ').Count -gt 0) -and (($after -match ' h=100 ').Count -gt 0)) `
-    "a scroll pattern went from h=0 to h=100"
+  # The table (a DataGrid) carries the Scroll pattern of its body, both
+  # ways: its columns' HorizontalScrollPercent went from 0 to 100.
+  Check ((($percents -match '^ControlType\.DataGrid .* h=0 ').Count -gt 0) -and (($after -match '^ControlType\.DataGrid .* h=100 ').Count -gt 0)) `
+    "the table's scroll pattern went from h=0 to h=100"
   Stop-App $app; $app = $null
 
   # --- rawkeys: physical keys and modifiers (interaction-x11) ------------
