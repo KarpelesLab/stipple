@@ -976,8 +976,12 @@ pub mod simulate {
                 hit == view
             ));
             if hit == view {
+                // Down and up together, as a quick tap's arrive on a busy
+                // main thread: with the lift queued behind the run loop's
+                // other work (a slow simulator's frames), the long press's
+                // timer could fire first and take the tap for one.
                 touch_input(TouchPhase::Started, &[(TAP, at)]);
-                later(move || touch_input(TouchPhase::Ended, &[(TAP, at)]));
+                touch_input(TouchPhase::Ended, &[(TAP, at)]);
             } else if !hit.is_null() {
                 // UIControlEventTouchUpInside.
                 let events: u64 = 1 << 6;
