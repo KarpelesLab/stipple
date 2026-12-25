@@ -35,8 +35,17 @@ public static class Seen {
     System.Threading.Interlocked.Increment(ref Properties);
     Last = e.Property.ProgrammaticName + "=" + e.NewValue;
   }
+  // Which kinds came (ChildAdded, ChildrenInvalidated, ...), for the log.
+  static readonly System.Collections.Generic.List<string> Kinds = new System.Collections.Generic.List<string>();
   public static void OnStructure(object s, StructureChangedEventArgs e) {
+    lock (Kinds) { Kinds.Add(e.StructureChangeType.ToString()); }
     System.Threading.Interlocked.Increment(ref Structure);
+  }
+  public static string KindsSince(int from) {
+    lock (Kinds) {
+      from = Math.Min(from, Kinds.Count);
+      return string.Join(", ", Kinds.GetRange(from, Kinds.Count - from));
+    }
   }
   // Subscribe here: Windows PowerShell 5.1 can't turn a static method
   // ([Seen]::OnProperty) into a delegate itself, C# can.
@@ -215,7 +224,7 @@ try {
       $toast = $win.FindFirst($T::Descendants, $cond)
     }
     Check ($toast -ne $null) "the toast 'Row 2 tapped' is in the tree"
-    Check ([Seen]::Structure -gt $before) "a structure-changed event came ($([Seen]::Structure - $before))"
+    Check ([Seen]::Structure -gt $before) "a structure-changed event came ($([Seen]::Structure - $before): $([Seen]::KindsSince($before)))"
     Write-Host "note: UIA's notification event (the toast's announcement) has no .NET client API; NVDA's script listens for it"
   }
 }
