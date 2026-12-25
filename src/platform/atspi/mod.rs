@@ -18,15 +18,18 @@
 //! each window handed over: the app's root (`/org/a11y/atspi/accessible/root`,
 //! role application, with the `Application` interface) has the windows'
 //! frames as children, and every node of a window's tree is an object whose
-//! path is its place in the tree (`…/w{window}_{i}_{j}…`), so a node keeps its
-//! path across rebuilds while the tree's shape stays. A swap is a clone of the
-//! tree into an `Arc` (skipped when nothing changed); the calls walk the tree
-//! from the path. Nodes answer `Accessible`, `Component` (extents in screen,
+//! path is its identity (`…/w{window}_{identity in hex}`, see
+//! `access::identity`), so a node keeps its path across rebuilds however
+//! the nodes around it change (a row inserted above it), and a path a
+//! client holds names that node or none. A swap is a clone of the tree into
+//! an `Arc` (skipped when nothing changed), with where each identity is in
+//! it; a call on a node that is gone fails (`UnknownObject`). Nodes answer
+//! `Accessible`, `Component` (extents in screen,
 //! window and parent coordinates, hit testing), `Action` (a click at the
 //! node's middle, handed to the UI thread through the loop's wake and
 //! delivered as pointer events, as UIA's Invoke does on Windows; where the
 //! node is, the UI thread works out as it takes the click, from the frame
-//! on screen then: see `take_actions`), `Text` and
+//! on screen then, by the node's identity: see `take_actions`), `Text` and
 //! `EditableText` (text fields, with their caret and selection, which a
 //! screen reader can move, delivered as
 //! [`Ime::SetSelection`](crate::platform::Ime::SetSelection)), and `Value`
@@ -54,7 +57,7 @@ mod serve;
 mod text;
 
 use crate::platform::a11y::{put_field, put_field_sig, put_field_u32};
-use crate::platform::access::{A11yNode, A11yRole};
+use crate::platform::access::{A11yNode, A11yRole, Identities};
 use crate::platform::{ControlFlow, Event, Window, WindowId};
 pub(crate) use address::set_x11_address;
 use events::Signal;
@@ -66,7 +69,8 @@ use std::sync::{Arc, Mutex, Once};
 
 /// The app's root object, where the registry expects it.
 pub(crate) const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
-/// Every window's nodes are under this prefix (`{prefix}{window}_{i}_{j}…`).
+/// Every window's nodes are under this prefix (`{prefix}{window}` its frame,
+/// `{prefix}{window}_{identity in hex}` a node).
 const NODE_PREFIX: &str = "/org/a11y/atspi/accessible/w";
 /// The AT-SPI null object.
 const NULL_PATH: &str = "/org/a11y/atspi/null";
@@ -85,6 +89,39 @@ struct Win {
     /// Whether it is the active (focused) window.
     active: bool,
     root: Option<Arc<A11yNode>>,
+    /// Where each node of `root` is, by identity.
+    ids: Identities,
+}
+
+impl Win {
+    /// Make `root` the window's tree.
+    fn set_root(&mut self, root: A11yNode) {
+        self.ids = Identities::of(&root);
+        self.root = Some(Arc::new(root));
+    }
+
+    /// Where the node of identity `identity` is in the window's tree (its
+    /// chain), if it is there.
+    fn chain_of(&self, identity: u64) -> Option<Vec<usize>> {
+        let root = self.root.as_deref()?;
+        match self.ids.path(identity) {
+            Some(chain) if root.identity_at(chain) == Some(identity) => Some(chain.to_vec()),
+            // (A tree set without its index.)
+            _ => root.path_of(identity),
+        }
+    }
+
+    /// The object path of the node at `chain` in the window's tree: its
+    /// frame for the empty chain, the null object where there is none.
+    fn path_at(&self, chain: &[usize]) -> String {
+        if chain.is_empty() {
+            return node_path(self.id, None);
+        }
+        match self.root.as_deref().and_then(|r| r.identity_at(chain)) {
+            Some(id) => node_path(self.id, Some(id)),
+            None => NULL_PATH.to_string(),
+        }
+    }
 }
 
 /// What the bridge serves, shared by the UI thread and the bus thread.
@@ -102,21 +139,69 @@ struct Bridge {
     actions: Vec<(u64, Action)>,
 }
 
-/// An action a screen reader asked of a window, for the UI thread.
+/// An action a screen reader asked of a window's node, for the UI thread:
+/// what to do (`.1`) to the node of an identity (`.0`). Its events are
+/// worked out as the UI thread takes it, from the window's tree then, the
+/// frame on screen, wherever the node is in it (see [`take_actions`]).
 #[derive(Clone, Debug, PartialEq)]
-enum Action {
-    /// These pointer and input-method events.
-    Events(Vec<Event>),
-    /// A press of the node at this chain (a click, or a focus a click
-    /// gives): its events are worked out as the UI thread takes it, from
-    /// the window's tree then, the frame on screen (see [`take_actions`]).
-    Press(Vec<usize>),
+struct Action(u64, Op);
+
+/// What an [`Action`] does to its node.
+#[derive(Clone, Debug, PartialEq)]
+enum Op {
+    /// Press it (a click, or the focus a click gives), brought into view
+    /// first.
+    Press,
+    /// Scroll it (a scroll container) a page forward or back.
+    Page(bool),
+    /// Set its `Value` (see [`value_events`]).
+    Value(f64),
+    /// Select the characters `.0..1` of its text (a field's; a plain caret
+    /// when equal).
+    Select(i32, i32),
+    /// Replace its text (a field's).
+    Text(String),
+    /// Bring it into view in the scroll containers around it.
+    Reveal,
 }
 
-impl From<Vec<Event>> for Action {
-    fn from(events: Vec<Event>) -> Self {
-        Action::Events(events)
+impl Op {
+    /// The events of doing this to the node at `chain` under `root`.
+    fn events(&self, root: &A11yNode, chain: &[usize]) -> Option<Vec<Event>> {
+        let node = root.at_path(chain)?;
+        match self {
+            Op::Press => root.activate_events(chain),
+            Op::Page(forward) => Some(node.scroll_page_events(*forward).unwrap_or_default()),
+            Op::Value(v) => value_events(node, *v),
+            Op::Select(anchor, caret) => {
+                let t = &node.name;
+                node.select_events(text::byte_offset(t, *anchor), text::byte_offset(t, *caret))
+            }
+            Op::Text(s) => Some(node.set_text_events(s)),
+            Op::Reveal => root.scroll_into_view_events(chain),
+        }
     }
+}
+
+/// The events that set `node`'s `Value` to `v`: a slider's or a spin
+/// button's range, how far a scroll container (or its bar) is scrolled, or
+/// a spin button's number typed in. `None` when it has no value to set.
+fn value_events(node: &A11yNode, v: f64) -> Option<Vec<Event>> {
+    if !v.is_finite() {
+        return None;
+    }
+    if node.range.is_some() {
+        return node.set_range_events(v);
+    }
+    if let Some(s) = node.scroll.or(node.scroll_bar) {
+        return Some(node.scroll_by_events(s.to(v)).unwrap_or_default());
+    }
+    (node.role == A11yRole::SpinButton)
+        .then(|| node.name.trim().parse::<f64>().ok())
+        .flatten()
+        .filter(|n| n.is_finite())?;
+    let text = crate::platform::access::number_text(v);
+    Some(node.set_text_events(&text))
 }
 
 impl Bridge {
@@ -141,6 +226,7 @@ impl Bridge {
             scale: 1.0,
             active: false,
             root: None,
+            ids: Identities::default(),
         });
         self.windows.last_mut().unwrap()
     }
@@ -175,23 +261,31 @@ fn lock() -> std::sync::MutexGuard<'static, Bridge> {
     BRIDGE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The object path of the node at `chain` (child indices from the root) in
-/// window `win`; the empty chain is the window's frame.
-pub(super) fn node_path(win: u64, chain: &[usize]) -> String {
-    use std::fmt::Write;
-    let mut p = format!("{NODE_PREFIX}{win}");
-    for i in chain {
-        let _ = write!(p, "_{i}");
+/// The object path of window `win`'s node of identity `identity`; `None`
+/// is the window's frame (its tree's root).
+pub(super) fn node_path(win: u64, identity: Option<u64>) -> String {
+    match identity {
+        Some(id) => format!("{NODE_PREFIX}{win}_{id:x}"),
+        None => format!("{NODE_PREFIX}{win}"),
     }
-    p
 }
 
-/// The window and child-index chain an object path names.
-fn parse_path(path: &str) -> Option<(u64, Vec<usize>)> {
-    let mut parts = path.strip_prefix(NODE_PREFIX)?.split('_');
-    let win = parts.next()?.parse().ok()?;
-    let chain = parts.map(|p| p.parse().ok()).collect::<Option<Vec<_>>>()?;
-    Some((win, chain))
+/// The window and node identity (`None`: its frame) an object path names.
+fn parse_path(path: &str) -> Option<(u64, Option<u64>)> {
+    let rest = path.strip_prefix(NODE_PREFIX)?;
+    let (win, id) = match rest.split_once('_') {
+        Some((win, id)) => (win, Some(id)),
+        None => (rest, None),
+    };
+    let ok = |s: &str, radix| !s.is_empty() && s.chars().all(|c| c.is_digit(radix));
+    if !ok(win, 10) || id.is_some_and(|id| !ok(id, 16)) {
+        return None;
+    }
+    let id = match id {
+        Some(id) => Some(u64::from_str_radix(id, 16).ok()?),
+        None => None,
+    };
+    Some((win.parse().ok()?, id))
 }
 
 /// The `AtspiRole` for a role.
@@ -307,7 +401,8 @@ pub(crate) fn set_tree(id: WindowId, root: &A11yNode, origin: Option<(i32, i32)>
         if w.root.as_deref() == Some(root) {
             return;
         }
-        let old = w.root.replace(Arc::new(root.clone()));
+        let old = w.root.take();
+        w.set_root(root.clone());
         match old {
             Some(old) => events::diff(id.0, &old, root),
             None => {
@@ -316,7 +411,7 @@ pub(crate) fn set_tree(id: WindowId, root: &A11yNode, origin: Option<(i32, i32)>
                     ROOT_PATH.to_string(),
                     "add",
                     index,
-                    node_path(id.0, &[]),
+                    node_path(id.0, None),
                 )];
                 if w.active {
                     out.extend(activation(w, true));
@@ -349,7 +444,7 @@ pub(crate) fn set_title(id: WindowId, title: &str) {
         w.title = title.to_string();
         let shown = w.root.as_ref().is_some_and(|r| r.name.is_empty());
         shown.then(|| {
-            Signal::new(node_path(id.0, &[]), events::OBJECT, "PropertyChange")
+            Signal::new(node_path(id.0, None), events::OBJECT, "PropertyChange")
                 .kind("accessible-name")
                 .any(Value::Str(title.to_string()))
         })
@@ -380,7 +475,7 @@ fn activation(w: &Win, active: bool) -> Vec<Signal> {
     let Some(root) = &w.root else {
         return Vec::new();
     };
-    let frame = node_path(w.id, &[]);
+    let frame = node_path(w.id, None);
     let name = if root.name.is_empty() {
         w.title.clone()
     } else {
@@ -396,7 +491,7 @@ fn activation(w: &Win, active: bool) -> Vec<Signal> {
         .any(Value::Str(name)),
     ];
     if active && let Some(chain) = events::focused(root) {
-        out.extend(events::focus(node_path(w.id, &chain)));
+        out.extend(events::focus(w.path_at(&chain)));
     }
     out
 }
@@ -411,18 +506,25 @@ pub(crate) fn closed(id: WindowId) {
         let index = b.windows[..i].iter().filter(|w| w.root.is_some()).count();
         let had_tree = b.windows.remove(i).root.is_some();
         had_tree.then(|| {
-            events::children_changed(ROOT_PATH.to_string(), "remove", index, node_path(id.0, &[]))
+            events::children_changed(
+                ROOT_PATH.to_string(),
+                "remove",
+                index,
+                node_path(id.0, None),
+            )
         })
     };
     send(signal.as_slice());
 }
 
 /// The events a screen reader's actions left for window `id`, on the UI
-/// thread. A press is worked out now, from the tree the window last handed
+/// thread. Each is worked out now, from the tree the window last handed
 /// over (the frame on screen), not from the one the bus thread had when the
 /// call came in: the UI thread may have drawn a frame since, and a list an
-/// animation moves would be pressed where the node was. Nothing when the
-/// tree no longer has the node.
+/// animation moves would be pressed where the node was. The node is the
+/// one of the identity the screen reader named, wherever it is now (a row
+/// inserted above it leaves it its own): nothing when the tree no longer
+/// has it, rather than what is now in its place.
 fn take_actions(id: u64) -> Vec<Event> {
     lock().take_actions(id)
 }
@@ -433,24 +535,17 @@ impl Bridge {
         if self.actions.is_empty() {
             return Vec::new();
         }
-        let root = self
-            .windows
-            .iter()
-            .find(|w| w.id == id)
-            .and_then(|w| w.root.clone());
+        let win = self.windows.iter().find(|w| w.id == id);
         let mut out = Vec::new();
-        self.actions.retain_mut(|(w, action)| {
+        self.actions.retain(|(w, Action(node, op))| {
             if *w != id {
                 return true;
             }
-            match action {
-                Action::Events(events) => out.append(events),
-                Action::Press(chain) => out.extend(
-                    root.as_deref()
-                        .and_then(|root| root.activate_events(chain))
-                        .unwrap_or_default(),
-                ),
-            }
+            let events = win.and_then(|win| {
+                let chain = win.chain_of(*node)?;
+                op.events(win.root.as_deref()?, &chain)
+            });
+            out.extend(events.unwrap_or_default());
             false
         });
         out

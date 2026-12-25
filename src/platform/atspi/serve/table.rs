@@ -6,7 +6,7 @@
 //! no cells to give (a null reference).
 
 use super::super::marshal::{Args, Body, Value};
-use super::super::{NULL_PATH, Reply, node_path};
+use super::super::{NULL_PATH, Reply};
 use super::{Node, ret};
 use crate::platform::access::{A11yNode, A11yRole};
 
@@ -94,13 +94,13 @@ fn table_path(n: &Node) -> String {
         .root
         .as_deref()
         .and_then(|root| root.table_above(&n.chain))
-        .map_or_else(|| NULL_PATH.to_string(), |c| node_path(n.win.id, &c))
+        .map_or_else(|| NULL_PATH.to_string(), |c| n.win.path_at(&c))
 }
 
 /// Write an object reference to `chain` (or null).
 fn obj(r: &mut Body, bus: &str, n: &Node, chain: Option<Vec<usize>>) {
     match chain {
-        Some(c) => r.obj(bus, &node_path(n.win.id, &c)),
+        Some(c) => r.obj(bus, &n.win.path_at(&c)),
         None => r.obj(bus, NULL_PATH),
     };
 }
@@ -247,7 +247,7 @@ pub(super) fn cell_call(bus: &str, n: &Node, member: &str) -> Reply {
             ret("a(so)", |r| {
                 r.array(8, |r| {
                     if let Some(c) = &chain {
-                        r.obj(bus, &node_path(n.win.id, c));
+                        r.obj(bus, &n.win.path_at(c));
                     }
                 });
             })

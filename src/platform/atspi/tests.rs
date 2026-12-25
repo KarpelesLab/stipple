@@ -2,6 +2,7 @@ use super::marshal::{Args, Body, Value};
 use super::*;
 use crate::geometry::Point;
 use crate::platform::a11y::{Message, read_string, read_u32};
+use crate::platform::access::identity::of_place;
 use crate::platform::{ButtonState, Ime, PointerButton};
 
 fn leaf(role: A11yRole, name: &str, bounds: (f64, f64, f64, f64)) -> A11yNode {
@@ -26,13 +27,11 @@ fn tree() -> A11yNode {
     }
 }
 
-/// The events of an action that is them (not a press, which the UI thread
-/// works out as it takes it).
-fn events(action: Action) -> Vec<Event> {
-    match action {
-        Action::Events(events) => events,
-        other => panic!("not events: {other:?}"),
-    }
+/// The object path of the node at `chain` in window `win`'s tree, one
+/// built by hand (its nodes known by their places): what `node_path` names
+/// it by, its identity.
+fn npath(win: u64, chain: &[usize]) -> String {
+    node_path(win, (!chain.is_empty()).then(|| of_place(chain)))
 }
 
 fn bridge() -> Bridge {
@@ -43,7 +42,7 @@ fn bridge() -> Bridge {
     w.origin = (100, 50);
     w.scale = 2.0;
     w.active = true;
-    w.root = Some(Arc::new(tree()));
+    w.set_root(tree());
     b
 }
 
@@ -97,18 +96,25 @@ fn paths(body: &[u8]) -> Vec<String> {
 
 #[test]
 fn paths_round_trip() {
-    assert_eq!(node_path(0x42, &[]), "/org/a11y/atspi/accessible/w66");
-    assert_eq!(node_path(7, &[2, 0]), "/org/a11y/atspi/accessible/w7_2_0");
+    assert_eq!(node_path(0x42, None), "/org/a11y/atspi/accessible/w66");
     assert_eq!(
-        parse_path("/org/a11y/atspi/accessible/w7_2_0"),
-        Some((7, vec![2, 0]))
+        node_path(7, Some(0x2a0f)),
+        "/org/a11y/atspi/accessible/w7_2a0f"
     );
     assert_eq!(
-        parse_path("/org/a11y/atspi/accessible/w7"),
-        Some((7, vec![]))
+        parse_path("/org/a11y/atspi/accessible/w7_2a0f"),
+        Some((7, Some(0x2a0f)))
     );
+    assert_eq!(
+        parse_path(&node_path(7, Some(u64::MAX))),
+        Some((7, Some(u64::MAX)))
+    );
+    assert_eq!(parse_path("/org/a11y/atspi/accessible/w7"), Some((7, None)));
     assert_eq!(parse_path(ROOT_PATH), None);
-    assert_eq!(parse_path("/org/a11y/atspi/accessible/w7_x"), None);
+    for bad in ["w7_x", "w7_", "w7_1_2", "w_1", "w7_+1"] {
+        let path = format!("/org/a11y/atspi/accessible/{bad}");
+        assert_eq!(parse_path(&path), None, "{bad}");
+    }
 }
 
 #[test]
@@ -135,7 +141,7 @@ fn the_root_is_the_application_with_the_frames_as_children() {
         ),
         "a(so)",
     );
-    assert_eq!(paths(&kids), vec![node_path(0x42, &[])]);
+    assert_eq!(paths(&kids), vec![npath(0x42, &[])]);
     let toolkit = prop(
         &mut b,
         ROOT_PATH,
@@ -164,7 +170,7 @@ fn the_root_is_the_application_with_the_frames_as_children() {
 #[test]
 fn nodes_answer_role_name_parent_state_and_children() {
     let mut b = bridge();
-    let frame = node_path(0x42, &[]);
+    let frame = npath(0x42, &[]);
     // The frame takes the window's title, as its tree names none.
     let name = prop(&mut b, &frame, "org.a11y.atspi.Accessible", "Name");
     assert_eq!(read_string(&name, &mut 3).unwrap(), "Stipple Touch");
@@ -191,7 +197,7 @@ fn nodes_answer_role_name_parent_state_and_children() {
     );
     assert_eq!(paths(&kids).len(), 3);
 
-    let button = node_path(0x42, &[2, 0]);
+    let button = npath(0x42, &[2, 0]);
     let role = ok(
         call(
             &mut b,
@@ -207,10 +213,7 @@ fn nodes_answer_role_name_parent_state_and_children() {
     // "(so)" variant: sig, then the struct at 8.
     let mut off = 8;
     assert_eq!(read_string(&parent, &mut off).unwrap(), ":1.7");
-    assert_eq!(
-        read_string(&parent, &mut off).unwrap(),
-        node_path(0x42, &[2])
-    );
+    assert_eq!(read_string(&parent, &mut off).unwrap(), npath(0x42, &[2]));
     let index = ok(
         call(
             &mut b,
@@ -224,7 +227,7 @@ fn nodes_answer_role_name_parent_state_and_children() {
     assert_eq!(read_u32(&index, &mut 0).unwrap(), 0);
 
     // The focused field's state has FOCUSABLE, FOCUSED, EDITABLE.
-    let field = node_path(0x42, &[1]);
+    let field = npath(0x42, &[1]);
     let st = ok(
         call(
             &mut b,
@@ -270,7 +273,7 @@ fn nodes_answer_role_name_parent_state_and_children() {
     // A path past the tree is no object.
     let r = call(
         &mut b,
-        &node_path(0x42, &[9]),
+        &npath(0x42, &[9]),
         "org.a11y.atspi.Accessible",
         "GetRole",
         Body::new(),
@@ -281,7 +284,7 @@ fn nodes_answer_role_name_parent_state_and_children() {
 #[test]
 fn extents_and_hit_testing_follow_the_window() {
     let mut b = bridge();
-    let button = node_path(0x42, &[2, 0]);
+    let button = npath(0x42, &[2, 0]);
     let extents = |b: &mut Bridge, coord: u32| {
         let mut body = Body::new();
         body.u32(coord);
@@ -309,7 +312,7 @@ fn extents_and_hit_testing_follow_the_window() {
     let r = ok(
         call(
             &mut b,
-            &node_path(0x42, &[]),
+            &npath(0x42, &[]),
             "org.a11y.atspi.Component",
             "GetAccessibleAtPoint",
             body,
@@ -337,7 +340,7 @@ fn extents_and_hit_testing_follow_the_window() {
 #[test]
 fn an_action_clicks_the_middle_of_the_node_on_the_ui_thread() {
     let mut b = bridge();
-    let button = node_path(0x42, &[2, 0]);
+    let button = npath(0x42, &[2, 0]);
     let n = prop(&mut b, &button, "org.a11y.atspi.Action", "NActions");
     assert_eq!(read_u32(&n, &mut 0).map(|_| ()).ok(), Some(()));
     let name = {
@@ -357,7 +360,10 @@ fn an_action_clicks_the_middle_of_the_node_on_the_ui_thread() {
     );
     assert_eq!(read_u32(&r, &mut 0).unwrap(), 1);
     // A press of the node, worked out as the UI thread takes it.
-    assert_eq!(b.actions, vec![(0x42, Action::Press(vec![2, 0]))]);
+    assert_eq!(
+        b.actions,
+        vec![(0x42, Action(of_place(&[2, 0]), Op::Press))]
+    );
     let click = |at| {
         vec![
             Event::PointerMoved { position: at },
@@ -385,7 +391,7 @@ fn an_action_clicks_the_middle_of_the_node_on_the_ui_thread() {
     );
     let mut moved = tree();
     moved.children[2].children[0].bounds.1 += 40.0;
-    b.win_mut(0x42).root = Some(Arc::new(moved));
+    b.win_mut(0x42).set_root(moved);
     assert_eq!(b.take_actions(0x42), click(Point::new(50.0, 135.0)));
     // A tree without the node any more: nothing is pressed.
     ok(
@@ -398,15 +404,15 @@ fn an_action_clicks_the_middle_of_the_node_on_the_ui_thread() {
     );
     let mut gone = tree();
     gone.children[2].children.clear();
-    b.win_mut(0x42).root = Some(Arc::new(gone));
+    b.win_mut(0x42).set_root(gone);
     assert_eq!(b.take_actions(0x42), Vec::new());
-    b.win_mut(0x42).root = Some(Arc::new(tree()));
+    b.win_mut(0x42).set_root(tree());
     // A label has no action.
     let mut body = Body::new();
     body.i32(0);
     let r = call(
         &mut b,
-        &node_path(0x42, &[0]),
+        &npath(0x42, &[0]),
         "org.a11y.atspi.Action",
         "DoAction",
         body,
@@ -417,7 +423,7 @@ fn an_action_clicks_the_middle_of_the_node_on_the_ui_thread() {
 #[test]
 fn text_and_editable_text() {
     let mut b = bridge();
-    let label = node_path(0x42, &[0]);
+    let label = npath(0x42, &[0]);
     let count = prop(&mut b, &label, "org.a11y.atspi.Text", "CharacterCount");
     assert_eq!(read_u32(&count, &mut 0).map(|_| ()), Ok(()));
     let mut off = 3;
@@ -446,7 +452,7 @@ fn text_and_editable_text() {
     assert_eq!(read_string(&r, &mut 0).unwrap(), "Rows tapped: 0");
 
     // The focused field's caret is at its end; inserting types into it.
-    let field = node_path(0x42, &[1]);
+    let field = npath(0x42, &[1]);
     let caret = prop(&mut b, &field, "org.a11y.atspi.Text", "CaretOffset");
     assert_eq!(read_u32(&caret, &mut 3).unwrap(), 2);
     let mut body = Body::new();
@@ -463,8 +469,8 @@ fn text_and_editable_text() {
     );
     assert_eq!(read_u32(&r, &mut 0).unwrap(), 1);
     assert_eq!(
-        b.actions[0].1,
-        Action::Events(vec![
+        b.take_actions(0x42),
+        (vec![
             Event::Ime(Ime::SetSelection {
                 anchor: 0,
                 caret: 0
@@ -501,19 +507,16 @@ fn a_swap_raises_name_children_and_focus_events() {
     assert_eq!(
         summary,
         vec![
-            "PropertyChange:accessible-name:0 0 /org/a11y/atspi/accessible/w1_0",
-            "TextChanged:delete:13 1 /org/a11y/atspi/accessible/w1_0",
-            "TextChanged:insert:13 1 /org/a11y/atspi/accessible/w1_0",
-            "ChildrenChanged:add:1 0 /org/a11y/atspi/accessible/w1_2",
-            "StateChanged:focused:0 0 /org/a11y/atspi/accessible/w1_1",
-            "StateChanged:focused:1 0 /org/a11y/atspi/accessible/w1_2_0",
-            "Focus::0 0 /org/a11y/atspi/accessible/w1_2_0",
+            format!("PropertyChange:accessible-name:0 0 {}", npath(1, &[0])),
+            format!("TextChanged:delete:13 1 {}", npath(1, &[0])),
+            format!("TextChanged:insert:13 1 {}", npath(1, &[0])),
+            format!("ChildrenChanged:add:1 0 {}", npath(1, &[2])),
+            format!("StateChanged:focused:0 0 {}", npath(1, &[1])),
+            format!("StateChanged:focused:1 0 {}", npath(1, &[2, 0])),
+            format!("Focus::0 0 {}", npath(1, &[2, 0])),
         ]
     );
-    assert_eq!(
-        got[3].any,
-        Value::Obj(String::new(), "/org/a11y/atspi/accessible/w1_2_1".into())
-    );
+    assert_eq!(got[3].any, Value::Obj(String::new(), npath(1, &[2, 1])));
     // Nothing changed, nothing raised.
     assert!(events::diff(1, &old, &tree()).is_empty());
 }
@@ -542,15 +545,18 @@ fn actions_reach_the_window_on_a_wake() {
     }
     let window = W;
     let id = window.id().0;
-    let click = Event::PointerMoved {
-        position: Point::new(1.0, 2.0),
-    };
-    lock()
-        .actions
-        .push((id, Action::Events(vec![click.clone()])));
-    lock()
-        .actions
-        .push((id ^ 1, Action::Events(vec![Event::PointerLeft])));
+    let gone = Action(0x9999, Op::Press);
+    let button = Action(of_place(&[2, 0]), Op::Press);
+    {
+        let mut b = lock();
+        b.win_mut(id).set_root(tree());
+        b.win_mut(id ^ 1).set_root(tree());
+        b.actions.push((id, button.clone()));
+        b.actions.push((id ^ 1, button));
+        // (A node the tree doesn't have: nothing to deliver.)
+        b.actions.push((id, gone));
+    }
+    let click = tree().activate_events(&[2, 0]).unwrap();
     let mut seen = Vec::new();
     let mut handler = wrap(|e: Event, _w: &dyn Window| {
         seen.push(e);
@@ -558,9 +564,11 @@ fn actions_reach_the_window_on_a_wake() {
     });
     handler(Event::Wake, &window);
     drop(handler);
-    assert_eq!(seen, vec![click, Event::Wake]);
+    assert_eq!(seen, [click.clone(), vec![Event::Wake]].concat());
     // The other window's action waits for it.
-    assert_eq!(take_actions(id ^ 1), vec![Event::PointerLeft]);
+    assert_eq!(take_actions(id ^ 1), click);
+    let mut b = lock();
+    b.windows.retain(|w| w.id != id && w.id != id ^ 1);
 }
 
 /// Window > [Text "Name" (id "name"), TextField "héllo" (labelled by "name",
@@ -569,7 +577,7 @@ fn form() -> Bridge {
     let mut b = Bridge::new();
     b.bus = ":1.7".into();
     let w = b.win_mut(9);
-    w.root = Some(Arc::new(A11yNode {
+    w.set_root(A11yNode {
         children: vec![
             A11yNode {
                 id: Some("name".into()),
@@ -584,7 +592,7 @@ fn form() -> Bridge {
             leaf(A11yRole::Button, "OK", (0.0, 30.0, 40.0, 20.0)),
         ],
         ..leaf(A11yRole::Window, "Form", (0.0, 0.0, 200.0, 60.0))
-    }));
+    });
     b
 }
 
@@ -599,7 +607,7 @@ fn boolean(r: Reply) -> bool {
 #[test]
 fn caret_and_selection_read_and_set() {
     let mut b = form();
-    let field = node_path(9, &[1]);
+    let field = npath(9, &[1]);
     // Character offsets, from the tree's byte indices.
     let caret = prop(&mut b, &field, "org.a11y.atspi.Text", "CaretOffset");
     assert_eq!(read_u32(&caret, &mut 3).unwrap(), 2);
@@ -630,8 +638,8 @@ fn caret_and_selection_read_and_set() {
     let mut body = Body::new();
     body.i32(0).i32(1).i32(4);
     assert!(boolean(text_call(&mut b, &field, "SetSelection", body)));
-    let (win, action) = b.actions.pop().unwrap();
-    let selecting = events(action);
+    let win = b.actions[0].0;
+    let selecting = b.take_actions(9);
     assert_eq!(win, 9);
     assert_eq!(selecting.len(), 4);
     assert!(matches!(selecting[0], Event::PointerMoved { .. }));
@@ -647,7 +655,7 @@ fn caret_and_selection_read_and_set() {
     body.i32(5);
     assert!(boolean(text_call(&mut b, &field, "SetCaretOffset", body)));
     assert_eq!(
-        events(b.actions.pop().unwrap().1).last(),
+        b.take_actions(9).last(),
         Some(&Event::Ime(Ime::SetSelection {
             anchor: 6,
             caret: 6
@@ -658,7 +666,7 @@ fn caret_and_selection_read_and_set() {
     body.i32(0);
     assert!(boolean(text_call(&mut b, &field, "RemoveSelection", body)));
     assert_eq!(
-        events(b.actions.pop().unwrap().1).last(),
+        b.take_actions(9).last(),
         Some(&Event::Ime(Ime::SetSelection {
             anchor: 3,
             caret: 3
@@ -666,7 +674,7 @@ fn caret_and_selection_read_and_set() {
     );
 
     // A label has no caret to move.
-    let label = node_path(9, &[0]);
+    let label = npath(9, &[0]);
     let mut body = Body::new();
     body.i32(1);
     assert!(!boolean(text_call(&mut b, &label, "SetCaretOffset", body)));
@@ -685,13 +693,13 @@ fn a_focused_field_selects_without_a_click() {
     let mut root = (**w.root.as_ref().unwrap()).clone();
     root.children[1].focused = true;
     root.children[1].text_selection = None;
-    w.root = Some(Arc::new(root));
-    let field = node_path(9, &[1]);
+    w.set_root(root);
+    let field = npath(9, &[1]);
     let mut body = Body::new();
     body.i32(0).i32(5);
     assert!(boolean(text_call(&mut b, &field, "AddSelection", body)));
     assert_eq!(
-        events(b.actions.pop().unwrap().1),
+        b.take_actions(9),
         vec![Event::Ime(Ime::SetSelection {
             anchor: 0,
             caret: 6
@@ -743,16 +751,10 @@ fn relations_link_a_field_and_its_label() {
         ))
     };
     // LABELLED_BY (2) and LABEL_FOR (1).
-    assert_eq!(
-        relations(&node_path(9, &[1])),
-        vec![(2, vec![node_path(9, &[0])])]
-    );
-    assert_eq!(
-        relations(&node_path(9, &[0])),
-        vec![(1, vec![node_path(9, &[1])])]
-    );
-    assert_eq!(relations(&node_path(9, &[2])), vec![]);
-    assert_eq!(relations(&node_path(9, &[])), vec![]);
+    assert_eq!(relations(&npath(9, &[1])), vec![(2, vec![npath(9, &[0])])]);
+    assert_eq!(relations(&npath(9, &[0])), vec![(1, vec![npath(9, &[1])])]);
+    assert_eq!(relations(&npath(9, &[2])), vec![]);
+    assert_eq!(relations(&npath(9, &[])), vec![]);
 }
 
 #[test]
@@ -770,8 +772,8 @@ fn a_swap_raises_caret_and_selection_events() {
     assert_eq!(
         summary,
         vec![
-            "TextCaretMoved:5 /org/a11y/atspi/accessible/w9_1",
-            "TextSelectionChanged:0 /org/a11y/atspi/accessible/w9_1",
+            format!("TextCaretMoved:5 {}", npath(9, &[1])),
+            format!("TextSelectionChanged:0 {}", npath(9, &[1])),
         ]
     );
     // Typing: the text changes, then the caret moves after it.
@@ -811,13 +813,14 @@ fn scroll_tree() -> A11yNode {
 fn scroller() -> Bridge {
     let mut b = Bridge::new();
     b.bus = ":1.7".into();
-    b.win_mut(3).root = Some(Arc::new(scroll_tree()));
+    b.win_mut(3).set_root(scroll_tree());
     b
 }
 
 /// The wheel delta of the last action's events.
 fn last_wheel(b: &mut Bridge) -> (f64, f64) {
-    match b.actions.pop().and_then(|(_, a)| events(a).last().cloned()) {
+    let win = b.actions.last().map(|a| a.0);
+    match win.and_then(|w| b.take_actions(w).last().cloned()) {
         Some(Event::Scroll { delta }) => (delta.dx, delta.dy),
         other => panic!("no wheel: {other:?}"),
     }
@@ -832,7 +835,7 @@ fn f64_prop(b: &mut Bridge, path: &str, iface: &str, name: &str) -> f64 {
 #[test]
 fn a_scroll_container_is_a_scroll_pane_with_scroll_actions_and_a_value() {
     let mut b = scroller();
-    let pane = node_path(3, &[0]);
+    let pane = npath(3, &[0]);
     let accessible = "org.a11y.atspi.Accessible";
     let role = ok(call(&mut b, &pane, accessible, "GetRole", Body::new()), "u");
     assert_eq!(read_u32(&role, &mut 0).unwrap(), 49, "SCROLL_PANE");
@@ -873,7 +876,7 @@ fn scroll_to_brings_a_node_into_view() {
     let scroll_to = |b: &mut Bridge, chain: &[usize]| {
         let mut body = Body::new();
         body.u32(6); // ATSPI_SCROLL_ANYWHERE
-        let path = node_path(3, chain);
+        let path = npath(3, chain);
         boolean(call(b, &path, "org.a11y.atspi.Component", "ScrollTo", body))
     };
     assert!(scroll_to(&mut b, &[0, 0]));
@@ -900,7 +903,7 @@ fn a_toast_appearing_is_announced_and_a_scroll_changes_the_value() {
         .iter()
         .find(|s| s.member == "Announcement")
         .expect("announced");
-    assert_eq!(announce.path, "/org/a11y/atspi/accessible/w1_3");
+    assert_eq!(announce.path, npath(1, &[3]));
     assert_eq!(announce.detail1, 1, "polite");
     assert_eq!(announce.any, Value::Str("Row 2 tapped".into()));
     // Still there next time: not announced again.
@@ -932,8 +935,8 @@ fn a_scroll_bar_is_a_scroll_bar_with_its_orientation_and_a_value() {
     tree.children[0].children.push(bar);
     let mut b = Bridge::new();
     b.bus = ":1.7".into();
-    b.win_mut(3).root = Some(Arc::new(tree));
-    let path = node_path(3, &[0, 3]);
+    b.win_mut(3).set_root(tree);
+    let path = npath(3, &[0, 3]);
     let accessible = "org.a11y.atspi.Accessible";
     let role = ok(call(&mut b, &path, accessible, "GetRole", Body::new()), "u");
     assert_eq!(read_u32(&role, &mut 0).unwrap(), 48, "SCROLL_BAR");
@@ -975,7 +978,7 @@ fn relations_name_controls_groups_and_tree_parents() {
         ..leaf(A11yRole::TreeItem, name, (0.0, 0.0, 10.0, 10.0))
     };
     let radio = |name: &str| leaf(A11yRole::RadioButton, name, (0.0, 0.0, 10.0, 10.0));
-    b.win_mut(9).root = Some(Arc::new(A11yNode {
+    b.win_mut(9).set_root(A11yNode {
         children: vec![
             A11yNode {
                 controls: Some("list".into()),
@@ -995,12 +998,12 @@ fn relations_name_controls_groups_and_tree_parents() {
             },
         ],
         ..leaf(A11yRole::Window, "Form", (0.0, 0.0, 200.0, 100.0))
-    }));
+    });
     let mut relations = |path: &[usize]| {
         relation_set(&ok(
             call(
                 &mut b,
-                &node_path(9, path),
+                &npath(9, path),
                 "org.a11y.atspi.Accessible",
                 "GetRelationSet",
                 Body::new(),
@@ -1009,21 +1012,21 @@ fn relations_name_controls_groups_and_tree_parents() {
         ))
     };
     // CONTROLLER_FOR (3) / CONTROLLED_BY (4).
-    assert_eq!(relations(&[0]), vec![(3, vec![node_path(9, &[1])])]);
-    assert_eq!(relations(&[1]), vec![(4, vec![node_path(9, &[0])])]);
+    assert_eq!(relations(&[0]), vec![(3, vec![npath(9, &[1])])]);
+    assert_eq!(relations(&[1]), vec![(4, vec![npath(9, &[0])])]);
     // MEMBER_OF (5): the whole group.
     assert_eq!(
         relations(&[2, 1]),
-        vec![(5, vec![node_path(9, &[2, 0]), node_path(9, &[2, 1])])]
+        vec![(5, vec![npath(9, &[2, 0]), npath(9, &[2, 1])])]
     );
     // NODE_PARENT_OF (8) / NODE_CHILD_OF (7).
-    assert_eq!(relations(&[3, 0]), vec![(8, vec![node_path(9, &[3, 1])])]);
-    assert_eq!(relations(&[3, 1]), vec![(7, vec![node_path(9, &[3, 0])])]);
+    assert_eq!(relations(&[3, 0]), vec![(8, vec![npath(9, &[3, 1])])]);
+    assert_eq!(relations(&[3, 1]), vec![(7, vec![npath(9, &[3, 0])])]);
     // The child's depth is its `level` attribute.
     let attrs = ok(
         call(
             &mut b,
-            &node_path(9, &[3, 1]),
+            &npath(9, &[3, 1]),
             "org.a11y.atspi.Accessible",
             "GetAttributes",
             Body::new(),
@@ -1043,7 +1046,7 @@ fn relations_name_controls_groups_and_tree_parents() {
     let attrs = ok(
         call(
             &mut b,
-            &node_path(9, &[2, 1]),
+            &npath(9, &[2, 1]),
             "org.a11y.atspi.Accessible",
             "GetAttributes",
             Body::new(),
@@ -1137,7 +1140,7 @@ fn range_tree() -> A11yNode {
 fn ranges() -> Bridge {
     let mut b = Bridge::new();
     b.bus = ":1.7".into();
-    b.win_mut(4).root = Some(Arc::new(range_tree()));
+    b.win_mut(4).set_root(range_tree());
     b
 }
 
@@ -1150,7 +1153,7 @@ fn i32_prop(b: &mut Bridge, path: &str, iface: &str, name: &str) -> i32 {
 #[test]
 fn a_slider_is_a_settable_value_and_a_progress_bar_a_read_one() {
     let mut b = ranges();
-    let (slider, bar) = (node_path(4, &[0]), node_path(4, &[1]));
+    let (slider, bar) = (npath(4, &[0]), npath(4, &[1]));
     let value = "org.a11y.atspi.Value";
     assert_eq!(f64_prop(&mut b, &slider, value, "CurrentValue"), 0.5);
     assert_eq!(f64_prop(&mut b, &slider, value, "MaximumValue"), 1.0);
@@ -1176,8 +1179,8 @@ fn a_slider_is_a_settable_value_and_a_progress_bar_a_read_one() {
         call(b, path, "org.freedesktop.DBus.Properties", "Set", body)
     };
     ok(set(&mut b, &slider, 0.25), "");
-    let (_, action) = b.actions.pop().expect("events for the window");
-    let pressing = events(action);
+    assert_eq!(b.actions.len(), 1, "an action for the window");
+    let pressing = b.take_actions(4);
     assert_eq!(pressing.len(), 4);
     assert!(matches!(
         pressing[3],
@@ -1200,7 +1203,7 @@ fn a_slider_is_a_settable_value_and_a_progress_bar_a_read_one() {
 #[test]
 fn a_table_gives_its_cells_by_row_and_column() {
     let mut b = ranges();
-    let table = node_path(4, &[2]);
+    let table = npath(4, &[2]);
     let t = "org.a11y.atspi.Table";
     let ifaces = ok(
         call(
@@ -1223,8 +1226,8 @@ fn a_table_gives_its_cells_by_row_and_column() {
         let _bus = read_string(&r, &mut off).unwrap();
         read_string(&r, &mut off).unwrap()
     };
-    assert_eq!(at(&mut b, 5, 1), node_path(4, &[2, 1, 0, 1]));
-    assert_eq!(at(&mut b, 0, 0), node_path(4, &[2, 0, 0]), "a header");
+    assert_eq!(at(&mut b, 5, 1), npath(4, &[2, 1, 0, 1]));
+    assert_eq!(at(&mut b, 0, 0), npath(4, &[2, 0, 0]), "a header");
     assert_eq!(at(&mut b, 3, 0), NULL_PATH, "a row not built");
     let mut body = Body::new();
     body.i32(1);
@@ -1233,7 +1236,7 @@ fn a_table_gives_its_cells_by_row_and_column() {
     let _ = read_string(&header, &mut off);
     assert_eq!(
         read_string(&header, &mut off).unwrap(),
-        node_path(4, &[2, 0, 1])
+        npath(4, &[2, 0, 1])
     );
     let mut body = Body::new();
     body.i32(11);
@@ -1247,7 +1250,7 @@ fn a_table_gives_its_cells_by_row_and_column() {
     assert_eq!(read_u32(&rows, &mut 4).unwrap(), 5, "row 5");
 
     // A cell: its position, its table, its column's header.
-    let cell = node_path(4, &[2, 1, 0, 1]);
+    let cell = npath(4, &[2, 1, 0, 1]);
     let tc = "org.a11y.atspi.TableCell";
     let pos = prop(&mut b, &cell, tc, "Position");
     // "(ii)" variant: signature (length, "(ii)", NUL) padded to 8, then two.
@@ -1264,7 +1267,7 @@ fn a_table_gives_its_cells_by_row_and_column() {
         call(&mut b, &cell, tc, "GetColumnHeaderCells", Body::new()),
         "a(so)",
     );
-    assert_eq!(paths(&heads), [node_path(4, &[2, 0, 1])]);
+    assert_eq!(paths(&heads), [npath(4, &[2, 0, 1])]);
 }
 
 /// An `a{ss}ii` reply: the attributes, then the run's start and end.
@@ -1300,7 +1303,7 @@ fn text_attributes_follow_the_runs() {
     };
     let mut b = Bridge::new();
     b.bus = ":1.7".into();
-    b.win_mut(9).root = Some(Arc::new(A11yNode {
+    b.win_mut(9).set_root(A11yNode {
         children: vec![A11yNode {
             font: Some(font(400)),
             runs: A11yRuns::fixed(vec![
@@ -1313,8 +1316,8 @@ fn text_attributes_follow_the_runs() {
             ..leaf(A11yRole::Text, "é: bold", (0.0, 0.0, 70.0, 20.0))
         }],
         ..leaf(A11yRole::Window, "Form", (0.0, 0.0, 200.0, 60.0))
-    }));
-    let text = node_path(9, &[0]);
+    });
+    let text = npath(9, &[0]);
     // "é: " is three characters (four bytes): the bold run is 3..7.
     let mut body = Body::new();
     body.i32(4).bool(false);
@@ -1357,4 +1360,150 @@ fn text_attributes_follow_the_runs() {
     );
     let d = String::from_utf8_lossy(&d);
     assert!(d.contains("family-name") && d.contains("400"), "{d:?}");
+}
+
+/// Window > List (identity 5) > a Button per `(identity, name)`, 40 px
+/// apart, the one named `focused` focused.
+fn feed(rows: &[(u64, &str)], focused: &str) -> A11yNode {
+    let rows = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(identity, name))| A11yNode {
+            identity,
+            focused: name == focused,
+            ..leaf(A11yRole::Button, name, (0.0, 40.0 * i as f64, 100.0, 40.0))
+        })
+        .collect();
+    A11yNode {
+        children: vec![A11yNode {
+            identity: 5,
+            children: rows,
+            ..leaf(A11yRole::List, "", (0.0, 0.0, 100.0, 400.0))
+        }],
+        ..leaf(A11yRole::Window, "Chat", (0.0, 0.0, 100.0, 400.0))
+    }
+}
+
+fn name_of(b: &mut Bridge, path: &str) -> Result<String, &'static str> {
+    let mut body = Body::new();
+    body.str("org.a11y.atspi.Accessible").str("Name");
+    let m = "org.freedesktop.DBus.Properties";
+    match call(b, path, m, "Get", body) {
+        // A "s" variant: its signature (length, "s", NUL), then the string.
+        Reply::Return(_, v) => Ok(read_string(&v, &mut 3).unwrap()),
+        Reply::Error(e) => Err(e),
+    }
+}
+
+#[test]
+fn a_node_keeps_its_path_and_takes_its_presses_when_rows_come_in_above_it() {
+    let mut b = Bridge::new();
+    b.bus = ":1.7".into();
+    b.win_mut(2)
+        .set_root(feed(&[(10, "Hello"), (11, "Bye")], ""));
+    let bye = node_path(2, Some(11));
+    let list = node_path(2, Some(5));
+    let kids = ok(
+        call(
+            &mut b,
+            &list,
+            "org.a11y.atspi.Accessible",
+            "GetChildren",
+            Body::new(),
+        ),
+        "a(so)",
+    );
+    assert_eq!(paths(&kids), [node_path(2, Some(10)), bye.clone()]);
+    // A press is asked for, then a message arrives at the top before the
+    // UI thread takes it: the press goes to "Bye", where it is now.
+    let mut body = Body::new();
+    body.i32(0);
+    assert!(boolean(call(
+        &mut b,
+        &bye,
+        "org.a11y.atspi.Action",
+        "DoAction",
+        body
+    )));
+    let three = [(12, "New"), (10, "Hello"), (11, "Bye")];
+    b.win_mut(2).set_root(feed(&three, ""));
+    let now = b.windows[0].root.clone().unwrap();
+    assert_eq!(b.take_actions(2), now.activate_events(&[0, 2]).unwrap());
+    // Its object is still "Bye", at its new index.
+    assert_eq!(name_of(&mut b, &bye), Ok("Bye".into()));
+    let index = ok(
+        call(
+            &mut b,
+            &bye,
+            "org.a11y.atspi.Accessible",
+            "GetIndexInParent",
+            Body::new(),
+        ),
+        "i",
+    );
+    assert_eq!(read_u32(&index, &mut 0).unwrap(), 2);
+    // Deleted: its object is gone, and a press asked for before it went
+    // presses nothing (not the row now in its place).
+    let mut body = Body::new();
+    body.i32(0);
+    assert!(boolean(call(
+        &mut b,
+        &bye,
+        "org.a11y.atspi.Action",
+        "DoAction",
+        body
+    )));
+    b.win_mut(2)
+        .set_root(feed(&[(12, "New"), (10, "Hello")], ""));
+    assert_eq!(b.take_actions(2), Vec::new());
+    assert!(name_of(&mut b, &bye).is_err());
+    let mut body = Body::new();
+    body.i32(0);
+    let r = call(&mut b, &bye, "org.a11y.atspi.Action", "DoAction", body);
+    assert!(matches!(r, Reply::Error(e) if e.ends_with("UnknownObject")));
+    assert!(b.actions.is_empty());
+}
+
+#[test]
+fn a_row_arriving_above_others_adds_a_child_and_changes_none_of_them() {
+    let old = feed(&[(10, "Hello"), (11, "Bye")], "Bye");
+    let new = feed(&[(12, "New"), (10, "Hello"), (11, "Bye")], "Bye");
+    let got = events::diff(2, &old, &new);
+    let summary: Vec<String> = got
+        .iter()
+        .map(|s| format!("{}:{}:{} {}", s.member, s.kind, s.detail1, s.path))
+        .collect();
+    // Compared by place, both rows would have been renamed and the focus
+    // would have moved.
+    assert_eq!(
+        summary,
+        [format!("ChildrenChanged:add:0 {}", node_path(2, Some(5)))]
+    );
+    assert_eq!(
+        got[0].any,
+        Value::Obj(String::new(), node_path(2, Some(12)))
+    );
+    // One going: removed at its old index.
+    let fewer = feed(&[(12, "New"), (11, "Bye")], "Bye");
+    let got = events::diff(2, &new, &fewer);
+    assert_eq!(got.len(), 1);
+    assert_eq!((got[0].kind.as_str(), got[0].detail1), ("remove", 1));
+    assert_eq!(
+        got[0].any,
+        Value::Obj(String::new(), node_path(2, Some(10)))
+    );
+    // Two swapping places: both went and came, so a client's list of
+    // children is right.
+    let swapped = feed(&[(11, "Bye"), (12, "New")], "Bye");
+    let kinds: Vec<(String, i32)> = events::diff(2, &fewer, &swapped)
+        .iter()
+        .map(|s| (s.kind.clone(), s.detail1))
+        .collect();
+    let expect = [("remove", 1), ("remove", 0), ("add", 0), ("add", 1)];
+    assert_eq!(kinds, expect.map(|(k, i)| (k.to_string(), i)));
+    // Focus going to another row is a focus event on it.
+    let moved = feed(&[(12, "New"), (10, "Hello"), (11, "Bye")], "Hello");
+    let got = events::diff(2, &new, &moved);
+    assert_eq!(got.last().unwrap().path, node_path(2, Some(10)));
+    assert_eq!(got.last().unwrap().member, "Focus");
 }

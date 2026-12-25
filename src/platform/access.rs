@@ -465,7 +465,7 @@ mod runs;
 #[allow(unused_imports)]
 pub(crate) use actions::{editable, number_text};
 #[allow(unused_imports)]
-pub(crate) use changes::{A11yChange, changes};
+pub(crate) use changes::{A11yChange, changes, pair_children};
 #[allow(unused_imports)]
 pub(crate) use identity::{Identities, ROOT_IDENTITY};
 #[allow(unused_imports)]

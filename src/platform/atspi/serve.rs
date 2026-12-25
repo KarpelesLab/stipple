@@ -6,11 +6,11 @@
 use super::marshal::{Args, Body, Value};
 use super::text::{self, Which};
 use super::{
-    Action, Bridge, NULL_PATH, ROOT_PATH, Reply, SCROLL_PANE, Win, clickable, editable, focusable,
-    node_path, node_role, parse_path, text_role,
+    Action, Bridge, NULL_PATH, Op, ROOT_PATH, Reply, SCROLL_PANE, Win, clickable, editable,
+    focusable, node_path, node_role, parse_path, text_role, value_events,
 };
-use crate::platform::Event;
 use crate::platform::a11y::Message;
+use crate::platform::access::identity::of_child;
 use crate::platform::access::{A11yNode, A11yRole};
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
@@ -71,6 +71,8 @@ struct Node<'a> {
     win: &'a Win,
     /// Where the window's frame is among the root's children.
     frame_index: usize,
+    /// Who it is (what its object path names), and where it is now.
+    identity: u64,
     chain: Vec<usize>,
     node: &'a A11yNode,
     /// The nodes from the frame down to the node's parent.
@@ -79,9 +81,15 @@ struct Node<'a> {
 
 impl Node<'_> {
     fn child_path(&self, i: usize) -> String {
-        let mut chain = self.chain.clone();
-        chain.push(i);
-        node_path(self.win.id, &chain)
+        match self.node.children.get(i) {
+            Some(c) => node_path(self.win.id, Some(of_child(self.identity, i, c))),
+            None => NULL_PATH.to_string(),
+        }
+    }
+
+    /// `op` on this node, for the UI thread to work out as it takes it.
+    fn act(&self, op: Op) -> Action {
+        Action(self.identity, op)
     }
 
     fn name(&self) -> &str {
@@ -189,31 +197,21 @@ impl Node<'_> {
     /// What action `i` does.
     fn do_action(&self, i: i32) -> Option<Action> {
         let (name, _) = self.actions().get(usize::try_from(i).ok()?)?;
-        let page = |forward| self.node.scroll_page_events(forward).unwrap_or_default();
         match *name {
             "click" => Some(self.click()),
             // At an end there's nothing to do, which still succeeds.
-            "scroll forward" => Some(page(true).into()),
-            "scroll backward" => Some(page(false).into()),
+            "scroll forward" => Some(self.act(Op::Page(true))),
+            "scroll backward" => Some(self.act(Op::Page(false))),
             _ => None,
         }
     }
 
-    /// Set the node's `Value` to `v`: scroll a scroll container there, or
-    /// type the number into a spin button.
-    fn set_value(&self, v: f64) -> Option<Vec<Event>> {
-        if !v.is_finite() {
-            return None;
-        }
-        if self.node.range.is_some() {
-            return self.node.set_range_events(v);
-        }
-        if let Some(s) = self.node.scroll.or(self.node.scroll_bar) {
-            return Some(self.node.scroll_by_events(s.to(v)).unwrap_or_default());
-        }
-        self.value()?;
-        let text = crate::platform::access::number_text(v);
-        Some(self.node.set_text_events(&text))
+    /// Set the node's `Value` to `v`: a slider's or spin button's range,
+    /// scroll a scroll container there, or type the number into a spin
+    /// button. `None` when it can't be set so.
+    fn set_value(&self, v: f64) -> Option<Action> {
+        value_events(self.node, v)?;
+        Some(self.act(Op::Value(v)))
     }
 
     fn interfaces(&self) -> Vec<&'static str> {
@@ -304,7 +302,7 @@ impl Node<'_> {
     /// `access::reveal`): where, the UI thread works out as it takes it
     /// (see `take_actions`).
     fn click(&self) -> Action {
-        Action::Press(self.chain.clone())
+        self.act(Op::Press)
     }
 
     /// The caret as a character offset, where the tree says.
@@ -321,16 +319,17 @@ impl Node<'_> {
     }
 
     /// Select the characters `anchor..caret` of an editable field (a plain
-    /// caret when equal; see [`A11yNode::select_events`]).
-    fn select(&self, anchor: i32, caret: i32) -> Option<Vec<Event>> {
-        let t = &self.node.name;
-        self.node
-            .select_events(text::byte_offset(t, anchor), text::byte_offset(t, caret))
+    /// caret when equal; see [`A11yNode::select_events`]); `None` when it
+    /// can't be.
+    fn select(&self, anchor: i32, caret: i32) -> Option<Action> {
+        let op = Op::Select(anchor, caret);
+        op.events(self.node, &[])?;
+        Some(self.act(op))
     }
 
     /// Replace a text field's text (see [`A11yNode::set_text_events`]).
-    fn set_text(&self, s: &str) -> Vec<Event> {
-        self.node.set_text_events(s)
+    fn set_text(&self, s: &str) -> Action {
+        self.act(Op::Text(s.to_string()))
     }
 }
 
@@ -354,10 +353,17 @@ fn resolve<'a>(b: &'a Bridge, path: &str) -> Option<Target<'a>> {
     if path == ROOT_PATH {
         return Some(Target::App);
     }
-    let (id, chain) = parse_path(path)?;
+    let (id, identity) = parse_path(path)?;
     let frame_index = b.frames().position(|w| w.id == id)?;
     let win = b.frames().nth(frame_index)?;
-    let mut node: &A11yNode = win.root.as_deref()?;
+    let root = win.root.as_deref()?;
+    // A node that is gone is no object any more.
+    let chain = match identity {
+        Some(identity) => win.chain_of(identity)?,
+        None => Vec::new(),
+    };
+    let identity = identity.unwrap_or(root.root_identity());
+    let mut node: &A11yNode = root;
     let mut ancestors = Vec::new();
     for &i in &chain {
         let child = node.children.get(i)?;
@@ -367,6 +373,7 @@ fn resolve<'a>(b: &'a Bridge, path: &str) -> Option<Target<'a>> {
     Some(Target::Node(Node {
         win,
         frame_index,
+        identity,
         chain,
         node,
         ancestors,
@@ -581,7 +588,7 @@ fn app(b: &Bridge, m: &Message) -> Reply {
                 let i = Args::new(&m.body).i32().unwrap_or(-1);
                 ret("(so)", |r| {
                     match usize::try_from(i).ok().and_then(|i| frames.get(i)) {
-                        Some(w) => r.obj(bus, &node_path(w.id, &[])),
+                        Some(w) => r.obj(bus, &node_path(w.id, None)),
                         None => r.obj(bus, NULL_PATH),
                     };
                 })
@@ -589,7 +596,7 @@ fn app(b: &Bridge, m: &Message) -> Reply {
             "GetChildren" => ret("a(so)", |r| {
                 r.array(8, |r| {
                     for w in &frames {
-                        r.obj(bus, &node_path(w.id, &[]));
+                        r.obj(bus, &node_path(w.id, None));
                     }
                 });
             }),
@@ -642,7 +649,7 @@ fn node(b: &Bridge, n: &Node, m: &Message) -> (Reply, Option<Action>) {
                 return (Reply::Error(UNKNOWN_PROPERTY), None);
             }
             return match args.variant_f64().and_then(|v| n.set_value(v)) {
-                Some(events) => (Reply::Return("", Vec::new()), Some(events.into())),
+                Some(action) => (Reply::Return("", Vec::new()), Some(action)),
                 None => (Reply::Error(INVALID_ARGS), None),
             };
         }
@@ -694,7 +701,7 @@ fn node(b: &Bridge, n: &Node, m: &Message) -> (Reply, Option<Action>) {
                             r.u32(*kind);
                             r.array(8, |r| {
                                 for chain in targets {
-                                    r.obj(bus, &node_path(n.win.id, chain));
+                                    r.obj(bus, &n.win.path_at(chain));
                                 }
                             });
                         }
@@ -793,13 +800,9 @@ fn node(b: &Bridge, n: &Node, m: &Message) -> (Reply, Option<Action>) {
                 _ => Reply::Error(UNKNOWN_METHOD),
             }
         }
-        (TEXT, member) if text_role(n.role()) => {
-            let (reply, events) = text_call(n, member, &mut args);
-            return (reply, events.map(Action::Events));
-        }
+        (TEXT, member) if text_role(n.role()) => return text_call(n, member, &mut args),
         (EDITABLE_TEXT, member) if editable(n.role()) => {
-            let (reply, events) = editable_call(n, member, &mut args);
-            return (reply, events.map(Action::Events));
+            return editable_call(n, member, &mut args);
         }
         (TABLE, member) if table::is_table(n.node) => table::table_call(bus, n, member, &mut args),
         (TABLE_CELL, member) if table::is_cell(n.node) => table::cell_call(bus, n, member),
@@ -822,7 +825,7 @@ fn node_property(b: &Bridge, n: &Node, iface: &str, prop: &str) -> Option<Value>
             let path = if n.chain.is_empty() {
                 ROOT_PATH.to_string()
             } else {
-                node_path(n.win.id, &n.chain[..n.chain.len() - 1])
+                n.win.path_at(&n.chain[..n.chain.len() - 1])
             };
             Value::Obj(b.bus.clone(), path)
         }
@@ -926,7 +929,7 @@ fn component(bus: &str, n: &Node, member: &str, args: &mut Args) -> (Reply, Opti
             } else {
                 let mut chain = n.chain.clone();
                 let path = if hit(n.node, lx, ly, &mut chain) {
-                    node_path(n.win.id, &chain)
+                    n.win.path_at(&chain)
                 } else {
                     NULL_PATH.to_string()
                 };
@@ -966,7 +969,7 @@ fn component(bus: &str, n: &Node, member: &str, args: &mut Args) -> (Reply, Opti
         // (whatever the type asks for: the least movement that shows it).
         "ScrollTo" | "ScrollToPoint" => {
             let inside = n.ancestors.iter().any(|a| a.scroll.is_some());
-            let events = n
+            let moves = n
                 .win
                 .root
                 .as_deref()
@@ -975,7 +978,7 @@ fn component(bus: &str, n: &Node, member: &str, args: &mut Args) -> (Reply, Opti
                 ret("b", |r| {
                     r.bool(inside);
                 }),
-                events.map(Action::Events),
+                moves.map(|_| n.act(Op::Reveal)),
             );
         }
         "SetExtents" | "SetPosition" | "SetSize" => ret("b", |r| {
@@ -1004,11 +1007,11 @@ fn hit(n: &A11yNode, x: f64, y: f64, chain: &mut Vec<usize>) -> bool {
     false
 }
 
-fn text_call(n: &Node, member: &str, args: &mut Args) -> (Reply, Option<Vec<Event>>) {
+fn text_call(n: &Node, member: &str, args: &mut Args) -> (Reply, Option<Action>) {
     let t = n.text().unwrap_or_default();
     let selected = n.selection();
     // The selection calls know of one selection, number 0.
-    let answer = |events: Option<Vec<Event>>| {
+    let answer = |events: Option<Action>| {
         let ok = events.is_some();
         (
             ret("b", |r| {
@@ -1171,7 +1174,7 @@ fn text_read(n: &Node, t: &str, member: &str, args: &mut Args) -> Reply {
 
 /// `EditableText`: edits become a new text for the field, typed in through
 /// the input-method path (the field's whole text replaced).
-fn editable_call(n: &Node, member: &str, args: &mut Args) -> (Reply, Option<Vec<Event>>) {
+fn editable_call(n: &Node, member: &str, args: &mut Args) -> (Reply, Option<Action>) {
     let t = n.node.name.as_str();
     // A password field's name never carries its text, so only replacing all
     // of it is exact.

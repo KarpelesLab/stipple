@@ -30,6 +30,12 @@ pub(crate) fn of_child(parent: u64, index: usize, node: &A11yNode) -> u64 {
     }
 }
 
+/// The identity of the node at `chain` in a tree built by hand (one whose
+/// nodes have none of their own), as [`A11yNode::identity_at`] gives it.
+pub(crate) fn of_place(chain: &[usize]) -> u64 {
+    chain.iter().fold(ROOT_IDENTITY, |id, &i| from_place(id, i))
+}
+
 /// An identity made from a place, the `index`th child of `parent` (a
 /// SplitMix64 finish of the two; never 0).
 fn from_place(parent: u64, index: usize) -> u64 {

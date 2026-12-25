@@ -57,7 +57,7 @@ pub(crate) fn changes(old: &A11yNode, new: &A11yNode) -> Vec<A11yChange> {
 /// as `(index in old, index in new, identity)` in `new`'s order, and
 /// whether the children changed: some came, went or moved, or one is of
 /// another role.
-pub(super) fn pair_children(
+pub(crate) fn pair_children(
     old: &A11yNode,
     new: &A11yNode,
     id: u64,

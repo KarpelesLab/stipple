@@ -1,9 +1,12 @@
 //! The AT-SPI events a tree swap raises: what changed between the tree a
-//! screen reader last saw and the new one, node by node at the same place.
+//! screen reader last saw and the new one, node by node, each paired with
+//! the node of the same identity under the same parent (as their object
+//! paths name them): a row inserted above others adds a child to their
+//! list, and changes nothing of the rows it moved down.
 
 use super::marshal::Value;
 use super::{node_path, text_role};
-use crate::platform::access::A11yNode;
+use crate::platform::access::{A11yNode, pair_children};
 
 pub(super) const OBJECT: &str = "org.a11y.atspi.Event.Object";
 pub(super) const WINDOW: &str = "org.a11y.atspi.Event.Window";
@@ -90,32 +93,44 @@ pub(super) fn focused(node: &A11yNode) -> Option<Vec<usize>> {
     focused_chain(node, &mut chain).then_some(chain)
 }
 
-/// The events going from `old` to `new` in window `win`. Nodes are matched by
-/// their place in the tree (the same child index at every level), as their
-/// object paths are.
+/// The object path of the node at `chain` under `root`, in window `win`.
+fn path_at(win: u64, root: &A11yNode, chain: &[usize]) -> String {
+    if chain.is_empty() {
+        return node_path(win, None);
+    }
+    node_path(win, root.identity_at(chain))
+}
+
+/// The events going from `old` to `new` in window `win`. Nodes are paired
+/// by identity under each parent, as their object paths name them.
 pub(super) fn diff(win: u64, old: &A11yNode, new: &A11yNode) -> Vec<Signal> {
     let mut out = Vec::new();
-    walk(win, old, new, &mut Vec::new(), &mut out);
+    walk(win, old, new, None, &mut out);
     // A toast that appeared is announced (`object:announcement`, polite, with
     // its message), as GTK does for `gtk_accessible_announce`.
     for (chain, text) in new.alert_paths_new_since(Some(old)) {
-        out.push(announcement(node_path(win, &chain), text));
+        out.push(announcement(path_at(win, new, &chain), text));
     }
-    let (was, is) = (focused(old), focused(new));
-    if was != is {
-        if let Some(chain) = was {
-            out.push(state(node_path(win, &chain), "focused", false));
+    // Focus moved when another node has it (not the one that had it, moved).
+    let was = focused(old).map(|c| (old.identity_at(&c), path_at(win, old, &c)));
+    let is = focused(new).map(|c| (new.identity_at(&c), path_at(win, new, &c)));
+    if was.as_ref().map(|w| w.0) != is.as_ref().map(|i| i.0) {
+        if let Some((_, path)) = was {
+            out.push(state(path, "focused", false));
         }
-        if let Some(chain) = is {
-            out.extend(focus(node_path(win, &chain)));
+        if let Some((_, path)) = is {
+            out.extend(focus(path));
         }
     }
     out
 }
 
-fn walk(win: u64, old: &A11yNode, new: &A11yNode, chain: &mut Vec<usize>, out: &mut Vec<Signal>) {
-    let here = node_path(win, chain);
+/// The events of `old` becoming `new`, a node of identity `id` (`None`: the
+/// root, the window's frame), then of their children.
+fn walk(win: u64, old: &A11yNode, new: &A11yNode, id: Option<u64>, out: &mut Vec<Signal>) {
+    let here = node_path(win, id);
     let path = || here.clone();
+    let own = id.unwrap_or(new.root_identity());
     if super::node_role(old) != super::node_role(new) {
         out.push(
             Signal::new(path(), OBJECT, "PropertyChange")
@@ -186,24 +201,34 @@ fn walk(win: u64, old: &A11yNode, new: &A11yNode, chain: &mut Vec<usize>, out: &
             out.push(state(path(), name, is));
         }
     }
-    let common = old.children.len().min(new.children.len());
-    for i in 0..common {
-        chain.push(i);
-        walk(win, &old.children[i], &new.children[i], chain, out);
-        chain.pop();
+    let (pairs, _) = pair_children(old, new, own);
+    for &(i, j, child) in &pairs {
+        walk(win, &old.children[i], &new.children[j], Some(child), out);
     }
-    // Children past the common ones: removed from the end first, or added.
-    for i in (common..old.children.len()).rev() {
-        chain.push(i);
-        let child = node_path(win, chain);
-        chain.pop();
-        out.push(children_changed(path(), "remove", i, child));
+    // The children that went, removed from the end first, then those that
+    // came, in order; a client's cached list of children follows. Children
+    // both have that moved past one another went and came.
+    let was: Vec<u64> = old.child_identities(own).collect();
+    let is: Vec<u64> = new.child_identities(own).collect();
+    let kept: Vec<u64> = pairs.iter().map(|p| p.2).collect();
+    let stayed: Vec<u64> = was.iter().copied().filter(|w| kept.contains(w)).collect();
+    let in_order = stayed == kept;
+    let gone = |id: &u64| !in_order || !kept.contains(id);
+    for (i, &child) in was.iter().enumerate().rev().filter(|(_, id)| gone(id)) {
+        out.push(children_changed(
+            path(),
+            "remove",
+            i,
+            node_path(win, Some(child)),
+        ));
     }
-    for i in common..new.children.len() {
-        chain.push(i);
-        let child = node_path(win, chain);
-        chain.pop();
-        out.push(children_changed(path(), "add", i, child));
+    for (j, &child) in is.iter().enumerate().filter(|(_, id)| gone(id)) {
+        out.push(children_changed(
+            path(),
+            "add",
+            j,
+            node_path(win, Some(child)),
+        ));
     }
 }
 
