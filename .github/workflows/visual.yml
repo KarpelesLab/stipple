@@ -3008,6 +3008,56 @@ jobs:
           grep -q 'framepacing: hidden ok, shown again ok' visual_output/wl-occluded.log
           grep -q 'framepacing: ok' visual_output/wl-occluded.log
 
+      # The wheel and modified keys under sway: a headless seat has no
+      # pointer, so a virtual one (zwlr_virtual_pointer_v1, from
+      # .github/scripts/wayland-pointer.py) gives it wheel notches
+      # (axis_discrete), a finger's pixels in phases (axis_source,
+      # axis_stop), moves and a drag, and is destroyed and made again (a
+      # mouse unplugged and plugged back in); wtype holds Shift or Ctrl. Into
+      # pointerdemo, scrolldemo, tabledemo, rawkeys and clipboarddemo, with
+      # the X11 jobs' checks, every window floated at the top-left with no
+      # border as theirs sit at the root's. See
+      # .github/scripts/wheel-keys-wayland.sh. On trial until it has passed
+      # on the runner: it doesn't fail the job.
+      - name: The wheel and modified keys under sway (virtual pointer, wtype; on trial)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdgrt-wheel"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+          export LIBSEAT_BACKEND=seatd
+          if ! pgrep -x seatd > /dev/null; then
+            sudo seatd -g "$(id -gn)" >> seatd.log 2>&1 &
+            sleep 1
+          fi
+          mkdir -p visual_output/wheel-keys
+          cargo build --release --example pointerdemo --example scrolldemo --example tabledemo --example rawkeys --example clipboarddemo
+          cat > sway-wheel.cfg <<'CFG'
+          output HEADLESS-1 resolution 1024x768
+          default_border none
+          default_floating_border none
+          for_window [title=".*"] floating enable, move absolute position 0 0
+          exec sleep 600
+          CFG
+          sway -c sway-wheel.cfg > visual_output/wheel-keys/sway.log 2>&1 &
+          SWAY_PID=$!
+          SOCK=""
+          for _ in $(seq 100); do
+            SOCK=$(ls "$XDG_RUNTIME_DIR" | grep -m1 '^wayland-[0-9]*$' || true)
+            [ -n "$SOCK" ] && break
+            sleep 0.1
+          done
+          echo "wayland socket: '$SOCK'"
+          export WAYLAND_DISPLAY="$SOCK"
+          sleep 2
+          export SWAYSOCK=$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+          status=0
+          OUT_DIR=visual_output/wheel-keys timeout 300 \
+            bash .github/scripts/wheel-keys-wayland.sh target/release/examples || status=$?
+          kill "$SWAY_PID" 2>/dev/null || true
+          exit "$status"
+
       # A real input method behind zwp_text_input_v3: fcitx5 connects to sway
       # as an input method (input-method-v2) and sway relays it to the app's
       # text-input-v3. wtype's keys go to fcitx5's keyboard grab while the
