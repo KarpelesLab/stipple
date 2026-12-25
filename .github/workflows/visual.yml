@@ -4750,6 +4750,21 @@ jobs:
       - name: Stop the app
         if: always()
         run: '[ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null || true'
+      # The wheel and modified keys as a mouse, a trackpad and a keyboard give
+      # them: CGEvents posted by a Swift helper (wheel notches in lines, a
+      # trackpad's pixels and its gesture's phases, keys with Command,
+      # Control and Shift held) into pointerdemo, scrolldemo, tabledemo,
+      # rawkeys and clipboarddemo, with the X11 jobs' checks. See
+      # .github/scripts/wheel-keys-macos.sh. On trial until it has passed on
+      # the runner: it doesn't fail the job.
+      - name: The wheel and modified keys (CGEvent, on trial)
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          OUT_DIR: visual_output/wheel-keys
+        run: |
+          cargo build --release --example pointerdemo --example scrolldemo --example tabledemo --example rawkeys --example clipboarddemo
+          bash .github/scripts/wheel-keys-macos.sh target/release/examples
       # macOS's own Japanese input method (Kotoeri, romaji): a Swift helper
       # selects the input source and posts n i h o n, Space, Return as
       # CGEvents; the field must get the preedit through setMarkedText: and
