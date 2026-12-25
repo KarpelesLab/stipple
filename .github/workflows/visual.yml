@@ -7502,8 +7502,11 @@ jobs:
       # test-on-device.sh also requires androiddemo's self-test of text in
       # every script (the system's fallback family for Thai, Arabic, Hebrew,
       # Devanagari, Bengali, Tamil, Japanese and emoji, Thai marks on their
-      # consonant, full-width punctuation an em wide, Japanese wrapped), on
-      # each API level, and keeps its Scripts page as android-scripts.png.
+      # consonant, full-width punctuation an em wide, Japanese wrapped, and
+      # the emoji sequences fontdemo --emoji checks on desktops, through
+      # Noto Color Emoji: COLRv1 from API 33, CBDT on 30; each one emoji
+      # wide, in color, inside its own box and one caret step), on each API
+      # level, and keeps its Scripts page as android-scripts.png.
       - name: Run on the emulator (touch, pinch, keys, IME, accessibility, back, edge swipe, lifecycle, saved state, notifications, document picker, clipboard, URLs both ways, text in every script)
         uses: reactivecircus/android-emulator-runner@v2
         env:

@@ -6,10 +6,16 @@
 //! draws, so a mark is checked to land over its base by drawing the base
 //! alone and with the mark. The expectations are those of Android's Noto
 //! fonts, which position as HarfBuzz does: the same checks pass through
-//! those fonts on any system (Roboto with them as fallbacks).
+//! those fonts on any system (Roboto with them as fallbacks). The emoji
+//! sequences are `fontdemo --emoji`'s (`examples/fontdemo/emoji_sequences.rs`),
+//! a line each in the log (`androiddemo: emoji ...`).
 
 use stipple::prelude::*;
 use stipple::render::{Scene, SoftwareRenderer};
+
+// The emoji sequences `fontdemo --emoji` checks on desktops, and the check.
+#[path = "../fontdemo/emoji_sequences.rs"]
+mod emoji_sequences;
 
 /// Each sample: the generic family its letters fall back to, and the text.
 pub const SAMPLES: &[(&str, &str)] = &[
@@ -201,18 +207,15 @@ pub fn self_test(font: &Font) -> Vec<String> {
         format!("arabic: the mixed line's carets run {start:.0}, {l0:.0}..{l1:.0}, {end:.0}"),
     );
 
-    // Emoji: a flag is one glyph, and both draw in color.
-    let flag = font.measure("🇯🇵", em).width;
-    check(
-        flag > 0.5 * em && flag < 1.6 * em,
-        format!("emoji: 🇯🇵 is {flag:.2} wide at {em}"),
-    );
-    for e in ["🇯🇵", "👍🏽"] {
-        let colored = Ink::colored(font, e);
-        check(
-            colored > 100,
-            format!("emoji: {e} has {colored} colored pixels"),
-        );
+    // Emoji: every sequence `fontdemo --emoji` checks (a skin tone, a
+    // flag, keycaps, ZWJ sequences, a tag flag) through Noto Color Emoji
+    // (and, from Android 13, its flags' own font), each one emoji wide, in
+    // color, inside its own box and one caret step; England's flag its
+    // own, not a black one. A line each in the log.
+    if let Err(e) = emoji_sequences::check(font, &emoji_sequences::Rules::STRICT, |line| {
+        println!("androiddemo: emoji {line}")
+    }) {
+        check(false, format!("emoji: {e}"));
     }
 
     // Japanese wraps between characters, never before 。 or 、 (#109).
@@ -271,19 +274,6 @@ impl Ink {
             .map(|(x, y)| pm.pixel(x, y).is_some_and(|p| p[3] > 127))
             .collect();
         Ink { on }
-    }
-
-    /// How many pixels `text` draws in color, as an emoji font does and
-    /// the missing box (drawn black) doesn't.
-    fn colored(font: &Font, text: &str) -> usize {
-        let pm = Self::draw(font, text);
-        (0..H)
-            .flat_map(|y| (0..W).map(move |x| (x, y)))
-            .filter_map(|(x, y)| pm.pixel(x, y))
-            .filter(|p| {
-                p[3] > 200 && p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap() > 60
-            })
-            .count()
     }
 
     /// What this inks and `other` doesn't.

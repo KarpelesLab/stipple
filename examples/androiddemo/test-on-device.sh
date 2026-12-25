@@ -184,13 +184,15 @@ fi
 # Text in every script through the default font, each script's letters
 # from the family the system has for it (fonts.xml), which differ between
 # releases: the app checks where the glyphs land as it starts, on a thread
-# of its own (examples/androiddemo/scripts.rs). Required.
+# of its own (examples/androiddemo/scripts.rs), and the emoji sequences
+# fontdemo --emoji checks on desktops, a line each. Required.
 if ! wait_for "androiddemo: scripts self-test (ok|FAILED)" 60 >/dev/null \
   || ! log | grep -q "androiddemo: scripts self-test ok"; then
   echo "android: the scripts self-test failed:" >&2
-  log | grep "androiddemo: scripts self-test" >&2 || true
+  log | grep -E "androiddemo: (scripts self-test|emoji)" >&2 || true
   exit 1
 fi
+log | grep "androiddemo: emoji" || true
 log | grep "androiddemo: scripts self-test" | tail -1
 wait_for "androiddemo: dirs data=/data/(user/0|data)/$pkg/files cache=/data/(user/0|data)/$pkg/cache temp=/data/(user/0|data)/$pkg/cache/tmp exist=true" 5
 # platform::assets from the APK's assets/ (AAssetManager): the whole file,
