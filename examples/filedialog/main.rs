@@ -10,7 +10,9 @@
 //!
 //! - `open` (the default), `save`, `folder`: open that dialog and print
 //!   `PICKED: <path>`, or `NONE: ...` (and exit 1) when nothing was chosen.
-//!   `save` then writes [`SAVED`] to the path and prints `WROTE: <n> bytes`.
+//!   `save` then writes [`SAVED`] to the path and prints `WROTE: <n> bytes`;
+//!   `folder` picks through `pick_folder_then` and prints `ENTRY: <name>`
+//!   for each thing in the folder (its [`Folder`] listing).
 //! - `--window`: open a small window first and the dialog from its event
 //!   loop once it runs, as an app's button would (modal to the window), then
 //!   print the same lines and exit. CI drives these dialogs from outside on
@@ -21,8 +23,10 @@
 //!   with a request handle, then emit the `Response` signal carrying a
 //!   canned `file://` URI.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
-use stipple::platform::dialog::{self, FileDialog};
+use std::rc::Rc;
+use stipple::platform::dialog::{self, FileDialog, Folder};
 use stipple::prelude::*;
 
 /// What `save` writes to the path the dialog returned.
@@ -58,13 +62,22 @@ fn main() {
 fn pick(mode: &str) -> Option<PathBuf> {
     match mode {
         "save" => dialog::save_file(&FileDialog::new().title("Save a file")),
-        "folder" => dialog::pick_folder(&FileDialog::new().title("Pick a folder")),
+        "folder" => {
+            // On the desktops the callback runs before pick_folder_then
+            // returns.
+            let picked = Rc::new(RefCell::new(None));
+            let slot = picked.clone();
+            dialog::pick_folder_then(&FileDialog::new().title("Pick a folder"), move |f| {
+                *slot.borrow_mut() = f.and_then(|f| f.path().map(PathBuf::from));
+            });
+            picked.take()
+        }
         _ => dialog::open_file(&FileDialog::new().title("Pick a file")),
     }
 }
 
-/// Print what the dialog returned (and, for `save`, write the file there);
-/// whether something was chosen.
+/// Print what the dialog returned (and, for `save`, write the file there;
+/// for `folder`, list what's in it); whether something was chosen.
 fn report(mode: &str, picked: Option<PathBuf>) -> bool {
     let Some(path) = picked else {
         println!("NONE: no file chosen (cancelled, or no dialog here)");
@@ -75,6 +88,16 @@ fn report(mode: &str, picked: Option<PathBuf>) -> bool {
         match std::fs::write(&path, SAVED) {
             Ok(()) => println!("WROTE: {} bytes", SAVED.len()),
             Err(e) => println!("WRITE FAILED: {e}"),
+        }
+    }
+    if mode == "folder" {
+        match Folder::new(&path).entries() {
+            Ok(entries) => {
+                for e in entries {
+                    println!("ENTRY: {}", e.name);
+                }
+            }
+            Err(e) => println!("LIST FAILED: {e}"),
         }
     }
     true
@@ -117,5 +140,20 @@ mod tests {
         assert!(report("open", Some(path.clone())));
         assert!(!path.exists(), "open doesn't write");
         assert!(!report("save", None));
+        assert!(!report("folder", None));
+    }
+
+    /// A folder is listed, not written to.
+    #[test]
+    fn folder_lists_and_writes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "stipple-filedialog-test-dir-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("in-the-folder.txt"), "x").unwrap();
+        assert!(report("folder", Some(dir.clone())));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
