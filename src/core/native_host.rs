@@ -37,10 +37,13 @@
 //! platform's bridge exposes the OS control there instead of a node of its
 //! own.
 //!
-//! A control is known across frames by its element's
-//! [key](crate::core::Element::key), else its tap, drag or focus handle
-//! (as `native_fade` knows it), else its place in the tree, together with
-//! its kind; events from the OS come back by that id and reach the
+//! A control is known across frames by its element's identity (its
+//! [key](crate::core::Element::key), else its path below its nearest keyed
+//! element), together with its kind, so a row inserted above it leaves it
+//! the same OS control (a text field keeps its first responder and the
+//! input method's composition); a node laid out without one (a test's)
+//! goes by its key, else its tap, drag or focus handle, else its place in
+//! the tree. Events from the OS come back by that id and reach the
 //! element's handler through the [`Route`] kept for it.
 
 use std::collections::HashMap;
@@ -643,11 +646,14 @@ fn contains(outer: Rect, inner: Rect) -> bool {
 }
 
 /// What scroll area `node` (a clipping container) is known by across
-/// frames: its scroll handle, else its key, else its place in the tree.
+/// frames: its element's identity, else its key, else its scroll handle,
+/// else its place in the tree.
 fn area_identity(node: &LayoutNode, path: &[u32]) -> u64 {
     let mut h = DefaultHasher::new();
     "scroll area".hash(&mut h);
-    if let Some(key) = node.key {
+    if let Some(identity) = node.identity {
+        (3u8, identity).hash(&mut h);
+    } else if let Some(key) = node.key {
         (0u8, key).hash(&mut h);
     } else if let Some(id) = node.scroll {
         (1u8, id).hash(&mut h);
@@ -657,12 +663,16 @@ fn area_identity(node: &LayoutNode, path: &[u32]) -> u64 {
     h.finish()
 }
 
-/// What control `node` is known by across frames.
+/// What control `node` is known by across frames: its element's identity,
+/// else (a node laid out without one) its key or its owner's, its handles
+/// or its owner's, or its place.
 fn identity(node: &LayoutNode, owner: Owner<'_>, path: &[u32], control: NativeControl) -> u64 {
     let mut h = DefaultHasher::new();
     std::mem::discriminant(&control).hash(&mut h);
     let of_owner = |f: fn(&LayoutNode) -> Option<_>| owner.node.and_then(f);
-    if let Some(key) = node.key.or(owner.node.and_then(|o| o.key)) {
+    if let Some(identity) = node.identity {
+        (5u8, identity).hash(&mut h);
+    } else if let Some(key) = node.key.or(owner.node.and_then(|o| o.key)) {
         (0u8, key).hash(&mut h);
     } else if let Some(a) = node.action.or(of_owner(|o| o.action)) {
         (1u8, a.0).hash(&mut h);
@@ -761,6 +771,40 @@ mod tests {
         host.plan(&mut again, on());
         assert_eq!(host.views()[0].id, v.id);
         assert_eq!(host.take_changed().unwrap()[0].title, "Saved");
+    }
+
+    #[test]
+    fn a_control_keeps_its_id_when_one_is_inserted_before_it() {
+        // Lowered as the app does, so each node has its element's identity:
+        // "Save" (unkeyed, its place unchanged) keeps its id though a
+        // button before it took its tap handle's number.
+        let theme = Theme::light();
+        let frame = |extra: bool| {
+            let mut cx = Cx::<u32>::new(&theme);
+            let top = if extra {
+                vec![button(&mut cx, "New")]
+            } else {
+                Vec::new()
+            };
+            let top = Element::stack(Axis::Vertical, top).key("top");
+            let mut el = Element::stack(Axis::Vertical, vec![top, button(&mut cx, "Save")]);
+            crate::core::runtime::lower(&mut el);
+            lay(el)
+        };
+        let mut host = NativeHost::default();
+        let mut tree = frame(false);
+        host.plan(&mut tree, on());
+        let save = host.views()[0].clone();
+        let action = host.route(save.id).unwrap().action;
+        let mut tree = frame(true);
+        host.plan(&mut tree, on());
+        let now = host.views().iter().find(|v| v.title == "Save").unwrap();
+        assert_eq!(now.id, save.id);
+        assert_ne!(
+            host.route(now.id).unwrap().action,
+            action,
+            "its handle moved"
+        );
     }
 
     #[test]

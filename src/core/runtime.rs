@@ -28,6 +28,8 @@ mod follow;
 mod memo;
 pub use back::BackHandler;
 pub(crate) use focus::{DefaultAction, FocusRequest};
+#[cfg(test)]
+pub(crate) use follow::lower;
 pub(crate) use follow::{Follow, Who, element_with};
 pub(crate) use memo::MemoCache;
 pub(crate) use memo::MemoMark;

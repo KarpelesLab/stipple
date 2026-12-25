@@ -10,8 +10,11 @@
 //! first follows the pointer, the second cross-fades the whole window).
 //! Reduced motion snaps, as everywhere.
 //!
-//! Controls are told apart across frames by their tap or focus handle; one
-//! without either doesn't fade.
+//! Controls are told apart across frames by their element's identity (see
+//! `docs/animation.md`, *Element identity*), so one moved by a row inserted
+//! above it goes on fading from its own picture; a node laid out without
+//! one goes by its tap or focus handle, and one without either doesn't
+//! fade.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -24,6 +27,7 @@ use crate::style::MotionTokens;
 /// What a control is known by across frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Id {
+    Element(crate::core::ElementKey),
     Action(ActionId),
     Focus(FocusId),
 }
@@ -100,10 +104,12 @@ impl NativeFades {
     ) {
         node.native_from = None;
         if let Some(deco) = node.native {
+            let handle = node.action.map(Id::Action).or(node.focus.map(Id::Focus));
             let id = node
-                .action
-                .map(Id::Action)
-                .or(node.focus.map(Id::Focus))
+                .identity
+                .map(Id::Element)
+                .filter(|_| handle.is_some())
+                .or(handle)
                 .filter(|_| !node.ghost);
             if let Some(id) = id {
                 let entry = self.entries.entry(id).or_insert(Entry {
@@ -247,6 +253,30 @@ mod tests {
         );
         assert_eq!(moved, None);
         assert!(!f.animating());
+    }
+
+    #[test]
+    fn a_control_fades_from_its_own_picture_when_its_handle_moved() {
+        set_reduced_motion(Some(false));
+        let mut f = NativeFades::default();
+        // The control is the element `save`; its tap handle is 7, then 8 (a
+        // button came in before it), and handle 7 is another's.
+        let save = crate::core::ElementKey::new("save");
+        let at = |f: &mut NativeFades, d, action, identity, now| {
+            let mut t = tree(d);
+            t.children[0].action = Some(ActionId(action));
+            t.children[0].identity = identity;
+            f.update(&mut t, &tokens(), Some(now));
+            t.children[0].native_from
+        };
+        at(&mut f, deco(BUTTON, false), 7, Some(save), T0);
+        let t1 = T0 + 500 * MS;
+        let (old, _) = at(&mut f, deco(BUTTON, true), 8, Some(save), t1).expect("fading");
+        assert_eq!(old, deco(BUTTON, false));
+        // The one that took handle 7 starts at rest.
+        let other = crate::core::ElementKey::new("other");
+        let mut f2 = f.clone();
+        assert_eq!(at(&mut f2, deco(BUTTON, true), 7, Some(other), t1), None);
     }
 
     #[test]
