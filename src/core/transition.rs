@@ -198,6 +198,33 @@ fn moving<T: Animatable>(track: &Option<Track<T>>, now: Duration) -> bool {
     matches!(track, Some(Some(a)) if a.is_animating(now))
 }
 
+/// Whether [`drive`] would change `track` for `target` with `motion`
+/// (`None`: not animated) at `now`: what a build that may be built again
+/// keeps the element's tracks from before for (see
+/// [`Transitions::rollback`]).
+fn changes<T: Animatable>(
+    track: &Option<Track<T>>,
+    target: Option<T>,
+    absent: Option<T>,
+    motion: Option<Motion>,
+    now: Option<Duration>,
+) -> bool {
+    let (Some(_), Some(now), Some(slot)) = (motion, now, track.as_ref()) else {
+        // Dropped, or set to the target at first sight.
+        return motion.is_some() || track.is_some();
+    };
+    let heads = |anim: &Animated<T>, to: T| anim.is_dragging() || anim.target() != to;
+    match (target, slot) {
+        (Some(v), Some(anim)) => heads(anim, v),
+        (Some(_), None) => true,
+        (None, Some(anim)) => match absent {
+            Some(a) => heads(anim, a) || !anim.is_animating(now),
+            None => true,
+        },
+        (None, None) => false,
+    }
+}
+
 /// The tracks of one element, by property (`None`: not animated).
 #[derive(Clone, Debug, Default)]
 struct Tracks {
@@ -212,24 +239,37 @@ struct Tracks {
     transform: Option<Track<Transform>>,
     /// The frame time of the last build that animated the element.
     last: Option<Duration>,
+    /// `last` before this frame's build.
+    before: Option<Duration>,
     /// Built this frame (entries that weren't are dropped).
     seen: bool,
+    /// Its tracks as they were before this frame's build changed them are
+    /// kept (see [`Transitions::rollback`]).
+    kept: bool,
 }
 
 impl Tracks {
     /// Animate `el`'s properties with the motion `motion_of` gives each
-    /// (`None`: not animated), from `head`, as of `now`.
+    /// (`None`: not animated), from `head`, as of `now`. With `keep`, the
+    /// tracks as they were go there before the first one changes.
     fn animate(
         &mut self,
         el: &mut Element,
         motion_of: impl Fn(AnimProp) -> Option<Motion>,
         now: Option<Duration>,
         head: Duration,
+        mut keep: Option<&mut Option<Tracks>>,
     ) {
         // Drive one track: the value to draw, or `None` (and the track
         // dropped) when the property has no motion.
         macro_rules! go {
-            ($prop:expr, $field:ident, $target:expr, $absent:expr) => {
+            ($prop:expr, $field:ident, $target:expr, $absent:expr) => {{
+                if keep.is_some() && changes(&self.$field, $target, $absent, motion_of($prop), now)
+                {
+                    if let Some(kept) = keep.take() {
+                        *kept = Some(self.clone());
+                    }
+                }
                 match motion_of($prop) {
                     Some(m) => Some(drive(&mut self.$field, $target, $absent, m, now, head)),
                     None => {
@@ -237,7 +277,7 @@ impl Tracks {
                         None
                     }
                 }
-            };
+            }};
         }
         let fill = el.decoration.fill;
         if let Some(v) = go!(AnimProp::Fill, fill, fill, Some(Color::TRANSPARENT)) {
@@ -304,6 +344,10 @@ pub(crate) struct Transitions {
     entries: HashMap<ElementKey, Tracks>,
     /// The frame time of the build (`None`: no clock).
     now: Option<Duration>,
+    /// What the build since [`begin`](Self::begin) changed, each element as
+    /// it was before (`None`: it was new), for
+    /// [`rollback`](Self::rollback).
+    undo: Vec<(ElementKey, Option<Tracks>)>,
 }
 
 impl Transitions {
@@ -311,14 +355,36 @@ impl Transitions {
     /// [`end`](Self::end) are forgotten.
     pub(crate) fn begin(&mut self, now: Option<Duration>) {
         self.now = now;
+        self.undo.clear();
         for e in self.entries.values_mut() {
             e.seen = false;
+            e.kept = false;
         }
     }
 
     /// Finish a build, forgetting the elements it didn't have.
     pub(crate) fn end(&mut self) {
         self.entries.retain(|_, e| e.seen);
+        self.undo.clear();
+    }
+
+    /// Undo the build since [`begin`](Self::begin), before [`end`](Self::end):
+    /// the frame is built again (its view read what the frame before
+    /// numbered another way), so what this build changed is put back, and
+    /// the next build in the same frame heads from where the frame before
+    /// left everything, as if this one hadn't been.
+    pub(crate) fn rollback(&mut self) {
+        while let Some((id, was)) = self.undo.pop() {
+            match was {
+                Some(tracks) => self.entries.insert(id, tracks),
+                None => self.entries.remove(&id),
+            };
+        }
+        for e in self.entries.values_mut() {
+            if std::mem::take(&mut e.seen) {
+                e.last = e.before;
+            }
+        }
     }
 
     /// Animate element `id`'s properties as `specs` say (a transition for
@@ -332,7 +398,20 @@ impl Transitions {
         specs: &[(Option<AnimProp>, Transition)],
     ) {
         let now = self.now;
-        let entry = self.entries.entry(id).or_default();
+        let entry = match self.entries.entry(id) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                // New: a rollback forgets it.
+                self.undo.push((id, None));
+                e.insert(Tracks {
+                    kept: true,
+                    ..Tracks::default()
+                })
+            }
+        };
+        if !entry.seen {
+            entry.before = entry.last;
+        }
         entry.seen = true;
         // A change counts from one frame before this one (but not before the
         // last build), so it already shows on the frame that sees it.
@@ -347,8 +426,16 @@ impl Transitions {
                 .find(|(p, _)| p.is_none_or(|p| p == prop))
                 .map(|(_, t)| t.0)
         };
-        entry.animate(el, motion_of, now, head);
+        // Kept as it was before its first change in this build (with no
+        // clock, nothing is in motion to keep).
+        let mut was = None;
+        let keep = (!entry.kept && now.is_some()).then_some(&mut was);
+        entry.animate(el, motion_of, now, head, keep);
         entry.last = now;
+        if let Some(was) = was {
+            entry.kept = true;
+            self.undo.push((id, Some(was)));
+        }
     }
 
     /// Whether anything is still moving (as of the last build).
@@ -495,6 +582,56 @@ mod tests {
 
     fn step(tr: &mut Transitions, el: Element, now: Duration) -> Element {
         run(tr, &LINEAR, el, now)
+    }
+
+    #[test]
+    fn a_build_rolled_back_leaves_the_transitions_as_the_frame_before_left_them() {
+        let (black, white) = (Color::rgb(0, 0, 0), Color::rgb(255, 255, 255));
+        let mut tr = Transitions::default();
+        let t0 = Duration::from_secs(1);
+        tr.begin(Some(t0));
+        for (id, pad) in [(1, 10.0), (3, 4.0)] {
+            tr.animate(ElementKey::new(id), &mut boxed(black, pad), &LINEAR);
+        }
+        tr.end();
+        // Element 3 is on its way from 4 to 8 when the frame comes.
+        let t1 = t0 + 500 * MS;
+        tr.begin(Some(t1 - 40 * MS));
+        tr.animate(ElementKey::new(1), &mut boxed(black, 10.0), &LINEAR);
+        tr.animate(ElementKey::new(3), &mut boxed(black, 8.0), &LINEAR);
+        tr.end();
+        // The frame as one build would make it: element 1 grows, element 3
+        // goes on.
+        let mut alone = tr.clone();
+        let build = |tr: &mut Transitions, now| {
+            tr.begin(Some(now));
+            let mut one = boxed(black, 20.0);
+            tr.animate(ElementKey::new(1), &mut one, &LINEAR);
+            let mut three = boxed(black, 8.0);
+            tr.animate(ElementKey::new(3), &mut three, &LINEAR);
+            tr.end();
+            (one, three)
+        };
+        let want = build(&mut alone, t1);
+        // A first build that read by the wrong numbers: element 1 white,
+        // element 2 new, element 3 missing. Rolled back, the build after it
+        // makes the frame one build would have.
+        tr.begin(Some(t1));
+        tr.animate(ElementKey::new(1), &mut boxed(white, 20.0), &LINEAR);
+        tr.animate(ElementKey::new(2), &mut boxed(white, 1.0), &LINEAR);
+        tr.rollback();
+        let got = build(&mut tr, t1);
+        assert_eq!(got.0.decoration.fill, want.0.decoration.fill, "not white");
+        assert_eq!(got.0.layout.padding, want.0.layout.padding);
+        assert_eq!(got.1.layout.padding, want.1.layout.padding, "3 goes on");
+        assert!(got.1.layout.padding.top < 8.0, "3 still moving");
+        assert!(!tr.entries.contains_key(&ElementKey::new(2)));
+        // And the frames after go on alike.
+        let t2 = t1 + 30 * MS;
+        let (a, b) = (build(&mut tr, t2), build(&mut alone, t2));
+        assert_eq!(a.0.decoration.fill, b.0.decoration.fill);
+        assert_eq!(a.0.layout.padding, b.0.layout.padding);
+        assert_eq!(a.1.layout.padding, b.1.layout.padding);
     }
 
     #[test]

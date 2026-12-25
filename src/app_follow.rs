@@ -22,10 +22,27 @@
 //!   goes to, and the open context menu (another row's would delete that
 //!   row). The OS controls' fades between pictures go by identity too:
 //!   losing one only snaps a picture.
+//!
+//! The view reads some of it by handle while it builds: a scroll
+//! container's offset ([`Cx::scroll_offset`](crate::core::Cx::scroll_offset),
+//! which a `virtual_list` builds its rows from) and a drop target's state
+//! ([`Cx::drop_state`](crate::core::Cx::drop_state)). It reads them by the
+//! handles it hands out as it builds, which the frame before may have given
+//! other elements: a scroller appearing above a list takes the list's
+//! number. So once a build is laid out, before anything is taken from it,
+//! [`Pane::follow_reads`] works out whether what the view read is what the
+//! same elements have; when it isn't, the frame is built again at once, with
+//! everything it reads by the handles this build handed out
+//! ([`Pane::reseed`]), and only that build is drawn.
+
+use std::collections::HashMap;
 
 use crate::Pane;
 use crate::core::runtime::{ScrollMoves, Who};
-use crate::core::{ContextId, Element, ElementKey, Follow, LayoutNode, OverlaySpec};
+use crate::core::{
+    ContextId, DropId, DropState, Element, ElementKey, Follow, LayoutNode, OverlaySpec, ScrollId,
+};
+use crate::geometry::Size;
 use crate::widgets::menus::MenuRoot;
 
 /// What following the handles into a new frame did that the frame must
@@ -34,9 +51,44 @@ use crate::widgets::menus::MenuRoot;
 pub(crate) struct Carried {
     /// The focus was lost: its element went (or takes no focus now).
     pub(crate) lost_focus: bool,
-    /// Scroll containers' handles moved: the view read their offsets by the
-    /// handles they had, and is built again with them.
-    pub(crate) scrolls_moved: bool,
+}
+
+/// What a build reads by handle as of the frame being built, keyed by the
+/// handles of one tree: the frame before's (`None`: what the window holds),
+/// or the first build's when the frame is built again (see the
+/// [module docs](self)).
+#[derive(Debug, Default)]
+pub(crate) struct Seed {
+    /// The scroll containers' offsets.
+    pub(crate) offsets: Option<HashMap<ScrollId, f64>>,
+    /// The sizes of the scroll containers the build fits its content to.
+    pub(crate) viewports: Option<HashMap<ScrollId, Size>>,
+    /// The drop targets' states.
+    pub(crate) drops: HashMap<DropId, DropState>,
+    /// The scrolls the first build asked for itself (a list revealing a
+    /// row, which it won't ask for twice), by its handles: they show in
+    /// this frame.
+    pub(crate) asked: Vec<(ScrollId, f64)>,
+}
+
+/// What [`Pane::follow_reads`] found.
+#[derive(Debug, Default)]
+pub(crate) struct Reads {
+    /// Where the scroll containers of the frame before went.
+    pub(crate) scrolls: ScrollMoves,
+    /// The view read a scroll offset or a drop target's state by a handle
+    /// that is another element's in this build (or that element's, which
+    /// moved): it has to be built again.
+    pub(crate) moved: bool,
+    /// The drop targets' states of the frame before by their handles in
+    /// this build.
+    drops: HashMap<DropId, DropState>,
+}
+
+/// The offset `offsets` holds for container `id`, as
+/// [`Cx::scroll_offset`](crate::core::Cx::scroll_offset) reads it.
+fn offset(offsets: &HashMap<ScrollId, f64>, id: ScrollId) -> f64 {
+    offsets.get(&id).copied().unwrap_or(0.0).max(0.0)
 }
 
 impl<S> Pane<S> {
@@ -50,19 +102,95 @@ impl<S> Pane<S> {
         self.focus_seen.1
     }
 
+    /// After a build's layout (`new`), before anything is taken from it:
+    /// where the scroll containers went, and whether the view read a scroll
+    /// offset or a drop target's state that the same element doesn't have
+    /// in this build. `read` are the containers whose offsets the view read
+    /// (`self.dnd.queried` the drop targets), `seed` what it was given, and
+    /// `drops` the drop targets' states by the frame before's handles.
+    /// Cheap when nothing moved: the scroll containers are followed anyway
+    /// (this is [`follow_handles`](Self::follow_handles)' walk, which takes
+    /// them), and the drop targets only while one shows a state.
+    pub(crate) fn follow_reads(
+        &self,
+        new: &LayoutNode,
+        read: &[ScrollId],
+        seed: &Seed,
+        drops: &[(DropId, DropState)],
+    ) -> Reads {
+        // The scroll containers (theirs were noted before pages went off
+        // stage, so those keep their offsets too).
+        let scrolls = ScrollMoves::new(&self.scroll_marks, new);
+        let given = seed.offsets.as_ref().unwrap_or(&self.scroll_offsets);
+        let moved = (!scrolls.is_still()).then(|| scrolls.map(self.scroll_offsets.clone()));
+        let held = moved.as_ref().unwrap_or(&self.scroll_offsets);
+        let now = |id| match seed.asked.iter().rev().find(|(asked, _)| *asked == id) {
+            Some(&(_, to)) => to.max(0.0),
+            None => offset(held, id),
+        };
+        let mut reads = Reads {
+            moved: read.iter().any(|&id| offset(given, id) != now(id)),
+            scrolls,
+            drops: HashMap::new(),
+        };
+        if let Some(old) = self.tree.as_ref()
+            && !(drops.is_empty() && seed.drops.is_empty())
+        {
+            let f = Follow { old, new };
+            let handles = f.handles(|n: &LayoutNode| n.drop);
+            reads.drops = drops
+                .iter()
+                .filter_map(|&(id, state)| Some((handles.id(id)?, state)))
+                .collect();
+            let state = |of: &HashMap<DropId, DropState>, id| of.get(&id).copied();
+            reads.moved |= self
+                .dnd
+                .queried
+                .iter()
+                .any(|&id| state(&seed.drops, id) != state(&reads.drops, id));
+        }
+        reads
+    }
+
+    /// What the frame is built again with when the first build's view read
+    /// by handles that moved, or fitted a container to a size the layout
+    /// didn't give it (see [`follow_reads`](Self::follow_reads)): all it
+    /// reads by the handles that build handed out (`tree`, where its view
+    /// fitted containers `fits`), the scrolls it asked for itself (`asked`)
+    /// in with the offsets.
+    pub(crate) fn reseed(
+        &self,
+        tree: &LayoutNode,
+        fits: &[(ScrollId, f64)],
+        reads: &Reads,
+        asked: Vec<(ScrollId, f64)>,
+    ) -> Seed {
+        let mut offsets = reads.scrolls.map(self.scroll_offsets.clone());
+        for &(id, to) in &asked {
+            offsets.insert(id, to.max(0.0));
+        }
+        let viewports = fits
+            .iter()
+            .filter_map(|&(id, _)| Some((id, crate::core::find_scroll(tree, id)?.bounds.size)))
+            .collect();
+        Seed {
+            offsets: Some(offsets),
+            viewports: Some(viewports),
+            drops: reads.drops.clone(),
+            asked,
+        }
+    }
+
     /// After a build's layout, before anything works from its handles:
     /// move what the window keeps by handle from the tree before
-    /// (`self.tree`, and where its scroll containers were) to the elements'
-    /// handles in `new`, by each one's rule (see the [module docs](self)).
-    pub(crate) fn follow_handles(&mut self, new: &LayoutNode) -> Carried {
+    /// (`self.tree`, and where its scroll containers were, which went as
+    /// `moves` says) to the elements' handles in `new`, by each one's rule
+    /// (see the [module docs](self)).
+    pub(crate) fn follow_handles(&mut self, new: &LayoutNode, moves: ScrollMoves) -> Carried {
         // A focus moved since the last frame counts as moved.
         self.focus_serial();
         let mut carried = Carried::default();
-        // The scroll containers (theirs were noted before pages went off
-        // stage, so those keep their offsets too).
-        let moves = ScrollMoves::new(&self.scroll_marks, new);
         if !moves.is_still() {
-            carried.scrolls_moved = true;
             self.scroll_offsets = moves.map(std::mem::take(&mut self.scroll_offsets));
             self.scroll_bars.follow(&moves);
             self.touch.follow_scroll(|id| moves.get(id));

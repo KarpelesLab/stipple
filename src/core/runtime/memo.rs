@@ -524,6 +524,8 @@ impl<S> Cx<'_, S> {
                 self.drop_queried.push(id);
             }
         }
+        let scrolls = entry.reads.scrolls.iter().map(|&(id, _)| id);
+        self.scroll_read.get_mut().extend(scrolls);
         if entry.reads.window_info.is_some() {
             self.window_info_read = true;
         }

@@ -176,6 +176,7 @@ pub mod gamepad {
     pub use crate::platform::gamepad::*;
 }
 
+use crate::app_follow::Seed;
 use crate::core::{
     ActionId, Anchor, AppHandle, BoxStyle, Cx, Damage, DragId, Element, FocusId, Handlers,
     KeyInput, LayoutNode, TextPosId, ViewportEvent, ViewportId, collect_viewports, context_at,
@@ -1437,6 +1438,45 @@ impl<S: 'static> App<S> {
     }
 }
 
+/// A build of the view, laid out with its overlays, not yet taken for the
+/// frame: what [`Pane::build_frame`] may throw away and build again.
+struct Laid {
+    tree: LayoutNode,
+    /// The control a drawn message box gives the focus to.
+    alert_focus: Option<FocusId>,
+    /// The heights the view built scroll containers' content for, and the
+    /// widths of the ones it built only part of sideways.
+    fits: Vec<(crate::core::ScrollId, f64)>,
+    width_fits: Vec<(crate::core::ScrollId, f64)>,
+    /// The elements with enter, exit or layout animations.
+    presence: HashMap<crate::core::ElementKey, crate::core::presence::PresenceSpec>,
+    focus_requests: Vec<crate::core::runtime::FocusRequest>,
+    /// The view asked for another frame.
+    frame_requested: bool,
+    /// The scroll containers whose offsets the view read.
+    read: Vec<crate::core::ScrollId>,
+    /// Built again: the scrolls the first build asked for.
+    asked: Vec<(crate::core::ScrollId, f64)>,
+}
+
+impl Laid {
+    /// Whether the layout gave a container whose height (or width) the
+    /// build guessed another: the view is built again for the one it has.
+    fn refit(&self) -> bool {
+        // (A NaN guess only asked for the size.)
+        let off = |id, guessed: f64, side: fn(Rect) -> f64| {
+            !guessed.is_nan()
+                && crate::core::find_scroll(&self.tree, id)
+                    .is_some_and(|n| (side(n.bounds) - guessed).abs() > 0.5)
+        };
+        self.fits.iter().any(|&(id, h)| off(id, h, Rect::height))
+            || self
+                .width_fits
+                .iter()
+                .any(|&(id, w)| off(id, w, Rect::width))
+    }
+}
+
 impl<S: 'static> Pane<S> {
     /// Rasterize a built `scene` into a `Pixmap` — through the custom
     /// [`render_with`](App::render_with) renderer if set, else the software path.
@@ -1491,20 +1531,91 @@ impl<S: 'static> Pane<S> {
     /// Build the element tree for the current state, lay it out to fill the
     /// window, retain the layout tree + handlers for event routing, and return
     /// the painted [`Scene`].
+    ///
+    /// The view reads some of what the window keeps by the handles it hands
+    /// out as it builds (scroll offsets, drop targets' states), which the
+    /// frame before may have given other elements. When the build laid out
+    /// shows it read one that moved, or fitted a container to a height the
+    /// layout didn't give it, it is thrown away and the frame built again at
+    /// once, with what it reads by this build's handles: once, so a view
+    /// that keeps moving them builds twice at most, the rest showing in the
+    /// next frame. Nothing of the first build is drawn, and what it changed
+    /// that is kept from frame to frame (transitions, the open menu) is put
+    /// back first; what it asked for (focus, scrolls) is kept.
     fn build_frame(&mut self, state: &S, theme: &Theme, font: Option<&Font>) -> Scene {
         let theme = *theme; // Theme is Copy; avoids borrowing through `theme` in `cx`.
         // Scroll containers that overflow keep a gutter for a classic bar.
         crate::core::scroll_bar::set_gutter(theme.scroll_bar.gutter());
+        // The frame's time, which every build of it is built at, and the
+        // animation timeline (`None` where there's no clock).
+        let time = crate::platform::frame::elapsed().unwrap_or_default();
+        let now = crate::platform::frame::now().map(|_| time);
+        for (id, offset) in self.scroll_requests.take() {
+            self.scroll_offsets.insert(id, offset.max(0.0));
+        }
+        // Drop targets' drag-over states, eased to this frame's time.
+        self.dnd.fades.update(self.dnd.over, now);
+        let drops = self.dnd.fades.states(now);
+        // Keyed elements' interaction states, from where they were on screen.
+        let states = self.interactions();
+        // What a first build changes that a second one must start from as
+        // it was.
+        let (menu, select_menu) = (self.menu_ui.borrow().root, self.select_menu);
+        let seed = Seed {
+            drops: drops.iter().copied().collect(),
+            ..Seed::default()
+        };
+        let mut laid = self.lay_out_view(state, &theme, font, &states, &seed, time);
+        let mut reads = self.follow_reads(&laid.tree, &laid.read, &seed, &drops);
+        let mut refit = laid.refit();
+        if reads.moved || refit {
+            let asked = self.scroll_requests.take();
+            let again = self.reseed(&laid.tree, &laid.fits, &reads, asked);
+            self.transitions.rollback();
+            self.menu_ui.borrow_mut().root = menu;
+            self.select_menu = select_menu;
+            // Focus asked for is kept (by key: the same element's in either
+            // build); the second build asking again does no harm.
+            let mut focus = std::mem::take(&mut laid.focus_requests);
+            laid = self.lay_out_view(state, &theme, font, &states, &again, time);
+            focus.append(&mut laid.focus_requests);
+            laid.focus_requests = focus;
+            reads = self.follow_reads(&laid.tree, &laid.read, &again, &drops);
+            refit = laid.refit();
+            laid.asked = again.asked;
+        }
+        // Still moved (or still not the height): the next frame.
+        let later = reads.moved || refit;
+        self.finish_frame(laid, reads.scrolls, later, &theme, font, now)
+    }
+
+    /// Build the view and lay it out (with the overlays), with what it reads
+    /// by handle from `seed` (see [`build_frame`](Self::build_frame)): the
+    /// part of a frame that is built again when the view read by handles
+    /// that moved. What it keeps on `self` the next build overwrites, but
+    /// for the transitions (rolled back) and the menu the context menu is
+    /// followed in (put back).
+    fn lay_out_view(
+        &mut self,
+        state: &S,
+        theme: &Theme,
+        font: Option<&Font>,
+        states: &HashMap<crate::core::ElementKey, crate::core::Interaction>,
+        seed: &Seed,
+        time: std::time::Duration,
+    ) -> Laid {
+        let theme = *theme;
         let mut cx = Cx::with_handle(&theme, self.handle.clone());
+        cx.set_frame_time(time);
         cx.set_window_size(self.layout_size());
         cx.set_memo_cache(std::mem::take(&mut self.memo_cache));
         // Memoized subtrees that are reused carry their handlers over.
         cx.set_previous_handlers(std::mem::take(&mut self.handlers));
-        for (id, offset) in self.scroll_requests.take() {
-            self.scroll_offsets.insert(id, offset.max(0.0));
-        }
-        cx.set_scroll_state(self.scroll_offsets.clone(), self.scroll_requests.clone());
-        if !self.scroll_fits.is_empty()
+        let offsets = seed.offsets.as_ref().unwrap_or(&self.scroll_offsets);
+        cx.set_scroll_state(offsets.clone(), self.scroll_requests.clone());
+        if let Some(sizes) = &seed.viewports {
+            cx.set_scroll_viewports(sizes.clone());
+        } else if !self.scroll_fits.is_empty()
             && let Some(tree) = self.tree.as_ref()
         {
             let sizes = self
@@ -1514,12 +1625,7 @@ impl<S: 'static> Pane<S> {
                 .collect();
             cx.set_scroll_viewports(sizes);
         }
-        // Drop targets' drag-over states, eased to this frame's time.
-        let drop_now = crate::platform::frame::now().map(|_| cx.frame_time());
-        self.dnd.fades.update(self.dnd.over, drop_now);
-        cx.set_drop_states(self.dnd.fades.states(drop_now).into_iter().collect());
-        // Keyed elements' interaction states, from where they were on screen.
-        let states = self.interactions();
+        cx.set_drop_states(seed.drops.clone());
         cx.set_interactions(states.clone());
         // The view's safe area ends where the keyboard starts.
         let mut info = self.info;
@@ -1567,16 +1673,7 @@ impl<S: 'static> Pane<S> {
         // The animation timeline, or `None` where there's no clock.
         let now = crate::platform::frame::now().map(|_| cx.frame_time());
         let frame_requested = cx.frame_requested();
-        // A new theme cross-fades from the frame on screen (which the next
-        // present replaces whole).
-        if self.built_theme.is_some_and(|built| built != theme)
-            && let Some(shown) = self.last_pixmap.take()
-        {
-            let length = crate::anim::motion_duration(crate::core::THEME_FADE);
-            self.crossfade.start(shown, now, length);
-        }
-        self.built_theme = Some(theme);
-        self.crossfade.advance(now);
+        let read = cx.take_scroll_read();
         self.memo_cache = cx.take_memo_cache();
         let mut overlays = cx.take_overlays();
         self.dnd.queried = cx.take_drop_queried();
@@ -1590,7 +1687,7 @@ impl<S: 'static> Pane<S> {
         // of the states they're in, and animate what changed.
         self.transitions.begin(now);
         let mut resolver = crate::core::interact::Resolver {
-            states: &states,
+            states,
             transitions: &mut self.transitions,
             watch: Default::default(),
             styled_actions: Vec::new(),
@@ -1613,7 +1710,6 @@ impl<S: 'static> Pane<S> {
             watch.add(key, crate::core::Interaction::DYNAMIC, states);
         }
         self.watch = watch;
-        self.transitions.end();
 
         let size = self.layout_size();
         let win = Rect::from_xywh(0.0, 0.0, size.width, size.height);
@@ -1789,14 +1885,66 @@ impl<S: 'static> Pane<S> {
             .collect();
         // Buttons and the other controls a tap activates take keyboard focus.
         crate::core::promote_tap_focus(&mut tree, &self.catchers);
-        app_select::stamp(&mut tree, &self.read_sel, self.select_menu, &theme);
         self.modal_layers = modal_layers;
+        Laid {
+            tree,
+            alert_focus,
+            fits,
+            width_fits,
+            presence,
+            focus_requests,
+            frame_requested,
+            read,
+            asked: Vec::new(),
+        }
+    }
+
+    /// Take the build laid out (`laid`) for the frame: follow what the
+    /// window keeps by handle into it (the scroll containers went as
+    /// `scrolls` says), apply the scrolls and the focus it asked for,
+    /// animate what enters, leaves and moves, and paint it, at `now`. With
+    /// `later`, the view is built again next frame.
+    fn finish_frame(
+        &mut self,
+        laid: Laid,
+        scrolls: crate::core::runtime::ScrollMoves,
+        later: bool,
+        theme: &Theme,
+        font: Option<&Font>,
+        now: Option<std::time::Duration>,
+    ) -> Scene {
+        let theme = *theme;
+        let Laid {
+            mut tree,
+            alert_focus,
+            fits,
+            presence,
+            focus_requests,
+            frame_requested,
+            asked,
+            ..
+        } = laid;
+        let modal_layers = self.modal_layers;
+        let drop_now = now;
+        let size = self.layout_size();
+        self.transitions.end();
+        // A new theme cross-fades from the frame on screen (which the next
+        // present replaces whole).
+        if self.built_theme.is_some_and(|built| built != theme)
+            && let Some(shown) = self.last_pixmap.take()
+        {
+            let length = crate::anim::motion_duration(crate::core::THEME_FADE);
+            self.crossfade.start(shown, now, length);
+        }
+        self.built_theme = Some(theme);
+        self.crossfade.advance(now);
+        app_select::stamp(&mut tree, &self.read_sel, self.select_menu, &theme);
         // What the window keeps by handle (the focus, the press, the drag,
         // the scroll offsets…) goes to the same elements' handles in this
         // frame, found by their identities: not to whatever got the same
         // numbers.
         self.note_focus_inside();
-        let followed = self.follow_handles(&tree);
+        let followed = self.follow_handles(&tree, scrolls);
         // Focus goes into a drawn message box while it's up, and back after.
         match alert_focus {
             Some(target) => {
@@ -1818,22 +1966,13 @@ impl<S: 'static> Pane<S> {
         let (hovered, pressed) = (lit(self.hovered), lit(self.pressed));
         // Scrolls the build itself asked for (a list revealing a row, or
         // following rows appended at its end) show in this frame, which was
-        // built for them.
-        for (id, offset) in self.scroll_requests.take() {
+        // built for them: a first build's that was built again too.
+        for (id, offset) in asked.into_iter().chain(self.scroll_requests.take()) {
             self.scroll_offsets.insert(id, offset.max(0.0));
         }
         // Apply (and clamp) scroll-container offsets to the laid-out tree before
         // painting, so the retained tree matches what's drawn for event routing.
         crate::core::apply_scroll(&mut tree, &mut self.scroll_offsets);
-        // A container whose height the build guessed, and the layout made
-        // another: built again for the height it has.
-        let refit = fits.iter().any(|&(id, guessed)| {
-            crate::core::find_scroll(&tree, id)
-                .is_some_and(|n| (n.bounds.height() - guessed).abs() > 0.5)
-        }) || width_fits.iter().any(|&(id, guessed)| {
-            crate::core::find_scroll(&tree, id)
-                .is_some_and(|n| (n.bounds.width() - guessed).abs() > 0.5)
-        });
         self.scroll_fits = fits.into_iter().map(|(id, _)| id).collect();
         self.reveal_caret(&mut tree, font);
         self.stamp_text_touch(&mut tree, font);
@@ -1891,11 +2030,11 @@ impl<S: 'static> Pane<S> {
         self.plan_native_views(&mut tree);
         self.tree = Some(tree);
         self.dirty = false;
-        if entered.is_some() || refocused || refit || followed.scrolls_moved {
-            // Built before it had focus: again, with its focused look (or
-            // for the height a container turned out to have, or with the
-            // offsets of containers whose handles moved, which the view read
-            // by their handles before).
+        if entered.is_some() || refocused || later {
+            // Built before it had focus: again, with its focused look (or,
+            // where the frame was built twice already, for the height a
+            // container turned out to have, or with what the view read by
+            // handles that moved again).
             self.dirty = true;
             crate::platform::frame::request();
         }

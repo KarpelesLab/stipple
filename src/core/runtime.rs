@@ -543,6 +543,10 @@ pub struct Cx<'a, S> {
     /// handlers push scroll requests onto.
     scroll_offsets: HashMap<ScrollId, f64>,
     scroll_requests: ScrollRequests,
+    /// The containers whose offsets the view read (a memoized subtree kept
+    /// counts its own), maybe more than once each: if one of them turns out
+    /// to be another container's in this build, the app builds it again.
+    scroll_read: std::cell::RefCell<Vec<ScrollId>>,
     /// The viewport sizes of the scroll containers that fill their parent, as
     /// the last frame laid them out (seeded by the app), and the heights
     /// this build assumed for them ([`Cx::fit_scroll_height`]).
@@ -623,6 +627,7 @@ impl<'a, S> Cx<'a, S> {
             memo: Default::default(),
             scroll_offsets: HashMap::new(),
             scroll_requests: ScrollRequests::default(),
+            scroll_read: Default::default(),
             scroll_viewports: HashMap::new(),
             scroll_fits: Vec::new(),
             scroll_width_fits: Vec::new(),
@@ -799,9 +804,9 @@ impl<'a, S> Cx<'a, S> {
         self.frame.time
     }
 
-    /// Build as if at `time` on the animation timeline (tests check
-    /// animations at fixed frame times).
-    #[cfg(test)]
+    /// Build at `time` on the animation timeline: the frame's, for each
+    /// build of it (one built again is built at the first one's time), or
+    /// a fixed one in tests that check animations.
     pub(crate) fn set_frame_time(&mut self, time: std::time::Duration) {
         self.frame.time = time;
     }
@@ -1274,7 +1279,14 @@ impl<'a, S> Cx<'a, S> {
     pub fn scroll_offset(&self, id: ScrollId) -> f64 {
         let offset = self.raw_scroll_offset(id);
         self.memo.read_scroll(id, offset);
+        self.scroll_read.borrow_mut().push(id);
         offset
+    }
+
+    /// The scroll containers whose offsets the view read this build (see
+    /// [`scroll_offset`](Self::scroll_offset)), maybe more than once each.
+    pub(crate) fn take_scroll_read(&mut self) -> Vec<ScrollId> {
+        std::mem::take(self.scroll_read.get_mut())
     }
 
     /// [`scroll_offset`](Self::scroll_offset), not counted as read.
