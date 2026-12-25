@@ -9,12 +9,13 @@
 //   filedialog-macos <pid> save <file>     go to <file>'s folder, name it, press Save
 //   filedialog-macos <pid> cancel          press Cancel
 //
-// "Go to" types the path into the Go To sheet's field (CGEvents, as typed
-// keys, so the sheet's completion follows) and presses Return; the save
-// panel's name field is typed into the same way (set through AXValue if
-// typing doesn't take); the buttons are pressed with AXPress. Every step logs what it found, and
-// the panel's tree is dumped when a step fails. With SHOT_PREFIX set it
-// takes screenshots (screencapture) at each stage.
+// "Go to" empties the Go To sheet's field through AX, types the path into
+// it (CGEvents, as typed keys, so the sheet's completion follows) and
+// presses Return; the save panel's name field is filled the same way (set
+// through AXValue if typing doesn't take); the buttons are pressed with
+// AXPress. Every step logs what it found, and the panel's tree is dumped
+// when a step fails. With SHOT_PREFIX set it takes screenshots
+// (screencapture) at each stage.
 //
 // Exit status: 0 when the button was pressed and the panel went away, 2 on
 // bad arguments, 3 when the AX API is refused (no accessibility
@@ -128,8 +129,19 @@ func set(_ e: AXUIElement, _ name: String, _ value: CFTypeRef) -> AXError {
     AXUIElementSetAttributeValue(e, name as CFString, value)
 }
 
+/// Wait `seconds`, running the run loop meanwhile (NSWorkspace's notices
+/// come through it). A run loop with nothing to run returns at once, so the
+/// rest is slept.
 func pause(_ seconds: Double) {
-    CFRunLoopRunInMode(CFRunLoopMode.defaultMode, seconds, false)
+    let end = Date().addingTimeInterval(seconds)
+    while true {
+        let left = end.timeIntervalSinceNow
+        if left <= 0 { return }
+        if CFRunLoopRunInMode(CFRunLoopMode.defaultMode, left, false) == .finished {
+            usleep(useconds_t(left * 1_000_000))
+            return
+        }
+    }
 }
 
 var shots = 0
@@ -204,7 +216,6 @@ func type(_ text: String) {
 }
 
 let keyG: CGKeyCode = 5
-let keyA: CGKeyCode = 0
 let keyReturn: CGKeyCode = 36
 let keyEscape: CGKeyCode = 53
 
@@ -300,9 +311,33 @@ func focused() -> AXUIElement? {
     element(systemWide, kAXFocusedUIElementAttribute) ?? element(app, kAXFocusedUIElementAttribute)
 }
 
+/// A field text is typed into (a search field too).
+func isTextLike(_ e: AXUIElement) -> Bool {
+    ["AXTextField", "AXComboBox", "AXTextArea"].contains(role(e))
+}
+
+/// A text field that isn't a search field.
 func isTextField(_ e: AXUIElement) -> Bool {
-    ["AXTextField", "AXComboBox"].contains(role(e))
-        && string(e, kAXSubroleAttribute) != "AXSearchField"
+    isTextLike(e) && string(e, kAXSubroleAttribute) != "AXSearchField"
+}
+
+/// Type `text` into `field` as key events, after emptying it through AX
+/// (and selecting what's left, if emptying didn't take: with no Edit menu
+/// in the app, Cmd+A needn't select anything). Returns what the field reads.
+func enter(_ field: AXUIElement, _ text: String) -> String {
+    let focus = set(field, kAXFocusedAttribute, kCFBooleanTrue)
+    let empty = set(field, kAXValueAttribute, "" as CFString)
+    pause(0.2)
+    let left = (string(field, kAXValueAttribute) ?? "").utf16.count
+    var select = AXError.success
+    if left > 0 {
+        var r = CFRange(location: 0, length: left)
+        if let v = AXValueCreate(.cfRange, &r) { select = set(field, kAXSelectedTextRangeAttribute, v) }
+    }
+    log("enter: AXFocused -> AXError \(focus.rawValue), emptied -> AXError \(empty.rawValue), "
+        + "\(left) characters left, selected -> AXError \(select.rawValue)")
+    type(text)
+    return string(field, kAXValueAttribute) ?? ""
 }
 
 /// The sheet on the panel (the Go To sheet), if one is up.
@@ -326,17 +361,20 @@ func bringForward(_ panel: AXUIElement) {
 func goTo(_ panel: AXUIElement, _ path: String, avoid: AXUIElement?) -> Bool {
     for attempt in 1...2 {
         bringForward(panel)
+        let before = focused()
         key(keyG, command: true, shift: true)
         var field: AXUIElement?
         for _ in 0..<25 {
             pause(0.2)
             if let s = sheet(panel),
-               let f = all(s, depth: 8, limit: 400).first(where: { isTextField($0.1) })?.1 {
+               let f = all(s, depth: 8, limit: 400).first(where: { isTextLike($0.1) })?.1 {
                 log("go to: sheet \(describe(s))")
                 field = f
                 break
             }
-            if let f = focused(), isTextField(f), avoid.map({ !CFEqual($0, f) }) ?? true {
+            // No sheet to be seen: the text field that took the focus.
+            if let f = focused(), isTextLike(f),
+               !([before, avoid].contains { $0.map { CFEqual($0, f) } ?? false }) {
                 field = f
                 break
             }
@@ -347,11 +385,8 @@ func goTo(_ panel: AXUIElement, _ path: String, avoid: AXUIElement?) -> Bool {
         }
         log("go to: field \(describe(field))")
         shot("goto-sheet")
-        // Clear what's there (the sheet may start with the last path), then type.
-        _ = set(field, kAXFocusedAttribute, kCFBooleanTrue)
-        key(keyA, command: true)
-        type(path)
-        var now = string(field, kAXValueAttribute) ?? ""
+        // The sheet may start with the last path.
+        var now = enter(field, path)
         log("go to: typed, the field reads \"\(now)\"")
         if !now.hasPrefix(path) {
             let err = set(field, kAXValueAttribute, path as CFString)
@@ -484,11 +519,8 @@ case "save":
     // Typed into the field, as its editor holds the text Save takes; set
     // through AXValue if typing didn't take.
     bringForward(panel)
-    let focus = set(field, kAXFocusedAttribute, kCFBooleanTrue)
-    key(keyA, command: true)
-    type(name)
-    var now = string(field, kAXValueAttribute) ?? ""
-    log("name: AXFocused -> AXError \(focus.rawValue), typed, the field reads \"\(now)\"")
+    var now = enter(field, name)
+    log("name: typed, the field reads \"\(now)\"")
     if now != name {
         let err = set(field, kAXValueAttribute, name as CFString)
         pause(0.5)
