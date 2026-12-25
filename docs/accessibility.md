@@ -84,9 +84,14 @@ frame shown when it is delivered**, wherever that node is then: a press
 (and the focus a press gives), a value set, a text or a selection
 replaced, a slider stepped, a container scrolled a page or a node scrolled
 into view. A row inserted above it in between doesn't send the press to
-the row now in its place. **A request on a node that is gone fails** as
-the platform expects, rather than reaching a neighbour: UIA's patterns
-return `UIA_E_ELEMENTNOTAVAILABLE`, AppKit's and UIKit's calls `NO`, an
+the row now in its place. So does a read: a UIA client holding an
+element from an earlier provider tree reads its properties, its patterns'
+properties and its neighbours from the node of its identity in the
+window's current tree (where the node is now, as it is now), not from the
+tree it got the element from. **A request on a node that is gone fails**
+as the platform expects, rather than reaching a neighbour: UIA's property
+reads, patterns and navigation return `UIA_E_ELEMENTNOTAVAILABLE`,
+AppKit's and UIKit's calls `NO`, an
 AT-SPI call on its path `UnknownObject` (one taken after the node went does
 nothing), an Android action on a gone id `false` (one taken after it went
 does nothing), and a click on a removed overlay element reaches nothing.

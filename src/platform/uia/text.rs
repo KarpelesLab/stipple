@@ -112,7 +112,10 @@ unsafe extern "system" fn get_selection(this: *mut c_void, ret: *mut *mut c_void
         if ret.is_null() {
             return E_POINTER;
         }
-        let p = text_owner(this);
+        let Some(p) = current(text_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let spans: Vec<(usize, usize)> = node_of(p)
             .and_then(logic::selection_of)
             .into_iter()
@@ -127,7 +130,10 @@ unsafe extern "system" fn get_visible_ranges(this: *mut c_void, ret: *mut *mut c
         if ret.is_null() {
             return E_POINTER;
         }
-        let p = text_owner(this);
+        let Some(p) = current(text_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let len = chars(p).len();
         *ret = range_array(p, &[(0, len)]);
     }
@@ -159,7 +165,10 @@ unsafe extern "system" fn range_from_point(
         if ret.is_null() {
             return E_POINTER;
         }
-        let p = text_owner(this);
+        let Some(p) = current(text_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let len = chars(p).len();
         let r = screen_rect(p);
         let at = if r.width > 0.0 {
@@ -179,7 +188,10 @@ unsafe extern "system" fn get_document_range(this: *mut c_void, ret: *mut *mut c
         if ret.is_null() {
             return E_POINTER;
         }
-        let p = text_owner(this);
+        let Some(p) = current(text_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         *ret = new_range(p, 0, chars(p).len());
     }
     S_OK
@@ -195,9 +207,10 @@ unsafe extern "system" fn get_supported_text_selection(
         if ret.is_null() {
             return E_POINTER;
         }
-        let p = text_owner(this);
-        *ret =
-            i32::from(node_of(p).is_some_and(|n| n.caret.is_some() || n.text_selection.is_some()));
+        let Some(n) = node_of(text_owner(this)) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        *ret = i32::from(n.caret.is_some() || n.text_selection.is_some());
     }
     S_OK
 }
@@ -247,6 +260,18 @@ unsafe fn range<'a>(this: *mut c_void) -> Option<&'a mut Range> {
     }
     let r = this as *mut Range;
     unsafe { core::ptr::eq((*r).vtable, &RANGE_VTBL).then(|| &mut *r) }
+}
+
+/// The range behind `this` (see [`range`]), for a call that reads its
+/// node's text: `Err` with `E_INVALIDARG` when it isn't one of ours, with
+/// `UIA_E_ELEMENTNOTAVAILABLE` once its node is gone (it reads its node as
+/// it is now, wherever it is: see `node_of`).
+unsafe fn live_range<'a>(this: *mut c_void) -> Result<&'a mut Range, Hresult> {
+    let r = unsafe { range(this) }.ok_or(E_INVALIDARG)?;
+    match unsafe { current(r.provider) } {
+        Some(_) => Ok(r),
+        None => Err(UIA_E_ELEMENTNOTAVAILABLE),
+    }
 }
 
 /// The range's span, clamped to its text, and the text.
@@ -344,7 +369,9 @@ unsafe extern "system" fn compare(this: *mut c_void, other: *mut c_void, ret: *m
         if ret.is_null() {
             return E_POINTER;
         }
-        *ret = i32::from(a.provider == b.provider && a.start == b.start && a.end == b.end);
+        // Of the same node, from whichever of its trees.
+        let same = a.provider == b.provider || (*a.provider).identity == (*b.provider).identity;
+        *ret = i32::from(same && a.start == b.start && a.end == b.end);
     }
     S_OK
 }
@@ -376,8 +403,9 @@ unsafe extern "system" fn compare_endpoints(
 
 unsafe extern "system" fn expand_to_enclosing_unit(this: *mut c_void, unit: i32) -> Hresult {
     unsafe {
-        let Some(r) = range(this) else {
-            return E_INVALIDARG;
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         let (text, (s, _)) = span(r);
         let format = format(r);
@@ -421,8 +449,9 @@ unsafe extern "system" fn find_attribute(
             return E_POINTER;
         }
         *ret = core::ptr::null_mut();
-        let Some(r) = range(this) else {
-            return E_INVALIDARG;
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         let (_, sp) = span(r);
         let want = |v: &logic::Val| variant_is(&value, v);
@@ -443,8 +472,9 @@ unsafe extern "system" fn find_text(
     ret: *mut *mut c_void,
 ) -> Hresult {
     unsafe {
-        let Some(r) = range(this) else {
-            return E_INVALIDARG;
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         if ret.is_null() {
             return E_POINTER;
@@ -473,7 +503,14 @@ unsafe extern "system" fn get_attribute_value(
         if ret.is_null() {
             return E_POINTER;
         }
-        *ret = match range(this).and_then(|r| attribute(r, attr)) {
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => {
+                *ret = Variant::empty();
+                return e;
+            }
+        };
+        *ret = match attribute(r, attr) {
             Some(logic::Attr::Val(a)) => super::events::variant(&a),
             Some(logic::Attr::Mixed) => reserved(UiaGetReservedMixedAttributeValue),
             None => reserved(UiaGetReservedNotSupportedValue),
@@ -489,8 +526,9 @@ unsafe extern "system" fn get_bounding_rectangles(
     ret: *mut *mut c_void,
 ) -> Hresult {
     unsafe {
-        let Some(r) = range(this) else {
-            return E_INVALIDARG;
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         if ret.is_null() {
             return E_POINTER;
@@ -522,15 +560,21 @@ unsafe extern "system" fn get_enclosing_element(
         if ret.is_null() {
             return E_POINTER;
         }
-        yield_provider(r.provider, simple_of, ret);
+        // Its node's provider where it is now.
+        let Some(p) = current(r.provider) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        yield_provider(p, simple_of, ret);
     }
     S_OK
 }
 
 unsafe extern "system" fn get_text(this: *mut c_void, max: i32, ret: *mut *mut u16) -> Hresult {
     unsafe {
-        let Some(r) = range(this) else {
-            return E_INVALIDARG;
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         if ret.is_null() {
             return E_POINTER;
@@ -563,8 +607,9 @@ unsafe extern "system" fn move_(
     ret: *mut i32,
 ) -> Hresult {
     unsafe {
-        let Some(r) = range(this) else {
-            return E_INVALIDARG;
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         let (text, sp) = span(r);
         let format = format(r);
@@ -585,8 +630,9 @@ unsafe extern "system" fn move_endpoint_by_unit(
     ret: *mut i32,
 ) -> Hresult {
     unsafe {
-        let Some(r) = range(this) else {
-            return E_INVALIDARG;
+        let r = match live_range(this) {
+            Ok(r) => r,
+            Err(e) => return e,
         };
         let (text, sp) = span(r);
         let format = format(r);
@@ -625,7 +671,7 @@ unsafe extern "system" fn select(this: *mut c_void) -> Hresult {
             return E_INVALIDARG;
         };
         let Some(n) = node_of(r.provider) else {
-            return E_FAIL;
+            return UIA_E_ELEMENTNOTAVAILABLE;
         };
         let (_, (s, e)) = span(r);
         let (anchor, caret) = (logic::byte_at(n, s), logic::byte_at(n, e));

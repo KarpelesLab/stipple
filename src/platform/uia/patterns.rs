@@ -224,11 +224,12 @@ unsafe fn put_bool(ret: *mut i32, on: bool) -> Hresult {
     S_OK
 }
 
-/// Run `f` on `p`'s node, or fail when the tree no longer has it.
+/// Run `f` on `p`'s node as it is now, or fail with
+/// `UIA_E_ELEMENTNOTAVAILABLE` once it is gone.
 unsafe fn with_node(p: *mut Provider, f: impl FnOnce(&A11yNode) -> Hresult) -> Hresult {
     match unsafe { node_of(p) } {
         Some(n) => f(n),
-        None => E_FAIL,
+        None => unsafe { missing(p) },
     }
 }
 
@@ -310,8 +311,13 @@ unsafe extern "system" fn get_value(this: *mut c_void, ret: *mut *mut u16) -> Hr
     }
 }
 
-unsafe extern "system" fn get_is_read_only(_this: *mut c_void, ret: *mut i32) -> Hresult {
-    unsafe { put_bool(ret, false) }
+unsafe extern "system" fn get_is_read_only(this: *mut c_void, ret: *mut i32) -> Hresult {
+    unsafe {
+        if current(value_owner(this)).is_none() {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        }
+        put_bool(ret, false)
+    }
 }
 
 pub(super) static VALUE_VTBL: ValueVtbl = ValueVtbl {
@@ -433,15 +439,25 @@ unsafe extern "system" fn get_selection(this: *mut c_void, ret: *mut *mut c_void
         if ret.is_null() {
             return E_POINTER;
         }
+        // The items under the container as it is now.
+        let Some(p) = current(selection_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let mut items = Vec::new();
-        selected_items(selection_owner(this), &mut items);
+        selected_items(p, &mut items);
         *ret = provider_array(&items);
     }
     S_OK
 }
 
-unsafe extern "system" fn get_false(_this: *mut c_void, ret: *mut i32) -> Hresult {
-    unsafe { put_bool(ret, false) }
+unsafe extern "system" fn get_false(this: *mut c_void, ret: *mut i32) -> Hresult {
+    unsafe {
+        if current(selection_owner(this)).is_none() {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        }
+        put_bool(ret, false)
+    }
 }
 
 pub(super) static SELECTION_VTBL: SelectionVtbl = SelectionVtbl {
@@ -497,10 +513,10 @@ unsafe extern "system" fn select_item(this: *mut c_void) -> Hresult {
 unsafe extern "system" fn remove_from_selection(this: *mut c_void) -> Hresult {
     unsafe {
         let p = item_owner(this);
-        if node_of(p).is_some_and(|n| n.selected || n.checked == Some(true)) {
-            UIA_E_INVALIDOPERATION
-        } else {
-            S_OK
+        match node_of(p) {
+            None => UIA_E_ELEMENTNOTAVAILABLE,
+            Some(n) if n.selected || n.checked == Some(true) => UIA_E_INVALIDOPERATION,
+            Some(_) => S_OK,
         }
     }
 }
@@ -508,8 +524,10 @@ unsafe extern "system" fn remove_from_selection(this: *mut c_void) -> Hresult {
 unsafe extern "system" fn get_is_selected(this: *mut c_void, ret: *mut i32) -> Hresult {
     unsafe {
         let p = item_owner(this);
-        let on = node_of(p).is_some_and(|n| n.selected || n.checked == Some(true));
-        put_bool(ret, on)
+        let Some(n) = node_of(p) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        put_bool(ret, n.selected || n.checked == Some(true))
     }
 }
 
@@ -521,7 +539,12 @@ unsafe extern "system" fn get_selection_container(
         if ret.is_null() {
             return E_POINTER;
         }
-        let mut at = (*item_owner(this)).parent;
+        // The container it is in now.
+        let Some(p) = current(item_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        let mut at = (*p).parent;
         while !at.is_null() && !(*at).patterns.selection {
             at = (*at).parent;
         }

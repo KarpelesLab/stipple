@@ -53,6 +53,19 @@ pub(crate) struct Patterns {
     pub(crate) grid_item: bool,
 }
 
+/// Where a provider built from an earlier tree finds its node in the
+/// window's current tree `now`: the path of the node of its `identity`
+/// there, wherever that node is now (rows may have come in above it since
+/// the client got the provider). Every read on the provider (its
+/// properties, its patterns' properties, its neighbours) answers from that
+/// node, not from the tree the provider was built from, which is stale;
+/// `None` once the node is gone, and the read fails with
+/// `UIA_E_ELEMENTNOTAVAILABLE` rather than answering from the node now in
+/// its place.
+pub(crate) fn current_path(now: &A11yNode, identity: u64) -> Option<Vec<usize>> {
+    now.path_of(identity)
+}
+
 /// The patterns of `n` (in a window: the actions all need one to land in).
 pub(crate) fn patterns(n: &A11yNode) -> Patterns {
     use A11yRole::*;
@@ -1293,6 +1306,44 @@ mod tests {
             ..leaf(A11yRole::Text, "abc")
         };
         assert_eq!(format_bounds(&one), vec![0, 3]);
+    }
+
+    #[test]
+    fn a_provider_of_an_earlier_tree_reads_its_node_where_it_is_now() {
+        let row = |identity, name: &str, on| A11yNode {
+            identity,
+            checked: Some(on),
+            ..leaf(A11yRole::CheckBox, name)
+        };
+        let list = |rows| A11yNode {
+            children: vec![A11yNode {
+                identity: 5,
+                children: rows,
+                ..leaf(A11yRole::List, "")
+            }],
+            ..leaf(A11yRole::Window, "")
+        };
+        // A client got "Wrap"'s provider from this tree, at [0, 1].
+        let built = list(vec![row(10, "Bold", false), row(11, "Wrap", true)]);
+        let wrap = built.at_path(&[0, 1]).unwrap().identity;
+        // Since, a row came in above it and it was turned off.
+        let now = list(vec![
+            row(12, "Mono", true),
+            row(10, "Bold", false),
+            row(11, "Wrap", false),
+        ]);
+        let path = current_path(&now, wrap).expect("still there");
+        assert_eq!(path, [0, 2]);
+        let n = now.at_path(&path).unwrap();
+        assert_eq!((uia_name(&now, n).as_str(), toggle_state(n)), ("Wrap", 0));
+        // Its own place has its neighbour now, and its own tree what it was.
+        assert_eq!(now.at_path(&[0, 1]).unwrap().name, "Bold");
+        assert_eq!(toggle_state(built.at_path(&[0, 1]).unwrap()), 1);
+        // Deleted: nothing to read.
+        let gone = list(vec![row(12, "Mono", true), row(10, "Bold", false)]);
+        assert_eq!(current_path(&gone, wrap), None);
+        // The window is the window, whatever its first node.
+        assert_eq!(current_path(&now, built.root_identity()), Some(vec![]));
     }
 
     #[test]

@@ -414,12 +414,52 @@ struct Provider {
     source: Option<Box<A11yNode>>,
 }
 
-/// The node `p` was built from.
+/// `p`'s node as it is now: its provider's in the window's current tree
+/// (see [`current`]); `None` once it is gone.
 ///
 /// # Safety
 /// `p` is a provider of a live tree.
 unsafe fn node_of<'a>(p: *const Provider) -> Option<&'a A11yNode> {
-    unsafe { (*(*p).root).source.as_deref()?.at_path(&(*p).path) }
+    unsafe {
+        let q = current(p)?;
+        (*(*q).root).source.as_deref()?.at_path(&(*q).path)
+    }
+}
+
+/// The provider of `p`'s node in the window's current tree, which a read
+/// on `p` answers from: `p` while its tree is the current one, else the
+/// provider of its node's identity there (see `logic::current_path`). A
+/// client holding `p` across a change (a row inserted above it, a menu
+/// opening, which puts the window's content a level down) reads the node
+/// as it is now, not as the tree `p` was built from had it; `None` once
+/// the node is gone, and the read fails with `UIA_E_ELEMENTNOTAVAILABLE`
+/// rather than answering from the node now in its place.
+///
+/// # Safety
+/// `p` is a provider of a tree that is still alive.
+unsafe fn current(p: *const Provider) -> Option<*mut Provider> {
+    unsafe {
+        let own = (*p).root;
+        let live = live_root(own);
+        if live == own {
+            return Some(p as *mut Provider);
+        }
+        let path = logic::current_path((*live).source.as_deref()?, (*p).identity)?;
+        let q = grid::provider_under(live, &path);
+        (!q.is_null()).then_some(q)
+    }
+}
+
+/// What a read on `p` with no answer fails with: `UIA_E_ELEMENTNOTAVAILABLE`
+/// once its node is gone, else `E_FAIL` (the node has no such state).
+///
+/// # Safety
+/// `p` is a provider of a tree that is still alive.
+unsafe fn missing(p: *const Provider) -> Hresult {
+    match unsafe { current(p) } {
+        Some(_) => E_FAIL,
+        None => UIA_E_ELEMENTNOTAVAILABLE,
+    }
 }
 
 /// The window's current tree (the one handed over last, which a client
@@ -718,9 +758,15 @@ unsafe extern "system" fn get_pattern_provider(
 ) -> Hresult {
     unsafe {
         let p = this as *mut Provider;
-        let has = (*p).patterns;
+        // Which patterns it has now (its own interfaces answer from its
+        // node where it is now too).
+        let Some(q) = current(p) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        let has = (*q).patterns;
         let iface: *mut c_void = match pattern {
-            UIA_InvokePatternId if (*p).invokable && !(*p).hwnd.is_null() => {
+            UIA_InvokePatternId if (*q).invokable && !(*q).hwnd.is_null() => {
                 &raw mut (*p).invoke_vtable as *mut c_void
             }
             UIA_ValuePatternId if has.value => &raw mut (*p).value_vtable as *mut c_void,
@@ -735,12 +781,12 @@ unsafe extern "system" fn get_pattern_provider(
                 &raw mut (*p).expand_vtable as *mut c_void
             }
             UIA_ScrollPatternId if has.scroll => &raw mut (*p).scroll_vtable as *mut c_void,
-            UIA_ScrollItemPatternId if (*p).scroll_item => {
+            UIA_ScrollItemPatternId if (*q).scroll_item => {
                 &raw mut (*p).scroll_item_vtable as *mut c_void
             }
             UIA_TextPatternId if has.text => &raw mut (*p).text_vtable as *mut c_void,
             scroll_bar::UIA_RangeValuePatternId
-                if node_of(p).is_some_and(|n| n.scroll_bar.is_some()) =>
+                if node_of(q).is_some_and(|n| n.scroll_bar.is_some()) =>
             {
                 &raw mut (*p).range_vtable as *mut c_void
             }
@@ -855,10 +901,12 @@ fn window_scale(hwnd: *mut c_void) -> f64 {
     }
 }
 
-/// `p`'s bounds as UIA reports them: screen pixels in a window, its logical
-/// bounds otherwise.
+/// `p`'s bounds as UIA reports them, where its node is now (see
+/// [`current`]; its last ones once it is gone): screen pixels in a window,
+/// its logical bounds otherwise.
 unsafe fn screen_rect(p: *const Provider) -> UiaRect {
     unsafe {
+        let p = current(p).unwrap_or(p as *mut Provider);
         let (x, y, w, h) = (*p).bounds;
         let hwnd = (*p).hwnd;
         if hwnd.is_null() {
@@ -887,7 +935,11 @@ unsafe extern "system" fn get_property_value(
     ret: *mut Variant,
 ) -> Hresult {
     unsafe {
-        let p = this as *mut Provider;
+        // Its node as it is now, where it is now.
+        let Some(p) = current(this as *mut Provider) else {
+            *ret = Variant::empty();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let mut v = Variant::empty();
         match property_id {
             UIA_ControlTypePropertyId => {
@@ -995,7 +1047,11 @@ unsafe extern "system" fn navigate(
     ret: *mut *mut c_void,
 ) -> Hresult {
     unsafe {
-        let p = fragment_owner(this);
+        // From its node where it is now, among the nodes around it now.
+        let Some(p) = current(fragment_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         // A window's root answers with its current tree's children: a client
         // keeps the root it got first while the app rebuilds the tree.
         let live = if (*p).parent.is_null() {
@@ -1081,7 +1137,17 @@ unsafe extern "system" fn get_runtime_id(this: *mut c_void, ret: *mut *mut c_voi
 
 unsafe extern "system" fn get_bounding_rectangle(this: *mut c_void, ret: *mut UiaRect) -> Hresult {
     unsafe {
-        *ret = screen_rect(fragment_owner(this));
+        let p = fragment_owner(this);
+        if current(p).is_none() {
+            *ret = UiaRect {
+                left: 0.0,
+                top: 0.0,
+                width: 0.0,
+                height: 0.0,
+            };
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        }
+        *ret = screen_rect(p);
     }
     S_OK
 }

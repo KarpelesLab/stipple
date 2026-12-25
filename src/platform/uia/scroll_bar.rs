@@ -142,8 +142,9 @@ unsafe fn double(
         if ret.is_null() {
             return E_POINTER;
         }
-        let Some((_, s)) = bar_of(range_owner(this)) else {
-            return E_FAIL;
+        let p = range_owner(this);
+        let Some((_, s)) = bar_of(p) else {
+            return missing(p);
         };
         *ret = pick(range(&s));
         S_OK
@@ -165,9 +166,12 @@ unsafe extern "system" fn get_large_change(this: *mut c_void, r: *mut f64) -> Hr
 unsafe extern "system" fn get_small_change(this: *mut c_void, r: *mut f64) -> Hresult {
     unsafe { double(this, r, |r| r.4) }
 }
-unsafe extern "system" fn get_is_read_only(_this: *mut c_void, r: *mut i32) -> Hresult {
+unsafe extern "system" fn get_is_read_only(this: *mut c_void, r: *mut i32) -> Hresult {
     if r.is_null() {
         return E_POINTER;
+    }
+    if unsafe { current(range_owner(this)) }.is_none() {
+        return UIA_E_ELEMENTNOTAVAILABLE;
     }
     unsafe { *r = 0 };
     S_OK

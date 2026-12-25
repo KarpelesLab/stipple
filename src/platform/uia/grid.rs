@@ -295,9 +295,10 @@ unsafe fn range_number(
     pick: fn((f64, f64, f64, f64, f64)) -> f64,
 ) -> Hresult {
     unsafe {
-        match node_of(range_owner(this)).and_then(logic::range_numbers) {
+        let p = range_owner(this);
+        match node_of(p).and_then(logic::range_numbers) {
             Some(nums) => put_f64(ret, pick(nums)),
-            None => E_FAIL,
+            None => missing(p),
         }
     }
 }
@@ -327,8 +328,10 @@ unsafe extern "system" fn range_get_is_read_only(this: *mut c_void, ret: *mut i3
         if ret.is_null() {
             return E_POINTER;
         }
-        let ro = node_of(range_owner(this)).is_none_or(|n| !n.range_settable());
-        *ret = i32::from(ro);
+        let Some(n) = node_of(range_owner(this)) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        *ret = i32::from(!n.range_settable());
     }
     S_OK
 }
@@ -381,7 +384,10 @@ unsafe extern "system" fn grid_get_item(
             return E_POINTER;
         }
         *ret = core::ptr::null_mut();
-        let p = grid_owner(this);
+        // The table and its cells as they are now.
+        let Some(p) = current(grid_owner(this)) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let Some(n) = node_of(p) else {
             return E_FAIL;
         };
@@ -400,21 +406,33 @@ unsafe extern "system" fn grid_get_item(
     S_OK
 }
 
-/// The table's `(rows, columns)`.
-unsafe fn table_size(p: *mut Provider) -> (i32, i32) {
+/// The table's `(rows, columns)` as it is now; `None` once it is gone.
+unsafe fn table_size(p: *mut Provider) -> Option<(i32, i32)> {
     unsafe {
-        node_of(p)
-            .and_then(|n| n.table)
-            .map_or((0, 0), |t| (t.rows as i32, t.columns as i32))
+        let n = node_of(p)?;
+        Some(
+            n.table
+                .map_or((0, 0), |t| (t.rows as i32, t.columns as i32)),
+        )
     }
 }
 
 unsafe extern "system" fn grid_get_row_count(this: *mut c_void, ret: *mut i32) -> Hresult {
-    unsafe { put_i32(ret, table_size(grid_owner(this)).0) }
+    unsafe {
+        match table_size(grid_owner(this)) {
+            Some((rows, _)) => put_i32(ret, rows),
+            None => UIA_E_ELEMENTNOTAVAILABLE,
+        }
+    }
 }
 
 unsafe extern "system" fn grid_get_column_count(this: *mut c_void, ret: *mut i32) -> Hresult {
-    unsafe { put_i32(ret, table_size(grid_owner(this)).1) }
+    unsafe {
+        match table_size(grid_owner(this)) {
+            Some((_, columns)) => put_i32(ret, columns),
+            None => UIA_E_ELEMENTNOTAVAILABLE,
+        }
+    }
 }
 
 pub(super) static GRID_VTBL: GridVtbl = GridVtbl {
@@ -462,24 +480,31 @@ unsafe fn cell_at(p: *mut Provider) -> Option<(i32, i32)> {
 
 unsafe extern "system" fn item_get_row(this: *mut c_void, ret: *mut i32) -> Hresult {
     unsafe {
-        match cell_at(grid_item_owner(this)) {
+        let p = grid_item_owner(this);
+        match cell_at(p) {
             Some((r, _)) => put_i32(ret, r),
-            None => E_FAIL,
+            None => missing(p),
         }
     }
 }
 
 unsafe extern "system" fn item_get_column(this: *mut c_void, ret: *mut i32) -> Hresult {
     unsafe {
-        match cell_at(grid_item_owner(this)) {
+        let p = grid_item_owner(this);
+        match cell_at(p) {
             Some((_, c)) => put_i32(ret, c),
-            None => E_FAIL,
+            None => missing(p),
         }
     }
 }
 
-unsafe extern "system" fn item_get_span(_this: *mut c_void, ret: *mut i32) -> Hresult {
-    unsafe { put_i32(ret, 1) }
+unsafe extern "system" fn item_get_span(this: *mut c_void, ret: *mut i32) -> Hresult {
+    unsafe {
+        if current(grid_item_owner(this)).is_none() {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        }
+        put_i32(ret, 1)
+    }
 }
 
 unsafe extern "system" fn item_get_containing_grid(
@@ -490,7 +515,12 @@ unsafe extern "system" fn item_get_containing_grid(
         if ret.is_null() {
             return E_POINTER;
         }
-        yield_provider(table_of(grid_item_owner(this)), simple_of, ret);
+        // The table it is in now.
+        let Some(p) = current(grid_item_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        yield_provider(table_of(p), simple_of, ret);
     }
     S_OK
 }
@@ -548,7 +578,12 @@ unsafe extern "system" fn table_get_column_headers(
         if ret.is_null() {
             return E_POINTER;
         }
-        *ret = provider_array(&headers(table_owner(this), None));
+        // The headers as they are now.
+        let Some(p) = current(table_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
+        *ret = provider_array(&headers(p, None));
     }
     S_OK
 }
@@ -598,7 +633,10 @@ unsafe extern "system" fn item_get_column_headers(
         if ret.is_null() {
             return E_POINTER;
         }
-        let p = table_item_owner(this);
+        let Some(p) = current(table_item_owner(this)) else {
+            *ret = core::ptr::null_mut();
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let items = match node_of(p) {
             Some(n) if n.role == A11yRole::Cell => {
                 let column = n.cell.map(|c| c.column);
