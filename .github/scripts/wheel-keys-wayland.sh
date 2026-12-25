@@ -28,8 +28,10 @@
 #
 # Runs under a headless sway already up (WAYLAND_DISPLAY, SWAYSOCK) whose
 # config floats every window at the top-left with no border (as the X11
-# jobs' windows sit at the root's), on a 1024x768 output; positions are the
-# X11 jobs', from the window's content as sway's tree has it. Needs wtype,
+# jobs' windows sit at the root's), on a 1024x768 output; a window sway
+# configured at another size first is resized to the X11 jobs' size.
+# Positions are the X11 jobs', from the window's content as sway's tree has
+# it. Needs wtype,
 # grim, ImageMagick and python3. OUT_DIR as elsewhere. Exits 1, with ::error::
 # lines, if a check fails.
 set -uo pipefail
@@ -109,9 +111,9 @@ def walk(n):
 walk(json.load(sys.stdin))
 sys.exit(1)' "$1"
 }
-run_app() { # name, arguments...
-  local name=$1 geom=""
-  shift
+run_app() { # name, its content's width and height, arguments...
+  local name=$1 want="$2 $3" geom=""
+  shift 3
   log="$out/wk-$name.log"
   STIPPLE_WAYLAND_DEBUG=1 "$bin/$name" "$@" > "$log" 2> "$out/wk-$name.err.log" &
   pid=$!
@@ -126,6 +128,15 @@ run_app() { # name, arguments...
   sleep 2   # floated and moved by the config's rule, drawn
   geom=$(geometry "$pid")
   read -r X Y W H <<< "$geom"
+  if [ "$W $H" != "$want" ]; then
+    # Configured at the tiled size before the rule floated it: the size the
+    # X11 jobs' window has, at the top-left.
+    echo "$name: ${W}x$H, resizing to ${want/ /x}"
+    swaymsg "[pid=$pid] floating enable, resize set width ${want% *} px height ${want#* } px, move absolute position 0 0"
+    sleep 1.5
+    geom=$(geometry "$pid")
+    read -r X Y W H <<< "$geom"
+  fi
   echo "$name: content at ($X, $Y), ${W}x$H"
 }
 stop_app() {
@@ -166,7 +177,7 @@ settle() { # until two shots half a second apart match
 start_pointer || exit 1
 
 # --- pointerdemo: wheel notches, a finger's pixels, a pointer coming back --
-if run_app pointerdemo; then
+if run_app pointerdemo 400 300; then
   ptr move $(at 200 150)
   ptr move $(at 201 150)
   ptr wheel v 1
@@ -202,7 +213,7 @@ if run_app pointerdemo; then
 fi
 
 # --- scrolldemo: the wheel over the list (visual-scroll) -------------------
-if run_app scrolldemo; then
+if run_app scrolldemo 420 360; then
   shot wl-scroll-before
   ptr move $(at 210 200)
   sleep 0.5
@@ -223,7 +234,7 @@ if run_app scrolldemo; then
 fi
 
 # --- tabledemo: the wheel and the sideways wheel (visual-table) ------------
-if run_app tabledemo; then
+if run_app tabledemo 900 560; then
   shot wl-table
   ptr move $(at 250 300)
   sleep 0.5
@@ -249,7 +260,7 @@ if run_app tabledemo; then
 fi
 
 # --- rawkeys: modifiers, and the menu's shortcut first ---------------------
-if run_app rawkeys; then
+if run_app rawkeys 800 440; then
   wtype -s 500 -d 120 -k Tab -M shift -k Tab -m shift -M ctrl -M shift -k t -m shift -m ctrl \
     -M ctrl -k t -m ctrl 2>> "$out/wtype.log"
   sleep 1
@@ -266,7 +277,7 @@ if run_app rawkeys; then
 fi
 
 # --- clipboarddemo: Shift-select, Ctrl+A -----------------------------------
-if run_app clipboarddemo; then
+if run_app clipboarddemo 640 240; then
   wtype -s 500 -d 120 -k Tab -k End -M shift -k Left -k Left -m shift -- X 2>> "$out/wtype.log"
   expect '^field: ClX$' "Shift+Left twice selected two characters, which X replaced"
   wtype -s 500 -d 120 -M shift -k Home -m shift -- Z 2>> "$out/wtype.log"
