@@ -5398,18 +5398,25 @@ fn menu_key_of(code: KeyCode, rtl: bool) -> Option<crate::widgets::menus::MenuKe
 /// selection-extending motions; Ctrl/Cmd+A selects all; Ctrl/Cmd+Z undoes and
 /// Ctrl+Y or Ctrl/Cmd+Shift+Z redoes. The word modifier (Ctrl, or Alt on macOS
 /// and in a browser on an Apple host) makes Left/Right move by word and
-/// Backspace/Delete delete a word.
+/// Backspace/Delete delete a word; there, Cmd+Left/Right go to the line's
+/// start and end, as Home and End do.
 fn map_key(code: KeyCode, modifiers: Modifiers) -> Option<KeyInput> {
     map_key_for(code, modifiers, crate::platform::apple_keys())
 }
 
 /// [`map_key`] with the platform convention explicit, so both can be tested:
-/// on macOS (`mac`) the word modifier is Alt (Option), elsewhere Ctrl.
+/// on macOS (`mac`) the word modifier is Alt (Option) and Cmd+Left/Right
+/// are Home and End; elsewhere the word modifier is Ctrl.
 fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInput> {
     let shift = modifiers.shift;
     let command = modifiers.ctrl || modifiers.meta;
     let word = if mac { modifiers.alt } else { modifiers.ctrl };
+    let line = mac && modifiers.meta;
     Some(match code {
+        KeyCode::ArrowLeft if line && shift => KeyInput::SelectHome,
+        KeyCode::ArrowLeft if line => KeyInput::Home,
+        KeyCode::ArrowRight if line && shift => KeyInput::SelectEnd,
+        KeyCode::ArrowRight if line => KeyInput::End,
         KeyCode::Backspace if word => KeyInput::DeleteWordBackward,
         KeyCode::Backspace => KeyInput::Backspace,
         KeyCode::Delete if word => KeyInput::DeleteWordForward,
@@ -6446,8 +6453,28 @@ mod tests {
                 assert_eq!(map_key(KeyCode::Char(c), Modifiers::META), Some(input));
             }
         });
-        // Elsewhere: Ctrl moves by word and Ctrl+Y redoes.
+        // Cmd+Left/Right go to the line's ends there, as Home and End do.
+        with_apple_keys(true, || {
+            let cmd = Modifiers::META;
+            assert_eq!(map_key(KeyCode::ArrowLeft, cmd), Some(KeyInput::Home));
+            assert_eq!(map_key(KeyCode::ArrowRight, cmd), Some(KeyInput::End));
+            let cmd_shift = cmd | Modifiers::SHIFT;
+            assert_eq!(
+                map_key(KeyCode::ArrowLeft, cmd_shift),
+                Some(KeyInput::SelectHome)
+            );
+            assert_eq!(
+                map_key(KeyCode::ArrowRight, cmd_shift),
+                Some(KeyInput::SelectEnd)
+            );
+        });
+        // Elsewhere: Ctrl moves by word and Ctrl+Y redoes, and the logo key
+        // and an arrow is a plain motion.
         with_apple_keys(false, || {
+            assert_eq!(
+                map_key(KeyCode::ArrowLeft, Modifiers::META),
+                Some(KeyInput::Left)
+            );
             assert_eq!(map_key(KeyCode::ArrowLeft, ctrl), Some(KeyInput::WordLeft));
             assert_eq!(map_key(KeyCode::ArrowLeft, alt), Some(KeyInput::Left));
             assert_eq!(map_key(KeyCode::Char('y'), ctrl), Some(KeyInput::Redo));
