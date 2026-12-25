@@ -240,7 +240,11 @@ class Page:
         self.press(x, y)
         self.release(x, y)
 
-    # The keyboard: the modifiers go down first and up last, as typed.
+    # The keyboard: the modifiers go down first and up last, as typed. No
+    # nativeVirtualKeyCode, as puppeteer sends none: with one, DevTools makes
+    # an OS key event of it and offers the key to the browser first. On Linux
+    # that code is an X keycode (67, C's, is F1 there; 86, V's, the keypad's
+    # +), and the browser kept Ctrl+C and Ctrl+V: the page never saw them.
     def key(self, name, *mods, press_modifiers=True):
         held = 0
         for m in mods:
@@ -248,7 +252,7 @@ class Page:
             key, code, vk = MOD_KEYS[m]
             if press_modifiers:
                 self.dt.call("Input.dispatchKeyEvent", type="rawKeyDown", key=key, code=code,
-                             windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, modifiers=held, location=1)
+                             windowsVirtualKeyCode=vk, modifiers=held, location=1)
         if name in NAMED:
             code, vk = NAMED[name]
             text = None
@@ -257,7 +261,7 @@ class Page:
             vk = ord(name.upper())
             text = name if not {"ctrl", "meta", "alt"} & set(mods) else None
         down = {"type": "keyDown" if text else "rawKeyDown", "key": name, "code": code,
-                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": held}
+                "windowsVirtualKeyCode": vk, "modifiers": held}
         if text:
             down["text"] = down["unmodifiedText"] = text
         command = next((c for (m, k), c in COMMANDS.items() if m in mods and k == name), None)
@@ -265,12 +269,12 @@ class Page:
             down["commands"] = [command]
         self.dt.call("Input.dispatchKeyEvent", **down)
         self.dt.call("Input.dispatchKeyEvent", type="keyUp", key=name, code=code,
-                     windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, modifiers=held)
+                     windowsVirtualKeyCode=vk, modifiers=held)
         for m in reversed(mods if press_modifiers else ()):
             held &= ~MOD_BITS[m]
             key, code, vk = MOD_KEYS[m]
             self.dt.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=code,
-                         windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, modifiers=held, location=1)
+                         windowsVirtualKeyCode=vk, modifiers=held, location=1)
         time.sleep(0.15)
 
     def type(self, text):
