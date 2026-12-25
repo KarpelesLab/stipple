@@ -287,21 +287,42 @@ actions.
 
 | Platform | What a scroll bar is |
 | --- | --- |
-| Windows | a `ScrollBar` control with its `Orientation` and the `RangeValue` pattern (`Value` the offset, `Minimum` 0, `Maximum` the largest offset, `LargeChange` a page, `SmallChange` a line; `SetValue` scrolls) |
+| Windows | a `ScrollBar` control with its `Orientation` and the `RangeValue` pattern (`Value` the offset, `Minimum` 0, `Maximum` the largest offset, `LargeChange` a page, `SmallChange` a line; `SetValue` scrolls, a value outside the range is refused; a `RangeValue.Value` property change as it moves); its container is the pane with the Scroll pattern (above) |
 | macOS | the scroll area's `AXScrollBar` (above; settable), and an `AXScrollBar` with its `AXOrientation` and `AXValue` for a two-way area's horizontal bar |
 | iOS | left out: UIKit has no scroll bar elements |
-| Android | a node with its `RangeInfo` (a float range, 0 to the largest offset, at the offset) |
+| Android | a node with its `RangeInfo` (a float range, 0 to the largest offset, at the offset), set with `ACTION_SET_PROGRESS` and stepped a page with `ACTION_SCROLL_FORWARD` / `BACKWARD`, each offered only the ways it can go |
 | Linux | a scroll bar (`ROLE_SCROLL_BAR`) with the `HORIZONTAL` or `VERTICAL` state and `Value` (settable) |
 | Web | an ARIA `scrollbar` with `aria-orientation`, `aria-valuenow`, `aria-valuemin`, `aria-valuemax`, and `aria-controls` naming its container |
 
 Unit-tested: the AT-SPI role, states and `Value` (set too), the ARIA
-overlay's data, and App tests (`src/scroll_bar_more_tests.rs`) of the tree's
-bars and of setting one through the platform mirror. In CI the X11 probe
-set the bar to its maximum and saw the list reach the end. On macOS
-`axprobe` set the vertical bar's `AXValue` to 0.5 and read it back.
-The Windows UIA walk found both `ScrollBar` controls in `touchdemo`.
-It checks the roles, leaving the bars' range actions untested. Android's
-scroll bar is build-checked only.
+overlay's data, UIA's numbers for a bar, where its `SetValue` goes (a value
+outside the range refused) and the `RangeValue.Value` change a scroll
+plans; App tests of the tree's bars and of setting one through the platform
+mirror (`src/scroll_bar_more_tests.rs`), and of touchdemo's view under
+Windows', classic, overlay and touch bars: `SetValue`'s events to the
+maximum and to the middle scroll the list there, its rows move by as much,
+and the swaps raise the bar's Value and the list's Scroll percent
+(`src/uia_events_tests.rs`). In CI:
+
+- X11: the probe set the bar to its maximum and saw the list reach the end.
+- macOS: `axprobe` set the vertical bar's `AXValue` to 0.5 and read it back.
+- Windows: the UIA walk finds both `ScrollBar` controls in `touchdemo`
+  (required). The range actions are **on trial**, in a step allowed to fail
+  until it has passed on the runner (the maintainer then makes it
+  required): `uiademo --scroll-bars` drives the bars' RangeValue through
+  their COM interfaces in-process, and `uia-patterns.ps1 -ScrollBars` sets
+  `touchdemo`'s vertical bar to its maximum and to the middle through the
+  .NET client; each time the app must scroll the list there, `Value` read
+  it back, the list's `VerticalScrollPercent` follow, "Row 29" move on
+  screen by as much and a `RangeValue.Value` change come, and a value past
+  the end must be refused.
+- Android (API 34, required): `.github/a11y/android/test-scrollbar.sh`
+  has the probe's `Menu` service set androiddemo's list bar to its start,
+  its end and its middle with `ACTION_SET_PROGRESS`, then step it a page
+  back and forward; each time the app's offset, the bar's `RangeInfo` and
+  "Row 0"'s place on screen must agree, and the bar offer scroll forward
+  and backward only the ways it can go. It passed on a local API 34
+  emulator in every run before it was made required.
 
 ## Toasts
 
@@ -700,7 +721,8 @@ path Narrator, NVDA and JAWS use):
 with `--patterns` drives every pattern through the interface
 `GetPatternProvider` hands out (RangeValue on a slider and a progress bar,
 Grid, Table, GridItem and TableItem on a table, `LabeledBy`, and the text
-attributes too).
+attributes too); `--scroll-bars` does the same for scroll bars (on trial,
+see [Scroll bars](#scroll-bars)).
 
 `.github/scripts/uia-roles.ps1` also found the panes and scroll bars in
 `touchdemo` and checked the media browser's folder tree, "Music" item,
@@ -721,7 +743,9 @@ and the event is the provider's own: the `ChildAdded`s of the layer and of
 the content's new node, raised from inside the window (a structure change
 raised by the root alone, the window's own element, wasn't seen reaching
 the client). .NET's client has no API for UIA's notification event, so that one
-is left to NVDA. It passes on the runner and is required.
+is left to NVDA. It passes on the runner and is required. A step of its own
+runs the script again with `-ScrollBars` for the scroll bars' range actions
+(on trial, see [Scroll bars](#scroll-bars)).
 
 **NVDA** (`screen-reader-windows`): `.github/scripts/nvda-windows.ps1`
 downloads a pinned NVDA release from nvaccess.org (checked against its
@@ -990,6 +1014,8 @@ and later, `ACTION_SHOW_ON_SCREEN` on a node inside a container that
 scrolls, which scrolls it into view), a slider's, progress bar's or number
 input's `RangeInfo` (a slider set with `ACTION_SET_PROGRESS` or stepped by
 scroll forward and backward, and `TYPE_VIEW_SELECTED` when it moved), a
+scroll bar's (its container's offset: set with `ACTION_SET_PROGRESS`, or
+stepped a page by scroll forward and backward), a
 table's `CollectionInfo` and its cells' `CollectionItemInfo` (and a list's,
 with each item's row: [positions in a set](#positions-in-a-set)), and the caption
 a control is labelled by (`setLabeledBy`). A click, focus or select presses
@@ -1045,6 +1071,10 @@ tapped the row, 26 a row next to it and 12 nothing; with the UI thread
 working it out, 60 of 60 tapped the row (and 60 of 60 where the row was
 still clipped by the list's edge and was brought into view first, against
 8 of 60 before).
+
+`test-scrollbar.sh` has the `Menu` service act on the list's scroll bar
+(see [Scroll bars](#scroll-bars)): `ACTION_SET_PROGRESS` to its start, end
+and middle, then a page back and forward; required on API 34.
 
 **TalkBack**: the Google APIs emulator images ship TalkBack from API 33 on
 (`/product/app/talkback`; the API 30 image doesn't), so on API 34

@@ -472,7 +472,10 @@ forward and backward on any scroll container whose content overflows
 (a page, as a wheel over it, sideways for a horizontal strip; each offered
 only while it can go that way), show on screen (`ACTION_SHOW_ON_SCREEN`,
 API 23 and later, on a node inside a container that scrolls: it is scrolled
-into view), set text (a press, select all, then type). A click, focus or
+into view), set text (a press, select all, then type). A scroll bar has its
+`RangeInfo` (its container's offset, 0 to the largest) and is set with
+`ACTION_SET_PROGRESS` (API 24 and later) or stepped a page with scroll
+forward and backward, each scrolling its container there. A click, focus or
 select on a node scrolled out of view scrolls it into view first and
 presses it there (`platform::access::reveal`). A press, not a finger: a list
 gliding from a fling takes it as a press of its row, where a finger would
