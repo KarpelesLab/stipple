@@ -2,13 +2,18 @@
 //! red on the left and blue on the right for half a second, then lime and
 //! yellow. `bars-mpeg2.mkv` (MPEG-2 in Matroska, closed GOPs, B-frames)
 //! decodes in software everywhere; `bars-h264.mp4` (H.264 Main with
-//! B-frames, in MP4) needs the platform's decoder: VideoToolbox, VA-API,
+//! B-frames, in MP4) through the platform's decoder: VideoToolbox, VA-API,
 //! Media Foundation or `MediaCodec`. A platform decoder that can't be
 //! opened (there's none; the GPU's driver refuses another one, as a busy
-//! one does) skips the H.264 tests, at the start or at a seek, which opens
+//! one does) skips those tests, at the start or at a seek, which opens
 //! VA-API's again; one that opens and decodes wrong fails them. With
 //! `STIPPLE_REQUIRE_VIDEO` set, the decoder must open (CI's Windows and
 //! Android runs).
+//!
+//! With the `h264`, `hevc` and `av1` features, that clip, `bars-hevc.mp4`
+//! (x265, Main with B-frames, `hvc1`) and `bars-av1.mp4` (SVT-AV1 in
+//! fragmented MP4, as CMAF segments are) decode in software everywhere,
+//! checked the same way.
 
 use super::player::Stream;
 use super::*;
@@ -18,6 +23,8 @@ use std::time::Instant;
 
 const MPEG2: &[u8] = include_bytes!("testdata/bars-mpeg2.mkv");
 const H264: &[u8] = include_bytes!("testdata/bars-h264.mp4");
+const HEVC: &[u8] = include_bytes!("testdata/bars-hevc.mp4");
+const AV1: &[u8] = include_bytes!("testdata/bars-av1.mp4");
 
 const RED: [u8; 3] = [255, 0, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
@@ -278,13 +285,77 @@ fn a_drop_with_no_time_left_still_takes_a_player_that_has_stopped() {
 }
 
 #[test]
-fn h264_needs_a_platform_decoder() {
-    match Video::open(H264, VideoOptions::new().hardware(false)) {
-        Err(VideoError::Unsupported(_)) => {}
-        other => panic!("{other:?}"),
-    }
+fn what_is_not_a_video_is_unsupported() {
     let not_video = Video::open(&b"not a video at all"[..], VideoOptions::new());
     assert!(matches!(not_video, Err(VideoError::Unsupported(_))));
+}
+
+/// Without its feature a codec has no software decoder, and says which
+/// feature brings it.
+#[test]
+fn a_codec_without_its_software_decoder_names_its_feature() {
+    for (clip, feature, built) in [
+        (H264, "h264", cfg!(feature = "h264")),
+        (HEVC, "hevc", cfg!(feature = "hevc")),
+        (AV1, "av1", cfg!(feature = "av1")),
+    ] {
+        match Video::open(clip, VideoOptions::new().hardware(false)) {
+            Ok(v) => {
+                assert!(built, "{feature} played without its feature");
+                assert_eq!(v.decoder(), "software");
+            }
+            Err(VideoError::Unsupported(why)) => {
+                assert!(!built, "{feature}: {why}");
+                assert!(why.contains(&format!("`{feature}` feature")), "{why}");
+            }
+            Err(e) => panic!("{feature}: {e}"),
+        }
+    }
+}
+
+/// A clip in software: every frame in presentation order at its time with
+/// the right colors, seeking; then a `Video` of it, played to the end.
+#[cfg(any(feature = "h264", feature = "hevc", feature = "av1"))]
+fn decodes_in_software(clip: &'static [u8]) {
+    let s = Stream::open(Source::Bytes(clip.into()), false).unwrap();
+    assert_eq!(s.decoder_name(), "software");
+    assert_eq!(s.size, PhysicalSize::new(160, 120));
+    check_bars_stream(s, |image| {
+        assert_eq!(image.size(), PhysicalSize::new(160, 120));
+    });
+    let video = Video::open(clip, VideoOptions::new().hardware(false)).unwrap();
+    assert_eq!(video.decoder(), "software");
+    plays_to_the_end_and_seeks(video);
+}
+
+#[cfg(feature = "h264")]
+#[test]
+fn h264_decodes_in_software() {
+    decodes_in_software(H264);
+}
+
+#[cfg(feature = "hevc")]
+#[test]
+fn hevc_decodes_in_software() {
+    decodes_in_software(HEVC);
+}
+
+#[cfg(feature = "av1")]
+#[test]
+fn av1_in_fragmented_mp4_decodes_in_software() {
+    decodes_in_software(AV1);
+}
+
+/// Where the platform has no decoder that opens, the software one takes
+/// the stream, `hardware` on or not.
+#[cfg(feature = "av1")]
+#[test]
+fn av1_falls_back_to_software_where_the_platform_has_no_decoder() {
+    let video = Video::open(AV1, VideoOptions::new()).unwrap();
+    // (Only VA-API decodes AV1 in hardware here, where the GPU has it.)
+    if video.decoder() != "VA-API" {
+        assert_eq!(video.decoder(), "software");
+    }
 }
 
 /// The platform's H.264 decoder here, and what it's called.
@@ -302,15 +373,25 @@ fn platform_decoder() -> Option<&'static str> {
     }
 }
 
+/// Whether a stream opened for the platform's decoder fell back to the
+/// software one (the `h264` feature's, where the platform's didn't open):
+/// the test skips, unless `STIPPLE_REQUIRE_VIDEO` says the platform's must
+/// open.
+fn fell_back(decoder: &str) -> bool {
+    if decoder == "software" && cfg!(feature = "h264") && may_skip() {
+        eprintln!("skipping: no platform decoder here (software took the stream)");
+        return true;
+    }
+    assert_eq!(Some(decoder), platform_decoder());
+    false
+}
+
 /// The H.264 clip opened with the platform's decoder; `None` (the test
 /// skips) where there's none, unless `STIPPLE_REQUIRE_VIDEO` says there
 /// must be.
 fn open_h264_stream() -> Option<Stream> {
     match Stream::open(Source::Bytes(H264.into()), true) {
-        Ok(s) => {
-            assert_eq!(Some(s.decoder_name()), platform_decoder());
-            Some(s)
-        }
+        Ok(s) => (!fell_back(s.decoder_name())).then_some(s),
         Err(VideoError::Unsupported(why)) if may_skip() => {
             // A Linux machine without VA-API (or whose driver won't start
             // another decoder just now), a Mac VM without the media engine,
@@ -324,7 +405,7 @@ fn open_h264_stream() -> Option<Stream> {
 
 /// The frame a seek to `at` shows; `None` (the test skips) where the seek
 /// had to open the decoder again (VA-API's starts afresh) and couldn't.
-fn seek_h264(s: &mut Stream, at: Duration) -> Option<super::player::Decoded> {
+fn seek_bars(s: &mut Stream, at: Duration) -> Option<super::player::Decoded> {
     match s.seek(at) {
         Ok(f) => Some(f.expect("a frame at a seek")),
         Err(VideoError::Unsupported(why)) if may_skip() => {
@@ -335,9 +416,9 @@ fn seek_h264(s: &mut Stream, at: Duration) -> Option<super::player::Decoded> {
     }
 }
 
-/// Every frame of the H.264 clip in presentation order, at its time, the
+/// Every frame of a `bars-*` clip in presentation order, at its time, the
 /// right colors (on the CPU), each checked by `each` too; then seeking.
-fn check_h264_stream(mut s: Stream, mut each: impl FnMut(&Arc<ExternalImage>)) {
+fn check_bars_stream(mut s: Stream, mut each: impl FnMut(&Arc<ExternalImage>)) {
     let mut times = Vec::new();
     while let Some(f) = s.next().unwrap() {
         each(&f.image);
@@ -350,18 +431,18 @@ fn check_h264_stream(mut s: Stream, mut each: impl FnMut(&Arc<ExternalImage>)) {
         times.push(f.time.as_millis());
     }
     assert_eq!(times, (0..10).map(|i| i * 100).collect::<Vec<_>>());
-    let Some(f) = seek_h264(&mut s, Duration::from_millis(600)) else {
+    let Some(f) = seek_bars(&mut s, Duration::from_millis(600)) else {
         return;
     };
     assert_eq!(f.time, Duration::from_millis(600));
     assert_halves(&on_cpu(&f.image), LIME, YELLOW, "after seeking");
-    let Some(f) = seek_h264(&mut s, Duration::from_millis(260)) else {
+    let Some(f) = seek_bars(&mut s, Duration::from_millis(260)) else {
         return;
     };
     assert_eq!(f.time, Duration::from_millis(300));
     assert_halves(&on_cpu(&f.image), RED, BLUE, "after seeking back");
     // Past the end: the last frame.
-    let Some(f) = seek_h264(&mut s, Duration::from_secs(5)) else {
+    let Some(f) = seek_bars(&mut s, Duration::from_secs(5)) else {
         return;
     };
     assert_eq!(f.time, Duration::from_millis(900));
@@ -374,7 +455,7 @@ fn check_h264_stream(mut s: Stream, mut each: impl FnMut(&Arc<ExternalImage>)) {
 #[test]
 fn h264_decodes_through_the_platform_decoder() {
     if let Some(s) = open_h264_stream() {
-        check_h264_stream(s, |_| {});
+        check_bars_stream(s, |_| {});
     }
 }
 
@@ -392,7 +473,9 @@ fn an_h264_video_plays_to_the_end_and_seeks() {
         }
         Err(e) => panic!("{e}"),
     };
-    assert_eq!(Some(video.decoder()), platform_decoder());
+    if fell_back(video.decoder()) {
+        return;
+    }
     plays_to_the_end_and_seeks(video);
 }
 
@@ -521,7 +604,7 @@ fn h264_decodes_through_videotoolbox_into_io_surfaces() {
     let Some(s) = open_h264_stream() else {
         return;
     };
-    check_h264_stream(s, |image| {
+    check_bars_stream(s, |image| {
         assert_eq!(image.format(), crate::render::ExternalFormat::Nv12);
         assert!(format!("{image:?}").contains("IOSurface"));
     });
@@ -581,4 +664,205 @@ fn metal_draws_videotoolbox_frames_without_a_copy() {
     crate::gpu::render_scene_scaled(&scene_of(&pixels), Color::BLACK, ScaleFactor::IDENTITY)
         .unwrap();
     assert_eq!(crate::gpu::stats().uploads, 1);
+}
+
+/// The clips `.github/scripts/video-clips.sh` makes with ffmpeg (and
+/// fdkaac), in the directory `STIPPLE_VIDEO_CLIPS` names, as its
+/// `clips.txt` lists them: H.264, HEVC (Main, Main 10) and AV1 at 720p and
+/// 1080p, in MP4 and fragmented MP4, decoded in software (every frame, its
+/// size and time; two of them against ffmpeg's own decode), and their AAC
+/// and HE-AAC sound (the rate, the channels, the length, the pitch) as a
+/// video plays it and as `Sound::decode` reads it. Every clip is tried and
+/// what failed is listed at the end. Run with `--release --ignored` (CI's
+/// software video job).
+#[test]
+#[ignore = "reads the clips CI makes with ffmpeg (STIPPLE_VIDEO_CLIPS)"]
+fn clips_made_by_ffmpeg_decode() {
+    let Some(dir) = std::env::var_os("STIPPLE_VIDEO_CLIPS") else {
+        eprintln!("skipping: STIPPLE_VIDEO_CLIPS names no directory of clips");
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let manifest = std::fs::read_to_string(dir.join("clips.txt")).expect("clips.txt");
+    let mut failed = Vec::new();
+    for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let num = |i: usize| -> f64 { f.get(i).and_then(|v| v.parse().ok()).unwrap_or(0.0) };
+        let path = dir.join(f.get(1).copied().unwrap_or(""));
+        let result = match f[0] {
+            "video" => clip_video(
+                &path,
+                (num(2) as u32, num(3) as u32),
+                num(4) as usize,
+                num(5),
+            ),
+            "audio" | "music" if !cfg!(feature = "audio") => {
+                Ok("skipped: the `audio` feature decodes AAC".into())
+            }
+            "audio" => clip_sound(
+                &path,
+                false,
+                (num(2) as u32, num(3) as u16),
+                (num(4), num(5)),
+            ),
+            "music" => clip_sound(
+                &path,
+                true,
+                (num(2) as u32, num(3) as u16),
+                (num(4), num(5)),
+            ),
+            other => Err(format!("unknown line kind {other}")),
+        };
+        match result {
+            Ok(said) => eprintln!("ok    {line}: {said}"),
+            Err(why) => {
+                eprintln!("FAIL  {line}: {why}");
+                failed.push(format!("{line}: {why}"));
+            }
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "{} failed:\n{}",
+        failed.len(),
+        failed.join("\n")
+    );
+}
+
+/// A clip's picture in software: `frames` frames of `size`, `fps` apart,
+/// the first and the middle one as ffmpeg decodes them.
+fn clip_video(
+    path: &std::path::Path,
+    size: (u32, u32),
+    frames: usize,
+    fps: f64,
+) -> Result<String, String> {
+    let mut s = Stream::open(Source::File(path.into()), false).map_err(|e| e.to_string())?;
+    if s.decoder_name() != "software" {
+        return Err(format!("decoded by {}", s.decoder_name()));
+    }
+    let want = PhysicalSize::new(size.0, size.1);
+    let start = Instant::now();
+    let (mut times, mut kept) = (Vec::new(), Vec::new());
+    while let Some(f) = s
+        .next()
+        .map_err(|e| format!("frame {}: {e}", times.len()))?
+    {
+        if f.image.size() != want {
+            return Err(format!("frame {} is {:?}", times.len(), f.image.size()));
+        }
+        if times.is_empty() || times.len() == frames / 2 {
+            kept.push((times.len(), f.image.clone()));
+        }
+        times.push(f.time);
+    }
+    let took = start.elapsed();
+    if times.len() != frames {
+        return Err(format!("{} frames, not {frames}", times.len()));
+    }
+    if !times.windows(2).all(|w| w[0] < w[1]) {
+        return Err(format!("times out of order: {times:?}"));
+    }
+    let span = (times[frames - 1] - times[0]).as_secs_f64();
+    let want_span = (frames - 1) as f64 / fps;
+    if (span - want_span).abs() > 0.5 / fps {
+        return Err(format!("the frames span {span:.3} s, not {want_span:.3} s"));
+    }
+    let mut diffs = Vec::new();
+    for (n, image) in kept {
+        let which = if n == 0 { "ref0" } else { "refmid" };
+        let name = format!("{}.{which}.rgb", path.display());
+        let reference = std::fs::read(&name).map_err(|e| format!("{name}: {e}"))?;
+        let ours = image.pixmap().ok_or("the frame has no pixels")?;
+        let (w, h) = (size.0 as usize, size.1 as usize);
+        if reference.len() != w * h * 3 {
+            return Err(format!("{name}: {} bytes", reference.len()));
+        }
+        let bytes = ours.as_bytes();
+        let stride = ours.stride();
+        let (mut sum, mut far) = (0u64, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                let a = &bytes[y * stride + x * 4..y * stride + x * 4 + 3];
+                let b = &reference[(y * w + x) * 3..(y * w + x) * 3 + 3];
+                let d = (0..3).map(|i| a[i].abs_diff(b[i]) as u64).max().unwrap();
+                sum += d;
+                far += usize::from(d > 48);
+            }
+        }
+        let mean = sum as f64 / (w * h) as f64;
+        let far = far as f64 / (w * h) as f64;
+        diffs.push(format!(
+            "frame {n} off ffmpeg's by {mean:.2} on average, {:.2}% by more than 48",
+            far * 100.0
+        ));
+        // (Chroma is upsampled by nearest sample here, bilinearly by
+        // ffmpeg: edges differ a little.)
+        if mean > 6.0 || far > 0.02 {
+            return Err(diffs.join("; "));
+        }
+    }
+    Ok(format!(
+        "{frames} frames in {:.2} s ({:.0} fps, {} threads at most); {}",
+        took.as_secs_f64(),
+        frames as f64 / took.as_secs_f64(),
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+        diffs.join("; ")
+    ))
+}
+
+/// A clip's sound, as a video plays it (`music` false: its audio track) or
+/// as `Sound::decode` reads the file: `want` rate and channels, about
+/// `secs` long (within `tolerance`), a 440 Hz tone in each channel.
+#[cfg(feature = "audio")]
+fn clip_sound(
+    path: &std::path::Path,
+    music: bool,
+    want: (u32, u16),
+    (secs, tolerance): (f64, f64),
+) -> Result<String, String> {
+    use crate::audio::PcmStream;
+    let (samples, channels, rate) = if music {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let s = crate::audio::Sound::decode(&bytes).map_err(|e| e.to_string())?;
+        (s.samples().to_vec(), s.channels(), s.rate())
+    } else {
+        let mut s = super::sound::TrackStream::open(&Source::File(path.into()), Duration::ZERO)?;
+        let mut out = Vec::new();
+        while let Some(chunk) = s.next_chunk().map_err(|e| e.to_string())? {
+            out.extend(chunk);
+        }
+        (out, s.channels(), s.rate())
+    };
+    if (rate, channels) != want {
+        return Err(format!("{rate} Hz, {channels} channels"));
+    }
+    let ch = usize::from(channels);
+    let len = samples.len() as f64 / ch as f64 / f64::from(rate);
+    if (len - secs).abs() > tolerance {
+        return Err(format!("{len:.3} s of sound"));
+    }
+    let mut said = format!("{len:.3} s");
+    for c in 0..ch {
+        let one: Vec<f32> = samples.iter().skip(c).step_by(ch).copied().collect();
+        let mid = &one[one.len() / 4..one.len() * 3 / 4];
+        let peak = mid.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let ups = mid.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        let hz = ups as f64 / (mid.len() as f64 / f64::from(rate));
+        said += &format!(", channel {c}: {hz:.0} Hz, peak {peak:.3}");
+        if peak < 0.05 || (hz - 440.0).abs() > 440.0 * 0.03 {
+            return Err(said);
+        }
+    }
+    Ok(said)
+}
+
+#[cfg(not(feature = "audio"))]
+fn clip_sound(
+    _: &std::path::Path,
+    _: bool,
+    _: (u32, u16),
+    _: (f64, f64),
+) -> Result<String, String> {
+    unreachable!("skipped above")
 }

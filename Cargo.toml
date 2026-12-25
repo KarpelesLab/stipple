@@ -61,6 +61,14 @@ video = [
     "dep:oxideav-mpeg12video",
     "dep:oxideav-vaapi",
 ]
+# oxideav's pure-Rust decoders for one codec each, used where the platform's
+# decoder is missing or refuses the stream, and for everything with
+# `VideoOptions::hardware(false)`: on Linux without VA-API, AV1 on the
+# systems whose decoders Stipple doesn't drive for it. Each implies `video`
+# and is a feature of its own because each is a large crate to compile.
+h264 = ["video", "dep:oxideav-h264"]
+hevc = ["video", "dep:oxideav-h265"]
+av1 = ["video", "dep:oxideav-av1"]
 
 # --- oxideav media stack (the one sanctioned heavy dependency) ---
 # Pure-Rust content rendering: scene graph, CPU rasterizer, font shaping,
@@ -144,6 +152,11 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 # the web plays video through the browser).
 oxideav-mkv = { version = "0.0.12", optional = true }
 oxideav-mpeg12video = { version = "0.0.14", optional = true }
+# The software decoders of the `h264`, `hevc` and `av1` features. AV1's
+# encoder half is left out.
+oxideav-h264 = { version = "0.2.1", optional = true }
+oxideav-h265 = { version = "0.0.20", optional = true }
+oxideav-av1 = { version = "0.1.25", optional = true, default-features = false, features = ["decoder", "registry"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

@@ -1,7 +1,8 @@
 //! The native player: a thread per video that demuxes the file (oxideav's
 //! MP4 and Matroska demuxers), feeds the video stream's packets to a
-//! decoder (VideoToolbox, VA-API, Media Foundation, `MediaCodec`, or
-//! oxideav's MPEG-1/2 software decoder),
+//! decoder (VideoToolbox, VA-API, Media Foundation, `MediaCodec`, or one
+//! of oxideav's software decoders: MPEG-1/2, and with their features
+//! H.264, HEVC and AV1),
 //! puts the frames back in presentation order and shows each when its time
 //! comes, waking the views that draw it. The time is the sound's while the
 //! file's audio track plays (what the output has played of it: see
@@ -56,6 +57,12 @@ pub(super) fn context() -> &'static RuntimeContext {
         oxideav_mp4::register(&mut ctx);
         oxideav_mkv::register(&mut ctx);
         oxideav_mpeg12video::register(&mut ctx);
+        #[cfg(feature = "h264")]
+        oxideav_h264::register(&mut ctx);
+        #[cfg(feature = "hevc")]
+        oxideav_h265::register(&mut ctx);
+        #[cfg(feature = "av1")]
+        oxideav_av1::register(&mut ctx);
         ctx
     })
 }
@@ -125,7 +132,10 @@ pub(super) fn to_ticks(t: Duration, tb: TimeBase) -> i64 {
 }
 
 /// The decoder for `params`: the platform's hardware one where it takes
-/// the codec (and `hardware` allows), else a software one.
+/// the codec (and `hardware` allows), else a software one where this
+/// build has one: when the platform has no decoder for the codec, when its
+/// decoder can't be opened or refuses the stream (a profile it doesn't
+/// do, no device), and with `hardware` off.
 fn make_decoder(
     params: &CodecParameters,
     hardware: bool,
@@ -135,7 +145,7 @@ fn make_decoder(
     // No hardware decoder in static fullrust builds (VA-API is loaded by
     // oxideav-vaapi, through the C library).
     #[cfg_attr(target_os = "fullrust", allow(unused_mut))]
-    let mut why = None;
+    let mut why: Option<VideoError> = None;
     if hardware {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if matches!(codec, "h264" | "hevc" | "h265") {
@@ -145,7 +155,7 @@ fn make_decoder(
             }
         }
         #[cfg(target_os = "linux")]
-        if codec == "h264" {
+        if matches!(codec, "h264" | "hevc" | "h265" | "av1") {
             match super::vaapi::VaDecoder::new(params) {
                 Ok(d) => return Ok(Box::new(d)),
                 Err(e) => why = Some(e),
@@ -166,18 +176,23 @@ fn make_decoder(
             }
         }
     }
-    if matches!(codec, "mpeg1video" | "mpeg2video") {
+    if super::soft::decodes(codec) {
         return super::soft::SoftDecoder::new(params, frame_time).map(|d| Box::new(d) as _);
     }
-    Err(why.unwrap_or_else(|| {
-        VideoError::Unsupported(match codec {
-            "h264" | "hevc" | "h265" if !hardware => {
-                format!("{codec} has no software decoder; it needs hardware decoding")
-            }
-            "h264" | "hevc" | "h265" => format!("{codec} on this platform"),
-            other => format!("the {other} codec"),
-        })
-    }))
+    let feature = super::soft::feature_for(codec);
+    Err(match (why, feature) {
+        (None, None) => VideoError::Unsupported(format!("the {codec} codec")),
+        (None, Some(f)) if !hardware => {
+            VideoError::Unsupported(format!("{codec} in software needs stipple's `{f}` feature"))
+        }
+        (None, Some(f)) => VideoError::Unsupported(format!(
+            "{codec}: no decoder for it on this platform without stipple's `{f}` feature"
+        )),
+        (Some(VideoError::Unsupported(m)), Some(f)) => VideoError::Unsupported(format!(
+            "{m} (in software, {codec} needs stipple's `{f}` feature)"
+        )),
+        (Some(e), _) => e,
+    })
 }
 
 /// A video's file, decoded frame by frame in presentation order.
