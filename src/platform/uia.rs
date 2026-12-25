@@ -188,9 +188,6 @@ const IID_IInvokeProvider: Guid = Guid(
     [0xb4, 0xd3, 0xec, 0xcb, 0xe7, 0x75, 0x99, 0xa2],
 );
 
-/// Prepended to a fragment's runtime id so UIA namespaces it under this provider.
-const UiaAppendRuntimeId: i32 = 3;
-
 // VARIANT types.
 const VT_EMPTY: u16 = 0;
 const VT_I4: u16 = 3;
@@ -1096,19 +1093,19 @@ unsafe fn sibling(p: *mut Provider, offset: isize) -> *mut Provider {
     }
 }
 
-/// `p`'s runtime id: `[UiaAppendRuntimeId, high, low]`, the halves of its
-/// node's identity (UIA prepends the host's runtime id, so it need only be
-/// unique within our fragment).
+/// `p`'s runtime id, as `GetRuntimeId` gives it: `[UiaAppendRuntimeId,
+/// high, low]`, the halves of its node's identity (UIA prepends the host's
+/// runtime id, so it need only be unique within our fragment; see
+/// `logic::runtime_id`); `None` for a window's root, which takes its
+/// window's (UIA asks the host for it).
 ///
 /// # Safety
 /// `p` is a live provider.
-unsafe fn runtime_id(p: *const Provider) -> [i32; 3] {
-    let id = unsafe { (*p).identity };
-    [
-        UiaAppendRuntimeId,
-        (id >> 32) as u32 as i32,
-        id as u32 as i32,
-    ]
+unsafe fn runtime_id(p: *const Provider) -> Option<[i32; 3]> {
+    if unsafe { is_hosted_root(p) } {
+        return None;
+    }
+    Some(logic::runtime_id(unsafe { (*p).identity }))
 }
 
 unsafe extern "system" fn get_runtime_id(this: *mut c_void, ret: *mut *mut c_void) -> Hresult {
@@ -1116,13 +1113,12 @@ unsafe extern "system" fn get_runtime_id(this: *mut c_void, ret: *mut *mut c_voi
     unsafe {
         let p = fragment_owner(this);
         // A hosted root takes its window's runtime id.
-        if (*p).parent.is_null() && !(*p).hwnd.is_null() {
+        let Some(parts) = runtime_id(p) else {
             *ret = core::ptr::null_mut();
             return S_OK;
-        }
+        };
         // Its node's identity, in two halves: the same element in every
         // tree while the node lives (see `access::identity`).
-        let parts = runtime_id(p);
         let sa = SafeArrayCreateVector(VT_I4, 0, parts.len() as u32);
         if !sa.is_null() {
             for (i, v) in parts.iter().enumerate() {

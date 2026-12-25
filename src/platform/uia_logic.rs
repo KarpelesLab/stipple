@@ -669,6 +669,28 @@ pub(crate) enum Val {
     Str(String),
 }
 
+/// `UiaAppendRuntimeId`: a runtime id starting with it is its fragment's
+/// own, which UIA puts after its host's.
+pub(crate) const APPEND_RUNTIME_ID: i32 = 3;
+
+/// The runtime id of the element of node `identity` (below a window's
+/// root): `[UiaAppendRuntimeId, high, low]`, the halves of the identity, the
+/// same in every tree while the node lives. What its provider's
+/// `GetRuntimeId` gives, and what a `ChildRemoved` names the child that
+/// went by.
+pub(crate) fn runtime_id(identity: u64) -> [i32; 3] {
+    [
+        APPEND_RUNTIME_ID,
+        (identity >> 32) as u32 as i32,
+        identity as u32 as i32,
+    ]
+}
+
+/// More children than this coming in (or going) at once under one node are
+/// one bulk event on it rather than one event each (Microsoft puts the
+/// switch at two to five, so that a client isn't flooded).
+pub(crate) const BULK_OVER: usize = 3;
+
 /// One UIA event a tree swap raises, on the node at `path` of the new tree.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum UiaEvent {
@@ -681,6 +703,19 @@ pub(crate) enum UiaEvent {
     },
     /// `UiaRaiseStructureChangedEvent(ChildrenInvalidated)` on the parent.
     ChildrenInvalidated { path: Vec<usize> },
+    /// `UiaRaiseStructureChangedEvent(ChildAdded)` on the child that came
+    /// in: the one structure change UIA has its element raise, not its
+    /// container's.
+    ChildAdded { path: Vec<usize> },
+    /// `UiaRaiseStructureChangedEvent(ChildRemoved)` on the parent, with the
+    /// runtime id of the child that went, of node `identity`.
+    ChildRemoved { path: Vec<usize>, identity: u64 },
+    /// `UiaRaiseStructureChangedEvent(ChildrenBulkAdded)` on the parent:
+    /// more than [`BULK_OVER`] children came in at once.
+    ChildrenBulkAdded { path: Vec<usize> },
+    /// `UiaRaiseStructureChangedEvent(ChildrenBulkRemoved)` on the parent:
+    /// more than [`BULK_OVER`] went at once.
+    ChildrenBulkRemoved { path: Vec<usize> },
     /// `SelectionItem_ElementSelectedEvent`: the item became selected.
     ElementSelected { path: Vec<usize> },
     /// `UiaRaiseNotificationEvent`: an alert (a toast) to read out.
@@ -690,8 +725,34 @@ pub(crate) enum UiaEvent {
     Automation { path: Vec<usize>, id: i32 },
 }
 
+impl UiaEvent {
+    /// The path (in the new tree) of the node it is raised on.
+    pub(crate) fn path(&self) -> &[usize] {
+        match self {
+            UiaEvent::Property { path, .. }
+            | UiaEvent::ChildrenInvalidated { path }
+            | UiaEvent::ChildAdded { path }
+            | UiaEvent::ChildRemoved { path, .. }
+            | UiaEvent::ChildrenBulkAdded { path }
+            | UiaEvent::ChildrenBulkRemoved { path }
+            | UiaEvent::ElementSelected { path }
+            | UiaEvent::Notification { path, .. }
+            | UiaEvent::Automation { path, .. } => path,
+        }
+    }
+}
+
 /// The events going from `old` to `new` (the node pairs `changes` matches by
-/// place), then a notification for each alert (toast) that appeared.
+/// identity), then a notification for each alert (toast) that appeared.
+///
+/// Where a node's children changed, it raises `ChildrenInvalidated`, each
+/// child that came in raises `ChildAdded`, and the node a `ChildRemoved` for
+/// each child that went (one bulk event on it for more than [`BULK_OVER`]).
+/// A `ChildAdded` comes from the child itself, an element inside the
+/// window's fragment: a change of the root's children (a toast coming in
+/// puts the window's content a level down, under a new node, with the
+/// toast's layer beside it) is told by the elements that came in, not only
+/// by the root, which is the window's own element.
 pub(crate) fn events(old: &A11yNode, new: &A11yNode) -> Vec<UiaEvent> {
     let mut out = Vec::new();
     // A change's path is in `new`; the node it was is the one of its
@@ -764,6 +825,7 @@ pub(crate) fn events(old: &A11yNode, new: &A11yNode) -> Vec<UiaEvent> {
             }
             A11yChange::Children(p) => {
                 out.push(UiaEvent::ChildrenInvalidated { path: p.clone() });
+                out.extend(came_and_went(old, new, p));
             }
             A11yChange::TextSelection(p) => {
                 if new.at_path(p).is_some_and(|n| patterns(n).text) {
@@ -782,6 +844,57 @@ pub(crate) fn events(old: &A11yNode, new: &A11yNode) -> Vec<UiaEvent> {
     }
     for (path, text) in new_alerts(old, new) {
         out.push(UiaEvent::Notification { path, text });
+    }
+    out
+}
+
+/// The structure changes of the node at `path` of `new` whose children
+/// changed, beyond its `ChildrenInvalidated`: `ChildRemoved` on it for each
+/// child (by identity) its node in `old` had and it hasn't, then
+/// `ChildAdded` on each child it has that wasn't there; more than
+/// [`BULK_OVER`] either way is one `ChildrenBulkRemoved` or
+/// `ChildrenBulkAdded` on it. A child that moved here from elsewhere came
+/// in; one that only moved among its siblings, or turned another role,
+/// neither came nor went.
+fn came_and_went(old: &A11yNode, new: &A11yNode, path: &[usize]) -> Vec<UiaEvent> {
+    use std::collections::HashSet;
+    let mut out = Vec::new();
+    let (Some(id), Some(now)) = (new.identity_at(path), new.at_path(path)) else {
+        return out;
+    };
+    let Some(was) = old.path_of(id).and_then(|p| old.at_path(&p)) else {
+        return out;
+    };
+    let before: Vec<u64> = was.child_identities(id).collect();
+    let after: Vec<u64> = now.child_identities(id).collect();
+    let (had, has): (HashSet<u64>, HashSet<u64>) = (
+        before.iter().copied().collect(),
+        after.iter().copied().collect(),
+    );
+    let went: Vec<u64> = before.into_iter().filter(|c| !has.contains(c)).collect();
+    let came: Vec<usize> = (0..after.len())
+        .filter(|&i| !had.contains(&after[i]))
+        .collect();
+    if went.len() > BULK_OVER {
+        out.push(UiaEvent::ChildrenBulkRemoved {
+            path: path.to_vec(),
+        });
+    } else {
+        out.extend(went.into_iter().map(|identity| UiaEvent::ChildRemoved {
+            path: path.to_vec(),
+            identity,
+        }));
+    }
+    if came.len() > BULK_OVER {
+        out.push(UiaEvent::ChildrenBulkAdded {
+            path: path.to_vec(),
+        });
+    } else {
+        out.extend(came.into_iter().map(|i| {
+            let mut child = path.to_vec();
+            child.push(i);
+            UiaEvent::ChildAdded { path: child }
+        }));
     }
     out
 }
@@ -1088,6 +1201,8 @@ mod tests {
             events(&old, &new),
             vec![
                 UiaEvent::ChildrenInvalidated { path: vec![] },
+                // The alert came in.
+                UiaEvent::ChildAdded { path: vec![3] },
                 UiaEvent::Automation {
                     path: vec![0],
                     id: TEXT_CHANGED
@@ -1370,17 +1485,113 @@ mod tests {
         // By place, both rows would have been renamed and toggled.
         assert_eq!(
             events(&old, &new),
-            vec![UiaEvent::ChildrenInvalidated { path: vec![0] }]
+            vec![
+                UiaEvent::ChildrenInvalidated { path: vec![0] },
+                UiaEvent::ChildAdded { path: vec![0, 0] },
+            ]
         );
         // A moved row that toggled: its own old state, where it is now.
         let mut toggled = new.clone();
         toggled.children[0].children[2].checked = Some(false);
         let found = events(&old, &toggled);
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.len(), 3, "{found:?}");
         assert!(matches!(
-            &found[1],
+            &found[2],
             UiaEvent::Property { path, property: TOGGLE_STATE, old: Val::I4(1), new: Val::I4(0) }
                 if path == &[0, 2]
         ));
+    }
+
+    #[test]
+    fn children_that_come_in_are_added_by_themselves_and_those_that_go_by_their_container() {
+        let node = |identity, role, children| A11yNode {
+            identity,
+            children,
+            ..leaf(role, "")
+        };
+        let button = |identity| node(identity, A11yRole::Button, vec![]);
+        // A window's content, then a toast coming in: the content goes a
+        // level down, under a new node, with the toast's layer beside it.
+        let content = || vec![button(10), button(11), button(12), button(13), button(14)];
+        let old = node(0, A11yRole::Window, content());
+        let new = node(
+            0,
+            A11yRole::Window,
+            vec![
+                node(20, A11yRole::Group, content()),
+                node(
+                    21,
+                    A11yRole::Group,
+                    vec![node(22, A11yRole::Alert, vec![button(23)])],
+                ),
+            ],
+        );
+        let structure: Vec<UiaEvent> = events(&old, &new)
+            .into_iter()
+            .filter(|e| !matches!(e, UiaEvent::Notification { .. }))
+            .collect();
+        assert_eq!(
+            structure,
+            vec![
+                UiaEvent::ChildrenInvalidated { path: vec![] },
+                // Five went from the root: one event for them.
+                UiaEvent::ChildrenBulkRemoved { path: vec![] },
+                // The two that came in each say so themselves, from below
+                // the root: the content's new parent and the toast's layer.
+                UiaEvent::ChildAdded { path: vec![0] },
+                UiaEvent::ChildAdded { path: vec![1] },
+            ]
+        );
+
+        // A few going: the container names each by its identity.
+        let list = |rows: &[u64]| {
+            node(
+                0,
+                A11yRole::Window,
+                vec![node(
+                    5,
+                    A11yRole::List,
+                    rows.iter().map(|&r| button(r)).collect(),
+                )],
+            )
+        };
+        assert_eq!(
+            events(&list(&[1, 2, 3, 4]), &list(&[2, 4])),
+            vec![
+                UiaEvent::ChildrenInvalidated { path: vec![0] },
+                UiaEvent::ChildRemoved {
+                    path: vec![0],
+                    identity: 1
+                },
+                UiaEvent::ChildRemoved {
+                    path: vec![0],
+                    identity: 3
+                },
+            ]
+        );
+        // Many coming in at once: one bulk event on their container.
+        assert_eq!(
+            events(&list(&[1]), &list(&[1, 2, 3, 4, 5])),
+            vec![
+                UiaEvent::ChildrenInvalidated { path: vec![0] },
+                UiaEvent::ChildrenBulkAdded { path: vec![0] },
+            ]
+        );
+        // Moved among their siblings: none came or went.
+        assert_eq!(
+            events(&list(&[1, 2, 3]), &list(&[3, 1, 2])),
+            vec![UiaEvent::ChildrenInvalidated { path: vec![0] }]
+        );
+        // Each is raised on the node its path names in the new tree.
+        assert_eq!(UiaEvent::ChildAdded { path: vec![0, 2] }.path(), [0, 2]);
+    }
+
+    #[test]
+    fn a_runtime_id_is_the_identity_in_halves_after_the_append_marker() {
+        assert_eq!(
+            runtime_id(0x1234_5678_9abc_def0),
+            [APPEND_RUNTIME_ID, 0x1234_5678, 0x9abc_def0_u32 as i32]
+        );
+        assert_eq!(runtime_id(7), [3, 0, 7]);
     }
 }

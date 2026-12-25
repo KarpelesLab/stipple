@@ -1,7 +1,9 @@
 //! The UIA events a tree swap raises, beyond the focus change: property
 //! changes (a label's Name, a field's Value, a checkbox's ToggleState, an
 //! item's expanded and selected state, a container's scroll percent),
-//! `ChildrenInvalidated` structure changes where children came or went,
+//! structure changes where children came or went (`ChildrenInvalidated` on
+//! their container, `ChildAdded` on each that came in, `ChildRemoved` for
+//! each that went, or the bulk events for many),
 //! `SelectionItem_ElementSelected`, a text pattern's text-changed and
 //! text-selection-changed events, and a notification for each alert (a
 //! toast) that appeared, which Narrator and NVDA read out. What changed comes
@@ -12,8 +14,12 @@ use super::*;
 use crate::platform::uia_logic::{UiaEvent, Val};
 
 const UIA_SelectionItem_ElementSelectedEventId: i32 = 20012;
-/// `StructureChangeType_ChildrenInvalidated`.
+// `StructureChangeType` (uiautomationcore.h).
+const ChildAdded: i32 = 0;
+const ChildRemoved: i32 = 1;
 const ChildrenInvalidated: i32 = 2;
+const ChildrenBulkAdded: i32 = 3;
+const ChildrenBulkRemoved: i32 = 4;
 /// `NotificationKind_Other`: a toast isn't the outcome of a call.
 const NotificationKind_Other: i32 = 4;
 /// `NotificationProcessing_ImportantAll`: read every one, even while
@@ -77,14 +83,7 @@ pub(crate) fn plan_events(tree: &UiaTree, old: Option<&A11yNode>, new: &A11yNode
     let planned = logic::events(old, new)
         .into_iter()
         .filter_map(|e| {
-            let path = match &e {
-                UiaEvent::Property { path, .. }
-                | UiaEvent::ChildrenInvalidated { path }
-                | UiaEvent::ElementSelected { path }
-                | UiaEvent::Notification { path, .. }
-                | UiaEvent::Automation { path, .. } => path,
-            };
-            let p = tree.provider_at(path) as *mut Provider;
+            let p = tree.provider_at(e.path()) as *mut Provider;
             (!p.is_null()).then_some((p, e))
         })
         .collect();
@@ -121,6 +120,24 @@ pub(super) fn free(v: &Variant) {
     }
 }
 
+/// `UiaRaiseStructureChangedEvent` of `kind` on `provider`, with
+/// `runtime_id`: the removed child's for `ChildRemoved`, else the
+/// provider's own as its `GetRuntimeId` gives it, which is none for a
+/// window's root (its runtime id is its window's, which UIA gets from the
+/// host).
+///
+/// # Safety
+///
+/// `provider` is a provider of a live tree.
+unsafe fn raise_structure(provider: *mut c_void, kind: i32, runtime_id: Option<[i32; 3]>) {
+    let mut id = runtime_id.unwrap_or_default();
+    let (ptr, len) = match runtime_id {
+        Some(_) => (id.as_mut_ptr(), id.len() as i32),
+        None => (core::ptr::null_mut(), 0),
+    };
+    unsafe { UiaRaiseStructureChangedEvent(provider, kind, ptr, len) };
+}
+
 /// Raise `planned`, if a client listens. Call it once the tree they're on
 /// is the window's current one, on the window's thread, outside any borrow
 /// of the window's state (UIA may call the providers back from inside).
@@ -146,14 +163,20 @@ pub(crate) unsafe fn raise_planned(planned: PlannedEvents) {
                     free(&b);
                 }
                 UiaEvent::ChildrenInvalidated { .. } => {
-                    let mut id = runtime_id(p);
-                    let len = id.len() as i32;
-                    UiaRaiseStructureChangedEvent(
-                        simple,
-                        ChildrenInvalidated,
-                        id.as_mut_ptr(),
-                        len,
-                    );
+                    raise_structure(simple, ChildrenInvalidated, runtime_id(p));
+                }
+                // Raised by the child that came in, as UIA has it.
+                UiaEvent::ChildAdded { .. } => {
+                    raise_structure(simple, ChildAdded, runtime_id(p));
+                }
+                UiaEvent::ChildRemoved { identity, .. } => {
+                    raise_structure(simple, ChildRemoved, Some(logic::runtime_id(identity)));
+                }
+                UiaEvent::ChildrenBulkAdded { .. } => {
+                    raise_structure(simple, ChildrenBulkAdded, runtime_id(p));
+                }
+                UiaEvent::ChildrenBulkRemoved { .. } => {
+                    raise_structure(simple, ChildrenBulkRemoved, runtime_id(p));
                 }
                 UiaEvent::ElementSelected { .. } => {
                     UiaRaiseAutomationEvent(simple, UIA_SelectionItem_ElementSelectedEventId);
