@@ -26,7 +26,7 @@ use table::{TABLE, TABLE_CELL};
 mod table;
 
 const UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
-const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
+pub(super) const UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
 const UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
 const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 
@@ -402,7 +402,7 @@ fn app_name() -> String {
         .unwrap_or_else(|| "stipple".into())
 }
 
-fn ret(sig: &'static str, f: impl FnOnce(&mut Body)) -> Reply {
+pub(super) fn ret(sig: &'static str, f: impl FnOnce(&mut Body)) -> Reply {
     let mut b = Body::new();
     f(&mut b);
     Reply::Return(sig, b.0)

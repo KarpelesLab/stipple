@@ -29,7 +29,9 @@
 //! node's middle, handed to the UI thread through the loop's wake and
 //! delivered as pointer events, as UIA's Invoke does on Windows; where the
 //! node is, the UI thread works out as it takes the click, from the frame
-//! on screen then, by the node's identity: see `take_actions`), `Text` and
+//! on screen then, by the node's identity: see `take_actions`; the call
+//! waits a moment for that before it answers, so a node gone by then
+//! answers `false`: see [`await_taken`]), `Text` and
 //! `EditableText` (text fields, with their caret and selection, which a
 //! screen reader can move, delivered as
 //! [`Ime::SetSelection`](crate::platform::Ime::SetSelection)), and `Value`
@@ -65,7 +67,8 @@ use marshal::{Body, Value};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::time::Duration;
 
 /// The app's root object, where the registry expects it.
 pub(crate) const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -137,6 +140,12 @@ struct Bridge {
     /// What the UI thread is to deliver to a window: the actions a screen
     /// reader asked for.
     actions: Vec<(u64, Action)>,
+    /// The action of the call the bus thread is answering, which it waits
+    /// for the UI thread to take (its window and node; see
+    /// [`await_taken`]), and once taken, whether the node was in the
+    /// window's tree then.
+    awaited: Option<(u64, u64)>,
+    taken: Option<bool>,
 }
 
 /// An action a screen reader asked of a window's node, for the UI thread:
@@ -212,6 +221,8 @@ impl Bridge {
             app_id: 0,
             windows: Vec::new(),
             actions: Vec::new(),
+            awaited: None,
+            taken: None,
         }
     }
 
@@ -238,6 +249,9 @@ impl Bridge {
 }
 
 static BRIDGE: Mutex<Bridge> = Mutex::new(Bridge::new());
+/// Told when the UI thread took the actions it was woken for (see
+/// [`await_taken`]).
+static TAKEN: Condvar = Condvar::new();
 /// Sends on the accessibility bus, from either thread. `None` until connected.
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 
@@ -525,8 +539,13 @@ pub(crate) fn closed(id: WindowId) {
 /// one of the identity the screen reader named, wherever it is now (a row
 /// inserted above it leaves it its own): nothing when the tree no longer
 /// has it, rather than what is now in its place.
+///
+/// The call that asked for the action the bus thread waits on is told
+/// whether its node was there (see [`await_taken`]).
 fn take_actions(id: u64) -> Vec<Event> {
-    lock().take_actions(id)
+    let events = lock().take_actions(id);
+    TAKEN.notify_all();
+    events
 }
 
 impl Bridge {
@@ -536,19 +555,82 @@ impl Bridge {
             return Vec::new();
         }
         let win = self.windows.iter().find(|w| w.id == id);
+        let awaited = self.awaited;
+        let mut taken = None;
         let mut out = Vec::new();
         self.actions.retain(|(w, Action(node, op))| {
             if *w != id {
                 return true;
             }
-            let events = win.and_then(|win| {
-                let chain = win.chain_of(*node)?;
-                op.events(win.root.as_deref()?, &chain)
-            });
+            let found = win.and_then(|win| Some((win, win.chain_of(*node)?)));
+            if taken.is_none() && awaited == Some((*w, *node)) {
+                taken = Some(found.is_some());
+            }
+            let events = found.and_then(|(win, chain)| op.events(win.root.as_deref()?, &chain));
             out.extend(events.unwrap_or_default());
             false
         });
+        if taken.is_some() {
+            self.awaited = None;
+            self.taken = taken;
+        }
         out
+    }
+}
+
+/// The answer to method call `m`, worked out on the bus thread with the
+/// bridge locked, and whether it asked for an action, which is then the
+/// one the answer waits for the UI thread to take (see [`await_taken`]).
+fn answer_call(b: &mut Bridge, m: &crate::platform::a11y::Message) -> (Reply, bool) {
+    let queued = b.actions.len();
+    let reply = serve::answer(b, m);
+    let asked = (b.actions.len() > queued)
+        .then(|| b.actions.last().map(|(w, Action(node, _))| (*w, *node)))
+        .flatten();
+    b.awaited = asked;
+    b.taken = None;
+    (reply, asked.is_some())
+}
+
+/// How long a screen reader's call that asks for an action waits for the
+/// UI thread to take it before answering: a frame or two, well inside the
+/// time a client gives a call (libatspi's is 800 ms).
+const ACTION_PATIENCE: Duration = Duration::from_millis(250);
+
+/// On the bus thread, having queued the action a call asked for (marked as
+/// `bridge`'s `awaited` while it was locked to answer the call) and woken
+/// the UI thread: wait, `patience` at most, for the UI thread to take it,
+/// and say whether its node was in the window's tree then (`None` when it
+/// wasn't taken in time; it still is, later). The wait holds nothing the
+/// UI thread takes: `bridge` is free while it waits (the UI thread locks
+/// it to take the actions, then tells `taken`), and the writer isn't held
+/// (the UI thread sends events through it). The UI thread never waits for
+/// the bus thread, so neither can hold the other up past `patience`.
+fn await_taken(bridge: &Mutex<Bridge>, taken: &Condvar, patience: Duration) -> Option<bool> {
+    let guard = bridge.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut b, _) = taken
+        .wait_timeout_while(guard, patience, |b| {
+            b.taken.is_none() && b.awaited.is_some()
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    b.awaited = None;
+    b.taken.take()
+}
+
+/// The answer to a call that asked for an action, once the UI thread took
+/// it (`taken`, see [`await_taken`]): as worked out when the call came in
+/// while the node was still there when the action was taken (or that
+/// couldn't be told in time); else, the node gone before its action could
+/// be delivered, a failure: `false` for the calls that answer whether they
+/// did it (`DoAction`, `GrabFocus`, `SetCaretOffset`, `SetTextContents`…),
+/// `UnknownObject` for setting a `Value`, which answers nothing.
+fn settled(reply: Reply, taken: Option<bool>) -> Reply {
+    match (taken, reply) {
+        (Some(false), Reply::Return("b", _)) => serve::ret("b", |r| {
+            r.bool(false);
+        }),
+        (Some(false), Reply::Return(..)) => Reply::Error(serve::UNKNOWN_OBJECT),
+        (_, reply) => reply,
     }
 }
 
@@ -608,6 +690,8 @@ fn bus_thread() {
             b.bus.clear();
             b.desktop = (String::new(), String::new());
             b.actions.clear();
+            b.awaited = None;
+            b.taken = None;
             if !(ever || connected) {
                 STOPPED.store(true, Ordering::Relaxed);
                 b.windows.clear();
@@ -666,16 +750,21 @@ fn run(connected: &mut bool) -> Result<(), String> {
         let m = bus.read_message()?;
         match m.mtype {
             1 => {
-                let (reply, wake) = {
+                let (reply, wake, asked) = {
                     let mut b = lock();
-                    let reply = serve::answer(&mut b, &m);
-                    (reply, !b.actions.is_empty())
+                    let (reply, asked) = answer_call(&mut b, &m);
+                    (reply, !b.actions.is_empty(), asked)
+                };
+                if wake {
+                    crate::platform::wake::wake();
+                }
+                let reply = if asked {
+                    settled(reply, await_taken(&BRIDGE, &TAKEN, ACTION_PATIENCE))
+                } else {
+                    reply
                 };
                 if let Some(w) = WRITER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     w.answer(&m, &reply)?;
-                }
-                if wake {
-                    crate::platform::wake::wake();
                 }
             }
             2 | 3 => {

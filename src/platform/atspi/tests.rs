@@ -1507,3 +1507,133 @@ fn a_row_arriving_above_others_adds_a_child_and_changes_none_of_them() {
     assert_eq!(got.last().unwrap().path, node_path(2, Some(10)));
     assert_eq!(got.last().unwrap().member, "Focus");
 }
+
+/// A method call as the bus thread reads it.
+fn message(path: &str, iface: &str, member: &str, body: Body) -> Message {
+    Message {
+        mtype: 1,
+        serial: 9,
+        path: path.into(),
+        interface: iface.into(),
+        member: member.into(),
+        sender: ":1.2".into(),
+        body: body.0,
+        ..Default::default()
+    }
+}
+
+/// `DoAction(0)` on the button of [`tree`] in window 0x42.
+fn press() -> Message {
+    let mut body = Body::new();
+    body.i32(0);
+    message(
+        &npath(0x42, &[2, 0]),
+        "org.a11y.atspi.Action",
+        "DoAction",
+        body,
+    )
+}
+
+#[test]
+fn an_action_call_answers_once_taken_false_when_its_node_went_first() {
+    // The bus thread answers the call, then waits (here, in a thread of its
+    // own) while the UI thread takes the action, with the bridge free.
+    let bridge = &Mutex::new(bridge());
+    let taken = &Condvar::new();
+    let patience = Duration::from_secs(30);
+    std::thread::scope(|s| {
+        let (reply, asked) = answer_call(&mut bridge.lock().unwrap(), &press());
+        assert!(asked, "the press waits for the UI thread");
+        let bus = s.spawn(move || settled(reply, await_taken(bridge, taken, patience)));
+        // The node is there when it's taken: pressed, and the call says so.
+        let events = bridge.lock().unwrap().take_actions(0x42);
+        taken.notify_all();
+        assert_eq!(events, tree().activate_events(&[2, 0]).unwrap());
+        assert!(boolean(bus.join().unwrap()));
+    });
+    std::thread::scope(|s| {
+        let (reply, _) = answer_call(&mut bridge.lock().unwrap(), &press());
+        let bus = s.spawn(move || settled(reply, await_taken(bridge, taken, patience)));
+        // A frame drawn between the call and the take dropped the row:
+        // nothing is pressed, and the call says it did nothing.
+        let mut gone = tree();
+        gone.children[2].children.clear();
+        let events = {
+            let mut b = bridge.lock().unwrap();
+            b.win_mut(0x42).set_root(gone);
+            b.take_actions(0x42)
+        };
+        taken.notify_all();
+        assert!(events.is_empty());
+        assert!(!boolean(bus.join().unwrap()));
+    });
+    let b = bridge.lock().unwrap();
+    assert!(b.actions.is_empty() && b.awaited.is_none() && b.taken.is_none());
+}
+
+#[test]
+fn a_value_set_on_a_node_gone_before_it_is_taken_fails() {
+    let bridge = &Mutex::new(scroller());
+    let taken = &Condvar::new();
+    let mut body = Body::new();
+    body.str("org.a11y.atspi.Value")
+        .str("CurrentValue")
+        .variant(&Value::F64(250.0));
+    let set = message(
+        &npath(3, &[0]),
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        body,
+    );
+    std::thread::scope(|s| {
+        let (reply, asked) = answer_call(&mut bridge.lock().unwrap(), &set);
+        assert!(asked);
+        let bus =
+            s.spawn(move || settled(reply, await_taken(bridge, taken, Duration::from_secs(30))));
+        let mut gone = scroll_tree();
+        gone.children.clear();
+        {
+            let mut b = bridge.lock().unwrap();
+            b.win_mut(3).set_root(gone);
+            assert!(b.take_actions(3).is_empty());
+        }
+        taken.notify_all();
+        assert_eq!(bus.join().unwrap(), Reply::Error(serve::UNKNOWN_OBJECT));
+    });
+}
+
+#[test]
+fn an_action_the_ui_thread_takes_late_answers_as_it_was_and_still_happens() {
+    let bridge = Mutex::new(bridge());
+    let taken = Condvar::new();
+    let (reply, _) = answer_call(&mut bridge.lock().unwrap(), &press());
+    // The UI thread is busy (a long frame): the call answers when its
+    // patience runs out, as it did before it waited, and stops waiting.
+    let reply = settled(
+        reply,
+        await_taken(&bridge, &taken, Duration::from_millis(10)),
+    );
+    assert!(boolean(reply));
+    let mut b = bridge.lock().unwrap();
+    assert_eq!(b.awaited, None);
+    // The press is still delivered when the UI thread gets to it, and no
+    // call is told of it.
+    assert_eq!(
+        b.take_actions(0x42),
+        tree().activate_events(&[2, 0]).unwrap()
+    );
+    assert_eq!(b.taken, None);
+    // A call that asks for nothing to be done doesn't wait.
+    let name = message(
+        &npath(0x42, &[2, 0]),
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        {
+            let mut body = Body::new();
+            body.str("org.a11y.atspi.Accessible").str("Name");
+            body
+        },
+    );
+    let (_, asked) = answer_call(&mut b, &name);
+    assert!(!asked && b.awaited.is_none());
+}

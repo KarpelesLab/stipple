@@ -92,9 +92,10 @@ tree it got the element from. **A request on a node that is gone fails**
 as the platform expects, rather than reaching a neighbour: UIA's property
 reads, patterns and navigation return `UIA_E_ELEMENTNOTAVAILABLE`,
 AppKit's and UIKit's calls `NO`, an
-AT-SPI call on its path `UnknownObject` (one taken after the node went does
-nothing), an Android action on a gone id `false` (one taken after it went
-does nothing), and a click on a removed overlay element reaches nothing.
+AT-SPI call on its path `UnknownObject` (and one whose node went before the
+UI thread took its action `false`), an Android action on a gone id `false`
+(one taken after it went does nothing), and a click on a removed overlay
+element reaches nothing.
 
 **Changes are paired by identity too.** UIA's property and structure
 events, NSAccessibility's notifications and AT-SPI's events compare each
@@ -1120,7 +1121,18 @@ or `zbus`).
   items, checkboxes, radio buttons, switches, selects, tabs, column headers and list and
   tree items have `Action` with one "click", which clicks the middle of the
   node on the UI thread (handed over through the loop's wake, as UIA's Invoke
-  on Windows). Labels, fields, password fields and spin buttons have `Text`
+  on Windows). **A call that asks for an action (a click, a focus, a caret
+  or selection set, a text or a value set, a scroll) answers once the UI
+  thread has taken the action**, waiting a quarter of a second at most:
+  the UI thread works out where the node is as it takes the action, from
+  the frame on screen then, so a node gone by then answers `false` (a
+  value set, which returns nothing, `UnknownObject`) instead of `true` for
+  an action that did nothing. While it waits the bus thread holds nothing
+  the UI thread takes (the bridge's lock is free, the writer isn't held)
+  and the UI thread never waits for the bus thread, so neither holds the
+  other up; a UI thread busier than that (a long frame) gets the call
+  answered as before, and the action delivered when it gets to it.
+  Labels, fields, password fields and spin buttons have `Text`
   (the text by character, word, sentence and line; a character asked for
   as a unit is a grapheme cluster, see [Characters](#characters)); fields have
   `EditableText` (setting, inserting or deleting text replaces the field's
