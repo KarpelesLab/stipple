@@ -5042,9 +5042,15 @@ impl<S: 'static> App<S> {
     /// Route a key press through the menus: an open menu or a focused menu bar
     /// takes every key; then the menu bar's own keys (F10, Alt+letter), the
     /// context-menu keys (Menu, Shift+F10) and the menu bar's shortcuts. Alt on
-    /// its own only arms [`alt_release`](Self::alt_release). Returns whether
-    /// the key was used.
+    /// its own only arms [`alt_release`](Self::alt_release). On an Apple
+    /// host Option types characters: neither alone nor with a letter does it
+    /// reach for the menu bar. Returns whether the key was used.
     fn menu_key(&mut self, idx: usize, code: KeyCode, mods: Modifiers) -> bool {
+        let apple = crate::platform::apple_keys();
+        if code == KeyCode::Alt && apple {
+            self.alt_armed = false;
+            return false;
+        }
         if code == KeyCode::Alt {
             let pane = &mut self.panes[idx];
             self.alt_armed = pane.menu_bar.is_some() || pane.menu_ui.borrow().is_active();
@@ -5082,6 +5088,7 @@ impl<S: 'static> App<S> {
             return true;
         }
         if has_bar
+            && !apple
             && mods.alt
             && !(mods.ctrl || mods.meta)
             && let KeyCode::Char(c) = code

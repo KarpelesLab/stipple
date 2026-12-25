@@ -186,6 +186,11 @@ fn shortcuts_run_enabled_commands_only() {
 
 #[test]
 fn keyboard_drives_the_bar() {
+    // As on Windows and Linux, where Alt reaches for the bar.
+    crate::platform::with_apple_keys(false, keyboard_drives_the_bar_off_apple_hosts);
+}
+
+fn keyboard_drives_the_bar_off_apple_hosts() {
     let mut app = app();
     app.render_once();
     let none = Modifiers::default();
@@ -318,6 +323,11 @@ fn underlined(app: &App<Doc>) -> Vec<String> {
 
 #[test]
 fn mnemonics_are_underlined_while_the_keyboard_drives_the_menus() {
+    // As on Windows and Linux, where holding Alt shows them.
+    crate::platform::with_apple_keys(false, mnemonics_follow_the_keyboard_off_apple_hosts);
+}
+
+fn mnemonics_follow_the_keyboard_off_apple_hosts() {
     let mut app = app();
     app.render_once();
     assert!(underlined(&app).is_empty(), "no cues to start with");
@@ -362,6 +372,56 @@ fn mnemonics_are_underlined_while_the_keyboard_drives_the_menus() {
     app.release_key_code(KeyCode::Alt);
     app.render_once();
     assert!(underlined(&app).is_empty());
+}
+
+/// On an Apple host (macOS with its menus drawn in the window, a browser on
+/// a Mac, iOS with a keyboard) Option types characters: alone it neither
+/// shows the mnemonics nor focuses the bar, and with a letter it opens no
+/// menu. F10 and the mouse still reach the bar.
+#[test]
+fn option_leaves_the_bar_alone_on_apple_hosts() {
+    crate::platform::with_apple_keys(true, || {
+        let mut app = app();
+        app.render_once();
+        let none = Modifiers::default();
+        assert!(!app.press_key_code(KeyCode::Alt, none));
+        app.render_once();
+        assert!(underlined(&app).is_empty(), "no cues while Option is held");
+        assert!(!app.release_key_code(KeyCode::Alt));
+        app.render_once();
+        assert!(underlined(&app).is_empty());
+        // Not on the bar: Down and Enter open nothing.
+        app.press_key_code(KeyCode::ArrowDown, none);
+        app.press_key_code(KeyCode::Enter, none);
+        app.render_once();
+        assert!(nodes(&app, Role::Menu).is_empty());
+        // Option+F (sent as `f` here; a Mac's layout types `ƒ`) opens no
+        // File menu.
+        let alt = Modifiers { alt: true, ..none };
+        app.press_key_code(KeyCode::Alt, none);
+        assert!(!app.press_key_code(KeyCode::Char('f'), alt));
+        app.release_key_code(KeyCode::Alt);
+        app.render_once();
+        assert!(nodes(&app, Role::Menu).is_empty());
+        // F10 still puts the keyboard on the bar.
+        assert!(app.press_key_code(KeyCode::F10, none));
+        assert!(app.press_key_code(KeyCode::ArrowDown, none));
+        app.render_once();
+        find(&app, Role::Menu, "File");
+    });
+    // The same keys off Apple hosts focus the bar, and open File.
+    crate::platform::with_apple_keys(false, || {
+        let mut app = app();
+        app.render_once();
+        let none = Modifiers::default();
+        assert!(app.press_key_code(KeyCode::Alt, none));
+        assert!(app.release_key_code(KeyCode::Alt));
+        app.press_key_code(KeyCode::Escape, none);
+        let alt = Modifiers { alt: true, ..none };
+        assert!(app.press_key_code(KeyCode::Char('f'), alt));
+        app.render_once();
+        find(&app, Role::Menu, "File");
+    });
 }
 
 #[test]
