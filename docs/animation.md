@@ -224,6 +224,28 @@ its position: the path of child indices from the root, or from its nearest
 keyed ancestor. That suits elements that stay put; key the items of a list that
 reorders, so their state follows them. `Cx::interaction` needs a key.
 
+The keyboard focus follows the same identity. After each build the focused
+element is found again by the identity it had in the frame before, so rows
+inserted above it, or reordered around it, leave the focus on it when it is
+keyed, though the handlers registered before it changed. So do the other things
+the window keeps on an element from one frame to the next: a button held down,
+the hover, a slider being dragged, text being selected, an in-app drag's source
+and the drop target under it, the field an input method is composing in (its
+composition goes on), a paste whose text comes later, the context menu open,
+and the live OS control a field is under the native theme. An element that goes
+(or stops taking focus) takes the focus with it: nothing is
+focused, as on the platforms when a focused control goes away, rather than the
+element now in its place (an autofocus element leaving still gives the focus
+back to where it was). A button held down whose element went no longer clicks.
+
+An unkeyed element's identity is its place, so what that gives depends on where
+the change is. Something appearing or going before it among its unkeyed
+siblings, or before one of its unkeyed ancestors, makes it another element: the
+focus stays with the place, on the element there now if it takes focus, else
+nowhere. A change outside its nearest keyed ancestor leaves it as it was: key
+the list or the form (its rows' paths then start there) and a banner appearing
+above it, buttons and all, leaves the focus where it is.
+
 States come from where elements were in the frame on screen, worked out again
 on each pointer, button, focus and drag event. On platforms that report the
 pointer leaving the window (the web, iOS, Android), nothing is hovered after
