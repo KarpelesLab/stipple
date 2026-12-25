@@ -23,7 +23,8 @@
 #    the kernel and InputReader as a real keyboard's, with the Generic key
 #    character map) types Alt+E (a dead acute accent, U+0301 in Generic.kcm),
 #    then E, then Alt+U (a dead diaeresis) and U into the focused text field,
-#    which must end in "éü" (the accent shows as a preedit in between). An
+#    which must then hold "éü" at its caret, wherever the tap left it (the
+#    accent shows as a preedit in between). An
 #    input method may take hardware keys first; the emulator's passes them
 #    on.
 #
@@ -166,8 +167,8 @@ dead_keys_part() {
   } | adb shell uinput - >/dev/null
   # The accent alone, as the field's preedit (U+00B4 or U+02CA, as the
   # release's KeyCharacterMap has it).
-  wait_for 'androiddemo: text ".*(´|ˊ)"' 10 || return 1
-  wait_for 'androiddemo: text ".*éü"' 20 || return 1
+  wait_for 'androiddemo: text "[^"]*(´|ˊ)' 10 || return 1
+  wait_for 'androiddemo: text "[^"]*éü' 20 || return 1
   adb exec-out screencap -p > "$shots/android-dead-keys.png" || true
   echo "android input: dead keys composed é and ü"
 }

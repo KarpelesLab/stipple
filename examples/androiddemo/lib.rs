@@ -228,10 +228,14 @@ mod app {
         drop(last);
         let name = state.name.text();
         // What the field shows: its text, and a word the keyboard is still
-        // composing (typed at the end here).
+        // composing, at the caret, where the field draws it.
+        let buffer = state.name.buffer();
+        let caret = buffer.caret().min(name.len());
         let shown = format!(
-            "{name}{}",
-            state.name.buffer().preedit().unwrap_or_default()
+            "{}{}{}",
+            &name[..caret],
+            buffer.preedit().unwrap_or_default(),
+            &name[caret..]
         );
         let mut last = TEXT.lock().unwrap();
         if *last != shown {
