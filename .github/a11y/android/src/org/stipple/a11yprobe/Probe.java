@@ -224,7 +224,8 @@ public class Probe extends AccessibilityService {
 
     /** The vertical list: of the nodes offering ACTION_SCROLL_FORWARD (the
      *  sideways chip strip does too), the one taller than wide, else the
-     *  tallest. */
+     *  tallest. A node with a range (a slider, a scroll bar) steps with it
+     *  too, and isn't one. */
     AccessibilityNodeInfo findScrollable(AccessibilityNodeInfo n) {
         java.util.List<AccessibilityNodeInfo> all = new java.util.ArrayList<>();
         collectScrollable(n, all);
@@ -243,7 +244,8 @@ public class Probe extends AccessibilityService {
     }
 
     void collectScrollable(AccessibilityNodeInfo n, java.util.List<AccessibilityNodeInfo> out) {
-        if (n.getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)) {
+        if (n.getRangeInfo() == null
+                && n.getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)) {
             out.add(n);
         }
         for (int i = 0; i < n.getChildCount(); i++) {

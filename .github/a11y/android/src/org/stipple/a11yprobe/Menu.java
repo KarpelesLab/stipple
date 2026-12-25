@@ -19,8 +19,20 @@
 // the moment the gesture ends, while the list glides on, clicks the row the
 // drag brought to the list's middle (ACTION_CLICK, as TalkBack's double
 // tap), logging which (.github/a11y/android/test-fling.sh checks the app
-// tapped that row). It does nothing else: enabled on its own, it leaves the
-// app alone (Probe walks the app's tree as soon as it connects).
+// tapped that row).
+//
+// On `am broadcast -a org.stipple.a11yprobe.SCROLL_BAR --es how progress
+// --ef fraction 0.5` it sets the vertical scroll bar beside the app's
+// "Row N" nodes (a child of their scrollable list with a RangeInfo, taller
+// than wide) to that fraction of its range (ACTION_SET_PROGRESS, as TalkBack
+// sets a SeekBar); with `--es how forward` or `backward` it steps it
+// (ACTION_SCROLL_FORWARD / BACKWARD, TalkBack's volume keys on a SeekBar).
+// It logs the bar (its range and actions) and where the rows are (the
+// first one on screen, Row 0's top) before, what the action returned, and
+// the same again a moment after (.github/a11y/android/test-scrollbar.sh
+// checks the list moved there); `--es how read` only reads them. It does nothing else: enabled on its own,
+// it leaves the app alone (Probe walks the app's tree as soon as it
+// connects).
 package org.stipple.a11yprobe;
 
 import android.accessibilityservice.AccessibilityService;
@@ -32,6 +44,7 @@ import android.content.IntentFilter;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -44,6 +57,9 @@ import java.util.List;
 public class Menu extends AccessibilityService {
     static final String ACTION = "org.stipple.a11yprobe.CLICK";
     static final String FLING = "org.stipple.a11yprobe.FLING_CLICK";
+    static final String BAR = "org.stipple.a11yprobe.SCROLL_BAR";
+    /** android.R.id.accessibilityActionSetProgress (API 24). */
+    static final int SET_PROGRESS = 0x0102003d;
     /** Context.RECEIVER_EXPORTED (API 33): the shell's broadcast reaches it. */
     static final int RECEIVER_EXPORTED = 0x2;
 
@@ -64,6 +80,13 @@ public class Menu extends AccessibilityService {
                     flingClick(prefix == null ? "Row" : prefix);
                     return;
                 }
+                if (BAR.equals(intent.getAction())) {
+                    String how = intent.getStringExtra("how");
+                    String prefix = intent.getStringExtra("prefix");
+                    scrollBar(how == null ? "progress" : how, intent.getFloatExtra("fraction", 0f),
+                            prefix == null ? "Row" : prefix);
+                    return;
+                }
                 String text = intent.getStringExtra("text");
                 if (text != null) {
                     click(text, LOOKS);
@@ -72,6 +95,7 @@ public class Menu extends AccessibilityService {
         };
         IntentFilter filter = new IntentFilter(ACTION);
         filter.addAction(FLING);
+        filter.addAction(BAR);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, RECEIVER_EXPORTED);
         } else {
@@ -270,5 +294,101 @@ public class Menu extends AccessibilityService {
             }
         }, handler);
         log("fling " + (up ? "up" : "down") + " over " + lb.toShortString() + " -> " + sent);
+    }
+
+    /** The scrollable list holding the `prefix N` rows, and the rows. */
+    AccessibilityNodeInfo rowsList(String prefix, List<AccessibilityNodeInfo> found) {
+        AccessibilityNodeInfo root = appRoot();
+        if (root != null) {
+            rows(root, prefix, found);
+        }
+        AccessibilityNodeInfo list = found.isEmpty() ? null : found.get(0).getParent();
+        while (list != null && !list.isScrollable()) {
+            list = list.getParent();
+        }
+        return list;
+    }
+
+    /** The vertical scroll bar of the list holding the `prefix N` rows: a
+     *  child of it with a RangeInfo, taller than wide, read afresh from the
+     *  app (this service hears no events, which would tell its cache the
+     *  bar moved). */
+    AccessibilityNodeInfo rowsBar(String prefix) {
+        AccessibilityNodeInfo list = rowsList(prefix, new ArrayList<AccessibilityNodeInfo>());
+        if (list == null) {
+            return null;
+        }
+        for (int i = 0; i < list.getChildCount(); i++) {
+            AccessibilityNodeInfo c = list.getChild(i);
+            if (c == null || !c.refresh() || c.getRangeInfo() == null) {
+                continue;
+            }
+            Rect b = new Rect();
+            c.getBoundsInScreen(b);
+            if (b.height() > b.width()) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    /** Where the `prefix N` rows are: the first one on screen, and the top
+     *  of `prefix 0` (on screen or not). */
+    String rowsAt(String prefix) {
+        List<AccessibilityNodeInfo> found = new ArrayList<>();
+        rowsList(prefix, found);
+        String first = "none";
+        int top = Integer.MIN_VALUE;
+        for (AccessibilityNodeInfo row : found) {
+            if (first.equals("none") && row.isVisibleToUser()) {
+                first = Probe.label(row);
+            }
+            if (number(row, prefix) == 0) {
+                Rect b = new Rect();
+                row.getBoundsInScreen(b);
+                top = b.top;
+            }
+        }
+        return "first=\"" + first + "\" top0=" + top;
+    }
+
+    /**
+     * Set the vertical scroll bar beside the `prefix N` rows to `fraction`
+     * of its range (`how` "progress": ACTION_SET_PROGRESS), or step it
+     * ("forward", "backward": ACTION_SCROLL_FORWARD / BACKWARD), logging
+     * it and the rows before, the action's result, and both again 1.5 s
+     * later; "read" logs them as they are.
+     */
+    void scrollBar(final String how, float fraction, final String prefix) {
+        AccessibilityNodeInfo bar = rowsBar(prefix);
+        if (bar == null) {
+            log("bar: no vertical scroll bar beside the \"" + prefix + " N\" rows");
+            return;
+        }
+        if ("read".equals(how)) {
+            log("bar now " + Probe.describe(bar) + " " + rowsAt(prefix));
+            return;
+        }
+        log("bar " + Probe.describe(bar) + " " + rowsAt(prefix));
+        boolean done;
+        if ("progress".equals(how)) {
+            AccessibilityNodeInfo.RangeInfo r = bar.getRangeInfo();
+            float value = r.getMin() + fraction * (r.getMax() - r.getMin());
+            Bundle args = new Bundle();
+            args.putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, value);
+            done = bar.performAction(SET_PROGRESS, args);
+            log("bar set progress " + value + " -> " + done);
+        } else {
+            int action = "forward".equals(how) ? AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    : AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+            done = bar.performAction(action);
+            log("bar scroll " + how + " -> " + done);
+        }
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                AccessibilityNodeInfo now = rowsBar(prefix);
+                log("bar now " + (now == null ? "gone" : Probe.describe(now)) + " " + rowsAt(prefix));
+            }
+        }, 1500);
     }
 }
