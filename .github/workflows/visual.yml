@@ -6064,10 +6064,13 @@ jobs:
       # through the backend's touch path; it swipes from the left edge (the
       # strip scrolls while the app has nothing to go back from; with a
       # "screen" open the swipe is the back gesture, and a short one taken
-      # back is cancelled); then it opens the document pickers (open and
-      # export) and cancels each, then opens each again and hands its
-      # delegate a picked file (documentPicker:didPickDocumentsAtURLs:). It
-      # logs to its tmp dir, read back here.
+      # back is cancelled); it flicks the list and activates a row while the
+      # list glides (the row must be tapped: an activation isn't a finger
+      # landing on the list, which only stops it); then it opens the
+      # document pickers (open and export) and cancels each, then opens each
+      # again and hands its delegate a picked file
+      # (documentPicker:didPickDocumentsAtURLs:). It logs to its tmp dir,
+      # read back here.
       - name: Touch scrolling, gestures, back swipe, the keyboard, composition, accessibility and document pickers (touchdemo self-test)
         run: |
           # Linked with its entitlements (an application identifier and a
@@ -6177,6 +6180,10 @@ jobs:
           grep -qE "touchdemo: a11y [1-9][0-9]* elements" "$LOG"
           grep -q 'touchdemo: activating "Row' "$LOG"
           grep -qE "touchdemo: row [0-9]+ tapped" "$LOG"
+          # ...and activating one while the list glided from a flick tapped
+          # it too.
+          grep -E "touchdemo: (activating .* while the list glides|glide:)" "$LOG" || true
+          grep -qE "touchdemo: glide: activated at [0-9]+, tapped \[[0-9]+\]" "$LOG"
           # Gestures: a long press opened a row's context menu (its item was
           # picked), a sideways drag scrolled the strip, two fingers pinched.
           grep -qE "touchdemo: row [0-9]+ pinned" "$LOG"

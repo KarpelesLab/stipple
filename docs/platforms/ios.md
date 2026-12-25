@@ -709,7 +709,8 @@ menu, a sideways drag of a strip, a two-finger pinch and swipes from the left
 edge, with and without something to go back from), reads the
 accessibility elements as VoiceOver does (`accessibilityElementCount`,
 `accessibilityElementAtIndex:`, each element's label, value, traits and frame)
-and activates one (a row, then the context menu's item), presents the
+and activates one (a row, then the context menu's item, then a row while the
+list glides from a flick, which must be tapped), presents the
 document pickers and cancels them (checking `presentedViewController` and the
 callbacks), presents them again and answers them through their delegate with a
 file it wrote (`simulate::pick_document`), posts a memory warning, and

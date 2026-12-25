@@ -93,7 +93,10 @@
 //!    with two synthetic fingers. It swipes from the left edge over the strip:
 //!    while it has nothing to go back from the strip scrolls; with a screen
 //!    open the swipe is the back gesture (its progress, then `on_back`) and
-//!    the strip doesn't move; a short swipe taken back is cancelled. Then it
+//!    the strip doesn't move; a short swipe taken back is cancelled. It
+//!    flicks the list and, while it glides, activates a row through its
+//!    element: the row must be tapped (an activation isn't a finger landing
+//!    on the list, which only stops it). Then it
 //!    opens the document picker for a file to open, then one to save to,
 //!    cancelling each (as its Cancel button would) and checking the app's
 //!    callback heard, and opens each again and answers it as picking a file
@@ -916,6 +919,107 @@ mod selftest {
         f64::from_bits(OFFSET.load(Ordering::Relaxed))
     }
 
+    /// The list's offset when the glide's row was activated (`f64` bits).
+    static GLIDE_FROM: AtomicU64 = AtomicU64::new(0);
+    /// The list's offset when the glide's activation was seen to tap.
+    static GLIDE_TAPPED: AtomicU64 = AtomicU64::new(0);
+    /// The list's offset at the last look while waiting for it to stop.
+    static GLIDE_SETTLED: AtomicU64 = AtomicU64::new(u64::MAX);
+    /// How far the flick's finger moves each step (`f64` bits).
+    static GLIDE_STEP: AtomicU64 = AtomicU64::new(0);
+
+    /// Activating a row while the list still glides from a fling, as
+    /// VoiceOver's double tap may: the row is tapped (an activation isn't a
+    /// finger landing on the list, which only stops it), and the list
+    /// glides on. A quick flick, then the row's element activated at once;
+    /// the taps so far are cleared.
+    fn glide_steps(steps: &mut Steps) {
+        // Towards whichever end has more room: the content is the rows (48
+        // points and a 4-point gap each) less the list's view.
+        let max = ROWS as f64 * 52.0 - 4.0 - LIST_H;
+        let moves = 6u64;
+        let at = |i: u64| {
+            let dy = f64::from_bits(GLIDE_STEP.load(Ordering::Relaxed));
+            Point::new(120.0, 380.0 + dy * i as f64)
+        };
+        steps.run(300, move |s| {
+            s.tapped.clear();
+            let dy: f64 = if list_offset() < max / 2.0 {
+                -16.0
+            } else {
+                16.0
+            };
+            GLIDE_STEP.store(dy.to_bits(), Ordering::Relaxed);
+            simulate::touch(11, TouchPhase::Started, at(0));
+        });
+        for i in 1..=moves {
+            steps.run(16, move |_| simulate::touch(11, TouchPhase::Moved, at(i)));
+        }
+        steps.run(8, move |_| {
+            simulate::touch(11, TouchPhase::Ended, at(moves))
+        });
+        // Right after the release: a row well inside the list's view.
+        steps.run(30, |_| {
+            let screen = simulate::view_frame_on_screen();
+            let (top, bottom) = (screen.min_y() + 160.0, screen.min_y() + 400.0);
+            let elements = simulate::accessibility_elements();
+            let row = elements.iter().position(|e| {
+                e.label.starts_with("Row ")
+                    && e.traits.contains("button")
+                    && e.frame.min_y() > top
+                    && e.frame.max_y() < bottom
+            });
+            GLIDE_FROM.store(OFFSET.load(Ordering::Relaxed), Ordering::Relaxed);
+            match row {
+                Some(i) => {
+                    let n = elements[i].label[4..].parse().unwrap_or(usize::MAX);
+                    log(&format!(
+                        "touchdemo: activating {:?} while the list glides, at {:.0}",
+                        elements[i].label,
+                        list_offset()
+                    ));
+                    ACTIVATED.store(n, Ordering::Relaxed);
+                    simulate::activate_accessibility_element(i);
+                }
+                None => {
+                    ACTIVATED.store(usize::MAX, Ordering::Relaxed);
+                    check(
+                        false,
+                        "no row button element on screen to activate in a glide",
+                    );
+                }
+            }
+        });
+        steps.until(|s| !s.tapped.is_empty());
+        steps.run(0, |_| {
+            GLIDE_TAPPED.store(OFFSET.load(Ordering::Relaxed), Ordering::Relaxed);
+        });
+        steps.until(|_| {
+            let offset = OFFSET.load(Ordering::Relaxed);
+            GLIDE_SETTLED.swap(offset, Ordering::Relaxed) == offset
+        });
+        steps.run(0, |s| {
+            let want = ACTIVATED.load(Ordering::Relaxed);
+            let [from, tapped] =
+                [&GLIDE_FROM, &GLIDE_TAPPED].map(|o| f64::from_bits(o.load(Ordering::Relaxed)));
+            let settled = list_offset();
+            log(&format!(
+                "touchdemo: glide: activated at {from:.0}, tapped {:?} by {tapped:.0}, settled at {settled:.0}",
+                s.tapped
+            ));
+            check(
+                want != usize::MAX && s.tapped == [want],
+                format!("activating row {want} while the list glides tapped {:?}", s.tapped),
+            );
+            // The list went on after the activation: it was gliding, and
+            // the activation didn't stop it.
+            if (settled - from).abs() < 0.5 {
+                log("touchdemo: note: the list had stopped before the activation");
+            }
+            s.tapped.clear();
+        });
+    }
+
     /// Mobile input, reported on its own (`touchdemo: mobile input passed`):
     ///
     /// - a dead key on a hardware keyboard, as UIKit's text system types it:
@@ -1595,9 +1699,9 @@ mod selftest {
         // Tap beside the label, on nothing focusable: focus and the keyboard go.
         steps.run(2500, |_| tap(300.0, PAD + FIELD_H + 12.0 + 8.0));
         steps.until(|_| !holds_keyboard());
-        // The fling has to be over before the rows are looked at: a row's
-        // element is activated by its index, which a list still moving (a
-        // slow simulator) shifts, and a touch on a fling only stops it.
+        // The fling is over before the rows are looked at, so the frames
+        // checked are the list's at rest (`glide_steps` activates a row
+        // while the list glides).
         static SETTLED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
         steps.until(|_| {
             let offset = OFFSET.load(Ordering::Relaxed);
@@ -1872,6 +1976,8 @@ mod selftest {
             );
             s.detail = false;
         });
+
+        glide_steps(&mut steps);
 
         // Activating a row scrolled out of the list's view brings it into
         // view and taps it there (not what is drawn where it was laid out).
