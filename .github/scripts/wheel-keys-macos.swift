@@ -7,6 +7,8 @@
 //                                             W x H points: "x y w h", top-left origin
 //   ./wheel-keys-macos front PID              bring PID's app forward (activate,
 //                                             then a click on its window's title bar)
+//   ./wheel-keys-macos frontmost              the frontmost app and the windows
+//                                             in front (when a key went missing)
 //   ./wheel-keys-macos move X Y               the pointer to (X, Y)
 //   ./wheel-keys-macos click X Y [right] [MODS]  a click there (MODS: shift+cmd…)
 //   ./wheel-keys-macos drag X0 Y0 X1 Y1       a left-button drag, in steps
@@ -198,6 +200,16 @@ case "front":
   usleep(300_000)
   let front = NSWorkspace.shared.frontmostApplication
   print("wheel-keys-macos: frontmost \(front?.localizedName ?? "?") (pid \(front?.processIdentifier ?? 0))")
+case "frontmost":
+  let front = NSWorkspace.shared.frontmostApplication
+  print("wheel-keys-macos: frontmost \(front?.localizedName ?? "?") (pid \(front?.processIdentifier ?? 0))")
+  let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+  for w in list.prefix(8) {
+    let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
+    let layer = w[kCGWindowLayer as String] as? Int ?? -1
+    let name = w[kCGWindowName as String] as? String ?? ""
+    print("wheel-keys-macos: window \(owner) layer \(layer) \(name)")
+  }
 case "move":
   post(CGEvent(
     mouseEventSource: source, mouseType: .mouseMoved,

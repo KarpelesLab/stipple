@@ -47,7 +47,18 @@ echo "natural scrolling: $(defaults read -g com.apple.swipescrolldirection 2>/de
 
 fail=0
 pass() { echo "ok: $1"; }
-miss() { echo "::error::wheel and keys (macOS): $1"; fail=1; }
+told=""
+miss() {
+  echo "::error::wheel and keys (macOS): $1"
+  fail=1
+  # Once per app: who had the keyboard then (another app or a dialog in
+  # front, secure event input on).
+  if [ -z "$told" ]; then
+    told=1
+    "$helper" frontmost
+    echo "secure event input: $(ioreg -l -w 0 | grep -o 'kCGSSessionSecureInputPID"=[0-9]*' | head -1 || true)"
+  fi
+}
 check() { # test arguments... -- what: `[ ARGS ]`
   local what="${*: -1}"
   if [ "${@:1:$#-2}" ]; then pass "$what"; else miss "$what"; fi
@@ -65,6 +76,7 @@ run_app() { # name, content width and height (points), arguments...
   local name=$1 cw=$2 ch=$3 geom=""
   shift 3
   log="$out/wk-$name.log"
+  told=""
   "$bin/$name" "$@" > "$log" 2>&1 &
   pid=$!
   for _ in $(seq 40); do
