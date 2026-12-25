@@ -173,6 +173,11 @@ macro_rules! web_app {
             }
 
             #[unsafe(no_mangle)]
+            pub extern "C" fn stipple_media_command(kind: u32, seconds: f64) {
+                glue::media_command(kind, seconds);
+            }
+
+            #[unsafe(no_mangle)]
             pub extern "C" fn stipple_visible(on: u32) {
                 glue::visible(on != 0);
             }

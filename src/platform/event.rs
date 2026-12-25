@@ -536,6 +536,11 @@ pub enum Event {
     /// [`App::on_network`](crate::App::on_network) or a first
     /// [`network`](crate::platform::network) call.
     Network(crate::platform::NetworkStatus),
+    /// A command from the system's media controls, a media key or a
+    /// headset, for the app's [`MediaSession`](crate::platform::MediaSession):
+    /// play, pause, skip, seek. Sent whether or not a window has the focus.
+    /// See [`App::on_media_command`](crate::App::on_media_command).
+    MediaCommand(crate::platform::MediaCommand),
 
     /// A drag from another application entered the window at `position`
     /// (logical pixels), carrying the kinds of data in `offer`. The app answers

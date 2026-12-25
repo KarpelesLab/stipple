@@ -60,6 +60,7 @@ mod app_keys;
 mod app_lifecycle;
 mod app_limits;
 mod app_locale;
+mod app_media;
 mod app_native_views;
 mod app_network;
 mod app_occlusion;
@@ -277,6 +278,8 @@ pub struct App<S> {
     gamepad_nav: Option<app_gamepad::GamepadNav<S>>,
     // `on_network`'s hook.
     network: Option<app_network::NetworkFn<S>>,
+    // `on_media_command`'s hook.
+    media: Option<app_media::MediaFn<S>>,
     /// What draws the frames, for windows opened later ([`App::renderer`]).
     renderer: crate::render::Renderer,
 }
@@ -836,6 +839,7 @@ impl<S: 'static> App<S> {
             gamepad: None,
             gamepad_nav: None,
             network: None,
+            media: None,
             renderer: Default::default(),
         }
     }
@@ -4289,6 +4293,7 @@ impl<S: 'static> App<S> {
                     | Event::ThemeChanged
                     | Event::LocaleChanged
                     | Event::Network(_)
+                    | Event::MediaCommand(_)
                     | Event::Lifecycle(_)
                     | Event::Occluded(_)
                     | Event::SaveState
@@ -4761,6 +4766,12 @@ impl<S: 'static> App<S> {
                 }
                 Event::Network(ref status) => {
                     if self.network_changed(status) && !self.in_background() {
+                        present(&mut self, &mut surfaces, idx, window, false);
+                    }
+                    ControlFlow::Wait
+                }
+                Event::MediaCommand(command) => {
+                    if self.media_command(command) && !self.in_background() {
                         present(&mut self, &mut surfaces, idx, window, false);
                     }
                     ControlFlow::Wait

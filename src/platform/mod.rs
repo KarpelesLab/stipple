@@ -127,6 +127,9 @@ mod key;
 mod keysyms;
 /// The user's preferred languages and formatting settings.
 pub(crate) mod locale;
+/// The system's media controls and media keys: what plays, and the
+/// commands from there.
+pub(crate) mod media;
 /// Keyboard shortcuts and the native menu bar description.
 pub(crate) mod menu;
 /// OS-drawn controls and system appearance for the native theme.
@@ -209,6 +212,7 @@ pub use key::{
 };
 pub(crate) use locale::utc_offset;
 pub use locale::{locale, preferred_languages, set_preferred_languages};
+pub use media::{MediaCommand, MediaMetadata, MediaSession, PlaybackState};
 pub(crate) use menu::{DOCK_ID_BASE, NativeMenu, NativeMenuBar, NativeTray, TRAY_ID_BASE};
 pub(crate) use menu::{MenuPopup, Shortcut};
 pub use menu::{mnemonic, mnemonic_at, mnemonic_range};

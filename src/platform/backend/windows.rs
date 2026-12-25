@@ -1544,9 +1544,19 @@ unsafe fn handle_message(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> Lresul
             } else {
                 ButtonState::Released
             };
-            push_raw_key(wp, lp, state);
-            if let Some(ev) = key_event(wp, state) {
-                push_event(ev);
+            // The media keys (VK_MEDIA_NEXT_TRACK … VK_MEDIA_PLAY_PAUSE) go
+            // on to Windows (WM_APPCOMMAND, then the media controls), so a
+            // player hears them: the app's own media session, which then
+            // has them instead of the window, or another app's.
+            let media = matches!(wp, 0xB0..=0xB3);
+            if !(media && crate::platform::media::session_live()) {
+                push_raw_key(wp, lp, state);
+                if let Some(ev) = key_event(wp, state) {
+                    push_event(ev);
+                }
+            }
+            if media {
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
             0
         }
@@ -2263,8 +2273,17 @@ fn settle(windows: &mut Vec<WinWindow>) {
         }
         if tray::owner().is_none() {
             tray::rehome(first.hwnd);
+            // The media session's controls belonged to the closed window.
+            crate::platform::media::resend();
         }
     }
+}
+
+/// The app's main window (the first, or the one that took over when it
+/// closed), which the media session's controls belong to.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn main_window() -> Option<*mut c_void> {
+    tray::owner()
 }
 
 /// Deliver the queued events, each to its window, until the queue is empty
@@ -2342,6 +2361,8 @@ where
     let attrs = kept_on_screen(attrs);
     let hwnd = create_window(&attrs)?;
     tray::install(hwnd);
+    // A media session made before the window has its controls now.
+    crate::platform::media::resend();
     let mut windows = vec![WinWindow { hwnd }];
 
     // Render the initial frame into the window's framebuffer.

@@ -154,6 +154,8 @@ where
             {
                 return ControlFlow::Exit;
             }
+            // The media session's changes go to the system from here.
+            crate::platform::media::sync();
             // Tray picks heard on another thread (Linux's D-Bus service).
             for posted in crate::platform::shell::take_posted() {
                 if handler(posted, window) == ControlFlow::Exit {

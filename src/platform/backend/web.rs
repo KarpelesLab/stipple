@@ -65,6 +65,7 @@
 //! | `video_play(id, on)`, `video_seek(id, seconds)`, `video_loop(id, on)` | `play()` or `pause()`, `currentTime`, `loop`. A `play()` the browser refuses because the video has sound and the page hasn't been interacted with is tried again muted, and `stipple_video_muted(id, 1)` says so |
 //! | `video_mute(id, on)`, `video_volume(id, volume)` | `muted`, `volume` (0 to 1). A playing video the browser pauses for being unmuted without the user's doing goes back to muted and plays on (`stipple_video_muted(id, 1)`) |
 //! | `video_close(id)` | lets go of the `<video>` and its URL |
+//! | `media_session`, `media_metadata`, `media_playback`, `media_actions` | `navigator.mediaSession` for a [`MediaSession`](crate::platform::MediaSession) (see `src/platform/media/web.rs`); its action handlers call `stipple_media_command(kind, seconds)` |
 //!
 //! With the `gpu` feature the module also imports `gpu_init`, `gpu_texture`,
 //! `gpu_free`, `gpu_frame` and `gpu_release`, which `web/gpu.js` provides (see
@@ -952,6 +953,18 @@ pub fn network(online: u32, transport: u32, metered: u32, constrained: u32, netw
         && HOST.with(|h| h.handler.borrow().is_some())
     {
         deliver(Event::Network(status));
+    }
+}
+
+/// A Media Session action handler ran (see `web/stipple.js`): the running
+/// app hears it as [`Event::MediaCommand`]. `kind` and `seconds` as
+/// `src/platform/media/web.rs` lists them.
+#[doc(hidden)]
+pub fn media_command(kind: u32, seconds: f64) {
+    if let Some(command) = crate::platform::media::web::command(kind, seconds)
+        && HOST.with(|h| h.handler.borrow().is_some() || h.busy.get())
+    {
+        deliver(Event::MediaCommand(command));
     }
 }
 

@@ -83,7 +83,11 @@
 // canvas the app draws as an external image (ExternalImage::web_source with
 // the id it answers): the GPU renderer samples it straight from the source,
 // the CPU one reads it when it draws it; the page lets go of it once the
-// app's image is dropped (or `releaseExternal(id)`).
+// app's image is dropped (or `releaseExternal(id)`). `mediaAction(action,
+// details)` runs the app's Media Session handler for an action ("play",
+// "nexttrack", "seekto" with { seekTime }…) as the browser's media controls
+// would, and `media` is what the app last gave navigator.mediaSession
+// ({ metadata, playbackState, position, actions }), for tests.
 
 import { gpuHost } from "./gpu.js";
 
@@ -771,6 +775,28 @@ export async function start(canvas, wasmUrl, options = {}) {
   const stateKey = options.stateKey === false ? null
     : options.stateKey ?? `stipple-state:${new URL(wasmUrl, location.href).pathname}:${instances}`;
 
+  // The app's media session (stipple::platform::MediaSession):
+  // navigator.mediaSession's metadata (the artwork from a Blob URL), state,
+  // position and action handlers. Each handler calls stipple_media_command
+  // with the action's index in MEDIA_ACTIONS and its seconds (the seek's
+  // position, a skip's offset; -1 for none). `media` keeps what was set,
+  // for tests (a browser's own controls can't be pressed from the page).
+  const mediaSession = typeof navigator !== "undefined" ? navigator.mediaSession : undefined;
+  const MEDIA_ACTIONS = ["play", "pause", "stop", "nexttrack", "previoustrack", "seekto", "seekforward", "seekbackward"];
+  const media = { metadata: null, playbackState: "none", position: null, actions: new Map() };
+  let mediaArt = null;
+  const mediaAction = (name, details = {}) => {
+    const i = MEDIA_ACTIONS.indexOf(name);
+    if (i < 0 || !media.actions.has(name)) return false;
+    const secs = name === "seekto" ? details.seekTime
+      : (name === "seekforward" || name === "seekbackward") ? details.seekOffset : 0;
+    e.stipple_media_command?.(i, typeof secs === "number" && secs >= 0 ? secs : -1);
+    return true;
+  };
+  const setMediaHandler = (name, handler) => {
+    try { mediaSession?.setActionHandler(name, handler); } catch (_) { /* an action this browser lacks */ }
+  };
+
   const audio = audioHost(() => e); // see "Audio" above
   // The GPU renderer (gpu.js), for a module built with it.
   const gpu = gpuHost({
@@ -955,6 +981,58 @@ export async function start(canvas, wasmUrl, options = {}) {
       },
       open_url(ptr, len) { openUrl(str(ptr, len)); },
       notify(tp, tl, bp, bl) { notify(str(tp, tl), str(bp, bl)); },
+      media_session(active) {
+        if (active) return;
+        media.metadata = null;
+        media.playbackState = "none";
+        media.position = null;
+        for (const name of MEDIA_ACTIONS) setMediaHandler(name, null);
+        media.actions.clear();
+        if (mediaSession) {
+          mediaSession.metadata = null;
+          mediaSession.playbackState = "none";
+          try { mediaSession.setPositionState?.(); } catch (_) {}
+        }
+        if (mediaArt) { URL.revokeObjectURL(mediaArt); mediaArt = null; }
+      },
+      media_metadata(tp, tl, ap, al, bp, bl, pp, pl, w, h) {
+        const old = mediaArt;
+        mediaArt = pl ? URL.createObjectURL(new Blob(
+          [new Uint8Array(e.memory.buffer, pp, pl).slice()], { type: "image/png" })) : null;
+        const meta = { title: str(tp, tl), artist: str(ap, al), album: str(bp, bl), artwork: [] };
+        if (mediaArt) meta.artwork.push({ src: mediaArt, sizes: `${w}x${h}`, type: "image/png" });
+        media.metadata = meta;
+        if (mediaSession && typeof MediaMetadata === "function") {
+          try { mediaSession.metadata = new MediaMetadata(meta); } catch (err) { console.warn(err); }
+        }
+        if (old) URL.revokeObjectURL(old);
+      },
+      media_playback(state, position, duration, rate) {
+        media.playbackState = ["none", "playing", "paused"][state] ?? "none";
+        // A live stream (no duration) has an endless one.
+        media.position = state === 0 ? null : {
+          duration: duration >= 0 ? Math.max(duration, position) : Infinity,
+          playbackRate: rate > 0 ? rate : 1,
+          position,
+        };
+        if (!mediaSession) return;
+        mediaSession.playbackState = media.playbackState;
+        try {
+          if (media.position) mediaSession.setPositionState?.(media.position);
+          else mediaSession.setPositionState?.();
+        } catch (_) { /* a position the browser refuses */ }
+      },
+      media_actions(bits, forward, backward) {
+        MEDIA_ACTIONS.forEach((name, i) => {
+          if ((bits >> i) & 1) {
+            media.actions.set(name, i === 6 ? forward : i === 7 ? backward : 0);
+            setMediaHandler(name, (details) => mediaAction(name, details ?? {}));
+          } else {
+            media.actions.delete(name);
+            setMediaHandler(name, null);
+          }
+        });
+      },
       share_file(np, nl, mp, ml, dp, dl) {
         const bytes = new Uint8Array(e.memory.buffer, dp, dl).slice();
         shareFiles.push(new File([bytes], str(np, nl), { type: str(mp, ml) }));
@@ -1738,7 +1816,7 @@ export async function start(canvas, wasmUrl, options = {}) {
 
   return {
     exports: e, stats, overlay, input, colorScheme: scheme, saveState, gpu,
-    externalSource,
+    externalSource, media, mediaAction,
     releaseExternal: (id) => { externals.delete(id); gpu.releaseExternal(id); },
     get canvas() { return canvas; },
     get renderer() { return renderer; },

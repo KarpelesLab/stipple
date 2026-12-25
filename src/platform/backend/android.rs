@@ -90,6 +90,9 @@ mod insets;
 pub(crate) mod java;
 /// Hand-written JNI for the clipboard, key characters and the accent color.
 mod jni;
+/// The media session: `android.media.session.MediaSession`.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) mod media_session;
 /// The default network: a `ConnectivityManager.NetworkCallback`.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod network;
@@ -2143,6 +2146,13 @@ impl Loop<'_> {
         if code == AKEYCODE_BACK {
             return self.back(event, state);
         }
+        // The media keys (KEYCODE_MEDIA_PLAY_PAUSE …) go on to the system,
+        // which hands them to a media session: the app's own, which then has
+        // them instead of the window, or another app's.
+        let media = matches!(code, 85..=88 | 126 | 127);
+        if media && crate::platform::media::session_live() {
+            return false;
+        }
         // A key typed while the input method composes: the composition
         // becomes text first, as in Android's own fields. The input method's
         // edits already on the way come before that.
@@ -2167,7 +2177,7 @@ impl Loop<'_> {
                 state,
                 modifiers,
             });
-            return true;
+            return !media;
         }
         // The character without Ctrl and Meta, which would map it to nothing.
         let typing = meta & !(AMETA_CTRL_MASK | AMETA_META_MASK);
