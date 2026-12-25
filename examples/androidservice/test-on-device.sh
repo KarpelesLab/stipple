@@ -86,10 +86,29 @@ check "the fragment's service is declared" \
 check "the fragment's receiver is declared" \
   bash -c "adb shell cmd package query-receivers --components -n $pkg/.PingReceiver | grep -q $pkg/.PingReceiver"
 check "Stipple's NativeActivity is still declared" grep -q "$pkg/android.app.NativeActivity" "$out/androidservice-package.txt"
-adb shell dumpsys appwidget > "$out/androidservice-appwidget.txt"
-check "the widget's provider info (an xml resource) was parsed" \
+# Android 12 and later list a provider as the package is installed with only
+# its component (initialLayout=#0) and parse its provider info when a host
+# first asks for it: the launcher, as it hears of the package, a moment
+# later. Wait for the parsed one, bringing the launcher up (it reads every
+# provider as it starts) if it hasn't come in 10 s.
+widget_parsed() {
+  local i
+  for ((i = 0; i < "$1"; i++)); do
+    adb shell dumpsys appwidget > "$out/androidservice-appwidget.txt"
+    grep -A1 "cmp:ComponentInfo{$pkg/$pkg.PingWidget}" "$out/androidservice-appwidget.txt" \
+      | grep -qE 'initialLayout=#7f[0-9a-f]{6}' && return 0
+    sleep 1
+  done
+  return 1
+}
+if ! widget_parsed 10; then
+  echo "the widget's provider info isn't parsed after 10 s: starting the launcher"
+  adb shell am start -W -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null
+  widget_parsed 30 || echo "the widget's provider info wasn't parsed in 40 s" >&2
+fi
+check "the widget's provider is listed" \
   grep -qE "cmp:ComponentInfo\{$pkg/$pkg.PingWidget\}" "$out/androidservice-appwidget.txt"
-check "the widget's initial layout is a resource" \
+check "the widget's provider info (an xml resource) was parsed: its initial layout is a resource" \
   bash -c "grep -A1 'cmp:ComponentInfo{$pkg/$pkg.PingWidget}' '$out/androidservice-appwidget.txt' | grep -qE 'initialLayout=#7f[0-9a-f]{6}'"
 
 # 2. The service, in a process started for it alone. Android 8 and later
