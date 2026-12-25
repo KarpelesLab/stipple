@@ -220,3 +220,63 @@ fn a_change_walk_reports_a_row_arriving_and_not_the_rows_it_moved() {
     );
     assert!(found.iter().any(|c| matches!(c, A11yChange::Children(_))));
 }
+
+/// The chat's rows, each memoized (built again only when its message
+/// changes) and unkeyed: known by their places.
+fn memo_chat(s: &Chat, cx: &mut Cx<Chat>) -> Element {
+    let rows = s
+        .messages
+        .iter()
+        .map(|&id| {
+            cx.memo(("message", id), id, |cx| {
+                column(vec![label(cx, format!("Message {id}"))]).height(40.0)
+            })
+        })
+        .collect();
+    column(vec![scroll(cx).child(column(rows)).height(200.0)])
+}
+
+#[test]
+fn a_memoized_row_that_moved_is_known_by_its_new_place() {
+    // A memoized row that moved (built from its cache): its nodes have the
+    // identities of where they are now, as a row built afresh there has.
+    let app = |view: fn(&Chat, &mut Cx<Chat>) -> Element| {
+        let mut app = App::new(
+            Chat {
+                messages: vec![3, 2, 1],
+                ..Chat::default()
+            },
+            view,
+        )
+        .no_font()
+        .logical_size(Size::new(300.0, 400.0));
+        app.render_once();
+        app
+    };
+    let mut memo = app(memo_chat);
+    let before = memo.accessibility_tree().unwrap();
+    arrives(&mut memo, 4);
+    // The same messages, in an app that never had the rows before.
+    let fresh_ids: Vec<_> = {
+        let mut once = app(memo_chat);
+        once.state.messages = vec![4, 3, 2, 1];
+        once.panes[0].dirty = true;
+        once.render_once();
+        once.accessibility_tree()
+            .unwrap()
+            .descendants()
+            .iter()
+            .map(|n| (n.name.clone(), n.identity))
+            .collect()
+    };
+    let after = memo.accessibility_tree().unwrap();
+    let ids: Vec<_> = after
+        .descendants()
+        .iter()
+        .map(|n| (n.name.clone(), n.identity))
+        .collect();
+    assert_eq!(ids, fresh_ids);
+    let was = find(&before, &|n| n.name == "Message 3").unwrap().identity;
+    let is = find(&after, &|n| n.name == "Message 3").unwrap().identity;
+    assert_ne!(was, is, "unkeyed, it is known by its place");
+}
