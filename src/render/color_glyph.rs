@@ -12,8 +12,8 @@
 use super::{Color, Font, Pixmap};
 use crate::geometry::{PhysicalSize, Rect};
 use oxideav_core::{
-    GradientStop, Group, LinearGradient, Node, Paint, Path, PathNode, Point as P, RadialGradient,
-    Rgba, SpreadMethod, Transform2D,
+    GradientStop, Group, LinearGradient, Node, Paint, Path, PathCommand, PathNode, Point as P,
+    RadialGradient, Rgba, SpreadMethod, Transform2D,
 };
 use oxideav_ttf::{ColorLine, CompositeMode, Extend, Paint as ColrPaint, PaintRef};
 use std::collections::{HashMap, HashSet};
@@ -138,8 +138,27 @@ fn build(
     };
     if let Some(root) = font.color_paint_root(glyph) {
         let mut seen = HashSet::new();
-        let children = painter.paint(root, 0, &mut seen);
+        let mut children = painter.paint(root, 0, &mut seen);
         if !children.is_empty() {
+            // The glyph's clip box (its `ClipList` entry) bounds what it
+            // paints, whatever its graph reaches.
+            if let Some(b) = font.color_clip_box(glyph) {
+                let (x0, y0, x1, y1) = (
+                    b.x_min as f32,
+                    b.y_min as f32,
+                    b.x_max as f32,
+                    b.y_max as f32,
+                );
+                let mut clip = Path::new();
+                clip.move_to(P::new(x0, y0))
+                    .line_to(P::new(x1, y0))
+                    .line_to(P::new(x1, y1))
+                    .line_to(P::new(x0, y1))
+                    .close();
+                children = vec![Node::Group(
+                    Group::new().with_clip(clip).with_children(children),
+                )];
+            }
             let group = Group::new().with_transform(to_px).with_children(children);
             return Some(ColorGlyph::Vector(Node::Group(group)));
         }
@@ -475,130 +494,259 @@ impl Painter<'_, '_> {
                 Some(root) => self.paint(root, depth + 1, seen),
                 None => Vec::new(),
             },
-            ColrPaint::Transform {
-                paint,
-                transform: m,
-            } => self.transformed(
-                Transform2D {
-                    a: m.xx,
-                    b: m.yx,
-                    c: m.xy,
-                    d: m.yy,
-                    e: m.dx,
-                    f: m.dy,
-                },
-                paint,
-                depth,
-                seen,
-            ),
-            ColrPaint::Translate { paint, dx, dy } => {
-                self.transformed(Transform2D::translate(dx, dy), paint, depth, seen)
+            ColrPaint::Composite {
+                source,
+                mode,
+                backdrop,
+            } => self.composite(source, mode, backdrop, depth, seen),
+            // A transform; or a fill with no outline around it (under a
+            // transform inside a glyph): the whole plane, clipped by the
+            // glyph above.
+            other => {
+                if let Some((t, child)) = transform_of(&other) {
+                    return self.transformed(t, child, depth, seen);
+                }
+                match self.fill(&other) {
+                    Some(fill) => vec![Node::Path(PathNode::new(self.plane()).with_fill(fill))],
+                    None => Vec::new(),
+                }
             }
-            ColrPaint::Scale {
-                paint,
-                scale_x,
-                scale_y,
-                center_x,
-                center_y,
-            } => self.transformed(
-                about(
-                    Transform2D {
-                        a: scale_x,
-                        b: 0.0,
-                        c: 0.0,
-                        d: scale_y,
-                        e: 0.0,
-                        f: 0.0,
-                    },
-                    center_x,
-                    center_y,
-                ),
-                paint,
-                depth,
-                seen,
-            ),
-            ColrPaint::Rotate {
-                paint,
-                angle_degrees,
-                center_x,
-                center_y,
-            } => {
-                let (sin, cos) = angle_degrees.to_radians().sin_cos();
-                self.transformed(
-                    about(
-                        Transform2D {
-                            a: cos,
-                            b: sin,
-                            c: -sin,
-                            d: cos,
-                            e: 0.0,
-                            f: 0.0,
-                        },
-                        center_x,
-                        center_y,
-                    ),
-                    paint,
-                    depth,
-                    seen,
-                )
+        }
+    }
+
+    /// A `PaintComposite`. Compositing other than source-over isn't in the
+    /// scene graph: the modes that keep one side keep it, the one kept
+    /// inside the other (`SrcIn`, `DestIn`) clipped to the other's outline,
+    /// soft light the backdrop as it is, and the rest draw the source over
+    /// the backdrop. (Soft light leaves a channel at 0 or 1 as it is and
+    /// moves none by more than a quarter: Noto Color Emoji's COLR flags
+    /// shade their white and red with it, which the source drawn over them
+    /// would wash gray. What of the source lies outside the backdrop is
+    /// lost.)
+    fn composite(
+        &self,
+        source: PaintRef,
+        mode: CompositeMode,
+        backdrop: PaintRef,
+        depth: usize,
+        seen: &mut HashSet<PaintRef>,
+    ) -> Vec<Node> {
+        let side = |at: PaintRef, seen: &mut HashSet<PaintRef>| self.paint(at, depth + 1, seen);
+        match mode {
+            CompositeMode::Clear => Vec::new(),
+            CompositeMode::Src | CompositeMode::SrcOut => side(source, seen),
+            CompositeMode::Dest | CompositeMode::DestOut | CompositeMode::SoftLight => {
+                side(backdrop, seen)
             }
-            ColrPaint::Skew {
-                paint,
-                x_skew_degrees,
-                y_skew_degrees,
-                center_x,
-                center_y,
-            } => self.transformed(
-                about(
-                    Transform2D {
-                        a: 1.0,
-                        b: y_skew_degrees.to_radians().tan(),
-                        c: -x_skew_degrees.to_radians().tan(),
-                        d: 1.0,
-                        e: 0.0,
-                        f: 0.0,
-                    },
-                    center_x,
-                    center_y,
-                ),
-                paint,
-                depth,
-                seen,
-            ),
-            // Compositing other than source-over isn't in the scene graph:
-            // the modes that keep one side keep it, the rest draw the
-            // source over the backdrop.
+            CompositeMode::SrcIn => self.inside(source, backdrop, depth, seen),
+            CompositeMode::DestIn => self.inside(backdrop, source, depth, seen),
+            CompositeMode::DestOver => {
+                let mut v = side(source, seen);
+                v.extend(side(backdrop, seen));
+                v
+            }
+            _ => {
+                let mut v = side(backdrop, seen);
+                v.extend(side(source, seen));
+                v
+            }
+        }
+    }
+
+    /// `kept` where `within` paints: clipped to `within`'s outline, when it
+    /// has one. (A gradient kept inside a flag, as Noto Color Emoji's COLR
+    /// flags shade themselves, is otherwise a fill with no outline: the
+    /// whole plane.) Where `within` is partly transparent, `kept` is kept
+    /// whole.
+    fn inside(
+        &self,
+        kept: PaintRef,
+        within: PaintRef,
+        depth: usize,
+        seen: &mut HashSet<PaintRef>,
+    ) -> Vec<Node> {
+        let children = self.paint(kept, depth + 1, seen);
+        if children.is_empty() {
+            return children;
+        }
+        match self.outline(within, depth + 1, seen) {
+            Some(outline) => vec![Node::Group(
+                Group::new().with_clip(outline).with_children(children),
+            )],
+            None => children,
+        }
+    }
+
+    /// The outline `at` paints inside, in its own units: the outlines of
+    /// the glyphs it paints, through layers, transforms and composites, as
+    /// one path, filled nonzero (an outline a mirroring transform turns the
+    /// other way round cancels another where they overlap). `None` when it
+    /// reaches past them (a fill outside any glyph, or an arc under a
+    /// transform).
+    fn outline(&self, at: PaintRef, depth: usize, seen: &mut HashSet<PaintRef>) -> Option<Path> {
+        if depth > MAX_DEPTH || !seen.insert(at) {
+            return None;
+        }
+        let out = self.outline_inner(at, depth, seen);
+        seen.remove(&at);
+        out
+    }
+
+    fn outline_inner(
+        &self,
+        at: PaintRef,
+        depth: usize,
+        seen: &mut HashSet<PaintRef>,
+    ) -> Option<Path> {
+        let union = |parts: &[PaintRef], seen: &mut HashSet<PaintRef>| {
+            let mut path = Path::new();
+            for &part in parts {
+                path.commands
+                    .extend(self.outline(part, depth + 1, seen)?.commands);
+            }
+            Some(path)
+        };
+        match self.font.color_paint(at)? {
+            ColrPaint::Glyph { glyph_id, .. } => self.face.glyph_path(glyph_id),
+            ColrPaint::ColrLayers { layers } => union(&layers, seen),
+            ColrPaint::ColrGlyph { glyph_id } => {
+                self.outline(self.font.color_paint_root(glyph_id)?, depth + 1, seen)
+            }
             ColrPaint::Composite {
                 source,
                 mode,
                 backdrop,
             } => match mode {
-                CompositeMode::Clear => Vec::new(),
-                CompositeMode::Src | CompositeMode::SrcIn | CompositeMode::SrcOut => {
-                    self.paint(source, depth + 1, seen)
+                CompositeMode::Clear => Some(Path::new()),
+                CompositeMode::Src | CompositeMode::SrcOut | CompositeMode::DestIn => {
+                    union(&[source], seen)
                 }
-                CompositeMode::Dest | CompositeMode::DestIn | CompositeMode::DestOut => {
-                    self.paint(backdrop, depth + 1, seen)
+                CompositeMode::Dest | CompositeMode::DestOut | CompositeMode::SrcIn => {
+                    union(&[backdrop], seen)
                 }
-                CompositeMode::DestOver => {
-                    let mut v = self.paint(source, depth + 1, seen);
-                    v.extend(self.paint(backdrop, depth + 1, seen));
-                    v
-                }
-                _ => {
-                    let mut v = self.paint(backdrop, depth + 1, seen);
-                    v.extend(self.paint(source, depth + 1, seen));
-                    v
-                }
+                _ => union(&[backdrop, source], seen),
             },
-            // A fill with no outline around it (under a transform inside a
-            // glyph): the whole plane, clipped by the glyph above.
-            other => match self.fill(&other) {
-                Some(fill) => vec![Node::Path(PathNode::new(self.plane()).with_fill(fill))],
-                None => Vec::new(),
-            },
+            other => {
+                let (t, child) = transform_of(&other)?;
+                transform_path(self.outline(child, depth + 1, seen)?, &t)
+            }
         }
     }
+}
+
+/// The transform a transform paint applies (in font units), and the paint
+/// it applies it to.
+fn transform_of(paint: &ColrPaint) -> Option<(Transform2D, PaintRef)> {
+    Some(match *paint {
+        ColrPaint::Transform {
+            paint,
+            transform: m,
+        } => (
+            Transform2D {
+                a: m.xx,
+                b: m.yx,
+                c: m.xy,
+                d: m.yy,
+                e: m.dx,
+                f: m.dy,
+            },
+            paint,
+        ),
+        ColrPaint::Translate { paint, dx, dy } => (Transform2D::translate(dx, dy), paint),
+        ColrPaint::Scale {
+            paint,
+            scale_x,
+            scale_y,
+            center_x,
+            center_y,
+        } => (
+            about(
+                Transform2D {
+                    a: scale_x,
+                    b: 0.0,
+                    c: 0.0,
+                    d: scale_y,
+                    e: 0.0,
+                    f: 0.0,
+                },
+                center_x,
+                center_y,
+            ),
+            paint,
+        ),
+        ColrPaint::Rotate {
+            paint,
+            angle_degrees,
+            center_x,
+            center_y,
+        } => {
+            let (sin, cos) = angle_degrees.to_radians().sin_cos();
+            (
+                about(
+                    Transform2D {
+                        a: cos,
+                        b: sin,
+                        c: -sin,
+                        d: cos,
+                        e: 0.0,
+                        f: 0.0,
+                    },
+                    center_x,
+                    center_y,
+                ),
+                paint,
+            )
+        }
+        ColrPaint::Skew {
+            paint,
+            x_skew_degrees,
+            y_skew_degrees,
+            center_x,
+            center_y,
+        } => (
+            about(
+                Transform2D {
+                    a: 1.0,
+                    b: y_skew_degrees.to_radians().tan(),
+                    c: -x_skew_degrees.to_radians().tan(),
+                    d: 1.0,
+                    e: 0.0,
+                    f: 0.0,
+                },
+                center_x,
+                center_y,
+            ),
+            paint,
+        ),
+        _ => return None,
+    })
+}
+
+/// `path` with its points moved by `t`; `None` if it has an arc (which `t`
+/// may not keep one) or a command this doesn't know.
+fn transform_path(path: Path, t: &Transform2D) -> Option<Path> {
+    let commands = path
+        .commands
+        .into_iter()
+        .map(|c| {
+            Some(match c {
+                PathCommand::MoveTo(p) => PathCommand::MoveTo(t.apply(p)),
+                PathCommand::LineTo(p) => PathCommand::LineTo(t.apply(p)),
+                PathCommand::QuadCurveTo { control, end } => PathCommand::QuadCurveTo {
+                    control: t.apply(control),
+                    end: t.apply(end),
+                },
+                PathCommand::CubicCurveTo { c1, c2, end } => PathCommand::CubicCurveTo {
+                    c1: t.apply(c1),
+                    c2: t.apply(c2),
+                    end: t.apply(end),
+                },
+                PathCommand::Close => PathCommand::Close,
+                _ => return None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Path { commands })
 }
 
 /// `t` applied about `(cx, cy)` instead of the origin.

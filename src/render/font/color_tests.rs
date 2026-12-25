@@ -131,6 +131,125 @@ fn colr_layers_draw_in_their_colors() {
     assert!(near(px.pixel(40, (base - 10.0) as u32), [0, 0, 255]));
 }
 
+/// `COLR` version 1 giving glyph 1 the paint graph `paints` (its tables'
+/// bytes, the root first, each child at an offset from its parent's
+/// start), with the clip box `clip` (font units) when given, and a `CPAL`
+/// of red (entry 0) and blue (entry 1).
+fn colr_v1(paints: &[&[u8]], clip: Option<[i32; 4]>) -> Vec<(&'static [u8; 4], Vec<u8>)> {
+    const LIST: u32 = 34; // the BaseGlyphList, after the header
+    let mut list = 1u32.to_be_bytes().to_vec(); // one record: glyph 1,
+    list.extend(be16(1));
+    list.extend(10u32.to_be_bytes()); // its paint right after it
+    list.extend(paints.concat());
+    let clip_list = if clip.is_some() {
+        LIST + list.len() as u32
+    } else {
+        0
+    };
+    let mut colr = words(&[1, 0, 0, 0, 0, 0, 0]); // v1, no v0 records or layers
+    for offset in [LIST, 0, clip_list, 0, 0] {
+        colr.extend(offset.to_be_bytes()); // no LayerList, VarIndexMap, store
+    }
+    colr.extend(list);
+    if let Some(b) = clip {
+        colr.push(1); // ClipList format 1, one clip: glyph 1 to 1,
+        colr.extend(1u32.to_be_bytes());
+        colr.extend(words(&[1, 1]));
+        colr.extend([0, 0, 12]); // its box after the list,
+        colr.push(1); // format 1
+        colr.extend(words(&b));
+    }
+    let mut cpal = words(&[0, 2, 1, 2]); // v0, 2 entries, 1 palette, 2 colors
+    cpal.extend_from_slice(&14u32.to_be_bytes());
+    cpal.extend(words(&[0]));
+    cpal.extend_from_slice(&[0, 0, 255, 255]); // red, BGRA
+    cpal.extend_from_slice(&[255, 0, 0, 255]); // blue
+    vec![(b"COLR", colr), (b"CPAL", cpal)]
+}
+
+/// `PaintSolid`s: palette entries 0 and 1, opaque, and 1 at half alpha.
+const RED_FILL: &[u8] = &[2, 0, 0, 0x40, 0];
+const BLUE_FILL: &[u8] = &[2, 0, 1, 0x40, 0];
+const HALF_BLUE_FILL: &[u8] = &[2, 0, 1, 0x20, 0];
+
+/// `PaintGlyph`: `glyph`'s outline, filled by the paint right after it.
+fn paint_glyph(glyph: u8) -> [u8; 6] {
+    [10, 0, 0, 6, 0, glyph]
+}
+
+/// `PaintComposite` in `mode` of the paints `source` and `backdrop`
+/// bytes after its start.
+fn composite(mode: u8, source: u8, backdrop: u8) -> [u8; 8] {
+    [32, 0, 0, source, mode, 0, 0, backdrop]
+}
+
+/// Composite modes.
+const SRC_IN: u8 = 5;
+const DEST_IN: u8 = 6;
+const SOFT_LIGHT: u8 = 20;
+
+/// A color glyph's paint kept inside another (`SrcIn`, `DestIn`) is
+/// clipped to the other's outline: a red fill kept inside the arch is red
+/// inside the arch and nowhere else, not the whole plane.
+#[test]
+fn a_paint_kept_inside_another_is_clipped_to_its_outline() {
+    let arch_in_blue = [&paint_glyph(2)[..], BLUE_FILL].concat();
+    for paints in [
+        // The red fill inside the arch, then the arch inside the red fill.
+        [&composite(SRC_IN, 8, 13)[..], RED_FILL, &arch_in_blue],
+        [&composite(DEST_IN, 8, 19)[..], &arch_in_blue, RED_FILL],
+    ] {
+        let tables = colr_v1(&paints, None);
+        let font = Font::from_bytes(ttf_with("Colr In", ['X', 'Y'], tables)).unwrap();
+        let (px, base) = render(&font, "X", Color::BLACK, 1.0);
+        let at = |x: f64, y: f64| px.pixel(x as u32, (base - y) as u32);
+        // Inside the arch (its top 30 px over the baseline): red.
+        assert!(near(at(40.0, 10.0), [255, 0, 0]), "{:?}", at(40.0, 10.0));
+        // Over it, beside it and past the glyph: nothing.
+        for (x, y) in [(40.0, 50.0), (5.0, 10.0), (100.0, 10.0)] {
+            assert!(near(at(x, y), [255, 255, 255]), "({x}, {y}) {:?}", at(x, y));
+        }
+    }
+}
+
+/// A color glyph is clipped to its clip box: a fill reaching the whole
+/// plane fills the box.
+#[test]
+fn a_color_glyph_is_clipped_to_its_clip_box() {
+    let tables = colr_v1(&[RED_FILL], Some([100, 0, 700, 700]));
+    let font = Font::from_bytes(ttf_with("Colr Clip", ['X', 'Y'], tables)).unwrap();
+    let (px, base) = render(&font, "X", Color::BLACK, 1.0);
+    let at = |x: f64, y: f64| px.pixel(x as u32, (base - y) as u32);
+    assert!(near(at(40.0, 30.0), [255, 0, 0]), "{:?}", at(40.0, 30.0));
+    for (x, y) in [(5.0, 30.0), (75.0, 30.0), (40.0, 75.0), (40.0, -5.0)] {
+        assert!(near(at(x, y), [255, 255, 255]), "({x}, {y}) {:?}", at(x, y));
+    }
+}
+
+/// Noto Color Emoji's COLR flags (England's, Scotland's, Wales's, in
+/// Android 13's and later): a half-transparent shading kept inside the
+/// flag, soft-lit onto it. The flag shows as its own colors (soft light
+/// changes no channel at 0 or 1, and pure red has only those), not under a
+/// wash of the shading, and nothing outside it.
+#[test]
+fn a_flag_soft_lit_by_its_shading_keeps_its_colors() {
+    let square_in_red = [&paint_glyph(1)[..], RED_FILL].concat();
+    let paints = [
+        &composite(SOFT_LIGHT, 8, 32)[..],
+        &composite(SRC_IN, 8, 13),
+        HALF_BLUE_FILL,
+        &square_in_red,
+        &square_in_red,
+    ];
+    let font = Font::from_bytes(ttf_with("Colr Flag", ['X', 'Y'], colr_v1(&paints, None))).unwrap();
+    let (px, base) = render(&font, "X", Color::BLACK, 1.0);
+    let at = |x: f64, y: f64| px.pixel(x as u32, (base - y) as u32);
+    assert!(near(at(40.0, 35.0), [255, 0, 0]), "{:?}", at(40.0, 35.0));
+    for (x, y) in [(5.0, 35.0), (100.0, 35.0), (40.0, 80.0)] {
+        assert!(near(at(x, y), [255, 255, 255]), "({x}, {y}) {:?}", at(x, y));
+    }
+}
+
 /// An sbix bitmap fills its box (strike pixels scaled to the text size),
 /// at 1x and 2x.
 #[test]
