@@ -510,6 +510,9 @@ export async function start(canvas, wasmUrl, options = {}) {
 
   let ids = 0;
   const idOf = (el) => el.id || (el.id = `${prefix}-n${++ids}`);
+  // The overlay's elements by their node's identity, while a new tree is
+  // synced: what is left once it is, is gone.
+  let kept = new Map();
   // The tree's ids (`Element::a11y_id`) to their elements, and the elements
   // whose aria-controls names one, from the latest tree.
   const relIds = new Map();
@@ -601,13 +604,24 @@ export async function start(canvas, wasmUrl, options = {}) {
         el.textContent = "";
       }
       if (el.firstChild && el.firstChild.nodeType === Node.TEXT_NODE) el.textContent = "";
+      // Each child is the element that stood for the node of its identity
+      // (`u`) before, wherever the node moved (see `kept`): a screen
+      // reader's cursor or focus on one stays on its node while others come
+      // and go around it (a row arriving above it), and a click on it
+      // reaches that node. A new node gets a new element; one whose node
+      // went is removed.
       for (let i = 0; i < kids.length; i++) {
-        let child = el.children[i];
-        if (!child) {
+        const u = kids[i].u;
+        let child = u === undefined ? undefined : kept.get(u);
+        if (child) {
+          kept.delete(u);
+        } else {
           child = document.createElement("div");
           child.dataset.stipple = "";
-          el.append(child);
+          child._u = u;
         }
+        const at = el.children[i];
+        if (at !== child) el.insertBefore(child, at ?? null);
         focused = sync(child, kids[i], x, y) ?? focused;
       }
       while (el.children.length > kids.length) el.lastElementChild.remove();
@@ -662,7 +676,12 @@ export async function start(canvas, wasmUrl, options = {}) {
     relIds.clear();
     relControls.length = 0;
     relLabels.length = 0;
+    kept = new Map();
+    for (const el of root.querySelectorAll("[data-stipple]")) {
+      if (el._u !== undefined) kept.set(el._u, el);
+    }
     const focused = sync(root, tree, 0, 0);
+    kept.clear();
     for (const [el, id] of relControls) {
       const target = relIds.get(id);
       attr(el, "aria-controls", target ? idOf(target) : null);

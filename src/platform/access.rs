@@ -513,7 +513,7 @@ pub(crate) fn aria_role(role: A11yRole) -> &'static str {
 }
 
 /// The tree as the JSON `web/stipple.js` turns into its ARIA overlay: per
-/// node `{"r": role, "n": name, "b": [x, y, w, h], "f": focused, "s":
+/// node `{"u": identity (hex), "r": role, "n": name, "b": [x, y, w, h], "f": focused, "s":
 /// selected, "e": expanded, "c": checked, "sc": [offset, max, sideways,
 /// right to left], "sb": [value, max, sideways], "rv": [value, min, max],
 /// "rt": value text, "tb": [rows, columns], "ce": [row, column], "lb":
@@ -523,6 +523,8 @@ pub(crate) fn aria_role(role: A11yRole) -> &'static str {
 /// scroll bar's), `rv` and `rt` (a range's), `tb` (a table's), `ce` (a row's
 /// or cell's, from 0), `id` (only on a node another labels itself by), `lb`
 /// and `k` left out where they don't apply. Bounds are in whole CSS pixels.
+/// The overlay keeps each node's element by its identity (`u`), wherever the
+/// node moves, so a screen reader's cursor on it stays on it.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn aria_json(node: &A11yNode) -> String {
     use std::fmt::Write;
@@ -540,12 +542,18 @@ pub(crate) fn aria_json(node: &A11yNode) -> String {
         }
         out.push('"');
     }
-    fn node_json(out: &mut String, root: &A11yNode, path: &mut Vec<usize>, n: &A11yNode) {
+    fn node_json(
+        out: &mut String,
+        root: &A11yNode,
+        path: &mut Vec<usize>,
+        n: &A11yNode,
+        identity: u64,
+    ) {
         let role = match aria_role(n.role) {
             "group" if n.name.is_empty() => "",
             role => role,
         };
-        out.push_str("{\"r\":");
+        let _ = write!(out, "{{\"u\":\"{identity:x}\",\"r\":");
         string(out, role);
         out.push_str(",\"n\":");
         string(out, &n.name);
@@ -632,7 +640,7 @@ pub(crate) fn aria_json(node: &A11yNode) -> String {
                     out.push(',');
                 }
                 path.push(i);
-                node_json(out, root, path, c);
+                node_json(out, root, path, c, identity::of_child(identity, i, c));
                 path.pop();
             }
             out.push(']');
@@ -640,7 +648,7 @@ pub(crate) fn aria_json(node: &A11yNode) -> String {
         out.push('}');
     }
     let mut out = String::new();
-    node_json(&mut out, node, &mut Vec::new(), node);
+    node_json(&mut out, node, &mut Vec::new(), node, node.root_identity());
     out
 }
 
@@ -650,6 +658,40 @@ mod tests {
 
     fn leaf(role: A11yRole, name: &str) -> A11yNode {
         A11yNode::new(role, name, (0.0, 0.0, 0.0, 0.0))
+    }
+
+    /// `aria_json` of `root` without its nodes' identities (`"u"`).
+    fn aria_shape(root: &A11yNode) -> String {
+        let json = aria_json(root);
+        let mut out = String::new();
+        let mut rest = json.as_str();
+        while let Some(at) = rest.find("\"u\":\"") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at + 5..];
+            let end = tail.find('"').unwrap();
+            rest = tail[end + 1..].strip_prefix(',').unwrap();
+        }
+        out.push_str(rest);
+        out
+    }
+
+    #[test]
+    fn aria_json_names_each_node_by_its_identity() {
+        let root = A11yNode {
+            children: vec![
+                A11yNode {
+                    identity: 0xbeef,
+                    ..leaf(A11yRole::Button, "OK")
+                },
+                leaf(A11yRole::Text, "x"),
+            ],
+            ..A11yNode::new(A11yRole::Window, "", (0.0, 0.0, 0.0, 0.0))
+        };
+        let json = aria_json(&root);
+        assert!(json.starts_with(&format!("{{\"u\":\"{ROOT_IDENTITY:x}\",\"r\":")));
+        assert!(json.contains("{\"u\":\"beef\",\"r\":\"button\""), "{json}");
+        let place = identity::of_place(&[1]);
+        assert!(json.contains(&format!("{{\"u\":\"{place:x}\",\"r\":\"\",\"n\":\"x\"")));
     }
 
     #[test]
@@ -802,7 +844,7 @@ mod tests {
             ..A11yNode::new(A11yRole::Window, "", (0.0, 0.0, 0.0, 0.0))
         };
         assert_eq!(
-            aria_json(&root),
+            aria_shape(&root),
             concat!(
                 r#"{"r":"","n":"","b":[0,0,0,0],"f":0,"k":["#,
                 r#"{"r":"","n":"Volume","b":[0,0,0,0],"f":0,"i":"vol"},"#,
@@ -855,7 +897,7 @@ mod tests {
             ..A11yNode::new(A11yRole::Window, "", (0.0, 0.0, 100.0, 50.0))
         };
         assert_eq!(
-            aria_json(&root),
+            aria_shape(&root),
             concat!(
                 r#"{"r":"","n":"","b":[0,0,100,50],"f":0,"k":["#,
                 r#"{"r":"","n":"Say \"hi\"\\\u000a","b":[0,0,0,0],"f":0},"#,
