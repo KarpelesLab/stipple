@@ -1,19 +1,41 @@
-//! Exercises Stipple's native file dialog (`stipple::platform::dialog`), which on
-//! Linux drives `org.freedesktop.portal.FileChooser` over the hand-written D-Bus
-//! client — no GTK/Qt, no `zbus`/`dbus` crate.
+//! Exercises Stipple's native file dialogs (`stipple::platform::dialog`): the
+//! xdg-desktop-portal `FileChooser` on Linux (over the hand-written D-Bus
+//! client: no GTK/Qt, no `zbus`/`dbus` crate), `IFileOpenDialog` /
+//! `IFileSaveDialog` on Windows, `NSOpenPanel` / `NSSavePanel` on macOS.
 //!
-//! Two modes, so CI can verify the whole round-trip headlessly inside a private
-//! `dbus-run-session` (no real portal backend required):
+//! ```text
+//! filedialog [open|save|folder] [--window]
+//! filedialog serve                 (Linux: the mock portal)
+//! ```
 //!
-//! - `serve`: run the built-in mock portal — own `org.freedesktop.portal.Desktop`,
-//!   answer one `OpenFile` with a request handle, then emit the `Response` signal
-//!   carrying a canned `file://` URI.
-//! - no args (client): call [`dialog::open_file`] and print the chosen path; exit
-//!   non-zero if nothing came back.
+//! - `open` (the default), `save`, `folder`: open that dialog and print
+//!   `PICKED: <path>`, or `NONE: ...` (and exit 1) when nothing was chosen.
+//!   `save` then writes [`SAVED`] to the path and prints `WROTE: <n> bytes`.
+//! - `--window`: open a small window first and the dialog from its event
+//!   loop once it runs, as an app's button would (modal to the window), then
+//!   print the same lines and exit. CI drives these dialogs from outside on
+//!   Windows (UI Automation) and macOS (the AX API).
+//! - `serve` (Linux): run the built-in mock portal, so CI can check the
+//!   whole round trip inside a private `dbus-run-session` with no real portal
+//!   backend: own `org.freedesktop.portal.Desktop`, answer one `OpenFile`
+//!   with a request handle, then emit the `Response` signal carrying a
+//!   canned `file://` URI.
 
-#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+use stipple::platform::dialog::{self, FileDialog};
+use stipple::prelude::*;
+
+/// What `save` writes to the path the dialog returned.
+const SAVED: &str = "Saved by stipple's filedialog example.\n";
+
 fn main() {
-    let mode = std::env::args().nth(1).unwrap_or_default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mode = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .cloned()
+        .unwrap_or_else(|| "open".into());
+    #[cfg(target_os = "linux")]
     if mode == "serve" {
         // The path the mock portal "returns" to whoever opens a file.
         match stipple::platform::a11y::run_mock_file_portal("file:///tmp/stipple-pick.txt") {
@@ -25,30 +47,55 @@ fn main() {
         }
         return;
     }
-
-    use stipple::platform::dialog::{self, FileDialog};
-    match dialog::open_file(&FileDialog::new().title("Pick a file")) {
-        Some(path) => println!("PICKED: {}", path.display()),
-        None => {
-            eprintln!("no file chosen (cancelled or no portal)");
-            std::process::exit(1);
-        }
+    if args.iter().any(|a| a == "--window") {
+        in_window(mode);
+    } else if !report(&mode, pick(&mode)) {
+        std::process::exit(1);
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn main() {
-    // Elsewhere there's no mock to serve: open the real native dialog
-    // (`open`, `save` or `folder`, default `open`) and print what was chosen.
-    use stipple::platform::dialog::{self, FileDialog};
-    let mode = std::env::args().nth(1).unwrap_or_default();
-    let picked = match mode.as_str() {
-        "save" => dialog::save_file(&FileDialog::new()),
-        "folder" => dialog::pick_folder(&FileDialog::new()),
+/// Open the dialog `mode` names.
+fn pick(mode: &str) -> Option<PathBuf> {
+    match mode {
+        "save" => dialog::save_file(&FileDialog::new().title("Save a file")),
+        "folder" => dialog::pick_folder(&FileDialog::new().title("Pick a folder")),
         _ => dialog::open_file(&FileDialog::new().title("Pick a file")),
-    };
-    match picked {
-        Some(path) => println!("PICKED: {}", path.display()),
-        None => println!("no file chosen (cancelled, or no native dialog here)"),
     }
+}
+
+/// Print what the dialog returned (and, for `save`, write the file there);
+/// whether something was chosen.
+fn report(mode: &str, picked: Option<PathBuf>) -> bool {
+    let Some(path) = picked else {
+        println!("NONE: no file chosen (cancelled, or no dialog here)");
+        return false;
+    };
+    println!("PICKED: {}", path.display());
+    if mode == "save" {
+        match std::fs::write(&path, SAVED) {
+            Ok(()) => println!("WROTE: {} bytes", SAVED.len()),
+            Err(e) => println!("WRITE FAILED: {e}"),
+        }
+    }
+    true
+}
+
+/// A window whose event loop opens the dialog once it runs, then exits.
+fn in_window(mode: String) {
+    let app = App::new((), |_: &(), cx: &mut Cx<()>| {
+        column(vec![label(cx, "Opening a file dialog…")])
+            .grow(1.0)
+            .align(Align::Center, Align::Center)
+    })
+    .title("Stipple File Dialog")
+    .logical_size(Size::new(420.0, 160.0));
+    let handle = app.handle();
+    app.handle()
+        .after(Duration::from_millis(500), move |_: &mut ()| {
+            println!("filedialog: window up, opening the {mode} dialog");
+            report(&mode, pick(&mode));
+            handle.exit();
+        });
+    app.run();
+    println!("filedialog: event loop exited");
 }
