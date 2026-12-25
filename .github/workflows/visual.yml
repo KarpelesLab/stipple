@@ -7570,7 +7570,9 @@ jobs:
   # cameraview reports the permission not determined until it's granted
   # (pm grant), then opens the back camera, the emulator's emulated one
   # (hw.camera.back=emulated, a moving scene), and frames with a picture in
-  # them reach its callback (examples/cameraview/test-on-device.sh).
+  # them reach its callback; turned away by the camera service as it starts
+  # (cmd media.camera set-uid-state idle, then lifted), it asks again and
+  # opens (examples/cameraview/test-on-device.sh).
   camera-android:
     name: Camera (Android emulator, API 34)
     runs-on: ubuntu-latest
