@@ -6090,23 +6090,27 @@ jobs:
           if ($log -notmatch 'sessionsdemo: event loop exited') { throw 'the app did not exit' }
           if (-not $shot) { throw 'no task dialog window to screenshot' }
 
-      # The shell's open and save dialogs (IFileOpenDialog / IFileSaveDialog),
-      # driven from outside through UI Automation
-      # (.github/scripts/filedialog-windows.ps1): `filedialog <open|save>
-      # --window` opens one from its window's event loop; the script finds
-      # the "#32770" dialog of the app, sets its "File name" box
-      # (ValuePattern) and invokes Open, Save or Cancel (InvokePattern). The
-      # app must print the path, write the file for Save, and print NONE when
-      # cancelled. On trial: non-blocking (continue-on-error) until it has
-      # passed on the runner; then it's made required.
+      # The shell's open, save and folder dialogs (IFileOpenDialog /
+      # IFileSaveDialog, FOS_PICKFOLDERS), driven from outside
+      # (.github/scripts/filedialog-windows.ps1): `filedialog
+      # <open|save|folder> --window` opens one from its window's event loop;
+      # the script finds the "#32770" dialog of the app, its name box and
+      # buttons through UI Automation by control id and window class (UIA
+      # reports these classic controls as panes, with no Value or Invoke
+      # pattern), sets the box with WM_SETTEXT and reads it back, and presses
+      # Open, Save, Select Folder or Cancel with BM_CLICK (ValuePattern and
+      # InvokePattern when offered; WM_COMMAND to the dialog if a click
+      # doesn't close it). The app must print the path, write the file for
+      # Save, list the folder's file for a folder (pick_folder_then), and
+      # print NONE when cancelled. Required: all five cases passed on the
+      # runner (probe run 51843095260).
       - name: File dialogs (IFileOpenDialog / IFileSaveDialog) through UI Automation
-        continue-on-error: true
         timeout-minutes: 10
         shell: powershell
         run: |
           cargo build --release --example filedialog
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::filedialog didn't build"; exit 1 }
-          .github\scripts\filedialog-windows.ps1 .\target\release\examples\filedialog.exe visual_output
+          .github\scripts\filedialog-windows.ps1 -Exe .\target\release\examples\filedialog.exe -Out visual_output -Cases open,save,cancel,folder,folder-cancel
 
       - name: Upload the alert screenshot and logs
         uses: actions/upload-artifact@v4
