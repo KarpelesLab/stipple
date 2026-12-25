@@ -472,9 +472,9 @@ NFD and NFC, and brings its compatibility mappings along.
 
 The substitutions are applied in HarfBuzz's order, every lookup of a feature
 whatever its type, under the run's script (`src/render/shaping.rs`): `ccmp`
-and `locl`; the ligatures of the positional features of Myanmar and
-Hangul jamo (`half`, `blwf`, `rphf` …, which the chain's own pass applies
-at their positions); the presentation forms (`pres`,
+and `locl`; the ligatures of the positional features of Hangul jamo
+and the like (`half`, `blwf`, `rphf` …, which the chain's own pass
+applies at their positions); the presentation forms (`pres`,
 `abvs`, `blws`, `psts`, `haln`); then `rlig`, `rclt`, `calt`, `liga`, `clig`
 and Arabic's `mset`, in the same call to the lookup engine as the
 positioning, so that a mark between the parts of a ligature formed there
@@ -552,12 +552,31 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   `abvf` and `pstf` on all
   but the syllable's first character, `cfar` after a COENG RO); then the
   presentation forms with the default ligatures, but `liga`.
-- Myanmar is put in the order it is drawn before the font is looked at, as
-  HarfBuzz does: the vowel sign E and the medial RA before their consonant,
-  a kinzi after the consonant it is written before; and a positional
-  ligature doesn't join two syllables, so a kinzi's virama doesn't stack
-  the next syllable's consonant. Not done: HarfBuzz's Myanmar grammar, and
-  its dotted circle for a sign with nothing to sit on.
+- Myanmar is mapped to glyphs by stipple and shaped as HarfBuzz's Myanmar
+  shaper shapes it (`src/render/myanmar.rs`): cut into syllables by its
+  grammar over each character's category (HarfBuzz's, of Myanmar's
+  letters and signs and the digits, joiners and selectors a run of it
+  holds); `locl` and `ccmp`, each syllable on its own; a dotted circle
+  before a sign with no consonant to sit on (`ါ`, a kinzi with no
+  consonant after it, a medial after the medial RA); then each syllable
+  put in the order Microsoft's rules give: the vowel signs drawn before
+  the consonant (E, SHAN E) first, the last written first, then the
+  medial RA, the consonant, a kinzi written before it, and an anusvara
+  or AI written after a vowel sign below before that sign (`ကုံ`); then
+  `rphf`, `pref`, `blwf` and `pstf`, one at a time, each syllable on its
+  own (a kinzi's VIRAMA stacks no consonant of the next); then the
+  presentation forms with the default ligatures, `liga` among them.
+  HarfBuzz 8.3 ends a syllable at a Pwo tone after a visarga (`ကၢးၣ`),
+  which 15.2 takes in it, takes the superscript digits (`²`) for
+  visargas, and leaves `ဦ` (U+1026) in its parts in text with no mark,
+  which 15.2 composes again; stipple does as 15.2. Not done: 15.2's cut
+  of a syllable of more than 64 characters into pieces; a
+  default-ignorable character in a substitution's context (a variation
+  selector, a ZWNJ), which HarfBuzz steps over and `oxideav-ttf` doesn't;
+  and HarfBuzz's refusal to match a context from a consonant a ligature
+  was formed over to the marks after it (Noto Sans Myanmar's medial RA
+  and WA over `ꧠ`, then an anusvara and `ါ`, which it then doesn't
+  space).
 - The scripts of HarfBuzz's Universal Shaping Engine (Tibetan, Sinhala,
   Balinese, Javanese, Sundanese, Buginese, Batak, Cham, Chakma, Lepcha,
   Limbu, Brahmi, Kaithi, Khojki, Newa, Modi, Grantha, Tirhuta and the
