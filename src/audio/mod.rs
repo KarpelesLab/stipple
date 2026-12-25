@@ -27,6 +27,10 @@
 //!   change its volume, pan and speed while it plays.
 //! - [`Audio::play_music`] streams: it decodes a little ahead of what plays,
 //!   on a worker thread, and loops between loop points.
+//! - [`Audio::play_stream`] plays sound the app decodes itself (a stream from
+//!   the network, a call, an emulator): it writes the samples into a
+//!   [`StreamWriter`] as room comes free, and the [`StreamClock`] says how
+//!   much has played, for a picture to follow.
 //! - Every voice plays in a [`Group`]: [`Group::MASTER`] over
 //!   [`Group::MUSIC`], [`Group::EFFECTS`] and any made with [`Audio::group`],
 //!   each with a volume and a pause.
@@ -38,18 +42,23 @@
 //! `docs/audio.md`.
 
 mod decode;
+mod feed;
 mod mixer;
 mod output;
 mod resample;
 pub mod session;
 mod sound;
 mod stream;
+#[cfg(test)]
+mod stream_tests;
 mod synth;
 #[cfg(test)]
 mod tests;
 
+pub use feed::StreamWriter;
 pub use mixer::{AudioStats, Group, MAX_GROUPS, PlayParams, Voice};
 pub use sound::Sound;
+pub use stream::StreamClock;
 pub use synth::{Tone, Waveform, note_frequency};
 
 #[cfg_attr(
@@ -63,11 +72,6 @@ pub(crate) use decode::PcmStream;
     allow(unused_imports)
 )]
 pub(crate) use decode::oxide::{convert as convert_frame, decoder_for, emitted_format};
-#[cfg_attr(
-    not(all(feature = "video", not(target_arch = "wasm32"))),
-    allow(unused_imports)
-)]
-pub(crate) use stream::StreamClock;
 
 use mixer::{Renderer, Shared, Source};
 use std::fmt;
@@ -310,7 +314,7 @@ impl Audio {
             rate,
             mono,
             &params,
-            false,
+            None,
         )
     }
 
@@ -341,11 +345,81 @@ impl Audio {
             looping: false,
             group: params.group,
             fade_in: params.fade_in,
+            paused: false,
         };
         Ok(self
             .inner
             .shared
-            .play(Source::Stream(consumer), rate, false, &p, false))
+            .play(Source::Stream(consumer), rate, false, &p, None))
+    }
+
+    /// Play sound the app decodes itself, at `rate` frames per second and
+    /// `channels` samples a frame, written into the [`StreamWriter`] as it
+    /// comes: a stream from the network, a call, an emulator's or a
+    /// synthesizer's output, speech. It plays through the mixer like any
+    /// voice: in `params`' group, converted to the output's rate as it
+    /// plays, held while the app is in the background.
+    ///
+    /// `params` are a sound's ([`Audio::play`]'s), [`looping`](PlayParams::looping)
+    /// aside (a stream has no end to loop from). A mono stream pans as a
+    /// mono sound does; of more than two channels the first two play.
+    /// [`paused`](PlayParams::paused) holds it at its first frame, so the
+    /// app can write some before it starts.
+    ///
+    /// The voice plays what's written as it comes, and silence while the
+    /// writer is behind (an underrun, in [`stats`](Self::stats), once
+    /// something has played); it ends once the writer has
+    /// [ended](StreamWriter::end) and all of it was played, or when stopped.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use stipple::audio::{Audio, Group, PlayParams};
+    ///
+    /// let audio = Audio::offline(48_000);
+    /// let params = PlayParams::default().group(Group::MUSIC).paused(true);
+    /// let (voice, mut writer) = audio.play_stream(24_000, 2, params);
+    /// // Interleaved stereo, written while the voice is held.
+    /// let tone: Vec<f32> = (0..24_000)
+    ///     .flat_map(|i| {
+    ///         let s = (i as f32 * 440.0 / 24_000.0 * std::f32::consts::TAU).sin() * 0.25;
+    ///         [s, s]
+    ///     })
+    ///     .collect();
+    /// let taken = writer.write(&tone);
+    /// assert_eq!(taken, tone.len()); // a second fits
+    /// voice.resume();
+    /// writer.end();
+    ///
+    /// let mut out = vec![0.0; 2 * 49_000];
+    /// audio.render(&mut out); // the output plays it (and a little silence)
+    /// assert!(!voice.is_playing());
+    /// assert_eq!(voice.position(), Duration::from_secs(1));
+    /// ```
+    ///
+    /// # Panics
+    /// If `channels` or `rate` is 0.
+    pub fn play_stream(
+        &self,
+        rate: u32,
+        channels: u16,
+        params: PlayParams,
+    ) -> (Voice, StreamWriter) {
+        assert!(channels > 0, "a stream has at least one channel");
+        assert!(rate > 0, "a stream's rate can't be 0");
+        let writer = StreamWriter::new(rate, channels);
+        let ring = writer.ring().clone();
+        let p = PlayParams {
+            looping: false,
+            ..params
+        };
+        let voice = self.inner.shared.play(
+            Source::Fed(feed::FedConsumer::new(ring.clone(), rate)),
+            rate,
+            channels == 1,
+            &p,
+            Some(StreamClock::new(ring, rate)),
+        );
+        (voice, writer)
     }
 
     /// Play `stream` (a video's audio track, decoded by its player) as
@@ -357,7 +431,7 @@ impl Audio {
         not(all(feature = "video", not(target_arch = "wasm32"))),
         allow(dead_code)
     )]
-    pub(crate) fn play_stream(
+    pub(crate) fn play_decoded(
         &self,
         stream: Box<dyn PcmStream>,
         params: PlayParams,
@@ -377,12 +451,13 @@ impl Audio {
             pan: 0.0,
             speed: 1.0,
             looping: false,
+            paused,
             ..params
         };
         let voice = self
             .inner
             .shared
-            .play(Source::Stream(consumer), rate, false, &p, paused);
+            .play(Source::Stream(consumer), rate, false, &p, None);
         (voice, clock)
     }
 
@@ -390,11 +465,11 @@ impl Audio {
     /// far as the output says now (it measures as it plays, so this moves a
     /// little, and with the device the sound goes to). Zero where there's
     /// nothing to say: the offline mixer, the null output.
-    #[cfg_attr(
-        not(all(feature = "video", not(target_arch = "wasm32"))),
-        allow(dead_code)
-    )]
-    pub(crate) fn output_latency(&self) -> Duration {
+    ///
+    /// A [`StreamClock`] says what the output has taken of a stream; less
+    /// this, it's what is being heard, which a picture shown with the sound
+    /// follows. Ask each time: it's cheap, and it changes.
+    pub fn output_latency(&self) -> Duration {
         match &self.inner.device {
             Some(d) => output::lock(d).latency(),
             None => Duration::ZERO,

@@ -1,0 +1,340 @@
+//! Sound the app decodes itself, written into a stream it plays
+//! ([`Audio::play_stream`](super::Audio::play_stream)): the app's end, a
+//! [`StreamWriter`], and the audio thread's, which reads it.
+//!
+//! The two meet in a [`Ring`] of stereo frames. The writer may drop what it
+//! wrote and the output hasn't taken (a flush, for a seek): the reader
+//! notices the frames it reads now follow the flush and starts the stream's
+//! time again where the flush said. Wherever what it plays breaks (a flush,
+//! or the writer falling behind) it doesn't click: the last frame heard
+//! fades to silence over 5 ms while the frames after the break rise from
+//! it over the same time.
+
+use super::stream::{Progress, Ring, StreamClock};
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// The app's end of a stream it plays ([`Audio::play_stream`](super::Audio::play_stream)):
+/// interleaved `f32` samples written in as the app decodes them, played
+/// through the mixer like any voice.
+///
+/// It holds about a second of sound. [`write`](Self::write) never waits: it
+/// takes the frames there's room for, and [`free_frames`](Self::free_frames)
+/// says how many that is, so a decoder decodes as the sound plays rather
+/// than ahead of it. [`end`](Self::end) (or dropping the writer) lets what's
+/// written play out and the voice end; [`flush`](Self::flush) drops it (a
+/// seek). [`clock`](Self::clock) says how much of the stream the output has
+/// played.
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use stipple::audio::{Audio, Group, PlayParams};
+///
+/// # fn decode_next() -> Option<Vec<f32>> { None }
+/// let audio = Audio::shared();
+/// let (voice, mut writer) = audio.play_stream(48_000, 2, PlayParams::default().group(Group::MUSIC));
+/// let clock = writer.clock(); // for the thread that draws
+/// std::thread::spawn(move || {
+///     while let Some(chunk) = decode_next() {
+///         // Interleaved stereo: two samples a frame.
+///         let mut rest = &chunk[..];
+///         while !rest.is_empty() {
+///             if writer.is_closed() {
+///                 return; // the voice was stopped
+///             }
+///             let taken = writer.write(rest);
+///             rest = &rest[taken..];
+///             if !rest.is_empty() {
+///                 // Full: wait for the output to take some.
+///                 std::thread::sleep(Duration::from_millis(10));
+///             }
+///         }
+///     }
+///     writer.end(); // what's written plays out, then the voice ends
+/// });
+/// ```
+pub struct StreamWriter {
+    ring: Arc<Ring>,
+    rate: u32,
+    channels: u16,
+}
+
+impl fmt::Debug for StreamWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StreamWriter")
+            .field("rate", &self.rate)
+            .field("channels", &self.channels)
+            .field("free_frames", &self.free_frames())
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
+
+/// A sample as it's played: anything not a number is silence.
+fn clean(s: f32) -> f32 {
+    if s.is_finite() { s } else { 0.0 }
+}
+
+impl StreamWriter {
+    /// The writer of a stream at `rate` frames per second, `channels`
+    /// samples a frame.
+    pub(crate) fn new(rate: u32, channels: u16) -> Self {
+        // About a second of sound, whatever its rate (the ring holds a
+        // power of two).
+        let frames = (rate as usize).clamp(4096, 1 << 20);
+        Self {
+            ring: Ring::new(frames),
+            rate,
+            channels,
+        }
+    }
+
+    pub(crate) fn ring(&self) -> &Arc<Ring> {
+        &self.ring
+    }
+
+    /// The stream's rate, in frames per second.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Samples per frame.
+    pub fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    /// Frames [`write`](Self::write) would take now: what the output has
+    /// taken since the writer filled it. Zero once the voice is over.
+    pub fn free_frames(&self) -> usize {
+        if self.is_closed() {
+            0
+        } else {
+            self.ring.free_frames()
+        }
+    }
+
+    /// The sound written and not yet taken by the output.
+    pub fn buffered(&self) -> Duration {
+        Duration::from_secs_f64(self.ring.len_frames() as f64 / f64::from(self.rate.max(1)))
+    }
+
+    /// Write interleaved samples, `channels` a frame, as many whole frames as
+    /// there's room for; returns how many samples it took (so the rest is
+    /// `&samples[taken..]`). It never waits. Of more than two channels the
+    /// first two (front left and right) play. Samples that aren't numbers
+    /// (NaN, infinities) play as silence.
+    ///
+    /// It takes nothing once the voice is over ([`is_closed`](Self::is_closed)).
+    pub fn write(&mut self, samples: &[f32]) -> usize {
+        if self.is_closed() {
+            return 0;
+        }
+        let ch = usize::from(self.channels);
+        let frames = samples.len() / ch;
+        let n = self.ring.push_frames(frames, |i| {
+            let f = &samples[i * ch..];
+            let l = clean(f[0]);
+            [l, if ch > 1 { clean(f[1]) } else { l }]
+        });
+        n * ch
+    }
+
+    /// Drop everything written that the output hasn't taken (a seek, a
+    /// change of channel), without a click: what was playing fades out over
+    /// 5 ms, and what's written next fades in over as long. Its room is free
+    /// at once.
+    ///
+    /// `position` is where the stream now stands, the time of the next
+    /// frame written: the [`clock`](Self::clock) reads it at once, and goes
+    /// on from there as those frames play.
+    pub fn flush(&mut self, position: Duration) {
+        let frame = (position.as_secs_f64() * f64::from(self.rate.max(1))).round();
+        self.ring.flush(frame.min(u64::MAX as f64) as u64);
+    }
+
+    /// No more sound comes: what's written plays out, then the voice ends.
+    /// Dropping the writer does the same.
+    pub fn end(self) {}
+
+    /// The stream's clock: how much of it the output has played.
+    pub fn clock(&self) -> StreamClock {
+        StreamClock::new(self.ring.clone(), self.rate)
+    }
+
+    /// Whether the voice is over (stopped, or ended): nothing written now
+    /// would play, and [`write`](Self::write) takes nothing.
+    pub fn is_closed(&self) -> bool {
+        self.ring.is_closed()
+    }
+}
+
+impl Drop for StreamWriter {
+    fn drop(&mut self) {
+        self.ring.set_ended();
+    }
+}
+
+/// The audio thread's end of a stream the app writes.
+pub(crate) struct FedConsumer {
+    ring: Arc<Ring>,
+    /// The stream's frame the next frame read is.
+    next: u64,
+    /// The flush whose frames are being read (its number, 0 for none).
+    flush: u64,
+    /// The ring position after the last frame read: a frame read anywhere
+    /// else follows a flush that dropped those between.
+    expect: usize,
+    /// Something of the stream is playing (or fading): a break now is
+    /// heard, so it fades, and running dry is an underrun. Not before the
+    /// first frame, nor after the voice was held (paused).
+    flowing: bool,
+    /// Frames a fade lasts: 5 ms at the stream's rate.
+    fade: u32,
+    /// The last frame given to the mixer.
+    last: [f32; 2],
+    /// A frame fading to silence (where the sound broke), and the frames
+    /// of its fade still to come.
+    held: [f32; 2],
+    held_left: u32,
+    /// Frames of a fade in still to come (after a break).
+    rise_left: u32,
+    /// The stream broke (it ran dry): the next frame fades in.
+    broke: bool,
+    progress: Progress,
+}
+
+impl FedConsumer {
+    pub(crate) fn new(ring: Arc<Ring>, rate: u32) -> Self {
+        Self {
+            ring,
+            next: 0,
+            flush: 0,
+            expect: 0,
+            flowing: false,
+            fade: (rate / 200).max(1),
+            last: [0.0; 2],
+            held: [0.0; 2],
+            held_left: 0,
+            rise_left: 0,
+            broke: false,
+            progress: Progress::default(),
+        }
+    }
+
+    /// The next frame; silence while the writer is behind (counted in
+    /// `underruns` once the stream has been playing), `None` once it ended
+    /// and everything was played.
+    pub(crate) fn next(&mut self, underruns: &AtomicU64) -> Option<[f32; 2]> {
+        let fresh = match self.ring.take() {
+            Some((at, frame)) => {
+                let mut broke = at != self.expect;
+                if let Some((n, flushed_at, base)) = self.ring.try_read_flush()
+                    && n != self.flush
+                    && at_or_past(at, flushed_at)
+                {
+                    // The first frame after a flush (or a later one, if
+                    // the flush came while this read): the stream's time
+                    // starts again from the flush's.
+                    let to = base.saturating_add((at.wrapping_sub(flushed_at) / 2) as u64);
+                    self.progress.jump(self.next, to);
+                    self.next = to;
+                    self.flush = n;
+                    broke = true;
+                }
+                self.expect = at.wrapping_add(2);
+                self.next = self.next.saturating_add(1);
+                if (broke || self.broke) && self.flowing {
+                    self.start_hold();
+                    self.rise_left = self.fade;
+                }
+                self.broke = false;
+                self.flowing = true;
+                Some(frame)
+            }
+            None if self.ring.is_ended() => return None,
+            None => {
+                if self.flowing {
+                    // Ran dry: the last frame fades out. Not an underrun
+                    // while a flush's frames haven't come yet.
+                    if self.ring.flush_number() == self.flush {
+                        underruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if !self.broke {
+                        self.broke = true;
+                        self.start_hold();
+                    }
+                }
+                None
+            }
+        };
+        let mut out = [0.0f32; 2];
+        if let Some(f) = fresh {
+            let gain = if self.rise_left > 0 {
+                let g = 1.0 - self.rise_left as f32 / self.fade as f32;
+                self.rise_left -= 1;
+                g
+            } else {
+                1.0
+            };
+            out = [f[0] * gain, f[1] * gain];
+        }
+        if self.held_left > 0 {
+            let g = self.held_left as f32 / self.fade as f32;
+            self.held_left -= 1;
+            out[0] += self.held[0] * g;
+            out[1] += self.held[1] * g;
+        }
+        self.last = out;
+        Some(out)
+    }
+
+    /// Fade the last frame out from here, unless one is fading already.
+    fn start_hold(&mut self) {
+        if self.held_left == 0 {
+            self.held = self.last;
+            self.held_left = self.fade;
+        }
+    }
+
+    /// The voice isn't playing this block (it, its group or the mixer is
+    /// paused): its sound stopped where it was, so nothing fades when it
+    /// carries on.
+    pub(crate) fn idle(&mut self) {
+        self.flowing = false;
+        self.broke = false;
+        self.held_left = 0;
+        self.rise_left = 0;
+        self.last = [0.0; 2];
+    }
+
+    /// Whether a flush came that this hasn't read past: the frames the
+    /// voice read ahead (a few, to interpolate) are from before it.
+    pub(crate) fn flushed(&self) -> bool {
+        self.ring.flush_number() != self.flush
+    }
+
+    /// Tell the clock where the stream stands, after mixing a block of the
+    /// output's buffer `buffer`, stamped `stamp`.
+    pub(crate) fn publish(&mut self, stamp: u64, buffer: u64) {
+        self.progress
+            .publish(&self.ring, self.next, stamp, buffer, self.flush);
+    }
+
+    /// The voice is over: the writer stops taking anything.
+    pub(crate) fn close(&self) {
+        self.ring.close();
+    }
+}
+
+impl Drop for FedConsumer {
+    fn drop(&mut self) {
+        self.ring.close();
+    }
+}
+
+/// Whether ring position `a` is at or past `b`.
+fn at_or_past(a: usize, b: usize) -> bool {
+    a.wrapping_sub(b) as isize >= 0
+}

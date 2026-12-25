@@ -6,8 +6,9 @@
 //! the output callback calls [`Renderer::render`], which only `try_lock`s the
 //! queue, so a game thread holding it never stalls the audio thread.
 
+use super::feed::FedConsumer;
 use super::sound::SoundData;
-use super::stream::Consumer;
+use super::stream::{Consumer, StreamClock};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -43,12 +44,14 @@ impl Group {
     }
 }
 
-/// How to play a sound (see [`Audio::play`](super::Audio::play)).
+/// How to play a sound (see [`Audio::play`](super::Audio::play)) or a
+/// stream the app writes ([`Audio::play_stream`](super::Audio::play_stream)).
 ///
 /// ```
 /// use stipple::audio::{Group, PlayParams};
 /// let p = PlayParams::default().volume(0.5).pan(-1.0).speed(1.5);
 /// assert_eq!(p.group, Group::EFFECTS);
+/// assert!(!p.paused);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,6 +70,10 @@ pub struct PlayParams {
     pub group: Group,
     /// Rise from silence over this long instead of starting at full volume.
     pub fade_in: Duration,
+    /// Start held at the first frame, until [`Voice::resume`]: for sound
+    /// that has to start with something else (a stream's first frame with
+    /// a video's first picture), started when that is ready.
+    pub paused: bool,
 }
 
 impl Default for PlayParams {
@@ -78,6 +85,7 @@ impl Default for PlayParams {
             looping: false,
             group: Group::EFFECTS,
             fade_in: Duration::ZERO,
+            paused: false,
         }
     }
 }
@@ -111,6 +119,11 @@ impl PlayParams {
     /// Set [`fade_in`](Self::fade_in).
     pub fn fade_in(mut self, fade_in: Duration) -> Self {
         self.fade_in = fade_in;
+        self
+    }
+    /// Set [`paused`](Self::paused).
+    pub fn paused(mut self, paused: bool) -> Self {
+        self.paused = paused;
         self
     }
 }
@@ -204,8 +217,9 @@ impl Voice {
         self.state.playing.load(Ordering::Acquire)
     }
 
-    /// Whether the voice is held by [`pause`](Self::pause) (as far as the
-    /// handles know: set by `pause`, cleared by `resume`).
+    /// Whether the voice is held by [`pause`](Self::pause) or was started
+    /// [paused](PlayParams::paused) (as far as the handles know: cleared by
+    /// `resume`).
     pub fn is_paused(&self) -> bool {
         self.state.paused.load(Ordering::Acquire)
     }
@@ -213,8 +227,12 @@ impl Voice {
     /// Where in its sound the voice is playing: the time into the sound (or,
     /// for streamed music, the time played since it started, loops
     /// included), as of the output's last buffer. A player's elapsed time
-    /// and seek bar read it.
+    /// and seek bar read it. For a stream the app writes, its
+    /// [clock](super::StreamClock::played).
     pub fn position(&self) -> Duration {
+        if let Some(clock) = &self.state.clock {
+            return clock.played();
+        }
         let frames = self.state.position.load(Ordering::Acquire);
         Duration::from_secs_f64(frames as f64 / f64::from(self.state.rate.max(1)))
     }
@@ -222,7 +240,8 @@ impl Voice {
     /// Jump to `at` into the sound (clamped to its end, which ends the
     /// voice), keeping the volume, pan, speed and pause. Only sounds played
     /// from memory ([`Audio::play`](super::Audio::play)) can seek; streamed
-    /// music ignores it.
+    /// music ignores it, and a stream the app writes seeks by
+    /// [`StreamWriter::flush`](super::StreamWriter::flush).
     pub fn seek(&self, at: Duration) {
         let frame = (at.as_secs_f64() * f64::from(self.state.rate.max(1))).round() as u64;
         if self.state.seekable {
@@ -278,6 +297,8 @@ struct VoiceState {
     rate: u32,
     /// Whether the source can seek (a sound in memory).
     seekable: bool,
+    /// A stream the app writes: its clock is the voice's position.
+    clock: Option<StreamClock>,
 }
 
 /// A request from the game's side to the real-time side.
@@ -374,23 +395,26 @@ impl Shared {
     }
 
     /// Start a voice playing `source`, whose frames run at `source_rate`
-    /// (`paused`: held from its first frame until resumed).
+    /// (held from its first frame until resumed if `p.paused`); `clock`, a
+    /// stream's clock that is the voice's position.
     pub(crate) fn play(
         self: &Arc<Self>,
         source: Source,
         source_rate: u32,
         mono: bool,
         p: &PlayParams,
-        paused: bool,
+        clock: Option<StreamClock>,
     ) -> Voice {
         self.collect_trash();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let paused = p.paused;
         let state = Arc::new(VoiceState {
             playing: AtomicBool::new(true),
             paused: AtomicBool::new(paused),
             position: AtomicU64::new(0),
             rate: source_rate.max(1),
             seekable: matches!(source, Source::Buffer { .. }),
+            clock,
         });
         let fade_frames = duration_frames(p.fade_in, self.rate);
         let volume = sanitize_volume(p.volume);
@@ -418,6 +442,7 @@ impl Shared {
             primed: false,
             last_gain: None,
             advanced: 0,
+            idle: false,
             ended: false,
             done: false,
         };
@@ -521,9 +546,45 @@ pub(crate) enum Source {
     },
     /// Music decoded as it plays.
     Stream(Consumer),
+    /// A stream the app writes.
+    Fed(FedConsumer),
 }
 
 impl Source {
+    /// The voice isn't mixed this block.
+    fn idle(&mut self) {
+        if let Source::Fed(c) = self {
+            c.idle();
+        }
+    }
+
+    /// Whether the frames the voice read ahead are from before a flush it
+    /// hasn't reached (a stream the app writes), so to drop.
+    fn flushed(&self) -> bool {
+        match self {
+            Source::Fed(c) => c.flushed(),
+            _ => false,
+        }
+    }
+
+    /// Tell the clock of a stream what was read.
+    fn publish(&mut self, stamp: u64, buffer: u64) {
+        match self {
+            Source::Stream(c) => c.publish(stamp, buffer),
+            Source::Fed(c) => c.publish(stamp, buffer),
+            Source::Buffer { .. } => {}
+        }
+    }
+
+    /// The voice is over: tell a stream's producer.
+    fn close(&self) {
+        match self {
+            Source::Stream(c) => c.close(),
+            Source::Fed(c) => c.close(),
+            Source::Buffer { .. } => {}
+        }
+    }
+
     /// The next frame (left, right; a mono sound repeats its sample), or
     /// `None` at the end.
     fn next(&mut self, shared: &Shared) -> Option<[f32; 2]> {
@@ -546,6 +607,7 @@ impl Source {
                 Some(f)
             }
             Source::Stream(c) => c.next(&shared.underruns),
+            Source::Fed(c) => c.next(&shared.underruns),
         }
     }
 }
@@ -583,6 +645,8 @@ pub(crate) struct VoiceRt {
     /// Source frames the read position moved past (for a stream's
     /// position).
     advanced: u64,
+    /// Not mixed in the last block (it, its group or the mixer paused).
+    idle: bool,
     /// The source ran out.
     ended: bool,
     /// To be removed.
@@ -640,6 +704,20 @@ impl VoiceRt {
         out
     }
 
+    /// Not mixed this block (paused, or its group or the mixer is).
+    fn idle(&mut self) {
+        self.idle = true;
+        self.source.idle();
+    }
+
+    /// Mixed again after being held: a stream flushed meanwhile starts on
+    /// the first frame after the flush, not on the few read ahead before it.
+    fn wake(&mut self) {
+        if std::mem::take(&mut self.idle) && self.source.flushed() {
+            self.reprime();
+        }
+    }
+
     /// Tell the handles where the voice is: the frame at the read position.
     fn publish_position(&self) {
         let at = match &self.source {
@@ -647,19 +725,25 @@ impl VoiceRt {
             // frames behind it once primed (`hist[1]`, with `hist[2..4]` pulled).
             Source::Buffer { pos, .. } if self.primed => pos.saturating_sub(3) as u64,
             Source::Buffer { pos, .. } => *pos as u64,
-            Source::Stream(_) => self.advanced,
+            Source::Stream(_) | Source::Fed(_) => self.advanced,
         };
         self.state.position.store(at, Ordering::Release);
+    }
+
+    /// Read the source again from where it is now, dropping the frames
+    /// read ahead to interpolate.
+    fn reprime(&mut self) {
+        self.primed = false;
+        self.frac = 0.0;
+        self.tail = 0;
+        self.hist = [[0.0; 2]; 4];
     }
 
     /// Jump to source frame `frame` (sounds in memory only).
     fn seek(&mut self, frame: u64) {
         if let Source::Buffer { sound, pos, .. } = &mut self.source {
             *pos = (frame as usize).min(sound.frames());
-            self.primed = false;
-            self.frac = 0.0;
-            self.tail = 0;
-            self.hist = [[0.0; 2]; 4];
+            self.reprime();
             self.ended = false;
             self.publish_position();
         }
@@ -783,6 +867,10 @@ impl Renderer {
             for s in out.iter_mut() {
                 *s = s.clamp(-1.0, 1.0);
             }
+        } else {
+            for v in &mut self.voices {
+                v.idle();
+            }
         }
         // Hand finished voices back to be freed off this thread.
         let mut i = 0;
@@ -790,9 +878,7 @@ impl Renderer {
             if self.voices[i].done {
                 let v = self.voices.swap_remove(i);
                 v.state.playing.store(false, Ordering::Release);
-                if let Source::Stream(c) = &v.source {
-                    c.close();
-                }
+                v.source.close();
                 if let Ok(mut t) = shared.trash.try_lock() {
                     t.push(v);
                 }
@@ -889,8 +975,10 @@ impl Renderer {
         let inv = 1.0 / n as f32;
         for v in &mut self.voices {
             if v.done || v.paused || shared.group_paused[v.group].load(Ordering::Relaxed) {
+                v.idle();
                 continue;
             }
+            v.wake();
             let vol0 = v.volume;
             let (vol, stop) = v.step_fade(n);
             let end = v.pan_gains(vol).map(|x| x * target[v.group]);
@@ -911,9 +999,7 @@ impl Renderer {
             }
             v.done = v.ended || stop;
             v.publish_position();
-            if let Source::Stream(c) = &mut v.source {
-                c.publish(self.stamp, self.buffer);
-            }
+            v.source.publish(self.stamp, self.buffer);
         }
     }
 }

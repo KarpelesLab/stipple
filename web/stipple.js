@@ -174,6 +174,12 @@ const TEXT_ROLES = new Set(["textbox", "spinbutton"]);
 // user interacts with the page (the autoplay policy), so the first click, tap
 // or key press anywhere resumes it. Imported only by apps that use audio.
 //
+// Before each buffer the module is told how long after the callback the
+// buffer is heard (`stipple_audio_latency`, what a picture shown with a
+// stream's sound subtracts from the stream's clock): to the buffer's
+// `playbackTime`, then the context's own latency and the output's, where the
+// browser says.
+//
 // `exports` returns the module's exports (they don't exist yet while the
 // imports are being made).
 
@@ -200,6 +206,8 @@ function audioHost(exports) {
         const left = out.getChannelData(0);
         const right = out.getChannelData(1);
         const e = exports();
+        const ahead = Math.max(0, (ev.playbackTime ?? ctx.currentTime) - ctx.currentTime);
+        e?.stipple_audio_latency?.(ahead + (ctx.baseLatency || 0) + (ctx.outputLatency || 0));
         const ptr = e?.stipple_audio_render?.(out.length) ?? 0;
         if (!ptr) {
           left.fill(0);

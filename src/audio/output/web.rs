@@ -6,9 +6,15 @@
 //! and copies the mix out of the module's memory. Browsers start a context
 //! suspended until the user interacts with the page (the autoplay policy);
 //! `stipple.js` resumes it on the first click, tap or key press.
+//!
+//! The latency is the page's, handed over before each buffer
+//! (`stipple_audio_latency`): from the callback to the buffer's
+//! `playbackTime`, plus the context's `baseLatency` and `outputLatency`
+//! where the browser has them. A page whose `stipple.js` doesn't hand it
+//! over gets none.
 
 use super::{Device, Render};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 #[link(wasm_import_module = "stipple")]
 unsafe extern "C" {
@@ -22,6 +28,9 @@ unsafe extern "C" {
 thread_local! {
     /// The mixer, and the buffer it fills for the page.
     static OUT: RefCell<Option<(Render, Vec<f32>)>> = const { RefCell::new(None) };
+    /// How long after the page asks for a buffer it's heard, in seconds, as
+    /// of its last buffer.
+    static LATENCY: Cell<f64> = const { Cell::new(0.0) };
 }
 
 struct Web;
@@ -52,6 +61,14 @@ pub extern "C" fn stipple_audio_render(frames: u32) -> *const f32 {
     })
 }
 
+/// How long after this callback its buffer is heard, in seconds: what the
+/// page says before it asks for each buffer.
+#[doc(hidden)]
+#[unsafe(no_mangle)]
+pub extern "C" fn stipple_audio_latency(seconds: f64) {
+    LATENCY.set(seconds);
+}
+
 impl Device for Web {
     fn name(&self) -> &'static str {
         "webaudio"
@@ -59,6 +76,16 @@ impl Device for Web {
 
     fn set_paused(&mut self, paused: bool) {
         unsafe { audio_pause(u32::from(paused)) }
+    }
+
+    fn latency(&self) -> std::time::Duration {
+        let s = LATENCY.get();
+        // Beyond two seconds it's a mistake, as for the other outputs.
+        if s.is_finite() && s > 0.0 && s <= 2.0 {
+            std::time::Duration::from_secs_f64(s)
+        } else {
+            std::time::Duration::ZERO
+        }
     }
 }
 

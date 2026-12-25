@@ -440,7 +440,7 @@ impl Sound {
         self.playing = match TrackStream::open(&self.source, at) {
             Ok(stream) => {
                 let params = PlayParams::default().volume(self.gain).group(self.group);
-                let (voice, clock) = self.audio.play_stream(Box::new(stream), params, !running);
+                let (voice, clock) = self.audio.play_decoded(Box::new(stream), params, !running);
                 Playing::Live(Live {
                     voice,
                     clock,

@@ -1,5 +1,6 @@
-//! Streamed music: decoded a little ahead of the playback position into a
-//! ring buffer.
+//! Streamed sound: frames written a little ahead of the playback position
+//! into a ring buffer, by a decoder of Stipple's (music, a video's sound) or
+//! by the app ([`StreamWriter`](super::StreamWriter)).
 //!
 //! On threaded targets a worker thread decodes into the ring and the audio
 //! callback reads from it; neither ever waits for the other. The ring is a
@@ -7,11 +8,17 @@
 //! so it needs no lock and no `unsafe`. On the web, which has no threads, the
 //! audio callback (already on the page's main thread) decodes into the ring
 //! itself when it runs low.
+//!
+//! The producer may also move the read position forward, past everything
+//! written so far (a flush): the consumer takes each frame by a
+//! compare-and-swap of the read position, so a frame dropped under it is
+//! never played.
 
 use super::AudioError;
 use super::decode::PcmStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 /// Frames of decoded music kept ahead of the playback position (about 0.7 s
 /// at 48 kHz).
@@ -21,31 +28,50 @@ const RING_FRAMES: usize = 1 << 15;
 const PREFILL_FRAMES: usize = 4096;
 
 /// A lock-free single-producer, single-consumer ring of stereo frames.
-#[derive(Debug)]
 pub(crate) struct Ring {
     slots: Box<[AtomicU32]>,
     mask: usize,
-    /// Samples written / read so far (they only grow).
+    /// Samples written / read so far (they only grow, wrapping).
     head: AtomicUsize,
     tail: AtomicUsize,
     /// The producer reached the end and won't write again.
     ended: AtomicBool,
     /// The consumer is gone: the producer should stop.
     closed: AtomicBool,
-    /// What the consumer played, for a [`StreamClock`]: three values the
+    /// What the consumer played, for a [`StreamClock`]: four values the
     /// audio thread writes together, under a sequence number that's odd
     /// while it writes (the reader tries again), so nobody locks.
     seq: AtomicU64,
-    /// Frames read as of the output's last buffer.
+    /// The stream's frame the consumer reached, as of the output's last
+    /// buffer.
     played: AtomicU64,
-    /// Frames read before that buffer.
+    /// Where it was before that buffer.
     played_before: AtomicU64,
     /// When that buffer was asked for ([`stamp`]); 0 for a mixer with no
     /// device, whose audio is played as soon as it's rendered.
     played_at: AtomicU64,
+    /// The flush (its number, see `flush_seq`) whose frames those are.
+    played_flush: AtomicU64,
+    /// The producer's last flush, under a sequence number of its own
+    /// (odd while it writes; twice the flush's number otherwise): where in
+    /// the ring it was made (a sample index) and the stream's frame there.
+    flush_seq: AtomicU64,
+    flush_at: AtomicU64,
+    flush_base: AtomicU64,
     /// The thread decoding into it, for [`StreamClock::close`] to wait for.
     #[cfg(not(target_arch = "wasm32"))]
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for Ring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ring")
+            .field("capacity", &self.capacity_frames())
+            .field("buffered", &self.len_frames())
+            .field("ended", &self.is_ended())
+            .field("closed", &self.is_closed())
+            .finish()
+    }
 }
 
 /// Now, as nanoseconds on a clock of the process's own, plus one (so 0 can
@@ -60,35 +86,69 @@ pub(crate) fn stamp() -> u64 {
         + 1
 }
 
-/// How far a stream has played, read from any thread: what a video shows
-/// its frames against. See [`Audio::play_stream`](super::Audio::play_stream).
-#[cfg_attr(
-    not(all(feature = "video", not(target_arch = "wasm32"))),
-    allow(dead_code)
-)]
-#[derive(Clone, Debug)]
-pub(crate) struct StreamClock {
+/// How much of a stream the output has played, read from any thread: what
+/// a picture shown with the sound follows. From
+/// [`StreamWriter::clock`](super::StreamWriter::clock) (cheap to clone).
+///
+/// The time being heard is [`played`](Self::played) less
+/// [`Audio::output_latency`](super::Audio::output_latency):
+///
+/// ```
+/// use std::time::Duration;
+/// use stipple::audio::{Audio, PlayParams};
+///
+/// let audio = Audio::offline(48_000);
+/// let (_voice, mut writer) = audio.play_stream(48_000, 1, PlayParams::default());
+/// writer.write(&[0.0; 4800]); // 0.1 s of silence
+/// let clock = writer.clock();
+/// audio.render(&mut [0.0; 2 * 2400]); // the output takes 50 ms of it
+/// let heard = clock.played().saturating_sub(audio.output_latency());
+/// assert!(heard >= Duration::from_millis(50) && heard < Duration::from_millis(51));
+/// ```
+#[derive(Clone)]
+pub struct StreamClock {
     ring: Arc<Ring>,
     rate: u32,
 }
 
-#[cfg_attr(
-    not(all(feature = "video", not(target_arch = "wasm32"))),
-    allow(dead_code)
-)]
+impl std::fmt::Debug for StreamClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamClock")
+            .field("rate", &self.rate)
+            .field("played", &self.played())
+            .finish()
+    }
+}
+
 impl StreamClock {
+    pub(crate) fn new(ring: Arc<Ring>, rate: u32) -> Self {
+        Self {
+            ring,
+            rate: rate.max(1),
+        }
+    }
+
     /// The time into the stream that has been handed to the output: the
     /// stream's own frames, so the silence of an underrun, a pause (the
     /// voice's, its group's, the mixer's) or a stopped output doesn't count.
+    /// After a [`flush`](super::StreamWriter::flush) it reads the time the
+    /// flush gave, at once, and goes on from there as the frames written
+    /// after it play.
     ///
     /// A device asks for a buffer at a time and plays it over the time that
     /// follows, so between two buffers this moves on with the clock, as far
     /// as the last buffer went. An offline mixer's is what was rendered.
-    pub(crate) fn played(&self) -> std::time::Duration {
-        let (played, before, at) = self.ring.read_played();
+    pub fn played(&self) -> Duration {
+        let rate = f64::from(self.rate);
+        let (played, before, at, flush) = self.ring.read_played();
+        // A flush the audio thread hasn't reached: nothing after it has
+        // played yet, and the stream stands where it said.
+        let (latest, _, base) = self.ring.read_flush();
+        if latest != flush {
+            return Duration::from_secs_f64(base as f64 / rate);
+        }
         let now = if at == 0 { 0 } else { stamp() };
-        let rate = f64::from(self.rate.max(1));
-        std::time::Duration::from_secs_f64(played_at(played, before, at, now, rate) / rate)
+        Duration::from_secs_f64(played_at(played, before, at, now, rate) / rate)
     }
 
     /// Stop decoding the stream and wait for the thread that does (it is
@@ -101,6 +161,7 @@ impl StreamClock {
     /// within 10 ms: it runs Stipple's own decoders over memory or a file
     /// and nothing else, so nothing is lost if the process leaves first.
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "video"), allow(dead_code))]
     pub(crate) fn close(&self) {
         self.ring.closed.store(true, Ordering::Release);
         let worker = self
@@ -121,16 +182,18 @@ impl StreamClock {
 /// The frames (of a stream at `rate`) played by `now`, given those read by
 /// the end of the last buffer (`played`), those read before it (`before`)
 /// and when it was asked for (`at`; 0: no device, all of it is played).
-#[cfg_attr(
-    not(all(feature = "video", not(target_arch = "wasm32"))),
-    allow(dead_code)
-)]
 fn played_at(played: u64, before: u64, at: u64, now: u64, rate: f64) -> f64 {
     if at == 0 {
         return played as f64;
     }
     let since = now.saturating_sub(at) as f64 * 1e-9 * rate;
     before as f64 + since.min(played.saturating_sub(before) as f64)
+}
+
+/// Whether ring position `a` is at or past `b` (positions wrap, and are
+/// never more than the ring's size apart).
+fn at_or_past(a: usize, b: usize) -> bool {
+    a.wrapping_sub(b) as isize >= 0
 }
 
 impl Ring {
@@ -147,42 +210,96 @@ impl Ring {
             played: AtomicU64::new(0),
             played_before: AtomicU64::new(0),
             played_at: AtomicU64::new(0),
+            played_flush: AtomicU64::new(0),
+            flush_seq: AtomicU64::new(0),
+            flush_at: AtomicU64::new(0),
+            flush_base: AtomicU64::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             worker: std::sync::Mutex::new(None),
         })
     }
 
     /// Publish what was played. Consumer only.
-    fn write_played(&self, played: u64, before: u64, at: u64) {
+    pub(crate) fn write_played(&self, played: u64, before: u64, at: u64, flush: u64) {
         self.seq.fetch_add(1, Ordering::AcqRel);
         self.played.store(played, Ordering::Release);
         self.played_before.store(before, Ordering::Release);
         self.played_at.store(at, Ordering::Release);
+        self.played_flush.store(flush, Ordering::Release);
         self.seq.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// (frames played, frames played before the last buffer, its stamp).
-    fn read_played(&self) -> (u64, u64, u64) {
-        let mut tries = 0u32;
-        loop {
-            let seq = self.seq.load(Ordering::Acquire);
-            let v = (
+    /// (the frame played to, the frame before the last buffer, its stamp,
+    /// the flush they follow).
+    fn read_played(&self) -> (u64, u64, u64, u64) {
+        read_consistent(&self.seq, || {
+            (
                 self.played.load(Ordering::Acquire),
                 self.played_before.load(Ordering::Acquire),
                 self.played_at.load(Ordering::Acquire),
-            );
-            if seq & 1 == 0 && self.seq.load(Ordering::Acquire) == seq {
-                return v;
-            }
-            // The audio thread is between its two increments: a few
-            // instructions, unless it was descheduled there.
-            tries += 1;
-            if tries > 64 {
-                std::thread::yield_now();
-            } else {
-                std::hint::spin_loop();
+                self.played_flush.load(Ordering::Acquire),
+            )
+        })
+    }
+
+    /// Drop every frame written and not yet read, and say the next one
+    /// written is the stream's frame `base`. Producer only.
+    pub(crate) fn flush(&self, base: u64) {
+        let at = self.head.load(Ordering::Relaxed);
+        self.flush_seq.fetch_add(1, Ordering::AcqRel);
+        self.flush_at.store(at as u64, Ordering::Release);
+        self.flush_base.store(base, Ordering::Release);
+        self.flush_seq.fetch_add(1, Ordering::AcqRel);
+        // Then move the read position there, unless the reader got there
+        // first (it read everything).
+        let mut tail = self.tail.load(Ordering::Acquire);
+        while !at_or_past(tail, at) {
+            match self
+                .tail
+                .compare_exchange_weak(tail, at, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(now) => tail = now,
             }
         }
+    }
+
+    /// The last flush: (its number, 0 for none; the ring position it was
+    /// made at; the stream's frame there). From any thread; it waits out
+    /// a flush being written.
+    fn read_flush(&self) -> (u64, usize, u64) {
+        read_consistent(&self.flush_seq, || self.flush_fields())
+    }
+
+    /// [`read_flush`](Self::read_flush) for the audio thread, which doesn't
+    /// wait: `None` while a flush is being written (a few instructions of
+    /// the writer's), to be read again at the next frame.
+    pub(crate) fn try_read_flush(&self) -> Option<(u64, usize, u64)> {
+        let seq = self.flush_seq.load(Ordering::Acquire);
+        if seq & 1 == 1 {
+            return None;
+        }
+        let v = self.flush_fields();
+        (self.flush_seq.load(Ordering::Acquire) == seq).then_some(v)
+    }
+
+    fn flush_fields(&self) -> (u64, usize, u64) {
+        (
+            self.flush_seq.load(Ordering::Acquire) / 2,
+            self.flush_at.load(Ordering::Acquire) as usize,
+            self.flush_base.load(Ordering::Acquire),
+        )
+    }
+
+    /// The number of the last flush made (0 for none). Read on the audio
+    /// thread: a flush being written counts as made.
+    pub(crate) fn flush_number(&self) -> u64 {
+        self.flush_seq.load(Ordering::Acquire).div_ceil(2)
+    }
+
+    /// Frames it holds.
+    pub(crate) fn capacity_frames(&self) -> usize {
+        self.slots.len() / 2
     }
 
     /// Frames there's room for.
@@ -198,33 +315,60 @@ impl Ring {
     pub(crate) fn len_frames(&self) -> usize {
         self.head
             .load(Ordering::Acquire)
-            .wrapping_sub(self.tail.load(Ordering::Relaxed))
+            .wrapping_sub(self.tail.load(Ordering::Acquire))
             / 2
     }
 
     /// Write as many whole frames of `samples` (interleaved stereo) as fit;
     /// returns how many samples went in. Producer only.
     pub(crate) fn push(&self, samples: &[f32]) -> usize {
-        let n = (self.free_frames() * 2).min(samples.len() & !1);
+        2 * self.push_frames(samples.len() / 2, |i| [samples[2 * i], samples[2 * i + 1]])
+    }
+
+    /// Write frames `frame(0)`, `frame(1)`, ... up to `frames` of them, as
+    /// many as fit; returns how many went in. Producer only.
+    pub(crate) fn push_frames(&self, frames: usize, frame: impl Fn(usize) -> [f32; 2]) -> usize {
+        let n = self.free_frames().min(frames);
         let head = self.head.load(Ordering::Relaxed);
-        for (i, s) in samples[..n].iter().enumerate() {
-            self.slots[head.wrapping_add(i) & self.mask].store(s.to_bits(), Ordering::Relaxed);
+        for i in 0..n {
+            let [l, r] = frame(i);
+            let at = head.wrapping_add(2 * i);
+            self.slots[at & self.mask].store(l.to_bits(), Ordering::Relaxed);
+            self.slots[at.wrapping_add(1) & self.mask].store(r.to_bits(), Ordering::Relaxed);
         }
-        self.head.store(head.wrapping_add(n), Ordering::Release);
+        self.head.store(head.wrapping_add(2 * n), Ordering::Release);
         n
+    }
+
+    /// Read one frame, and the ring position it was at. Consumer only.
+    pub(crate) fn take(&self) -> Option<(usize, [f32; 2])> {
+        let mut tail = self.tail.load(Ordering::Acquire);
+        loop {
+            let head = self.head.load(Ordering::Acquire);
+            if (head.wrapping_sub(tail) as isize) < 2 {
+                return None;
+            }
+            let l = f32::from_bits(self.slots[tail & self.mask].load(Ordering::Relaxed));
+            let r = f32::from_bits(
+                self.slots[tail.wrapping_add(1) & self.mask].load(Ordering::Relaxed),
+            );
+            // The producer moves the read position only forward, past what
+            // it drops: if it did, read again from there.
+            match self.tail.compare_exchange_weak(
+                tail,
+                tail.wrapping_add(2),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some((tail, [l, r])),
+                Err(now) => tail = now,
+            }
+        }
     }
 
     /// Read one frame. Consumer only.
     pub(crate) fn pop(&self) -> Option<[f32; 2]> {
-        let tail = self.tail.load(Ordering::Relaxed);
-        if self.head.load(Ordering::Acquire).wrapping_sub(tail) < 2 {
-            return None;
-        }
-        let l = f32::from_bits(self.slots[tail & self.mask].load(Ordering::Relaxed));
-        let r =
-            f32::from_bits(self.slots[tail.wrapping_add(1) & self.mask].load(Ordering::Relaxed));
-        self.tail.store(tail.wrapping_add(2), Ordering::Release);
-        Some([l, r])
+        self.take().map(|(_, f)| f)
     }
 
     pub(crate) fn set_ended(&self) {
@@ -240,8 +384,30 @@ impl Ring {
     }
 
     /// Tell the producer to stop: the voice is over.
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+    }
+}
+
+/// Read values `read` gives, written together under `seq` (odd while
+/// they're being written): tried again until they come out whole. The
+/// writer's part is a few instructions.
+fn read_consistent<T>(seq: &AtomicU64, read: impl Fn() -> T) -> T {
+    let mut tries = 0u32;
+    loop {
+        let s = seq.load(Ordering::Acquire);
+        let v = read();
+        if s & 1 == 0 && seq.load(Ordering::Acquire) == s {
+            return v;
+        }
+        // The writer is between its two increments: a few instructions,
+        // unless it was descheduled there.
+        tries += 1;
+        if tries > 64 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -376,16 +542,57 @@ impl Feeder {
     }
 }
 
+/// What a stream's reader tells its clock: where the stream stood after
+/// each block of the output's buffers it was mixed in.
+#[derive(Debug, Default)]
+pub(crate) struct Progress {
+    /// The buffer being mixed (its number) and where the stream stood
+    /// before it.
+    buffer: u64,
+    before: u64,
+    /// Where it stood after the last block.
+    published: u64,
+}
+
+impl Progress {
+    /// Tell `ring`'s clock the stream stands at frame `at_frame` (of the
+    /// flush numbered `flush`), after mixing a block of the output's
+    /// buffer `buffer`, stamped `stamp` ([`stamp`]; 0 without a device).
+    pub(crate) fn publish(
+        &mut self,
+        ring: &Ring,
+        at_frame: u64,
+        stamp: u64,
+        buffer: u64,
+        flush: u64,
+    ) {
+        if buffer != self.buffer {
+            self.buffer = buffer;
+            self.before = self.published;
+        }
+        self.published = at_frame;
+        ring.write_played(at_frame, self.before, stamp, flush);
+    }
+
+    /// The stream jumped from frame `from` to frame `to` (a flush) in the
+    /// middle of a buffer: where it stood before the buffer moves with it,
+    /// so the clock goes on in a line through the buffer.
+    pub(crate) fn jump(&mut self, from: u64, to: u64) {
+        let shift = |v: u64| {
+            (i128::from(v) + i128::from(to) - i128::from(from)).clamp(0, i128::from(u64::MAX))
+                as u64
+        };
+        self.before = shift(self.before);
+        self.published = shift(self.published);
+    }
+}
+
 /// The audio thread's end of a music stream.
 pub(crate) struct Consumer {
     ring: Arc<Ring>,
     /// Frames read from the ring.
     read: u64,
-    /// The buffer being mixed ([`publish`](Self::publish)'s stamp) and the
-    /// frames read before it.
-    buffer: u64,
-    before: u64,
-    published: u64,
+    progress: Progress,
     /// On the web, the decoder runs here, on the audio callback.
     #[cfg(target_arch = "wasm32")]
     feeder: Option<Feeder>,
@@ -442,9 +649,7 @@ impl Consumer {
         Self {
             ring,
             read: 0,
-            buffer: 0,
-            before: 0,
-            published: 0,
+            progress: Progress::default(),
             #[cfg(target_arch = "wasm32")]
             feeder,
         }
@@ -456,21 +661,13 @@ impl Consumer {
         allow(dead_code)
     )]
     pub(crate) fn clock(&self, rate: u32) -> StreamClock {
-        StreamClock {
-            ring: self.ring.clone(),
-            rate,
-        }
+        StreamClock::new(self.ring.clone(), rate)
     }
 
     /// Tell the clock what was read, after mixing a block of the output's
     /// buffer stamped `at` ([`stamp`]; 0 without a device).
     pub(crate) fn publish(&mut self, at: u64, buffer: u64) {
-        if buffer != self.buffer {
-            self.buffer = buffer;
-            self.before = self.published;
-        }
-        self.published = self.read;
-        self.ring.write_played(self.read, self.before, at);
+        self.progress.publish(&self.ring, self.read, at, buffer, 0);
     }
 }
 
@@ -553,5 +750,30 @@ mod tests {
         assert_eq!(at(ms(999)), 4800.0);
         // Without a device, what was rendered is played.
         assert_eq!(played_at(5280, 4800, 0, 0, rate), 5280.0);
+    }
+
+    /// A flush in the middle of a device's buffer: the clock goes on in a
+    /// line through the rest of it, from where the flush put it.
+    #[test]
+    fn a_flush_in_a_buffer_moves_where_the_buffer_started_with_it() {
+        let ring = Ring::new(4096);
+        let mut p = Progress::default();
+        p.publish(&ring, 4800, 7, 1, 0);
+        // The next buffer: 100 frames, a flush to frame 96 000, 380 more.
+        p.jump(4900, 96_000);
+        p.publish(&ring, 96_380, 9, 2, 1);
+        let (played, before, at, flush) = ring.read_played();
+        assert_eq!((played, before, at, flush), (96_380, 95_900, 9, 1));
+        // Halfway through the buffer's 10 ms, halfway through its frames.
+        assert_eq!(
+            played_at(played, before, 1_000_000, 6_000_000, 48_000.0),
+            96_140.0
+        );
+        // Back past where the buffer started: never below the start.
+        let mut q = Progress::default();
+        q.publish(&ring, 4800, 7, 1, 0);
+        q.jump(4900, 0);
+        q.publish(&ring, 380, 9, 2, 1);
+        assert_eq!(ring.read_played(), (380, 0, 9, 1));
     }
 }

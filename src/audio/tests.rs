@@ -735,7 +735,7 @@ fn a_streams_clock_counts_what_the_output_played() {
     // A second at half the output's rate.
     let src = Sound::from_samples(RATE / 2, 1, vec![0.25; RATE as usize / 2]);
     let stream = decode::open(src.to_wav().into()).unwrap();
-    let (voice, clock) = audio.play_stream(stream, PlayParams::default(), true);
+    let (voice, clock) = audio.play_decoded(stream, PlayParams::default(), true);
     assert!(voice.is_paused());
     let out = render(&audio, 4800);
     assert!(out.iter().all(|&x| x == 0.0), "held from its first frame");
