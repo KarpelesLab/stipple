@@ -2,7 +2,7 @@
 
 Stipple draws every control itself, so the operating system can't see them on
 its own. Each frame, the `App` builds an accessibility tree from the layout
-(`stipple::core::AccessNode`: roles, names, bounds, focus, selected / checked /
+(`stipple::core::AccessNode`: who each node is, roles, names, bounds, focus, selected / checked /
 expanded state, a text field's caret and selection, which element labels
 a field, where a scroll container is scrolled, a slider's or a progress
 bar's value along its range, a table's size and each cell's place in it,
@@ -35,6 +35,80 @@ says or does:
 | Narrator, JAWS, VoiceOver on iOS | none | not tried |
 
 The rest of this page says what each check proves, and what it doesn't.
+
+## Identity
+
+Every node says who it is (`AccessNode::identity`, an `ElementKey`): its
+element's identity, the one its [states and transitions](animation.md#element-identity)
+follow. That is the element's `key` (`Element::key(k)`, so a node keyed
+`k` has `ElementKey::new(k)`), else its path below its nearest keyed
+element. It is the same in every frame while the element is there, however
+the nodes around it change, and no two nodes of a tree share one:
+
+- a node that isn't an element of its own takes one made from its
+  element's: a scroll container's scroll bars (its vertical bar one part
+  of it, its horizontal bar another);
+- a node laid out from an element the app didn't build (a modal's scrim)
+  takes one from its place under its parent;
+- the root is always the window, whatever its first element is (the main
+  tree, or the node that holds the layers while a menu or a dialog is
+  open, which puts the main tree a level down);
+- two elements given one key: the first keeps it, the second gets another
+  made from it.
+
+**Key the rows of a list that changes above the one in view** (a chat
+getting a message at the top, a feed refreshing, rows reordered): an
+unkeyed row is known by its place, so a row inserted above it makes it
+another node, to the app's states as to a screen reader. Keyed by its
+item's id, the row is the same node wherever it moves.
+
+Every bridge names its elements by identity and acts on it:
+
+| Platform | What the identity is | |
+| --- | --- | --- |
+| Windows | the runtime id (`[UiaAppendRuntimeId, high, low]`) | the same in every provider tree while the node lives |
+| macOS | the `NSAccessibilityElement` | the same object while the node lives, its properties set again from the node |
+| iOS | the `UIAccessibilityElement` | likewise; VoiceOver's cursor stays on it |
+| Android | the virtual view id | kept while the node lives; an id that went isn't given again until every other one has been |
+| Linux | the object path, `…/w{window}_{identity in hex}` | a path a client holds names that node or none |
+| Web | the overlay's element | kept while the node lives, moved where the node is |
+
+**A screen reader's request goes to the node it named, in the tree of the
+frame shown when it is delivered**, wherever that node is then: a press
+(and the focus a press gives), a value set, a text or a selection
+replaced, a slider stepped, a container scrolled a page or a node scrolled
+into view. A row inserted above it in between doesn't send the press to
+the row now in its place. **A request on a node that is gone fails** as
+the platform expects, rather than reaching a neighbour: UIA's patterns
+return `UIA_E_ELEMENTNOTAVAILABLE`, AppKit's and UIKit's calls `NO`, an
+AT-SPI call on its path `UnknownObject` (one taken after the node went does
+nothing), an Android action on a gone id `false` (one taken after it went
+does nothing), and a click on a removed overlay element reaches nothing.
+
+**Changes are paired by identity too.** UIA's property and structure
+events, NSAccessibility's notifications and AT-SPI's events compare each
+node with the node of its identity under the same parent: a row arriving
+above others changes its list's children (UIA's `ChildrenInvalidated`,
+AT-SPI's `children-changed:add` at its index), and nothing of the rows it
+moved down; focus that stays on a node that moved isn't announced as
+moving, nor a scroll or a slider's value as another node's.
+
+`src/a11y_identity_tests.rs` checks it through an `App`: identities stay
+equal across rebuilds, keyed and unkeyed, and across a message arriving at
+the top of a chat; they are distinct with a key used twice and with scroll
+bars; a press worked out for a row after a message came in above it reaches
+that row (by its place it reached the row before it), one for a deleted row
+fails; the change walk reports the arrival and not the rows it moved. Each
+bridge's unit tests check its part (AT-SPI's paths, presses and events,
+UIA's planned events, macOS's kept elements, iOS's items, Android's ids,
+the overlay's JSON). In CI, `axprobe --identity` (macOS) holds "Row 3"'s
+element while a press on "Row 2" raises a toast (an overlay, the window's
+content a level down), then reads it again and presses it. Locally the
+webdemo's "Save" element, held while a long press opened the counter's
+menu, was still Save's after (the page script from before this kept it
+for another node), and the touchdemo self-test and XCUITests (iOS
+simulator) and the probe, fling and TalkBack checks (Android, API 33)
+passed with the ids.
 
 ## Scrolling
 
@@ -76,9 +150,10 @@ finger: a move there, a press and a release (iOS and Android then let the
 pointer go, as a finger's tap ends). A list still gliding from a fling takes
 it as a press of its row, where a finger landing on the list only stops it.
 **Where the node is is worked out when the press is delivered** to the app,
-from the tree of the frame on screen then, by the node's place in the tree,
-so a list that moved on since the screen reader asked (a fling's glide, an
-animation) is pressed where the row is now, not where it was:
+from the tree of the frame on screen then, by the node's
+[identity](#identity), so a list that moved on since the screen reader asked
+(a fling's glide, an animation, rows arriving above it) is pressed where the
+row is now, not where it was:
 
 - **iOS**: an element's `accessibilityActivate` (VoiceOver's double tap),
   and a live button's `accessibilityActivateBlock` (iOS 17 and later),
@@ -86,19 +161,21 @@ animation) is pressed where the row is now, not where it was:
   tree of the frame shown then.
 - **Android**: the node provider's `performAction` runs on Android's main
   thread, which only decides whether the action applies and hands the
-  node's path to the app's UI thread; that works out the press (and a
+  node's identity to the app's UI thread; that works out the press (and a
   slider's step or value, a page's scroll, `ACTION_SHOW_ON_SCREEN`) as it
   takes the action, from the tree of the frame it drew last. Worked out on
   the main thread, as it was, the press landed a frame or more behind a
   gliding list, often on the next row ([CI](#android) checks it).
-- **Linux** (AT-SPI): the bridge's bus thread hands a click (`Action`'s
-  "click", `GrabFocus`) to the UI thread as the node's path, with the loop's
-  wake; the UI thread works out the press as it takes it, from the tree the
-  window last handed over.
+- **Linux** (AT-SPI): the bridge's bus thread hands every action (`Action`'s
+  "click" and pages, `GrabFocus`, `Value`, `Text` and `EditableText` edits,
+  `ScrollTo`) to the UI thread as the node's identity and what to do, with
+  the loop's wake; the UI thread works it out as it takes it, from the tree
+  the window last handed over.
 - **macOS** (`AXPress`) and **Windows** (UIA's Invoke, Toggle,
   SelectionItem, ExpandCollapse): AppKit and UIA call on the UI thread,
-  which works the press out from the tree of the frame on screen and
-  delivers it in the same turn of its loop, before it draws another frame.
+  which works the press out from the tree of the frame on screen (not the
+  one the element or provider was made from) and delivers it in the same
+  turn of its loop, before it draws another frame.
 - **Web**: the overlay's click handler presses the node at once (the app
   takes the pointer events synchronously), from the tree of the frame on
   screen.
@@ -668,8 +745,9 @@ the window posts `AXFocusedUIElementChanged` on its element, which VoiceOver
 follows.
 
 The elements are run-time subclasses of `NSAccessibilityElement` that
-remember their node's path (`macos/ax_value.rs`; what they say is worked out
-by the AppKit-free `macos/ax_plan.rs`):
+remember their node's identity (`macos/ax_value.rs`; what they say is worked
+out by the AppKit-free `macos/ax_plan.rs`), and are kept from one tree to the
+next by it: a node's element is the same object while the node lives:
 
 - **Values.** A text field whose name is its text has that text as its
   `AXValue`, with `AXNumberOfCharacters`, `AXSelectedTextRange` /
@@ -787,9 +865,10 @@ build- and clippy-checked and unit-tested the same way.
 ## iOS
 
 The view is a `UIAccessibilityContainer` with one `UIAccessibilityElement`
-per node: label, value (a field's text), traits, frame in screen
-coordinates, and `accessibilityActivate` (VoiceOver's double tap) pressing
-the node (with the pointer, placed when the press is delivered: see
+per node (the same element while the node lives, by its
+[identity](#identity)): label, value (a field's text), traits, frame in
+screen coordinates, and `accessibilityActivate` (VoiceOver's double tap)
+pressing the node (with the pointer, placed when the press is delivered: see
 [above](#scrolling)). UIKit has no public trait for a text field, so a
 field's element adds the traits a `UITextField` reports (the text-entry
 trait VoiceOver reads as "text field"). See [the iOS page](platforms/ios.md#accessibility).
@@ -951,8 +1030,10 @@ TalkBack's speech and explore-by-touch gestures remain untested.
 
 ## Web
 
-An invisible overlay of ARIA elements mirrors the tree over the canvas. The
-`visual-web` job's headless Chrome checks it from the page. A scroll
+An invisible overlay of ARIA elements mirrors the tree over the canvas, an
+element per node, kept for it by its [identity](#identity) (`u` in the
+JSON) wherever it moves. The `visual-web` job's headless Chrome checks it
+from the page. A scroll
 container's element carries where it is scrolled; when a screen reader moves
 focus to a control in it that is scrolled out of view, the page scrolls the
 app's container to show it (a wheel at the container's middle), and a click
@@ -1002,8 +1083,9 @@ or `zbus`).
 - **Serving.** The thread answers calls itself, from the latest tree each
   window handed over (a swap clones the tree into an `Arc`, and is skipped
   when nothing changed), so the UI thread is only involved in actions. A
-  node's object path is its place in the tree (`…/w{window}_{i}_{j}`), so it
-  keeps its path across rebuilds while the tree's shape stays. Every node has
+  node's object path is its [identity](#identity) (`…/w{window}_{hex}`), so it
+  keeps its path across rebuilds however the nodes around it change, and a
+  call on a path whose node went fails with `UnknownObject`. Every node has
   `Accessible` (role, name, parent, children, index in parent, state,
   attributes, interfaces, relations) and `Component` (extents in
   screen, window and parent coordinates, `Contains`, `GetAccessibleAtPoint`
@@ -1062,8 +1144,8 @@ or `zbus`).
   attribute and an item's place in its set as its `posinset` and `setsize`
   ones. An action or `GrabFocus` on a node scrolled out of view brings
   it into view first.
-- **Events.** Swapping a tree raises what changed, node by node at the same
-  place: `object:property-change:accessible-name` (and `…-role`),
+- **Events.** Swapping a tree raises what changed, node by node (each with
+  the node of its identity): `object:property-change:accessible-name` (and `…-role`),
   `object:text-changed:delete`/`insert` for text,
   `object:text-caret-moved` (with the new offset) and
   `object:text-selection-changed` for a field's caret and selection,
@@ -1074,7 +1156,10 @@ or `zbus`).
   frame's `active` state). New and closed windows are children added to and
   removed from the app's root. A swap that adds or removes nodes raises
   `object:children-changed` on their parent for each one (removed from the
-  end first), so a client's cached child lists follow.
+  end first, at their old indexes, then added at their new ones; children
+  that moved past one another go and come again), so a client's cached
+  child lists follow. Nodes are paired by [identity](#identity), so the rows
+  a new one pushed down raise nothing.
 
 Screen coordinates on X11 are the window content's position on the root
 window (kept up to date from `ConfigureNotify`); Wayland doesn't tell clients

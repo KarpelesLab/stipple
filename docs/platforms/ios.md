@@ -275,7 +275,10 @@ cursor landing on one scrolls it into view too. A
 table's element is a data table (`UIAccessibilityContainerDataTable`)
 holding its cells, and a control labelled by a caption reads the caption in
 its label. Elements are updated in place as the tree
-changes, and an update VoiceOver should hear posts
+changes, each node keeping its element while it lives (by its
+[identity](../accessibility.md#identity), so VoiceOver's cursor stays on its
+node when rows come in above it, and its double tap presses that node or,
+once it is gone, nothing), and an update VoiceOver should hear posts
 `UIAccessibilityLayoutChangedNotification` (or
 `UIAccessibilityScreenChangedNotification` when a dialog opens or closes).
 A text field's element adds the traits a `UITextField` reports (UIKit has

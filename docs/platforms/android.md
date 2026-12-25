@@ -459,7 +459,9 @@ with.
 ## Accessibility
 
 The node provider gives TalkBack (and `uiautomator`, and other services) a
-virtual view per node of the accessibility tree: the role as the closest
+virtual view per node of the accessibility tree, whose id is the node's while
+it lives (by its [identity](../accessibility.md#identity): a row inserted
+above it leaves it the id TalkBack's focus is on): the role as the closest
 Android widget's class (a button reads as `android.widget.Button`, a field as
 `EditText`, text as `TextView`, a checkbox as `CheckBox`...), the name as its
 text (or a container's content description), its state (focused, selected,
@@ -475,10 +477,11 @@ select on a node scrolled out of view scrolls it into view first and
 presses it there (`platform::access::reveal`). A press, not a finger: a list
 gliding from a fling takes it as a press of its row, where a finger would
 only stop the list. The provider's `performAction` runs on Android's main
-thread, which only decides whether the action applies; the node's path goes
-to the UI thread, which works out where to press (or scroll, or set a
+thread, which only decides whether the action applies; the node's identity
+goes to the UI thread, which works out where to press (or scroll, or set a
 slider) as it takes the action, from the tree of the frame it drew last, so
-a list that glided on in between is pressed where the row is now. Changes to
+a list that glided on in between is pressed where the row is now, and a
+node gone by then is pressed nowhere. Changes to
 the tree send `TYPE_WINDOW_CONTENT_CHANGED`, a moved focus
 `TYPE_VIEW_FOCUSED`, and a container that scrolled `TYPE_VIEW_SCROLLED`. A hovering finger (TalkBack's explore by
 touch) goes to the host view, which announces the node under it. The host

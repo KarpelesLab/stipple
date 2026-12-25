@@ -271,7 +271,11 @@ nested like the tree, each placed over its node's bounds, so a screen reader
 reads them in order and can point at them. The overlay is `opacity: 0` and
 lets the pointer through to the canvas; the canvas itself is `aria-hidden`.
 Elements are reused from one update to the next and only what changed is
-touched.
+touched: each node keeps its element by its
+[identity](../accessibility.md#identity) (`u` in the JSON) wherever it moves
+in the tree, so a screen reader's cursor on one stays on its node as others
+come and go around it, a click on it reaches that node, and the element of
+a node that went is removed.
 
 | Stipple role | ARIA |
 |---|---|
