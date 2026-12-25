@@ -43,6 +43,15 @@ impl PointerTrack {
         self.buttons = PointerButtons::NONE;
         self.capture = None;
     }
+
+    /// Hand the capture and the hover to their elements' pointer handlers in
+    /// the frame just built (see `core::runtime::follow`). An element that
+    /// went loses them, as a removed element loses a browser's pointer
+    /// capture: what follows goes to whatever is under the pointer.
+    pub(crate) fn follow(&mut self, f: &crate::core::Follow<'_>) {
+        self.capture = f.opt(self.capture, |n| n.pointer);
+        self.hover = f.opt(self.hover, |n| n.pointer);
+    }
 }
 
 /// What [`App::pane_pointer_input`] did with an event.

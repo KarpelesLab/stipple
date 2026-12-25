@@ -659,6 +659,28 @@ impl TouchGestures {
         }
     }
 
+    /// Give the gesture's elements to their pointer handlers in the frame
+    /// just built (`to` maps one from the frame before, `None` for an element
+    /// that went): the ones a finger down may pinch or pull, and the one
+    /// pinched. A pinch whose element went ends there, its fingers ignored
+    /// until they lift.
+    pub(crate) fn follow(&mut self, to: impl Fn(PointerId) -> Option<PointerId>) {
+        match &mut self.state {
+            State::Pending { targets, .. } => {
+                targets.pinch = targets.pinch.and_then(&to);
+                targets.pull_down = targets.pull_down.and_then(&to);
+            }
+            State::Pinching(pair) => match to(pair.target) {
+                Some(target) => pair.target = target,
+                None => {
+                    let id = pair.a.0;
+                    self.state = State::Settling { id };
+                }
+            },
+            _ => {}
+        }
+    }
+
     /// Whether a fling is running (the app keeps asking for frames).
     pub fn flinging(&self) -> bool {
         matches!(self.state, State::Flinging { .. })

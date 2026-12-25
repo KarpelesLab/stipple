@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 
+use crate::app_follow::FocusMark;
 use crate::core::{ClipboardRequest, FocusId, KeyInput, LayoutNode};
 use crate::geometry::Point;
 use crate::platform::Window;
@@ -23,8 +24,10 @@ pub type ClipboardFn<S> = Box<dyn FnMut(&mut S, ClipboardKind, Option<ClipboardC
 enum Target {
     /// The function set with [`App::on_clipboard`].
     Hook,
-    /// A paste into the text field that had focus in window `pane`.
-    Field { pane: usize, focus: Option<FocusId> },
+    /// A paste into the text field that had focus in window `pane`, known
+    /// again in a later frame by its identity (rows inserted above it in
+    /// the meantime leave it the field the paste goes to).
+    Field { pane: usize, focus: FocusMark },
 }
 
 /// The app's clipboard state.
@@ -127,7 +130,7 @@ impl<S: 'static> App<S> {
         let pane: &mut Pane<S> = &mut self.panes[idx];
         pane.end_text_select();
         pane.clicks.reset();
-        let focus = pane.focused;
+        let focus = pane.focus_mark();
         match read(window, ClipboardKind::Primary, ClipboardFormats::TEXT) {
             ClipboardRead::Ready(content) => {
                 self.paste_into(idx, focus, ClipboardKind::Primary, content);
@@ -163,7 +166,7 @@ impl<S: 'static> App<S> {
                 true
             }
             ClipboardRead::Pending => {
-                let focus = self.panes[idx].focused;
+                let focus = self.panes[idx].focus_mark();
                 self.clipboard
                     .pending
                     .push_back((ClipboardKind::Clipboard, Target::Field { pane: idx, focus }));
@@ -184,17 +187,17 @@ impl<S: 'static> App<S> {
     }
 
     /// Paste `content` into window `idx`'s focused field, if focus is still
-    /// on `focus`: its text, or for a field that takes them its HTML or
+    /// on the element `focus` marks: its text, or for a field that takes them its HTML or
     /// image too.
     fn paste_into(
         &mut self,
         idx: usize,
-        focus: Option<FocusId>,
+        focus: FocusMark,
         kind: ClipboardKind,
         content: Option<ClipboardContent>,
     ) -> bool {
         let Some(content) = content else { return false };
-        if idx >= self.panes.len() || self.panes[idx].focused != focus {
+        if idx >= self.panes.len() || self.panes[idx].focus_mark() != focus {
             return false;
         }
         let text = content.text.clone().filter(|t| !t.is_empty());
@@ -355,6 +358,67 @@ mod tests {
         assert_eq!(crate::core::clipboard_text(), "clip");
         // Off any text: nothing.
         assert!(!app.paste_primary_at(Point::new(290.0, 190.0)));
+    }
+
+    /// A window whose clipboard answers later (as X11's does).
+    struct LateClipboard;
+
+    impl crate::platform::Window for LateClipboard {
+        fn id(&self) -> crate::platform::WindowId {
+            crate::platform::WindowId(1)
+        }
+        fn inner_size(&self) -> crate::geometry::PhysicalSize {
+            crate::geometry::PhysicalSize::new(300, 200)
+        }
+        fn scale_factor(&self) -> crate::geometry::ScaleFactor {
+            crate::geometry::ScaleFactor::IDENTITY
+        }
+        fn request_redraw(&self) {}
+        fn set_title(&self, _title: &str) {}
+        fn create_surface(&self) -> Box<dyn crate::render::Surface> {
+            unimplemented!("not presented in this test")
+        }
+        fn read_clipboard(
+            &self,
+            _kind: ClipboardKind,
+            _formats: ClipboardFormats,
+        ) -> crate::platform::clipboard::ClipboardRead {
+            crate::platform::clipboard::ClipboardRead::Pending
+        }
+    }
+
+    #[test]
+    fn a_paste_answered_later_goes_to_its_field_though_one_came_in_above_it() {
+        #[derive(Default)]
+        struct Form {
+            above: bool,
+            x: TextInput,
+            b: TextInput,
+        }
+        let mut app = App::new(Form::default(), |s: &Form, cx: &mut Cx<Form>| {
+            let mut rows = Vec::new();
+            if s.above {
+                rows.push(text_field(cx, &s.x, |s| &mut s.x));
+            }
+            rows.push(text_field(cx, &s.b, |s| &mut s.b).key("b"));
+            crate::widgets::column(rows)
+        })
+        .no_font()
+        .logical_size(Size::new(300.0, 200.0));
+        app.render_once();
+        assert!(app.focus_next());
+        // Ctrl+V: the system answers later.
+        assert!(!app.clipboard_before_paste(0, &LateClipboard));
+        // Meanwhile a field comes in above, taking the focused one's number.
+        app.state.above = true;
+        app.panes[0].dirty = true;
+        app.render_once();
+        app.clipboard_event(
+            ClipboardKind::Clipboard,
+            Some(ClipboardContent::from_text("pasted")),
+        );
+        assert_eq!(app.state().b.text(), "pasted");
+        assert_eq!(app.state().x.text(), "");
     }
 
     #[test]

@@ -143,6 +143,20 @@ impl Highlights {
             .any(|e| !e.hover.settled(now) || !e.press.settled(now))
     }
 
+    /// Give each highlight to its element's tap handler in the frame just
+    /// built (`to` maps one from the frame before, `None` for an element that
+    /// went), so it goes on fading on that element wherever it moved; one
+    /// whose element went is dropped.
+    pub(crate) fn follow(&mut self, to: impl Fn(ActionId) -> Option<ActionId>) {
+        self.entries.retain_mut(|e| match to(e.id) {
+            Some(id) => {
+                e.id = id;
+                true
+            }
+            None => false,
+        });
+    }
+
     /// Each highlighted element with its overlay strength at `now`: 0 is none,
     /// 1 is the full hover highlight, 2 is hovered and pressed.
     pub(crate) fn levels(&self, now: Option<Duration>) -> Vec<(ActionId, f64)> {

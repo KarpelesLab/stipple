@@ -24,9 +24,11 @@ use std::collections::HashMap;
 
 mod back;
 mod focus;
+mod follow;
 mod memo;
 pub use back::BackHandler;
 pub(crate) use focus::{DefaultAction, FocusRequest};
+pub(crate) use follow::{Follow, Who, element_with};
 pub(crate) use memo::MemoCache;
 pub(crate) use memo::MemoMark;
 
@@ -1306,6 +1308,11 @@ impl<'a, S> Cx<'a, S> {
     /// on top). Call before [`into_handlers`](Cx::into_handlers).
     pub(crate) fn take_overlays(&mut self) -> Vec<OverlaySpec> {
         std::mem::take(&mut self.overlays)
+    }
+
+    /// The overlays declared so far this frame, in order.
+    pub(crate) fn overlays(&self) -> &[OverlaySpec] {
+        &self.overlays
     }
 
     /// Run `watcher` after each handler of this build runs (a tap, a key, a

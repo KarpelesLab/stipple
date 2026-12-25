@@ -16,7 +16,8 @@ pub(crate) struct FocusState<S> {
     /// The autofocus element that last took focus, and the element focus
     /// goes back to when it leaves.
     back: Option<(ElementKey, Option<ElementKey>)>,
-    /// Whether focus was inside that element after the last build.
+    /// Whether focus is inside that element in the frame before the one
+    /// being built (as the focus is when the build starts).
     inside: bool,
     /// What Enter runs in an open dialog, last on top, and the fields that
     /// take Enter themselves (`on_submit`).
@@ -105,6 +106,19 @@ fn autofocus_nodes<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
 }
 
 impl<S> Pane<S> {
+    /// Before the frame being built takes the focus over (see
+    /// [`follow_handles`](Self::follow_handles)): note whether it is in the
+    /// autofocus element that took it, in the frame before, wherever it
+    /// moved since that frame was built (a Tab back into the element).
+    pub(crate) fn note_focus_inside(&mut self) {
+        let (Some((key, _)), Some(tree)) = (self.focus_state.back, self.tree.as_ref()) else {
+            return;
+        };
+        self.focus_state.inside = self.focused.is_some_and(|f| {
+            find_key(tree, key).is_some_and(|n| crate::core::find_focus(n, f).is_some())
+        });
+    }
+
     /// Move focus as the build asked (`requests`, then the handle's for this
     /// window) and as autofocus elements that just appeared do, on the
     /// freshly laid-out `tree`. Returns whether focus changed.
@@ -158,12 +172,6 @@ impl<S> Pane<S> {
             }
         }
 
-        self.focus_state.inside = match (self.focus_state.back, self.focused) {
-            (Some((key, _)), Some(f)) => {
-                find_key(tree, key).is_some_and(|n| crate::core::find_focus(n, f).is_some())
-            }
-            _ => false,
-        };
         self.focused != before
     }
 }

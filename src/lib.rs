@@ -51,6 +51,7 @@ pub mod anim;
 mod app_clipboard;
 mod app_dnd;
 mod app_focus;
+mod app_follow;
 mod app_frame;
 mod app_gamepad;
 mod app_gpu;
@@ -78,6 +79,8 @@ mod canvas_tests;
 pub mod core;
 #[cfg(test)]
 mod flow_tests;
+#[cfg(test)]
+mod focus_identity_tests;
 #[cfg(test)]
 mod focus_tests;
 #[cfg(test)]
@@ -1538,10 +1541,13 @@ impl<S: 'static> Pane<S> {
         }
         // The context menu of selectable text (Copy, Select All).
         let selected = self.selected_text();
+        let was_select = self.select_menu;
         self.select_menu = Some(app_select::register_menu(&mut cx, &self.read_sel, selected));
         // The edit menu a touch screen shows over a field's selection.
         self.text_touch.declare_menu(&mut cx, &theme);
         self.context_menus = cx.take_context_menus();
+        // The open context menu is its element's, wherever that is now.
+        self.follow_context_menu(&element, cx.overlays(), was_select);
         crate::widgets::menus::context(&mut cx, &theme, &self.context_menus, &self.menu_ui);
         // A message box drawn in the window, over everything else.
         let alert_focus =
@@ -1773,6 +1779,11 @@ impl<S: 'static> Pane<S> {
         crate::core::promote_tap_focus(&mut tree, &self.catchers);
         app_select::stamp(&mut tree, &self.read_sel, self.select_menu, &theme);
         self.modal_layers = modal_layers;
+        // What the window keeps by handle (the focus, the press, the drag…)
+        // goes to the same elements' handles in this frame, found by their
+        // identities: not to whatever got the same numbers.
+        self.note_focus_inside();
+        let lost_focus = self.follow_handles(&tree);
         // Focus goes into a drawn message box while it's up, and back after.
         match alert_focus {
             Some(target) => {
@@ -1825,7 +1836,7 @@ impl<S: 'static> Pane<S> {
             self.focused = None;
         }
         // Focus the view asked for, and autofocus elements that appeared.
-        let refocused = self.apply_focus(&tree, focus_requests);
+        let refocused = self.apply_focus(&tree, focus_requests) | lost_focus;
         if refocused {
             // Moved by the app: its ring shows if the keyboard was in use.
             self.focus_visible = self.keyboard_led;

@@ -90,6 +90,23 @@ impl DropFades {
         self.over = over;
     }
 
+    /// Give each level to its target's drop handle in the frame just built
+    /// (`to` maps one from the frame before, `None` for a target that went),
+    /// so it goes on easing on that target wherever it moved; one whose
+    /// target went is dropped.
+    pub(crate) fn follow(&mut self, to: impl Fn(DropId) -> Option<DropId>) {
+        self.entries.retain_mut(|e| match to(e.id) {
+            Some(id) => {
+                e.id = id;
+                true
+            }
+            None => false,
+        });
+        self.over = self
+            .over
+            .and_then(|(id, accepted, at)| Some((to(id)?, accepted, at)));
+    }
+
     /// Whether any level is still easing at `now`.
     pub(crate) fn animating(&self, now: Option<Duration>) -> bool {
         now.is_some_and(|now| self.entries.iter().any(|e| !e.channel.settled(now)))
