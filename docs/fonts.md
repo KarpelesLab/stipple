@@ -503,27 +503,44 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   in a font with none of those features is joined through the Presentation
   Forms-B characters, as HarfBuzz falls back to. A font with Apple's `morx`
   (Geeza Pro, Al Bayan, Damascus …) joins the letters itself (below).
+- Which shaper a run of the Indic scripts, Khmer, Myanmar or the Universal
+  Shaping Engine's scripts (below) goes through is decided per font, as
+  HarfBuzz decides it, from the script tags the font's `GSUB` lists: one
+  that lists the script under the default script or Latin (Myanmar under
+  `mymr` too; Noto Sans Tai Tham, Zanabazar Square) gets HarfBuzz's default
+  shaper, its characters as they come, its default features alone; one
+  that lists an Indic script under Microsoft's `dev3`, `bng3` … the
+  Universal Shaping Engine; Khmer always its own. The text is normalized
+  for the shaper each font gets, and a run whose letters fonts of other
+  shapers draw is cut where they change.
 - The nine Indic scripts (Devanagari, Bengali, Gurmukhi, Gujarati, Oriya,
   Tamil, Telugu, Kannada, Malayalam) are mapped to glyphs by stipple too,
   and shaped as HarfBuzz's Indic shaper shapes them (`src/render/indic.rs`):
-  a dotted circle before a vowel sign with no consonant, the text cut into
-  syllables by HarfBuzz's grammar with each character's category and
-  position (from Unicode's Indic syllabic and positional categories), the
+  a dotted circle before a vowel sign that would look like another vowel
+  with the vowel before it (`अा`, `ఒౌ`: HarfBuzz's table, its 99 pairs of 16
+  scripts and Devanagari's RA, VIRAMA, I, before the text is normalized,
+  `src/render/vowels.rs`) and before a vowel sign with no consonant (after
+  a DOT REPH), the text cut into syllables by HarfBuzz's grammar with each
+  character's category and position (Unicode's Indic syllabic and
+  positional categories, with HarfBuzz's overrides of them), the
   base consonant found from the end (one the font gives a below- or
   post-base form, asked of its `blwf`, `vatu`, `pstf` and `pref`, is not
   one), a vowel sign drawn before its consonant (`ि`, `ে`, `െ`) moved before
   the syllable and the others after the base, in each script's place for
   them, the reph (RA VIRAMA; Telugu's with a ZWJ; Malayalam's DOT REPH)
   masked for `rphf`, `half`, `blwf`, `abvf`, `pstf` and `pref` masked to
-  their positions and applied one at a time, each script's lookups alone
+  their positions and applied one at a time, each syllable on its own (a
+  VIRAMA ending one forms no RA below with the RA starting the next), each
+  script's lookups alone
   (Noto Sans Malayalam's `mlm2` forms no സ്ക, which its old `mlym` lookups
   do). Then a vowel sign drawn before the base goes back after the VIRAMA
   the font left visible before it (after the half forms), the reph moves
   where its script draws it (after the consonant it is drawn over in
   Devanagari's कर्म, after the main consonant in Malayalam, after the
-  consonants below the base in Bengali), and the presentation forms and
-  default ligatures are applied last (not `liga`, which HarfBuzz leaves off
-  for these scripts), `init` on a vowel sign drawn first at the start of a
+  consonants below the base in Bengali), and the presentation forms (each
+  syllable on its own) and default ligatures are applied last (not
+  `liga`, which HarfBuzz leaves off for these scripts), `init` on a vowel
+  sign drawn first at the start of a
   word (Bengali's `কোথায়`). A font with `morx` (Malayalam MN, Devanagari MT,
   the Sangam MN and MN faces) puts the syllables in order itself (below).
 - Khmer is mapped to glyphs by stipple and shaped as HarfBuzz's Khmer
@@ -531,14 +548,16 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   grammar, a COENG RO (the subscript RO, drawn before its consonant) and a
   vowel sign drawn before the consonant moved to the syllable's start
   before any lookup; then `locl`, `ccmp` and the positional features
-  together (`pref` on the COENG RO alone, `blwf`, `abvf` and `pstf` on all
+  together, each syllable on its own (`pref` on the COENG RO alone, `blwf`,
+  `abvf` and `pstf` on all
   but the syllable's first character, `cfar` after a COENG RO); then the
   presentation forms with the default ligatures, but `liga`.
 - Myanmar is put in the order it is drawn before the font is looked at, as
   HarfBuzz does: the vowel sign E and the medial RA before their consonant,
   a kinzi after the consonant it is written before; and a positional
   ligature doesn't join two syllables, so a kinzi's virama doesn't stack
-  the next syllable's consonant.
+  the next syllable's consonant. Not done: HarfBuzz's Myanmar grammar, and
+  its dotted circle for a sign with nothing to sit on.
 - The scripts of HarfBuzz's Universal Shaping Engine (Tibetan, Sinhala,
   Balinese, Javanese, Sundanese, Buginese, Batak, Cham, Chakma, Lepcha,
   Limbu, Brahmi, Kaithi, Khojki, Newa, Modi, Grantha, Tirhuta and the
@@ -546,19 +565,17 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   Arabic and Syriac) are mapped to glyphs by stipple and shaped as that
   engine shapes them (`src/render/universal.rs`): cut into syllables by
   its grammar over each character's category (HarfBuzz's table, kept as
-  843 ranges), a dotted circle put in a syllable with no base and between
-  a vowel and a vowel sign that would look like another vowel; `locl`,
+  1019 ranges, the Indic scripts' among them), a dotted circle put in a
+  syllable with no base and between a vowel and a vowel sign that would
+  look like another vowel (above); `locl`,
   `ccmp`, `nukt`, `akhn`, then `rphf` on a syllable's first glyphs,
   `pref`, and the other basic features, each syllable on its own; then
   the repha `rphf` formed moved after the base (Kaithi's 𑂩𑂹𑂧), what is
   drawn before the base (Balinese `ᬓᬾ`'s vowel sign, Lepcha's NYIN-DO,
   `pref`'s forms) moved to the syllable's start or after a virama left
-  visible, and the joining forms and presentation forms applied. A font
-  that lists the script's features under the default script or Latin
-  alone (Noto Sans Tai Tham) is shaped as HarfBuzz's default shaper
-  shapes it, nothing reordered. Not done: the Indic scripts in a font
-  with HarfBuzz's `dev3`-style tags, which it sends to this engine; and
-  joiners in a substitution's context: HarfBuzz steps over a ZWJ or ZWNJ
+  visible, and the joining forms and presentation forms applied. So are
+  the Indic scripts in a font with `dev3`-style tags. Not done: joiners in
+  a substitution's context: HarfBuzz steps over a ZWJ or ZWNJ
   there, the lookup engine, `oxideav-ttf`, doesn't (positioning steps over
   them, below). HarfBuzz 8.3 shaped the scripts new in Unicode 16 and
   17 with its default shaper, and took a space for a syllable's base.
@@ -591,9 +608,9 @@ below):
   marks, Latin accents a font has no composed letter for, Khmer and Myanmar
   signs. A mark takes no room, but where HarfBuzz leaves marks theirs: in a
   run `kerx` kerns, or a `kern` table with a state machine (Geeza Pro), and
-  in the Indic scripts, Khmer and Hangul (and in Sinhala, whose marks
-  HarfBuzz zeroes before positioning: no font compared differs). The
-  Universal Shaping Engine's other scripts and Myanmar lose it before
+  in the Indic scripts, Khmer and Hangul shaped by their own shapers. The
+  Universal Shaping Engine's scripts (Sinhala's, an Indic script's in a
+  font it shapes) and Myanmar lose it before
   positioning, as HarfBuzz's shapers for them do, so a lookup can give it
   back (Cham's and Siddham's vowel signs):
   such a run is positioned in a copy of the face's tables whose marks have

@@ -2794,9 +2794,10 @@ const SYRIAC_STAGES: &[&[([u8; 4], u32)]] = &[
 
 /// The stages of HarfBuzz's Universal Shaping Engine ([`universal`],
 /// which applies the first two to each syllable on its own, `rphf` and
-/// `pref` between them), and for the other joining scripts (N'Ko,
-/// Mongolian, Adlam …) in a font it leaves to the caller: the joining
-/// forms together, after the syllables' own features.
+/// `pref` between them): the joining forms together (of its joining
+/// scripts, N'Ko, Mongolian, Adlam …), after the syllables' own features.
+/// In a font that lists such a script under the default script or Latin
+/// alone, HarfBuzz's default shaper joins nothing ([`shape_default`]).
 const USE_STAGES: &[&[([u8; 4], u32)]] = &[
     &[(*b"locl", 0), (*b"ccmp", 0), (*b"nukt", 0), (*b"akhn", 0)],
     &[
