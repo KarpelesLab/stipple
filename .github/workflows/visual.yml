@@ -4815,12 +4815,11 @@ jobs:
       # The wheel and modified keys as a mouse, a trackpad and a keyboard give
       # them: CGEvents posted by a Swift helper (wheel notches in lines, a
       # trackpad's pixels and its gesture's phases, keys with Command,
-      # Control and Shift held) into pointerdemo, scrolldemo, tabledemo,
-      # rawkeys and clipboarddemo, with the X11 jobs' checks. See
-      # .github/scripts/wheel-keys-macos.sh. On trial until it has passed on
-      # the runner: it doesn't fail the job.
-      - name: The wheel and modified keys (CGEvent, on trial)
-        continue-on-error: true
+      # Control, Shift and Option held) into pointerdemo, scrolldemo,
+      # tabledemo, rawkeys and clipboarddemo, with the X11 jobs' checks. See
+      # .github/scripts/wheel-keys-macos.sh. Required: it passed three times
+      # in a row on the runner (probe run 51854966267).
+      - name: The wheel and modified keys (CGEvent)
         timeout-minutes: 15
         env:
           OUT_DIR: visual_output/wheel-keys

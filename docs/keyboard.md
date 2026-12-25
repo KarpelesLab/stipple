@@ -115,8 +115,10 @@ viewport element (`Element::viewport(id).ime_input(true)`) gets the IME while
 it holds input focus. See [ime.md](ime.md).
 
 With the IME on, keys it doesn't use still arrive raw: Ctrl combinations,
-arrows, and on X11 every key an XIM server sends back. Keys that type text
-arrive as commits instead.
+arrows, and on X11 every key an XIM server sends back. On macOS, so does a key
+that types its text with no composition under way: the raw press comes first,
+with its `text`, and the commit follows only if the handler passes the key on.
+Keys the IME composes with arrive as preedits and commits instead.
 
 ## Option as Meta (macOS)
 
@@ -169,7 +171,12 @@ an app make the same choice itself.
   device-dependent bits of `modifierFlags`. The text is `characters`, and
   `text_ignoring_modifiers` is `charactersIgnoringModifiers`. Modifier keys on
   their own (`flagsChanged:`) are raw keys too. A key the app uses doesn't go
-  on to AppKit.
+  on to AppKit. With the input method on, a key-down goes through
+  `interpretKeyEvents:` first, and what the input context does with it decides
+  the rest: a preedit (`setMarkedText:`), or text while one is under way, is
+  the IME's; a command (`doCommandBySelector:`, or a Tab inserted as text) is a
+  key, raw first; plain text (`insertText:` with nothing marked) is a raw key
+  first, and the text only if the app doesn't use the key.
 - **Web.** The physical key is `KeyboardEvent.code`. The text is
   `KeyboardEvent.key`. `text_ignoring_modifiers` is worked out from `code`
   for letters, digits and Space, and is `key` otherwise. A key the app uses
@@ -238,10 +245,12 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   Shift's side, each with its physical key; Ctrl+T runs the menu's command;
   Ctrl+C reaches `Get-Clipboard`.
   [`wheel-keys-windows.ps1`](../.github/scripts/wheel-keys-windows.ps1).
-- **macOS** (on trial): posted `CGEvent`s, each modifier's `flagsChanged`
+- **macOS** (required): posted `CGEvent`s, each modifier's `flagsChanged`
   (with its left-hand device bit) around the key: Control, Ctrl+D, Cmd+K as
-  Meta, Shift+A, Tab, Shift+Tab; Cmd+T runs the menu's command; Cmd+C
-  reaches `pbpaste`.
+  Meta, Shift+A with its text (which the element takes, so no text follows),
+  Tab and Shift+Tab with the left Shift's side, each with its physical key;
+  Cmd+T runs the menu's command; Cmd+C reaches `pbpaste`; Option+E, then E,
+  types é in the field through the layout's dead key.
   [`wheel-keys-macos.sh`](../.github/scripts/wheel-keys-macos.sh).
 
 Under sway, a further step (required) has `wtype` hold Shift: Shift+Tab and

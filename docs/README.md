@@ -147,15 +147,14 @@ Ctrl and Shift), the web (headless Chrome's own wheel and keys through its
 DevTools input domain, Ctrl, Shift, Alt and Meta, and Command, Option and
 Ctrl with the browser saying it runs on a Mac), sway (a virtual
 pointer, `zwlr_virtual_pointer_v1`: the wheel's lines, a finger's pixels and
-phases, a pointer coming back to the seat; `wtype`'s Ctrl and Shift), and
+phases, a pointer coming back to the seat; `wtype`'s Ctrl and Shift),
 Mutter and KWin (their remote-desktop input: Mutter's
 `org.gnome.Mutter.RemoteDesktop`, KWin's libei socket; the wheel's lines, a
 finger's pixels, in phases on Mutter, devices coming back; Ctrl and Shift
-with the physical keys), and Windows (`SendInput`: wheel notches, sideways,
-a touchpad's quarter notch; Ctrl and Shift). On trial until it has passed on
-a runner (it doesn't fail the job yet): macOS (posted `CGEvent`s: a wheel's
-lines, a trackpad's pixels and gesture phases; Command, Control and Shift).
-Weston
+with the physical keys), Windows (`SendInput`: wheel notches, sideways,
+a touchpad's quarter notch; Ctrl and Shift) and macOS (posted `CGEvent`s: a
+wheel's lines, a trackpad's pixels and gesture phases; Command, Control,
+Shift and a dead key). Weston
 isn't driven: a client injects input there only through its test suite's
 module. What each platform's step checks:
 [pointer-events.md](pointer-events.md#testing) (the wheel) and

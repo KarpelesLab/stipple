@@ -201,7 +201,9 @@ has no input context, so the IME stays off.
 **macOS.** The view is an `NSTextInputClient`. While a text field has focus,
 key-downs go through `interpretKeyEvents:`, and the input context answers with
 `setMarkedText:` (preedit), `insertText:` (commit) or `doCommandBySelector:`
-(not text: the key takes the normal path). `firstRectForCharacterRange:` gives
+(not text: the key takes the normal path). A commit with nothing composing is
+a key that typed its text: it reaches `on_raw_key` first, and the commit
+follows only if the handler passes it on. `firstRectForCharacterRange:` gives
 the caret for the candidate window. This also gives the keyboard layout's dead
 keys (Option+E, then E).
 

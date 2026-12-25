@@ -357,7 +357,7 @@ those checks:
   and UI Automation's `HorizontalScrollPercent` goes from 0 to 100 as the
   table scrolls sideways.
   [`wheel-keys-windows.ps1`](../.github/scripts/wheel-keys-windows.ps1).
-- **macOS** (on trial): posted `CGEvent`s: a wheel's notches
+- **macOS** (required): posted `CGEvent`s: a wheel's notches
   (`kCGScrollEventUnitLine`) as lines, a trackpad's pixels
   (`kCGScrollEventUnitPixel`) as the same pixels, and a gesture's began,
   changed and ended as `Started`, `Moved` and `Ended`; Shift+right-click;

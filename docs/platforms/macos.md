@@ -185,13 +185,25 @@ and the app must print the folder and list the file the script put in it
 (or print `NONE`). That step is on trial: non-blocking until it has passed
 on the runner.
 
+## Keys
+
+While the focused element takes the input method (a text field, or an
+element with `ime_input`), each key-down goes through the input context
+(`interpretKeyEvents:`) first. A key that types its text with nothing
+composing still reaches an element's `on_raw_key` first, with its text, and
+the text follows only if the handler passes the key on; Tab, Return and the
+arrows come back as commands and are keys, raw first. A key a dead key or the
+IME composes with comes as a preedit or a commit instead. See
+[keyboard.md](../keyboard.md#who-gets-a-key-first).
+
+CI posts real `CGEvent`s (required): a wheel's lines, a trackpad's pixels and
+gesture phases, and keys with Command, Control, Shift and Option held, into
+the X11 jobs' examples with their checks. See
+[keyboard.md](../keyboard.md#testing) and
+[pointer-events.md](../pointer-events.md#testing).
+
 ## Known gaps
 
 - Without `App::menu`, the menu bar shows the executable's name and no menus.
 - The folder picker's CI step is on trial (see
   [File dialogs](#file-dialogs)).
-- Scrolling, modifier keys and Command shortcuts are driven in CI by posted
-  `CGEvent`s (a wheel's lines, a trackpad's pixels and gesture phases,
-  Command, Control and Shift held), but that step is on trial: it doesn't
-  fail the job until it has passed on a runner. See
-  [pointer-events.md](../pointer-events.md#testing).
