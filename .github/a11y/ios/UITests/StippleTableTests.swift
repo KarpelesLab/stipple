@@ -36,7 +36,7 @@ final class StippleTableTests: XCTestCase {
             log("table frame=\(table.frame) cells=\(cells) staticTexts=\(texts) descendants=\(any)")
             let item = table.descendants(matching: .any)
                 .matching(NSPredicate(format: "label BEGINSWITH %@", "Item ")).firstMatch
-            if item.exists {
+            if item.waitForExistence(timeout: 5) {
                 log("table holds \"\(item.label)\"")
             } else {
                 failed.append("no \"Item N\" inside the table")

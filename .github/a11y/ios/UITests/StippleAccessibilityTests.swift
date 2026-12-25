@@ -18,6 +18,22 @@ final class StippleAccessibilityTests: XCTestCase {
         return "label=\"\(e.label)\"\(value) frame=\(e.frame)"
     }
 
+    /// The key that types `ch`, in either case, waiting up to `timeout`
+    /// seconds for it: a tap on a key relabels the keyboard's keys (a
+    /// capital lets the shift go, and the letters turn lowercase), and a key
+    /// looked up while the keyboard redraws isn't there.
+    private func key(_ keyboard: XCUIElement, _ ch: String, timeout: TimeInterval) -> XCUIElement? {
+        let names = [ch, ch.lowercased(), ch.uppercased()]
+        let end = Date().addingTimeInterval(timeout)
+        repeat {
+            if let key = names.map({ keyboard.keys[$0] }).first(where: { $0.exists }) {
+                return key
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        } while Date() < end
+        return nil
+    }
+
     func testThroughAccessibility() throws {
         let app = XCUIApplication(bundleIdentifier: "com.karpeleslab.stipple")
         app.launch()
@@ -61,17 +77,18 @@ final class StippleAccessibilityTests: XCTestCase {
         if keyboard.waitForExistence(timeout: 10) {
             log("software keyboard shown with \(keyboard.keys.count) keys")
             // The swipe-typing introduction can cover the keyboard the first
-            // time it shows.
+            // time it shows (it comes up with the keyboard, a moment later).
             let proceed = app.buttons["Continue"]
-            if proceed.exists {
+            if proceed.waitForExistence(timeout: 2) {
                 proceed.tap()
             }
             for ch in ["H", "i"] {
-                let key = [ch, ch.lowercased(), ch.uppercased()]
-                    .map { keyboard.keys[$0] }
-                    .first { $0.exists }
-                XCTAssertNotNil(key, "no \(ch) key on the keyboard")
-                key?.tap()
+                let found = key(keyboard, ch, timeout: 10)
+                if found == nil {
+                    print(keyboard.debugDescription)
+                }
+                XCTAssertNotNil(found, "no \(ch) key on the keyboard")
+                found?.tap()
             }
             log("typed on the software keyboard's keys")
         } else {
