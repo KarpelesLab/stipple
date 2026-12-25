@@ -162,16 +162,23 @@ single-instance forwarding yet. See
 (`IFileOpenDialog` / `IFileSaveDialog`, with `FOS_PICKFOLDERS` for a
 folder), modal to the active window, and block until it closes.
 
-CI drives the open and save dialogs from another process, through UI
-Automation (`os-integration-windows`, *File dialogs*,
-`.github/scripts/filedialog-windows.ps1`): `filedialog <open|save>
+CI drives the open, save and folder dialogs from another process
+(`os-integration-windows`, *File dialogs*,
+`.github/scripts/filedialog-windows.ps1`): `filedialog <open|save|folder>
 --window` opens one from its window's event loop; the script finds the
-app's `#32770` dialog by its title, sets the "File name" box through
-`ValuePattern` (edit 1148 in the open dialog, 1001 in the save one) and
-invokes Open, Save or Cancel through `InvokePattern`. The app must print
-the path, write the file for Save (the script reads it back) and print
-`NONE` for Cancel. The step is on trial: non-blocking until it has passed
-on the runner.
+app's `#32770` dialog by its title, puts the path in its name box and
+presses Open, Save, Select Folder or Cancel. The box and the buttons are
+classic Win32 controls, which .NET's UI Automation client reports as plain
+panes with no Value or Invoke pattern, so the script finds them through UI
+Automation by control id and window class (edit 1148 in the open dialog,
+1001 in the save one, 1152 in the folder one; buttons 1 and 2), sets the
+box with `WM_SETTEXT` and reads it back, and presses with `BM_CLICK`
+(`ValuePattern` and `InvokePattern` when a control offers them;
+`WM_COMMAND` to the dialog if a click doesn't close it). The app must
+print the path, write the file for Save (the script reads it back), list
+the file the script put in the folder (`pick_folder_then` and its
+`Folder`), and print `NONE` for Cancel. The step passes on the runner and
+is required.
 
 ## Real input in CI
 
@@ -182,8 +189,5 @@ step is required. See [pointer-events.md](../pointer-events.md#testing) and
 
 ## Known gaps
 
-- The system clipboard (`CF_UNICODETEXT`) works with Ctrl+C/X/V. The file
-  dialogs' CI step is still on trial, and the folder picker isn't driven in
-  CI (see [File dialogs](#file-dialogs)).
 - Ctrl and Windows-key shortcuts are recognised on letters and digits only, so
   punctuation shortcuts such as Ctrl+= don't reach the app yet.

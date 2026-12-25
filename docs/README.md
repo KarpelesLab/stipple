@@ -124,16 +124,20 @@ that these backends report modifier keys. HTML and images too (`CF_HTML`,
 `CF_DIBV5` and `PNG` on Windows; `public.html` and `public.png` on macOS),
 cross-checked with .NET's `Clipboard` / `Set-Clipboard -AsHtml` and
 `osascript`. No primary selection.
-⁵ `IFileOpenDialog` / `IFileSaveDialog` on Windows, `NSOpenPanel` /
-`NSSavePanel` on macOS. CI drives the open and save dialogs from another
-process: `filedialog <open|save> --window` opens one from its window's
-event loop, and the app must print the path it got, write the file for
-Save, and report none for Cancel. On Windows a UI Automation client sets the
-"File name" box and invokes Open, Save or Cancel; on macOS a Swift helper
-goes to the path through the Go To sheet (Cmd+Shift+G, the path typed as
-keys), types the name and presses the button through the AX API. The macOS
-step passes on the runner and is required; the Windows one is on trial
-(non-blocking) until it has. The folder picker isn't driven. See [windows.md](platforms/windows.md#file-dialogs) and
+⁵ `IFileOpenDialog` / `IFileSaveDialog` on Windows (`FOS_PICKFOLDERS` for a
+folder), `NSOpenPanel` / `NSSavePanel` on macOS. CI drives the open, save
+and folder dialogs from another process: `filedialog <open|save|folder>
+--window` opens one from its window's event loop, and the app must print
+the path it got, write the file for Save, list the folder it got through
+`pick_folder_then`, and report none for Cancel. On Windows the script
+finds the "File name" (or "Folder") box and the buttons through UI
+Automation by control id, sets the box with `WM_SETTEXT` and clicks Open,
+Save, Select Folder or Cancel (`BM_CLICK`); on macOS a Swift helper goes to
+the path through the Go To sheet (Cmd+Shift+G, the path typed as keys),
+types the name and presses the button through the AX API. These pass on
+the runner and are required, but for macOS's folder picker, which is on
+trial (non-blocking) until it has passed there. See
+[windows.md](platforms/windows.md#file-dialogs) and
 [macos.md](platforms/macos.md#file-dialogs).
 ⁶ CI drives these with real input events and checks what the apps did with
 them (frames that change under the wheel, the table's frozen column holding

@@ -1850,12 +1850,15 @@ Most input only works on X11 today.
 - ✅ System clipboard on Android: `ClipboardManager` over hand-written JNI
   through the activity's `JavaVM`. On API 34 in CI, a second app read the
   word copied through the floating edit menu.
-- ✅ File dialogs on Windows (`IFileOpenDialog` / `IFileSaveDialog` over COM) and
-  macOS (`NSOpenPanel` / `NSSavePanel`). CI drives the open and save dialogs
-  from another process (UI Automation on Windows; the AX API and the Go To
-  sheet on macOS): the app must get the path, write the file for Save and
-  get none for Cancel. The macOS step passes on the runner and is required;
-  the Windows one is on trial until it does.
+- ✅ File dialogs on Windows (`IFileOpenDialog` / `IFileSaveDialog` over COM,
+  `FOS_PICKFOLDERS` for folders) and macOS (`NSOpenPanel` / `NSSavePanel`).
+  CI drives the open, save and folder dialogs from another process (on
+  Windows the dialog's controls found through UI Automation by control id,
+  the box set with `WM_SETTEXT`, the button clicked with `BM_CLICK`; on
+  macOS the AX API and the Go To sheet): the app must get the path, write
+  the file for Save, list the folder it got through `pick_folder_then`, and
+  get none for Cancel. Both steps pass on the runner and are required;
+  macOS's folder picker is on trial until it has passed there.
 - ✅ File dialogs on the web, through new contents-based calls that work
   everywhere: `dialog::open_file_contents` (an `<input type=file>`; the callback
   runs later, from the event loop, and updates the state through the

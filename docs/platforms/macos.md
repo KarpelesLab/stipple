@@ -178,11 +178,18 @@ for Save (the script reads it back) and print `NONE` for Cancel. The helper
 logs each stage, dumps the panel's tree and takes a screenshot when one
 fails. The step passes on the runner and is required.
 
+The folder picker is driven the same way in a step of its own:
+`filedialog folder --window` picks through `pick_folder_then`, the helper
+goes to the folder through the Go To sheet and presses Open (or Cancel),
+and the app must print the folder and list the file the script put in it
+(or print `NONE`). That step is on trial: non-blocking until it has passed
+on the runner.
+
 ## Known gaps
 
 - Without `App::menu`, the menu bar shows the executable's name and no menus.
-- The system clipboard (`NSPasteboard`) works with Cmd+C/X/V. The folder
-  picker isn't driven in CI (see [File dialogs](#file-dialogs)).
+- The folder picker's CI step is on trial (see
+  [File dialogs](#file-dialogs)).
 - Scrolling, modifier keys and Command shortcuts are driven in CI by posted
   `CGEvent`s (a wheel's lines, a trackpad's pixels and gesture phases,
   Command, Control and Shift held), but that step is on trial: it doesn't
