@@ -15,7 +15,7 @@ How to build, package and run on each platform, and what works there today.
 
 - [Linux](platforms/linux.md): Wayland and X11
 - [Windows](platforms/windows.md)
-- [macOS](platforms/macos.md)
+- [macOS](platforms/macos.md): Apple silicon and Intel Macs
 - [iOS](platforms/ios.md)
 - [Android](platforms/android.md)
 - [Web](platforms/web.md): `wasm32` and a `<canvas>`

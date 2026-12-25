@@ -4,6 +4,28 @@ The Cocoa backend calls AppKit through `objc_msgSend` directly, without the
 `objc` or `cocoa` crates. A plain `cargo run` opens a regular window, with a Dock
 icon, and no app bundle is needed.
 
+## Apple silicon and Intel
+
+Apps run on both kinds of Mac (`aarch64-apple-darwin` and
+`x86_64-apple-darwin`). A message send is `objc_msgSend` cast to the
+method's C signature, but on x86_64 a method returning a struct over 16
+bytes (`NSRect`, `NSEdgeInsets`) returns it through a hidden pointer, and
+has to be sent through `objc_msgSend_stret`, which arm64 doesn't have.
+Stipple's sends pick the entry point by architecture; before they did, apps
+crashed on an Intel Mac as they started.
+
+CI's `intel-mac` job builds the examples on GitHub's Intel runner
+(`macos-15-intel`) and runs their self-tests
+(`.github/scripts/intel-macos.sh`): windows, timers and the frame clock, the
+accessibility tree, a dropped file, the menu bar and a context menu, the
+reference app, an `NSAlert` sheet, Core Text's fonts, frame pacing, Metal
+where the runner has a device, and the real AppKit controls. Under
+Rosetta 2 on an Apple silicon Mac, the windowed examples crashed as they
+started before the fix, and their self-tests pass with it.
+
+> The job is on trial: it reports a failure (`::error::`) but doesn't fail
+> the workflow until it has passed on the runner.
+
 ## High-DPI
 
 The framebuffer renders at the window's `backingScaleFactor`, and follows it when
