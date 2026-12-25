@@ -48,7 +48,6 @@ type Sel = *mut c_void;
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
     fn sel_registerName(name: *const c_char) -> Sel;
-    fn objc_msgSend();
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(ctx: *mut c_void);
 }
@@ -76,12 +75,13 @@ fn class(name: &CStr) -> Id {
     unsafe { objc_getClass(name.as_ptr()) }
 }
 
-/// `objc_msgSend` cast to the method's signature:
-/// `send!(Ret; receiver, c"selector:", arg; ArgType, ...)`.
+/// The runtime's message send cast to the method's signature
+/// (`objc::msg_send`, which picks x86_64's entry point for a large struct
+/// result): `send!(Ret; receiver, c"selector:", arg; ArgType, ...)`.
 macro_rules! send {
     ($ret:ty; $obj:expr, $sel:expr $(, $arg:expr; $ty:ty)*) => {{
         let f: unsafe extern "C" fn(Id, Sel $(, $ty)*) -> $ret =
-            std::mem::transmute(objc_msgSend as *const c_void);
+            crate::platform::native::objc::msg_send();
         f($obj, sel($sel) $(, $arg)*)
     }};
 }

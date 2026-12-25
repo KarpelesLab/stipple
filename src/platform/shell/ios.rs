@@ -661,9 +661,7 @@ pub(crate) fn share(id: u32, share: &Share) -> bool {
                     height: r.size.height.max(1.0),
                 },
                 None => {
-                    let get: unsafe extern "C" fn(Id, Sel) -> CgRect =
-                        std::mem::transmute(objc_msgSend as *const c_void);
-                    let b = get(view, sel("bounds"));
+                    let b = msg!(view, "bounds", () -> CgRect);
                     CgRect {
                         x: b.x + b.width / 2.0,
                         y: b.y + b.height / 2.0,

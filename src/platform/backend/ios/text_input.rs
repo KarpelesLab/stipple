@@ -35,8 +35,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use super::doc::{Doc, backspaced, document, replace_events, spliced, utf16_len};
 use super::{
     CgPoint, CgRect, CgSize, Class, Id, Sel, call_handler, class, class_addMethod,
-    class_addProtocol, current_window, key_tap, msg_bool, msg_id, nsstring, objc_allocateClassPair,
-    objc_getClass, objc_getProtocol, objc_msgSend, objc_registerClassPair, sel, string_of,
+    class_addProtocol, current_window, key_tap, msg_bool, msg_id, msg_send, nsstring,
+    objc_allocateClassPair, objc_getClass, objc_getProtocol, objc_msgSend, objc_registerClassPair,
+    sel, string_of,
 };
 use crate::platform::event::{Event, Ime, KeyCode, Modifiers};
 use crate::platform::input;
@@ -991,8 +992,7 @@ pub(super) unsafe fn status(view: Id) -> String {
             std::mem::transmute(objc_msgSend as *const c_void);
         let one: unsafe extern "C" fn(Id, Sel, Id) -> Id =
             std::mem::transmute(objc_msgSend as *const c_void);
-        let rect_of: unsafe extern "C" fn(Id, Sel, Id) -> CgRect =
-            std::mem::transmute(objc_msgSend as *const c_void);
+        let rect_of: unsafe extern "C" fn(Id, Sel, Id) -> CgRect = msg_send();
         let begin = msg_id(view, sel("beginningOfDocument"));
         let end = msg_id(view, sel("endOfDocument"));
         let all = two(view, sel("textRangeFromPosition:toPosition:"), begin, end);

@@ -133,13 +133,7 @@ pub(crate) fn share(id: u32, share: &Share) -> bool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((picker as usize, id));
-        // NSRect comes back in registers on arm64 (no `_stret`), as the
-        // backend's own `msg_rect` relies on.
-        let bounds = {
-            let f: unsafe extern "C" fn(Id, Sel) -> CgRect =
-                std::mem::transmute(objc_msgSend as *const c_void);
-            f(view, sel("bounds"))
-        };
+        let bounds = msg!(view, "bounds", () -> CgRect);
         // Our view is flipped: the anchor's top-left coordinates are its own.
         let rect = match share.anchor {
             Some(r) => CgRect {

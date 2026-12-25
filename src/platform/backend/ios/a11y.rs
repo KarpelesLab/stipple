@@ -62,7 +62,7 @@ use super::a11y_tree::{
 };
 use super::{
     CgPoint, CgRect, CgSize, Class, Id, ObjcSuper, Sel, class, class_addMethod, msg_id,
-    msg_id_usize, msg_usize, msg_void, msg_void_bool, msg_void_id, nsstring,
+    msg_id_usize, msg_send, msg_usize, msg_void, msg_void_bool, msg_void_id, nsstring,
     objc_allocateClassPair, objc_getClass, objc_msgSend, objc_msgSendSuper, objc_registerClassPair,
     sel, string_of,
 };
@@ -506,8 +506,7 @@ pub(super) fn to_screen(view: Id, (x, y, width, height): (f64, f64, f64, f64)) -
         } else {
             msg_id(window, sel("screen"))
         };
-        let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect =
-            std::mem::transmute(objc_msgSend as *const c_void);
+        let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect = msg_send();
         if screen.is_null() {
             convert(view, sel("convertRect:toView:"), rect, std::ptr::null_mut())
         } else {

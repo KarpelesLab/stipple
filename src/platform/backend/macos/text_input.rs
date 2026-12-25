@@ -13,8 +13,8 @@
 //! from [`Window::set_ime`](crate::platform::Window::set_ime).
 
 use super::{
-    CTX, CgPoint, CgRect, Class, Id, Sel, class, class_addMethod, msg_id, msg_id_id, msg_void,
-    msg_void_id, nsstring_to_string, objc_msgSend, responds_to, sel,
+    CTX, CgPoint, CgRect, Class, Id, Sel, class, class_addMethod, msg_id, msg_id_id, msg_send,
+    msg_void, msg_void_id, nsstring_to_string, objc_msgSend, responds_to, sel,
 };
 use crate::platform::ImeState;
 use crate::platform::event::{Event, Ime};
@@ -237,16 +237,14 @@ extern "C" fn first_rect(this: Id, _cmd: Sel, _range: NsRange, _actual: *mut NsR
         },
     };
     unsafe {
-        let to_view: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect =
-            std::mem::transmute(objc_msgSend as *const c_void);
+        let to_view: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect = msg_send();
         let in_window = to_view(
             this,
             sel("convertRect:toView:"),
             in_view,
             std::ptr::null_mut(),
         );
-        let to_screen: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect =
-            std::mem::transmute(objc_msgSend as *const c_void);
+        let to_screen: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = msg_send();
         to_screen(window, sel("convertRectToScreen:"), in_window)
     }
 }

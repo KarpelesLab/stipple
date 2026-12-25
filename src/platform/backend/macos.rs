@@ -31,6 +31,7 @@ use crate::platform::menu::{
     DOCK_ID_BASE, MenuPopup, MenuRole, NativeMenu, NativeMenuBar, NativeMenuItem, NativeTray,
     TRAY_ID_BASE, mnemonic,
 };
+use crate::platform::native::objc::msg_send;
 use crate::platform::window::{CursorIcon, Window, WindowAttributes, WindowInfo, debug_window};
 use crate::render::{Pixmap, Surface};
 
@@ -232,17 +233,16 @@ unsafe fn msg_bool(obj: Id, s: Sel) -> bool {
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(obj, s) != 0 }
 }
-// NSPoint / NSRect are 2 / 4 doubles. On arm64 (macos-latest) these are
-// returned through plain `objc_msgSend` (no `_stret`), so the transmute is ABI-
-// correct there.
+// NSPoint / NSRect are 2 / 4 doubles. An NSPoint comes back in registers
+// through `objc_msgSend`; an NSRect, over 16 bytes, through a hidden pointer
+// on x86_64, which `msg_send` sends through `objc_msgSend_stret`.
 unsafe fn msg_point(obj: Id, s: Sel) -> CgPoint {
     let f: unsafe extern "C" fn(Id, Sel) -> CgPoint =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(obj, s) }
 }
 unsafe fn msg_rect(obj: Id, s: Sel) -> CgRect {
-    let f: unsafe extern "C" fn(Id, Sel) -> CgRect =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    let f: unsafe extern "C" fn(Id, Sel) -> CgRect = unsafe { msg_send() };
     unsafe { f(obj, s) }
 }
 
@@ -768,16 +768,14 @@ unsafe fn build_ax_element(
     let window = unsafe { msg_id(view, sel("window")) };
     if !window.is_null() {
         unsafe {
-            let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect =
-                std::mem::transmute(objc_msgSend as *const c_void);
+            let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect = msg_send();
             let in_window = convert(
                 view,
                 sel("convertRect:toView:"),
                 frame,
                 std::ptr::null_mut(),
             );
-            let to_screen: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect =
-                std::mem::transmute(objc_msgSend as *const c_void);
+            let to_screen: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = msg_send();
             frame = to_screen(window, sel("convertRectToScreen:"), in_window);
         }
     }
@@ -895,8 +893,7 @@ extern "C" fn acc_children(this: Id, _cmd: Sel) -> Id {
         return std::ptr::null_mut();
     };
     unsafe {
-        let frame: unsafe extern "C" fn(Id, Sel) -> CgRect =
-            std::mem::transmute(objc_msgSend as *const c_void);
+        let frame: unsafe extern "C" fn(Id, Sel) -> CgRect = msg_send();
         let r = frame(win.window, sel("frame"));
         let at = [r.origin.x, r.origin.y, r.size.width, r.size.height];
         let mut cache = win.a11y_elements.borrow_mut();

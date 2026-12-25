@@ -9,6 +9,10 @@ pub type Sel = *mut c_void;
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
     pub fn objc_msgSend();
+    /// x86_64's send for a method whose struct result goes through a hidden
+    /// pointer (see [`msg_send`]).
+    #[cfg(target_arch = "x86_64")]
+    fn objc_msgSend_stret();
     fn objc_getClass(name: *const std::ffi::c_char) -> Id;
     fn sel_registerName(name: *const std::ffi::c_char) -> Sel;
     fn objc_autoreleasePoolPush() -> *mut c_void;
@@ -52,16 +56,85 @@ pub fn sel(name: &str) -> Sel {
     unsafe { sel_registerName(c.as_ptr()) }
 }
 
+/// A function-pointer type a message send is cast to: `unsafe extern "C"
+/// fn(receiver, selector, args…) -> R`, with up to ten arguments.
+pub(crate) trait MsgSendFn: Copy {
+    /// What the method returns.
+    type Ret;
+}
+
+macro_rules! msg_send_fn {
+    ($($a:ident),*) => {
+        impl<T, S, R $(, $a)*> MsgSendFn for unsafe extern "C" fn(T, S $(, $a)*) -> R {
+            type Ret = R;
+        }
+    };
+}
+msg_send_fn!();
+msg_send_fn!(A);
+msg_send_fn!(A, B);
+msg_send_fn!(A, B, C);
+msg_send_fn!(A, B, C, D);
+msg_send_fn!(A, B, C, D, E);
+msg_send_fn!(A, B, C, D, E, F);
+msg_send_fn!(A, B, C, D, E, F, G);
+msg_send_fn!(A, B, C, D, E, F, G, H);
+msg_send_fn!(A, B, C, D, E, F, G, H, I);
+msg_send_fn!(A, B, C, D, E, F, G, H, I, J);
+
+/// The runtime's message send, cast to the method's C signature `F`:
+/// `let f: unsafe extern "C" fn(Id, Sel) -> CgRect = msg_send();`.
+///
+/// Which entry point depends on the architecture. On x86_64 a struct
+/// result over 16 bytes (`CGRect`, `UIEdgeInsets`, `CGAffineTransform`)
+/// comes back through a hidden pointer passed first, before `self`, and must
+/// be sent through `objc_msgSend_stret`: plain `objc_msgSend` would take
+/// that pointer for the receiver and crash. Smaller structs (`CGPoint`,
+/// `CGSize`, `NSRange`) and scalars come back in registers, through
+/// `objc_msgSend`; nothing here returns a `long double`, the one result
+/// that would need `objc_msgSend_fpret`. arm64 has only `objc_msgSend`,
+/// which handles every result. (A send to `super` follows the same rule
+/// with `objc_msgSendSuper_stret`; none of those returns a large struct.)
+///
+/// # Safety
+///
+/// `F` must be the signature of the method the result is called with.
+pub(crate) unsafe fn msg_send<F: MsgSendFn>() -> F {
+    const { assert!(size_of::<F>() == size_of::<*const c_void>()) };
+    #[cfg(target_arch = "x86_64")]
+    let entry: unsafe extern "C" fn() = if size_of::<F::Ret>() > 16 {
+        objc_msgSend_stret
+    } else {
+        objc_msgSend
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let entry: unsafe extern "C" fn() = objc_msgSend;
+    // SAFETY: a function pointer as another of the same size; the caller
+    // vouches for the signature.
+    unsafe { std::mem::transmute_copy(&entry) }
+}
+
 /// Send a message with a fixed signature: `msg!(obj, "setX:", (x: f64) -> ())`.
+/// A `BOOL` result is read as a byte, nonzero for YES: `BOOL` is `bool` on
+/// arm64 but a `signed char` on x86_64, where YES needn't be 1.
 macro_rules! msg {
+    ($obj:expr, $sel:expr, ($($arg:ident : $ty:ty),*) -> bool) => {
+        $crate::platform::native::objc::is_yes(
+            $crate::platform::native::objc::msg!($obj, $sel, ($($arg: $ty),*) -> i8))
+    };
     ($obj:expr, $sel:expr, ($($arg:ident : $ty:ty),*) -> $ret:ty) => {{
         let f: unsafe extern "C" fn($crate::platform::native::objc::Id,
             $crate::platform::native::objc::Sel $(, $ty)*) -> $ret =
-            std::mem::transmute($crate::platform::native::objc::objc_msgSend as *const std::ffi::c_void);
+            $crate::platform::native::objc::msg_send();
         f($obj, $crate::platform::native::objc::sel($sel) $(, $arg)*)
     }};
 }
 pub(crate) use msg;
+
+/// Whether a `BOOL` result, read as a byte, is YES.
+pub(crate) fn is_yes(b: i8) -> bool {
+    b != 0
+}
 
 /// `[NSString stringWithUTF8String:s]`. Interior NULs end the string.
 pub fn nsstring(s: &str) -> Id {

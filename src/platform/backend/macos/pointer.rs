@@ -9,7 +9,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 
 use super::{
-    CgPoint, CgRect, CgSize, Id, Sel, class, msg_f64, msg_id, msg_rect, msg_void, objc_msgSend, sel,
+    CgPoint, CgRect, CgSize, Id, Sel, class, msg_f64, msg_id, msg_rect, msg_send, msg_void,
+    objc_msgSend, sel,
 };
 
 // NSEventType values for the other buttons, drags and the tracking area.
@@ -90,16 +91,14 @@ unsafe fn screen_center(view: Id) -> Option<CgPoint> {
             return None;
         }
         let bounds = msg_rect(view, sel("bounds"));
-        let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect =
-            std::mem::transmute(objc_msgSend as *const c_void);
+        let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect = msg_send();
         let in_window = convert(
             view,
             sel("convertRect:toView:"),
             bounds,
             std::ptr::null_mut(),
         );
-        let to_screen: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect =
-            std::mem::transmute(objc_msgSend as *const c_void);
+        let to_screen: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = msg_send();
         let r = to_screen(window, sel("convertRectToScreen:"), in_window);
         let flipped = super::geometry::flip_rect(
             r.origin.x,

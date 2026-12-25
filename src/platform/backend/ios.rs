@@ -34,6 +34,7 @@ use crate::platform::event::{
     ButtonState, Event, KeyCode, Modifiers, PointerButton, Touch, TouchPhase, WindowId,
 };
 use crate::platform::input;
+use crate::platform::native::objc::msg_send;
 use crate::platform::window::{Window, WindowAttributes};
 use crate::render::{Pixmap, Surface};
 
@@ -203,9 +204,11 @@ unsafe fn msg_void_bool(obj: Id, s: Sel, a: bool) {
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(obj, s, a) }
 }
+// A CGRect or UIEdgeInsets (4 doubles) comes back through a hidden pointer
+// on x86_64 (the simulator on an Intel Mac), which `msg_send` sends through
+// `objc_msgSend_stret`.
 unsafe fn msg_rect(obj: Id, s: Sel) -> CgRect {
-    let f: unsafe extern "C" fn(Id, Sel) -> CgRect =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    let f: unsafe extern "C" fn(Id, Sel) -> CgRect = unsafe { msg_send() };
     unsafe { f(obj, s) }
 }
 unsafe fn msg_bool(obj: Id, s: Sel) -> bool {
@@ -229,8 +232,7 @@ unsafe fn msg_f64(obj: Id, s: Sel) -> f64 {
     unsafe { f(obj, s) }
 }
 unsafe fn msg_insets(obj: Id, s: Sel) -> EdgeInsets {
-    let f: unsafe extern "C" fn(Id, Sel) -> EdgeInsets =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    let f: unsafe extern "C" fn(Id, Sel) -> EdgeInsets = unsafe { msg_send() };
     unsafe { f(obj, s) }
 }
 unsafe fn msg_void_rect(obj: Id, s: Sel, a: CgRect) {

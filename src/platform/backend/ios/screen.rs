@@ -19,9 +19,9 @@ use std::ffi::c_void;
 
 use super::{
     CTX, CgRect, CgSize, Class, Id, IosWindow, ObjcSuper, Sel, call_handler, class,
-    class_addMethod, msg_id, msg_insets, msg_rect, msg_void, msg_void_bool, msg_void_rect,
-    objc_allocateClassPair, objc_getClass, objc_msgSend, objc_msgSendSuper, objc_registerClassPair,
-    sel,
+    class_addMethod, msg_id, msg_insets, msg_rect, msg_send, msg_void, msg_void_bool,
+    msg_void_rect, objc_allocateClassPair, objc_getClass, objc_msgSend, objc_msgSendSuper,
+    objc_registerClassPair, sel,
 };
 use crate::geometry::{Insets, PhysicalSize};
 use crate::platform::Orientations;
@@ -134,8 +134,7 @@ pub(super) extern "C" fn keyboard_changed(this: Id, _cmd: Sel, notification: Id)
             } else {
                 msg_id(screen, sel("coordinateSpace"))
             };
-            let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect =
-                std::mem::transmute(objc_msgSend as *const c_void);
+            let convert: unsafe extern "C" fn(Id, Sel, CgRect, Id) -> CgRect = msg_send();
             let local = if space.is_null() {
                 convert(
                     this,
