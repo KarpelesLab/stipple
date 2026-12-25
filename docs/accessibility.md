@@ -912,7 +912,7 @@ them (`getWindows()`) when told to by a broadcast.
 gesture of its own (`dispatchGesture`, towards the middle of its rows) and,
 the moment the gesture ends, click the row the drag brought to the list's
 middle with `ACTION_CLICK`, while the list glides on; the app must tap that
-row, try after try (20 in CI, not blocking until it has passed there). A
+row, try after try (20 in CI, where it is required). A
 list only glides with animations on, so the script sets
 `animator_duration_scale` to 1 for the check (CI's emulators run with it at
 0) and puts it back after. On a local API 34 emulator (arm64), with the
