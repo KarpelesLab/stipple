@@ -17,7 +17,9 @@
 //! flags, keycaps and ZWJ sequences each drawn as one glyph, in color,
 //! through the system's fonts; it prints `fontdemo: emoji ok` and exits.
 //! `--emoji-png PATH` saves them in a strip. `--emoji-strict` checks for
-//! joined families and flags, including on Windows with a fallback.
+//! joined families and flags, including on Windows with a fallback, and
+//! that each sequence draws inside its own box and fills an emoji's worth
+//! of it.
 //! `--emoji-sweep FILE` (with `--emoji`) first reports how many sequences
 //! of a Unicode `emoji-test.txt` draw as one emoji.
 //!

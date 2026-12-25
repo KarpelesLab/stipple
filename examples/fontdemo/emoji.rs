@@ -10,9 +10,13 @@
 //! click lands before or after it, never inside). With Segoe UI Emoji the
 //! country flag may draw as letters and the family may be wider. Both must
 //! still draw and have the same caret stops as on other systems. With
-//! `--emoji-strict` (Windows CI with Noto Color Emoji available as a
-//! fallback), the country flag must be in color, the tag flag must differ
-//! from a plain black flag, and the family must be one emoji wide.
+//! `--emoji-strict` (CI on Linux and macOS, and on Windows with Noto Color
+//! Emoji available as a fallback) the rules are androiddemo's, touchdemo's
+//! and webdemo's: the country flag must be in color, the tag flag must
+//! differ from a plain black flag, the family must be one emoji wide, and
+//! what each sequence draws must stay within its box and fill an emoji's
+//! worth of it (`emoji_sequences.rs`), so a sequence drawn in pieces or
+//! inking too little fails.
 //!
 //! A heart with the text selector (U+FE0E) is reported, not checked: it is
 //! drawn in the text's color where a text font has it. `--emoji-sweep FILE`
@@ -26,16 +30,13 @@ use stipple::prelude::*;
 /// every sequence there.
 pub fn check(out: Option<&str>, strict: bool) -> Result<(), String> {
     let font = Font::system_default().ok_or("no system font")?;
-    let rules = Rules {
-        report_only: if cfg!(windows) && !strict {
-            &[JAPAN, FAMILY]
-        } else {
-            &[]
-        },
-        tag_flag: strict,
+    let lenient = Rules {
+        report_only: if cfg!(windows) { &[JAPAN, FAMILY] } else { &[] },
+        tag_flag: false,
         in_box: false,
     };
-    let checked = sequences::check(&font, &rules, |line| println!("fontdemo: emoji {line}"));
+    let rules = if strict { &Rules::STRICT } else { &lenient };
+    let checked = sequences::check(&font, rules, |line| println!("fontdemo: emoji {line}"));
     if let Some(path) = out {
         let strip: String = SEQUENCES.iter().map(|s| s.1).collect::<Vec<_>>().join(" ");
         let text = format!("a{strip}");

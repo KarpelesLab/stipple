@@ -1231,16 +1231,20 @@ or after the whole sequence:
 
 | Where | What checks | The emoji font |
 |---|---|---|
-| Linux, macOS, Windows | `fontdemo --emoji` | Noto Color Emoji (`CBDT`), Apple Color Emoji (`sbix`, `morx`), Segoe UI Emoji (`COLR`) |
+| Linux, macOS, Windows | `fontdemo --emoji --emoji-strict` (Windows: with Noto Color Emoji as Segoe's fallback; `--emoji` with Segoe alone) | Noto Color Emoji (`CBDT`), Apple Color Emoji (`sbix`, `morx`), Segoe UI Emoji (`COLR`) |
 | Android, the API 34, 33 and 30 emulators | androiddemo's scripts self-test (`androiddemo: emoji ...` in logcat) | Noto Color Emoji: `COLR` v1 from Android 13 (the flags from `NotoColorEmojiFlags.ttf`), `CBDT` on Android 11 |
 | iOS, the simulator | touchdemo's self-test (`touchdemo: emoji ...`) | Apple Color Emoji (`sbix` bitmaps in `emjc`, `morx`) |
 | Web, headless Chrome | webdemo's `index.html#emoji`, in the wasm | Noto Color Emoji (`CBDT`) handed by the page as the font's fallback |
 
-On Android, iOS and the web, England's flag must also differ from a plain
-black flag, and each sequence's ink stay within its own box (a quarter emoji
-either side of its advance). That caught Android 13's and later flags of
-England, Scotland and Wales drawing their shading, a gradient `SrcIn` keeps
-inside the flag, over everything within four ems of them. Run by hand,
+Everywhere but with Segoe UI Emoji alone, England's flag must also differ
+from a plain black flag, and what each sequence draws must stay within its
+own box (a quarter emoji either side of its advance) and fill an emoji's
+worth of it: half a plain emoji's width, height and area at least, counted
+on a transparent page so that white (most of 🇯🇵) counts. A sequence drawn
+in pieces, as a sliver of itself or small fails. The box caught Android
+13's and later flags of England, Scotland and Wales drawing their shading,
+a gradient `SrcIn` keeps inside the flag, over everything within four ems
+of them. Run by hand,
 touchdemo's check passes in the iOS 17.5, 26.3 and 27.1 simulators, and
 androiddemo's through the API 30 and 33 images' fonts as on the API 34
 emulator.

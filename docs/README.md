@@ -903,19 +903,23 @@ See [os-integration.md](os-integration.md#one-instance-reopening-and-the-dock).
 `GSUB` or Apple Color Emoji's `morx`. CI requires the same 14 sequences
 (skin tones, flags, keycaps, ZWJ, a tag flag) to be one emoji wide, in
 color and one caret step, through each platform's own emoji font:
-`fontdemo --emoji` on Linux, macOS and Windows; androiddemo's scripts
-self-test on the API 34, 33 and 30 emulators (Noto Color Emoji, `COLR` v1
-from Android 13, `CBDT` before); touchdemo's self-test in the iOS simulator
-(Apple Color Emoji); webdemo's `index.html#emoji` in headless Chrome. The
+`fontdemo --emoji --emoji-strict` on Linux, macOS and Windows;
+androiddemo's scripts self-test on the API 34, 33 and 30 emulators (Noto
+Color Emoji, `COLR` v1 from Android 13, `CBDT` before); touchdemo's
+self-test in the iOS simulator (Apple Color Emoji); webdemo's
+`index.html#emoji` in headless Chrome. The
 web has no system fonts and the wasm can't read the browser's, so there the
 page hands the app Noto Color Emoji as a fallback; without one, emoji show
 as missing boxes or the text font's monochrome glyphs, still one caret step
-each. On Android, iOS and the web each sequence's ink must also stay in its
-box, which caught Android's `COLR` flags of England, Scotland and Wales
-shading everything around them (fixed). The Windows runner's Segoe UI Emoji
-splits the family and lacks country flags, so those two appearance checks
-are advisory with Segoe alone. A second Windows run requires both with Noto
-Color Emoji as a fallback. See [fonts.md](fonts.md#emoji-sequences).
+each. Each sequence must also draw inside its own box and fill an emoji's
+worth of it (half a plain emoji's width, height and area), so one drawn in
+pieces or inking too little fails; the box caught Android's `COLR` flags of
+England, Scotland and Wales shading everything around them (fixed). Their
+`COLR` v1 composites follow the spec's 28 modes (Noto uses `SrcIn` and soft
+light). The Windows runner's Segoe UI Emoji splits the family and lacks
+country flags, so with Segoe alone those two appearance checks are advisory
+and the box isn't checked. A second Windows run requires all of it with
+Noto Color Emoji as a fallback. See [fonts.md](fonts.md#emoji-sequences).
 
 ⁹⁸ Shared code: each build measures the view's root for the smallest size
 it fits in without overflowing and the largest it has a use for, combines

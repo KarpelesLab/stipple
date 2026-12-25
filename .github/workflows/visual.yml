@@ -742,10 +742,12 @@ jobs:
       # Color emoji through the system's fonts: Noto Color Emoji's CBDT
       # bitmaps, its skin tones, flags, keycaps and ZWJ sequences joined by
       # its GSUB. Each sequence must be one emoji wide (one glyph, not its
-      # parts) and drawn in color.
+      # parts) and drawn in color, England's flag its own, and (strict, as
+      # on Android, iOS and the web) draw inside its own box and fill an
+      # emoji's worth of it, not in pieces nor inking too little.
       - name: Color emoji and joined sequences (Noto Color Emoji)
         run: |
-          ./target/release/examples/fontdemo --emoji --emoji-png visual_output/stipple-x11-emoji.png | tee visual_output/emoji-check.log
+          ./target/release/examples/fontdemo --emoji --emoji-strict --emoji-png visual_output/stipple-x11-emoji.png | tee visual_output/emoji-check.log
           grep -q 'fontdemo: emoji ok' visual_output/emoji-check.log
 
       # Text in two dozen scripts as an app draws it, through
@@ -4035,7 +4037,9 @@ jobs:
           grep -q 'fontdemo: emoji ok' emoji-check.log
 
       # Keep the system-only run above. Also give Segoe a fallback with
-      # joined families, country flags and subdivision flags (England vs a black flag).
+      # joined families, country flags and subdivision flags (England vs a
+      # black flag), strict: Segoe's COLR glyphs and Noto's each draw inside
+      # their own box and fill an emoji's worth of it.
       - name: Join the family and flags with Noto Color Emoji after Segoe
         shell: bash
         run: |
@@ -5251,11 +5255,13 @@ jobs:
       # Color emoji through the system's fonts: Apple Color Emoji's sbix
       # bitmaps, its skin tones, flags, keycaps and ZWJ sequences joined by
       # its morx table. Each sequence must be one emoji wide (one glyph, not
-      # its parts) and drawn in color.
+      # its parts) and drawn in color, England's flag its own, and (strict,
+      # as on Android, iOS and the web) draw inside its own box and fill an
+      # emoji's worth of it, not in pieces nor inking too little.
       - name: Color emoji and joined sequences (Apple Color Emoji)
         run: |
           mkdir -p visual_output
-          perl -e 'alarm 120; exec @ARGV' ./target/release/examples/fontdemo --emoji --emoji-png visual_output/stipple-macos-emoji.png | tee emoji-check.log
+          perl -e 'alarm 120; exec @ARGV' ./target/release/examples/fontdemo --emoji --emoji-strict --emoji-png visual_output/stipple-macos-emoji.png | tee emoji-check.log
           grep -q 'fontdemo: emoji ok' emoji-check.log
 
       # Text in two dozen scripts as an app draws it, through
