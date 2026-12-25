@@ -161,6 +161,10 @@ name = "audiodemo"
 test = true
 
 [[example]]
+name = "audiostream"
+test = true
+
+[[example]]
 name = "bididemo"
 test = true
 
@@ -352,6 +356,11 @@ crate-type = ["cdylib"]
 [[example]]
 name = "audiodemo_web"
 path = "examples/audiodemo/web.rs"
+crate-type = ["cdylib"]
+
+[[example]]
+name = "audiostream_web"
+path = "examples/audiostream/web.rs"
 crate-type = ["cdylib"]
 
 [[example]]

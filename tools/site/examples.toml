@@ -287,6 +287,12 @@ title = "Sound"
 group = "Games"
 size = [560, 420]
 
+[web.audiostream]
+description = "Stipple::audio — sound the app makes itself, written into a stream in chunks as room comes free: its clock, the note heard now, seeks and the end."
+title = "Audio stream"
+group = "Games"
+size = [620, 300]
+
 [web.gamepaddemo]
 description = "The connected gamepads, their buttons and axes, live."
 title = "Gamepads"
