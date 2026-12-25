@@ -585,7 +585,7 @@ pub(super) fn shape(
     // A syllable starts a word after a glyph of no letter or mark (a
     // dotted circle the syllable before was reordered to end with), as
     // HarfBuzz tells; the first one where its character does.
-    let mut after = None;
+    let mut after: Option<bool> = None;
     for_each_syllable(&mut glyphs, |syllable| {
         if let Some(letter) = after {
             syllable.iter_mut().for_each(|g| g.word_start = !letter);
