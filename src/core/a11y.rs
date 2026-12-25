@@ -34,6 +34,7 @@ mod runs;
 pub use runs::AccessTextRun;
 pub(crate) use runs::{PlatformRuns, RunSource};
 
+use crate::core::ElementKey;
 use crate::core::runtime::{FocusId, LayoutNode, NodeContent, ScrollId, first_text};
 use crate::geometry::Rect;
 
@@ -408,6 +409,15 @@ pub(crate) struct Choices {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct AccessNode {
+    /// Who the node is from one tree to the next: its element's identity
+    /// (the element's [`key`](crate::core::Element::key), else its path
+    /// below the nearest keyed element), so the same element has the same
+    /// identity in every frame however the nodes around it change, and no
+    /// two nodes of a tree share one. A node that isn't an element of its
+    /// own (a scroll bar) takes one made from its element's; the root (the
+    /// window) always has the same. What the platforms' screen readers know
+    /// a node by, and act on.
+    pub identity: ElementKey,
     pub role: Role,
     /// The accessible name (a control's label, or the text itself).
     pub name: String,
@@ -576,8 +586,17 @@ struct Ctx<'a> {
     offsets: &'a HashMap<ScrollId, f64>,
 }
 
-fn build(node: &LayoutNode, cx: &Ctx<'_>, is_root: bool) -> AccessNode {
+/// The accessibility node of `node`, the `at.1`th child (ghosts left out)
+/// of a node whose element is `at.0`, or the root for `None`.
+fn build(node: &LayoutNode, cx: &Ctx<'_>, at: Option<(ElementKey, usize)>) -> AccessNode {
     let focused = cx.focused;
+    let is_root = at.is_none();
+    // Its element's identity; one the app didn't lower (a modal's scrim)
+    // takes one from its place, as an unkeyed element's is.
+    let own = node.identity.unwrap_or(match at {
+        Some((parent, i)) => ElementKey::child(parent, i),
+        None => ElementKey::root(0),
+    });
     let role = if is_root { Role::Window } else { role_of(node) };
     // Interactive/text roles take their name from their text and absorb their
     // descendants; containers recurse and expose their meaningful children.
@@ -589,7 +608,8 @@ fn build(node: &LayoutNode, cx: &Ctx<'_>, is_root: bool) -> AccessNode {
             node.children
                 .iter()
                 .filter(|c| !c.ghost)
-                .map(|c| build(c, cx, false))
+                .enumerate()
+                .map(|(i, c)| build(c, cx, Some((own, i))))
                 .filter(|a| !a.is_prunable())
                 .collect(),
         )
@@ -624,6 +644,7 @@ fn build(node: &LayoutNode, cx: &Ctx<'_>, is_root: bool) -> AccessNode {
     };
     let sem = node.semantics.as_ref();
     let mut out = AccessNode {
+        identity: if is_root { ElementKey::WINDOW } else { own },
         role,
         name,
         bounds: node.bounds,
@@ -672,7 +693,7 @@ fn build(node: &LayoutNode, cx: &Ctx<'_>, is_root: bool) -> AccessNode {
     // Its scroll bars, after its content (so the content keeps its places):
     // a container's, and a text view's (read as one text node, with its two).
     if role.is_container() || role == Role::Text {
-        out.children.extend(scroll_bars_of(node, cx.offsets));
+        out.children.extend(scroll_bars_of(node, own, cx.offsets));
     }
     hoist_scroll(&mut out);
     hand_down_label(&mut out);
@@ -704,7 +725,14 @@ fn flatten_plain(nodes: Vec<AccessNode>) -> Vec<AccessNode> {
 /// [`Role::ScrollBar`] nodes: one each way its content overflows, at the
 /// strip the frame drew it in (where a classic bar would be, while an
 /// overlay one is hidden).
-fn scroll_bars_of(node: &LayoutNode, offsets: &HashMap<ScrollId, f64>) -> Vec<AccessNode> {
+///
+/// Each is known as a part of the container's element `owner`: its vertical
+/// bar part 0, its horizontal one part 1.
+fn scroll_bars_of(
+    node: &LayoutNode,
+    owner: ElementKey,
+    offsets: &HashMap<ScrollId, f64>,
+) -> Vec<AccessNode> {
     if node.scroll.is_none() {
         return Vec::new();
     }
@@ -713,10 +741,12 @@ fn scroll_bars_of(node: &LayoutNode, offsets: &HashMap<ScrollId, f64>) -> Vec<Ac
     crate::core::scroll_bar::bars(node, offsets, &look)
         .into_iter()
         .zip(drawn)
-        .filter_map(|(bar, drawn)| {
+        .zip(0u64..)
+        .filter_map(|((bar, drawn), part)| {
             let (_, g) = bar?;
             let bounds = drawn.as_ref().map_or(g.strip, |b| b.strip);
             Some(AccessNode {
+                identity: ElementKey::part(owner, part),
                 role: Role::ScrollBar,
                 name: String::new(),
                 bounds,
@@ -962,9 +992,28 @@ pub(crate) fn accessibility_tree_at(
     focused: Option<FocusId>,
     offsets: &HashMap<ScrollId, f64>,
 ) -> AccessNode {
-    let mut tree = build(root, &Ctx { focused, offsets }, true);
+    let mut tree = build(root, &Ctx { focused, offsets }, None);
     number_tables(&mut tree);
+    distinct_identities(&mut tree);
     tree
+}
+
+/// Make the identities in `tree` distinct, in tree order: a node whose
+/// identity a node before it has (two elements given one key) takes the
+/// first part of it no node has yet, so each node keeps the same one from
+/// frame to frame while the nodes before it do.
+fn distinct_identities(tree: &mut AccessNode) {
+    fn walk(n: &mut AccessNode, seen: &mut std::collections::HashSet<ElementKey>) {
+        let (given, mut part) = (n.identity, 0);
+        while !seen.insert(n.identity) {
+            n.identity = ElementKey::part(given, part);
+            part += 1;
+        }
+        for c in &mut n.children {
+            walk(c, seen);
+        }
+    }
+    walk(tree, &mut Default::default());
 }
 
 #[cfg(test)]

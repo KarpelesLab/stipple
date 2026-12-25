@@ -471,6 +471,7 @@ pub(crate) fn same_measure(a: &Element, b: &Element) -> bool {
         hit_through: _,
         indicator: _,
         reactive: _,
+        identity: _,
         measured: _,
         kind,
     } = a;

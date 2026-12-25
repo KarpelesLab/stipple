@@ -1,8 +1,10 @@
-//! What changed between two trees, node by node at the same place (the same
-//! child index at every level, as the bridges' element ids are): what UIA's
-//! property-changed and structure-changed events, and NSAccessibility's
-//! notifications, report. AT-SPI's bridge makes its own events from the same
-//! walk (`atspi::events`), with the text inserted and deleted as well.
+//! What changed between two trees, node by node, each paired with the node
+//! of the same identity under the same parent (see [`identity`](super::identity),
+//! as the bridges' elements are known): what UIA's property-changed and
+//! structure-changed events, and NSAccessibility's notifications, report. A
+//! row inserted above others changes its list's children, and nothing of
+//! the rows it moved down. AT-SPI's bridge makes its own events from the
+//! same walk (`atspi::events`), with the text inserted and deleted as well.
 
 // Used by the bridges that report changes this way (UIA, macOS), and tests.
 #![cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
@@ -41,16 +43,47 @@ fn has_value(n: &A11yNode) -> bool {
 }
 
 /// The changes going from `old` to `new`, in tree order (a node's own before
-/// its descendants'). A node whose children changed (by number or role) is
+/// its descendants'), at the nodes' paths in `new`. A node whose children
+/// changed (some came, went or moved, or one is of another role) is
 /// reported once as [`A11yChange::Children`], and only the children both
-/// trees have in common are compared further.
+/// trees have (of one identity and role) are compared further.
 pub(crate) fn changes(old: &A11yNode, new: &A11yNode) -> Vec<A11yChange> {
     let mut out = Vec::new();
-    walk(old, new, &mut Vec::new(), &mut out);
+    walk(old, new, new.root_identity(), &mut Vec::new(), &mut out);
     out
 }
 
-fn walk(old: &A11yNode, new: &A11yNode, path: &mut Vec<usize>, out: &mut Vec<A11yChange>) {
+/// The children of `old` and `new` (both of identity `id`) of one identity,
+/// as `(index in old, index in new, identity)` in `new`'s order, and
+/// whether the children changed: some came, went or moved, or one is of
+/// another role.
+pub(super) fn pair_children(
+    old: &A11yNode,
+    new: &A11yNode,
+    id: u64,
+) -> (Vec<(usize, usize, u64)>, bool) {
+    let was: Vec<u64> = old.child_identities(id).collect();
+    let is: Vec<u64> = new.child_identities(id).collect();
+    if was == is {
+        let pairs: Vec<_> = (0..is.len()).map(|i| (i, i, is[i])).collect();
+        let reshaped = old
+            .children
+            .iter()
+            .zip(&new.children)
+            .any(|(a, b)| a.role != b.role);
+        return (pairs, reshaped);
+    }
+    let index: std::collections::HashMap<u64, usize> =
+        was.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let pairs = is
+        .iter()
+        .enumerate()
+        .filter_map(|(j, id)| Some((*index.get(id)?, j, *id)))
+        .collect();
+    (pairs, true)
+}
+
+fn walk(old: &A11yNode, new: &A11yNode, id: u64, path: &mut Vec<usize>, out: &mut Vec<A11yChange>) {
     let here = || path.clone();
     if old.name != new.name {
         out.push(A11yChange::Name(here()));
@@ -80,19 +113,15 @@ fn walk(old: &A11yNode, new: &A11yNode, path: &mut Vec<usize>, out: &mut Vec<A11
     if new.range.is_some() && old.range.map(|r| r.value) != new.range.map(|r| r.value) {
         out.push(A11yChange::Range(here()));
     }
-    let reshaped = old.children.len() != new.children.len()
-        || old
-            .children
-            .iter()
-            .zip(&new.children)
-            .any(|(a, b)| a.role != b.role);
+    let (pairs, reshaped) = pair_children(old, new, id);
     if reshaped {
         out.push(A11yChange::Children(here()));
     }
-    for (i, (a, b)) in old.children.iter().zip(&new.children).enumerate() {
+    for (i, j, child) in pairs {
+        let (a, b) = (&old.children[i], &new.children[j]);
         if a.role == b.role {
-            path.push(i);
-            walk(a, b, path, out);
+            path.push(j);
+            walk(a, b, child, path, out);
             path.pop();
         }
     }
@@ -167,5 +196,43 @@ mod tests {
         // A label's new text is a name change, not a value.
         let renamed = window(vec![leaf(A11yRole::Text, "z"), leaf(A11yRole::Button, "b")]);
         assert_eq!(changes(&old, &renamed), vec![A11yChange::Name(vec![0])]);
+    }
+
+    #[test]
+    fn a_row_inserted_above_others_changes_its_list_and_not_them() {
+        let row = |identity, name: &str, selected| A11yNode {
+            identity,
+            selected,
+            ..leaf(A11yRole::ListItem, name)
+        };
+        let list = |rows| {
+            window(vec![A11yNode {
+                identity: 5,
+                children: rows,
+                ..leaf(A11yRole::List, "")
+            }])
+        };
+        let old = list(vec![row(10, "Hello", false), row(11, "Bye", true)]);
+        let new = list(vec![
+            row(12, "New message", false),
+            row(10, "Hello", false),
+            row(11, "Bye", true),
+        ]);
+        // Where rows were compared by place, each would have changed name
+        // and selection.
+        assert_eq!(changes(&old, &new), vec![A11yChange::Children(vec![0])]);
+        // A moved row that changed reports its change where it is now.
+        let mut renamed = new.clone();
+        renamed.children[0].children[2].name = "Later".into();
+        assert_eq!(
+            changes(&old, &renamed),
+            vec![A11yChange::Children(vec![0]), A11yChange::Name(vec![0, 2]),]
+        );
+        // Another node in a row's place is another child, not a renamed row.
+        let replaced = list(vec![row(13, "Hello", false), row(11, "Bye", true)]);
+        assert_eq!(
+            changes(&old, &replaced),
+            vec![A11yChange::Children(vec![0])]
+        );
     }
 }

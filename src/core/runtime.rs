@@ -1803,6 +1803,12 @@ pub struct LayoutNode {
     /// (see [`Element::key`](crate::core::Element::key)): what the app finds
     /// it by to work out its [`Interaction`](crate::core::Interaction).
     pub(crate) key: Option<crate::core::ElementKey>,
+    /// Who the element is across builds, whatever it uses (its key, or its
+    /// path below the nearest keyed element; see
+    /// [`Element::key`](crate::core::Element::key)): what its accessibility
+    /// node is known by. `None` for a node laid out from an element the app
+    /// didn't lower (a modal's scrim), whose node takes one from its place.
+    pub(crate) identity: Option<crate::core::ElementKey>,
     /// A copy of an element that has left, drawn while its
     /// [exit](crate::core::Element::exit) effect runs: stripped of handlers,
     /// identity and semantics, and skipped by hover and accessibility.
@@ -1869,6 +1875,7 @@ impl LayoutNode {
             transform: None,
             opacity: 1.0,
             key: None,
+            identity: None,
             ghost: false,
             offstage: false,
             hit_through: false,
@@ -2480,6 +2487,7 @@ mod tests {
             transform: None,
             opacity: 1.0,
             key: None,
+            identity: None,
             ghost: false,
             offstage: false,
             hit_through: false,
@@ -2553,6 +2561,7 @@ mod tests {
             transform: None,
             opacity: 1.0,
             key: None,
+            identity: None,
             ghost: false,
             offstage: false,
             hit_through: false,

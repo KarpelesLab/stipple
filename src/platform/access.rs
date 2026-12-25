@@ -155,6 +155,13 @@ pub struct A11yFont {
 /// A node in the platform-neutral accessibility tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct A11yNode {
+    /// Who the node is from one tree to the next — mirrors
+    /// `stipple::core::AccessNode::identity`: the same element's node has
+    /// the same identity in every tree, and no two nodes of a tree share
+    /// one. What a bridge names its elements by and acts on (see
+    /// [`identity`](self::identity)). 0 when not given (a tree built by
+    /// hand): such a node is known by its place under its parent.
+    pub identity: u64,
     pub role: A11yRole,
     /// The accessible name (a control's label, or the text itself).
     pub name: String,
@@ -220,6 +227,7 @@ impl A11yNode {
     /// A node with no state and no children.
     pub fn new(role: A11yRole, name: impl Into<String>, bounds: (f64, f64, f64, f64)) -> Self {
         Self {
+            identity: 0,
             role,
             name: name.into(),
             bounds,
@@ -381,22 +389,19 @@ impl A11yNode {
 
     /// Where focus went, if it moved between the tree `old` (none before)
     /// and this one: the path to the newly focused node, when there is one
-    /// and it isn't the node (same place, same role) focused before. A
-    /// screen reader follows focus through the event a backend raises for
-    /// it (UIA's focus-changed event); a tree rebuilt with focus where it was
-    /// raises none.
+    /// and it isn't the node (same identity, same role) focused before,
+    /// wherever that is now. A screen reader follows focus through the
+    /// event a backend raises for it (UIA's focus-changed event); a tree
+    /// rebuilt with focus where it was raises none, nor one where rows came
+    /// in above the focused one.
     pub fn focus_moved_from(&self, old: Option<&A11yNode>) -> Option<Vec<usize>> {
         let path = self.focused_path()?;
-        let role = self.at_path(&path).map(|n| n.role);
+        let now = (self.identity_at(&path), self.at_path(&path).map(|n| n.role));
         let before = old.and_then(|o| {
             let p = o.focused_path()?;
-            let r = o.at_path(&p).map(|n| n.role);
-            Some((p, r))
+            Some((o.identity_at(&p), o.at_path(&p).map(|n| n.role)))
         });
-        match before {
-            Some((p, r)) if p == path && r == role => None,
-            _ => Some(path),
-        }
+        (before != Some(now)).then_some(path)
     }
 
     /// The alerts (toasts) in this tree that weren't in the tree `old`, by
@@ -452,6 +457,7 @@ impl A11yNode {
 
 mod actions;
 mod changes;
+pub(crate) mod identity;
 mod position;
 mod relations;
 mod reveal;
@@ -460,6 +466,8 @@ mod runs;
 pub(crate) use actions::{editable, number_text};
 #[allow(unused_imports)]
 pub(crate) use changes::{A11yChange, changes};
+#[allow(unused_imports)]
+pub(crate) use identity::{Identities, ROOT_IDENTITY};
 #[allow(unused_imports)]
 pub(crate) use position::SetPosition;
 #[allow(unused_imports)]
@@ -729,6 +737,22 @@ mod tests {
         let mut swapped = button.clone();
         swapped.children[2].children[0].role = A11yRole::CheckBox;
         assert_eq!(swapped.focus_moved_from(Some(&button)), Some(vec![2, 0]));
+        // The focused node moved down (a row came in above it): no new
+        // focus; another node in its place: a new one.
+        let row = |identity, focused| A11yNode {
+            identity,
+            focused,
+            ..leaf(A11yRole::ListItem, "")
+        };
+        let list = |rows| A11yNode {
+            children: rows,
+            ..leaf(A11yRole::Window, "")
+        };
+        let before = list(vec![row(1, false), row(2, true)]);
+        let after = list(vec![row(3, false), row(1, false), row(2, true)]);
+        assert_eq!(after.focus_moved_from(Some(&before)), None);
+        let other = list(vec![row(3, false), row(1, true), row(2, false)]);
+        assert_eq!(other.focus_moved_from(Some(&before)), Some(vec![1]));
     }
 
     #[test]

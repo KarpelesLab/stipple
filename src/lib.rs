@@ -38,6 +38,8 @@
 mod getting_started {}
 
 #[cfg(test)]
+mod a11y_identity_tests;
+#[cfg(test)]
 mod a11y_range_tests;
 #[cfg(test)]
 mod a11y_relations_tests;
@@ -5415,6 +5417,7 @@ pub(crate) fn to_platform_a11y(node: &crate::core::AccessNode) -> crate::platfor
         rtl: s.rtl,
     };
     crate::platform::A11yNode {
+        identity: node.identity.get(),
         role,
         name: node.name.clone(),
         bounds: (

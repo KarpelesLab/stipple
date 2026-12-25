@@ -459,6 +459,10 @@ pub struct Element {
     /// [`disabled`](Element::disabled) and [`transition`](Element::transition)s.
     /// `None` for an element using none of them.
     pub(crate) reactive: Option<Box<Reactive>>,
+    /// Who the element is across builds, given when the tree is lowered
+    /// (its [`key`](Element::key), or its path below the nearest keyed
+    /// element): what its accessibility node is known by. `None` until then.
+    pub(crate) identity: Option<ElementKey>,
     /// What this element last measured, within the layout pass under way
     /// (see [`Measured`]). No part of what the element is: a copy starts
     /// without it, and it never tells two elements apart.
@@ -564,6 +568,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            identity: None,
             measured: Measured::default(),
             kind: ElementKind::Leaf,
         }
@@ -603,6 +608,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            identity: None,
             measured: Measured::default(),
             kind: ElementKind::Text {
                 text: text.into(),
@@ -680,6 +686,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            identity: None,
             measured: Measured::default(),
             kind: ElementKind::Viewport { id },
         }
@@ -721,6 +728,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            identity: None,
             measured: Measured::default(),
             kind: ElementKind::Image {
                 source: source.into(),
@@ -770,6 +778,7 @@ impl Element {
             hit_through: false,
             indicator: false,
             reactive: None,
+            identity: None,
             measured: Measured::default(),
             kind: ElementKind::Stack {
                 axis,

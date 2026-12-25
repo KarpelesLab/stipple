@@ -918,6 +918,7 @@ fn layout_element(
         transform: el.transform,
         opacity: el.opacity,
         key: el.reactive.as_ref().and_then(|r| r.id),
+        identity: el.identity,
         ghost: false,
         offstage: el.offstage,
         hit_through: el.hit_through,

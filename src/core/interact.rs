@@ -212,6 +212,27 @@ impl ElementKey {
         Self::child(Self(0x726f_6f74), layer)
     }
 
+    /// The window's accessibility node: the tree's root, whatever its
+    /// first element is (the main tree, or the node holding the layers
+    /// while there are overlays).
+    pub(crate) const WINDOW: ElementKey = ElementKey(crate::platform::access::ROOT_IDENTITY);
+
+    /// Part `part` of the element `owner`, for an accessibility node that
+    /// isn't an element of its own (a scroll container's scroll bar), or a
+    /// second node of one identity.
+    pub(crate) fn part(owner: ElementKey, part: u64) -> Self {
+        let mut h = std::hash::DefaultHasher::new();
+        0x7061_7274u32.hash(&mut h);
+        owner.0.hash(&mut h);
+        part.hash(&mut h);
+        Self(h.finish())
+    }
+
+    /// The value, for the platform layer (which can't name this type).
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+
     /// The node that holds the window's layers (the main tree, then each
     /// overlay) while there are overlays, or overlays leaving: what an
     /// overlay's ghost is drawn under.
@@ -492,6 +513,7 @@ impl Resolver<'_> {
     /// what changed.
     pub(crate) fn resolve(&mut self, el: &mut Element, id: ElementKey) {
         let id = el.reactive.as_ref().and_then(|r| r.key).unwrap_or(id);
+        el.identity = Some(id);
         if let Some(mut re) = el.reactive.take() {
             re.id = Some(id);
             let mut states = self.states.get(&id).copied().unwrap_or_default();
