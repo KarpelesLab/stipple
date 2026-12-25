@@ -94,11 +94,15 @@ over a target whose view reads its state (so `position` stays current), and on
 every frame while a level eases; then it goes idle again. A target whose state
 the view reads doesn't get the app's highlight: it draws its own.
 
-Drop target ids are handed out in registration order, like scroll ids, so the
-state follows the target as long as the view registers its drop targets in the
-same order each time. `dropdemo` uses both: its zones' words come from
-`DropState`, their look from `.drag_over` / `.drag_refused` with a transition
-(a spring with a little overshoot on the first zone, an ease on the second).
+Drop target ids are handed out in registration order, like scroll ids. When a
+target appears or goes before another mid-drag, the state goes with its target
+(found by its identity: key the targets of a list that changes, see
+[Element identity](animation.md#element-identity)), and a view that read it by
+the number the target had in the frame before is built again before that frame
+is drawn, so the zone shows its own state at once. `dropdemo` uses both: its
+zones' words come from `DropState`, their look from `.drag_over` /
+`.drag_refused` with a transition (a spring with a little overshoot on the
+first zone, an ease on the second).
 
 `Element::on_drop_hover(cx, |s, hovering| ...)` also tells the state when an
 acceptable drag starts and stops hovering a target.

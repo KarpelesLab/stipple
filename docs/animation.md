@@ -266,6 +266,21 @@ and the composition, and the list its offset. A change that leaves its place
 scroller inserted before an unkeyed list at the same level still takes the
 list's offset: key the list.
 
+The view reads some of this by handle while it builds: a scroll container's
+offset (`cx.scroll_offset`, which a `virtual_list` builds its rows from) and a
+drop target's state (`cx.drop_state`). It can only ask by the numbers it is
+handing out, and in the frame where a scroller or a drop target appears or goes
+before another, those numbered other elements in the frame before. So once a
+build is laid out, the app checks what it read against where those containers
+and targets went; when one moved, it throws that build away and builds the
+frame again, at once, with each read by its new number, and only that build is
+drawn. The first frame after the change shows the list's own rows and the
+target's own state. What the first build changed in what is kept from frame to
+frame (transitions under way, the open menu, the text selection) is put back,
+and what it asked for (a row scrolled into view, the focus) is kept. A frame
+is built twice at most: if the numbers moved again in the second build, the
+next frame catches up.
+
 States come from where elements were in the frame on screen, worked out again
 on each pointer, button, focus and drag event. On platforms that report the
 pointer leaving the window (the web, iOS, Android), nothing is hovered after

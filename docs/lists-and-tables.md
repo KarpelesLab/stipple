@@ -41,11 +41,17 @@ fn view(state: &App, cx: &mut Cx<App>) -> Element {
 - **Height**: `.height(px)` fixes the viewport. Without it the list fills its
   parent as `scroll(cx)` does: under an app bar, the rest of the page. It's
   built for the height the last frame gave it (the window's, the first
-  time), and built again in the same pass when the layout gives it another.
+  time), and built again before the frame is drawn when the layout gives it
+  another.
 - **How it works**: the list registers a scroll container and reads its offset
   with `Cx::scroll_offset`. Its content is a spacer for the rows above the
   viewport, the visible rows, and a spacer for the rows below. A wheel scroll
-  rebuilds the frame, which builds the rows that scrolled in.
+  rebuilds the frame, which builds the rows that scrolled in. A scroller
+  appearing above the list takes the number the list's container had, and
+  the list reads the offset by it: the app sees that once the frame is laid
+  out, and builds it again with the list's own offset before drawing it (see
+  [Element identity](animation.md#element-identity)), so no frame shows
+  another container's rows.
 
 ### Scrolling from code, following the end, paging
 
