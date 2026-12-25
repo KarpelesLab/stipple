@@ -202,7 +202,10 @@ fi
 # --- rawkeys: physical keys and modifiers (interaction-x11) ----------------
 if run_app rawkeys 800 440; then
   "$helper" keys tab +300            # focus the element (no raw handler yet)
-  "$helper" keys ctrl ctrl+d cmd+k A tab shift+tab +300 cmd+t +800
+  # Never Control twice in a row: that's the runner's Dictation shortcut,
+  # and Dictation takes the keys that follow (run 51852015275 lost Tab,
+  # Shift+Tab and Cmd+T to it, with its window on screen until the end).
+  "$helper" keys ctrl +600 cmd+k ctrl+d A tab shift+tab +300 cmd+t +800
   expect "^rawkeys: Pressed Control phys=ControlLeft .* loc=Left" "the Control key, the left one"
   expect "^rawkeys: Pressed Char\('d'\) phys=KeyD mods=ctrl\+ " "Ctrl+D"
   expect "^rawkeys: Pressed Char\('k'\) phys=KeyK mods=meta\+ " "Cmd+K, as Meta"
