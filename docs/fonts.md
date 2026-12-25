@@ -540,8 +540,11 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   consonants below the base in Bengali), and the presentation forms (each
   syllable on its own) and default ligatures are applied last (not
   `liga`, which HarfBuzz leaves off for these scripts), `init` on a vowel
-  sign drawn first at the start of a
-  word (Bengali's `কোথায়`). A font with `morx` (Malayalam MN, Devanagari MT,
+  sign drawn first at the start of a word (Bengali's `কোথায়`): after what is
+  no letter or mark, the glyph the syllable before ends with once
+  reordered, as HarfBuzz tells it, so after the dotted circle a vowel sign
+  with no consonant is drawn before too (`েকে`; stipple looked at the
+  character, the vowel sign). A font with `morx` (Malayalam MN, Devanagari MT,
   the Sangam MN and MN faces) puts the syllables in order itself (below).
 - Khmer is mapped to glyphs by stipple and shaped as HarfBuzz's Khmer
   shaper shapes it (`src/render/khmer.rs`): cut into syllables by its

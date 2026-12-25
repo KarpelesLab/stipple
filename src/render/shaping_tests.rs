@@ -14,7 +14,10 @@ fn words(v: &[u16]) -> Vec<u8> {
 /// A `GPOS` or `GSUB` table: `script`'s default language system with
 /// `features` (in tag order), each a lookup of one subtable, given as its
 /// type and flag.
-fn layout_table(script: &[u8; 4], features: &[(&[u8; 4], u16, u16, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn layout_table(
+    script: &[u8; 4],
+    features: &[(&[u8; 4], u16, u16, Vec<u8>)],
+) -> Vec<u8> {
     let n = features.len() as u16;
     let mut scripts = words(&[1]);
     scripts.extend_from_slice(script);
@@ -71,7 +74,7 @@ fn gdef() -> Vec<u8> {
 
 /// A font of two glyphs, each 800 of its 1000 units wide: `chars[0]`
 /// glyph 1 and `chars[1]` glyph 2, with `tables` added.
-fn font(chars: [char; 2], mut tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Font {
+pub(super) fn font(chars: [char; 2], mut tables: Vec<(&'static [u8; 4], Vec<u8>)>) -> Font {
     // Faces are cached by their size and leading bytes (their table
     // directory, and little of their `cmap`): a name of its own length for
     // each font, and a table of its own length that no other test's fonts
@@ -516,11 +519,11 @@ fn a_myanmar_kinzi_is_drawn_over_its_consonant() {
 }
 
 /// Single substitution: `from` becomes `to`.
-fn single_subst(from: u16, to: u16) -> Vec<u8> {
+pub(super) fn single_subst(from: u16, to: u16) -> Vec<u8> {
     words(&[2, 8, 1, to, 1, 1, from])
 }
 
-fn ids(font: &Font, text: &str) -> Vec<u16> {
+pub(super) fn ids(font: &Font, text: &str) -> Vec<u16> {
     font.shaped(text, 16.0).iter().map(|g| g.glyph_id).collect()
 }
 
@@ -611,7 +614,7 @@ fn apples_telugu_and_kannada_are_shaped_as_harfbuzz_shapes_them() {
 }
 
 /// Ligature substitution: `first` and `second` become `ligature`.
-fn ligature(first: u16, second: u16, ligature: u16) -> Vec<u8> {
+pub(super) fn ligature(first: u16, second: u16, ligature: u16) -> Vec<u8> {
     words(&[1, 18, 1, 8, 1, 4, ligature, 2, second, 1, 1, first])
 }
 

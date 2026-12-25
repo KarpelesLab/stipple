@@ -2867,29 +2867,13 @@ fn shape_indic(
             .unwrap_or(&chars[start]);
         let main = faces.first_with(*first).map(|(idx, _)| idx);
         // A word starts after what is no letter, mark or format character
-        // (HarfBuzz's test for `init`).
+        // (HarfBuzz's test for `init`, which `indic::shape` makes again of
+        // the glyph the syllable before ends with once reordered).
         let word_start = start
             .checked_sub(1)
             .map(|at| chars[at])
             .or(before)
-            .is_none_or(|c| {
-                use intl::unicode::GeneralCategory as Gc;
-                !matches!(
-                    intl::unicode::general_category(c),
-                    Gc::Format
-                        | Gc::Unassigned
-                        | Gc::PrivateUse
-                        | Gc::Surrogate
-                        | Gc::LowercaseLetter
-                        | Gc::ModifierLetter
-                        | Gc::OtherLetter
-                        | Gc::TitlecaseLetter
-                        | Gc::UppercaseLetter
-                        | Gc::SpacingMark
-                        | Gc::EnclosingMark
-                        | Gc::NonspacingMark
-                )
-            });
+            .is_none_or(|c| !in_word(c));
         for i in start..end {
             let c = chars[i];
             let (idx, gid) = main
@@ -2936,7 +2920,10 @@ fn shape_indic(
             let tables = Tables::of(font, &info, kind);
             let (shaped, last) = match khmer {
                 true => (khmer::shape(font, &tables, run), khmer::LAST),
-                false => (indic::shape(font, &tables, &info, run, script), indic::LAST),
+                false => (
+                    indic::shape(font, &tables, &info, run, script, &chars),
+                    indic::LAST,
+                ),
             };
             finish(
                 font, &shaped, last, &tables, &chars, &mapped, kind, size_px, face_idx, &info,
@@ -2946,6 +2933,27 @@ fn shape_indic(
         start = end;
     }
     Some(out)
+}
+
+/// Whether a word goes on after `c`: it is a letter, a mark or a format
+/// character (HarfBuzz's test for the Indic scripts' `init`).
+fn in_word(c: char) -> bool {
+    use intl::unicode::GeneralCategory as Gc;
+    matches!(
+        intl::unicode::general_category(c),
+        Gc::Format
+            | Gc::Unassigned
+            | Gc::PrivateUse
+            | Gc::Surrogate
+            | Gc::LowercaseLetter
+            | Gc::ModifierLetter
+            | Gc::OtherLetter
+            | Gc::TitlecaseLetter
+            | Gc::UppercaseLetter
+            | Gc::SpacingMark
+            | Gc::EnclosingMark
+            | Gc::NonspacingMark
+    )
 }
 
 struct Sequence {

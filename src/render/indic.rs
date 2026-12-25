@@ -514,13 +514,15 @@ fn is_halant(g: &Glyph) -> bool {
 
 /// The glyphs of `glyphs` substituted for a run of an Indic script in
 /// `font` (`glyphs` carrying each character's [props] and syllable, see
-/// [`syllables`]), all but the [`LAST`] features.
+/// [`syllables`]; `chars` the characters they come from), all but the
+/// [`LAST`] features.
 pub(super) fn shape(
     font: &oxideav_ttf::Font<'_>,
     tables: &Tables,
     info: &FaceShaping,
     mut glyphs: Vec<Glyph>,
     script: Script,
+    chars: &[char],
 ) -> Vec<Glyph> {
     let Some(config) = config(script) else {
         return glyphs;
@@ -575,7 +577,19 @@ pub(super) fn shape(
     for feature in BASIC {
         glyphs = stage(glyphs, std::slice::from_ref(feature));
     }
-    for_each_syllable(&mut glyphs, |syllable| final_reordering(syllable, &plan));
+    // A syllable starts a word after a glyph of no letter or mark (a
+    // dotted circle the syllable before was reordered to end with), as
+    // HarfBuzz tells; the first one where its character does.
+    let mut after = None;
+    for_each_syllable(&mut glyphs, |syllable| {
+        if let Some(letter) = after {
+            syllable.iter_mut().for_each(|g| g.word_start = !letter);
+        }
+        final_reordering(syllable, &plan);
+        after = syllable
+            .last()
+            .map(|g| super::in_word(chars[g.from as usize]));
+    });
     match PRESENTATION.iter().any(|(f, _)| has(f)) {
         true => each_syllable(font, &glyphs, tag, PRESENTATION),
         false => glyphs,
@@ -1241,5 +1255,17 @@ mod tests {
         assert_eq!(props('\u{940}'), (M, AFTER_SUB), "Devanagari II");
         assert_eq!(props('\u{9BE}'), (M, AFTER_POST), "Bengali AA");
         assert_eq!(props('\u{D4E}').0, REPHA, "Malayalam DOT REPH");
+    }
+
+    /// A vowel sign drawn first takes its `init` form (glyph 0 here) after
+    /// a dotted circle, as HarfBuzz tells a word's start from the glyph the
+    /// syllable before ends with once reordered: a vowel sign with no
+    /// consonant is drawn before its circle.
+    #[test]
+    fn a_vowel_sign_after_a_dotted_circle_starts_a_word() {
+        use crate::render::shaping::tests::{font, ids, layout_table, single_subst};
+        let gsub = layout_table(b"bng2", &[(b"init", 1, 0, single_subst(2, 0))]);
+        let beng = font(['\u{25CC}', '\u{9C7}'], vec![(b"GSUB", gsub)]);
+        assert_eq!(ids(&beng, "\u{9C7}\u{995}\u{9C7}"), [0, 1, 0, 0]);
     }
 }
