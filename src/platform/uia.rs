@@ -107,6 +107,9 @@ const E_POINTER: Hresult = 0x8000_4003_u32 as i32;
 const E_INVALIDARG: Hresult = 0x8007_0057_u32 as i32;
 /// `UIA_E_INVALIDOPERATION`: the call doesn't apply to this element now.
 const UIA_E_INVALIDOPERATION: Hresult = 0x8013_1509_u32 as i32;
+/// `UIA_E_ELEMENTNOTAVAILABLE`: the element's node is gone (what a client
+/// holding an element from an earlier tree gets for an action on it).
+const UIA_E_ELEMENTNOTAVAILABLE: Hresult = 0x8004_0201_u32 as i32;
 const UIA_ControlTypePropertyId: i32 = 30003;
 const UIA_NamePropertyId: i32 = 30005;
 // What Narrator and NVDA read after an edit control's name and value: an
@@ -383,7 +386,10 @@ struct Provider {
     /// [`hint`](A11yNode::hint); `None` when it has none.
     help_text: Option<Vec<u16>>,
     control_type: i32,
-    runtime_id: i32,
+    /// Who its node is (see `access::identity`): its runtime id, the same
+    /// for the node's provider in every tree while the node lives, and what
+    /// an action on it acts on in the window's current tree.
+    identity: u64,
     /// Logical `(x, y, width, height)` in the window's client area.
     bounds: (f64, f64, f64, f64),
     /// The window the tree is in, or null (a tree outside any window).
@@ -414,6 +420,25 @@ struct Provider {
 /// `p` is a provider of a live tree.
 unsafe fn node_of<'a>(p: *const Provider) -> Option<&'a A11yNode> {
     unsafe { (*(*p).root).source.as_deref()?.at_path(&(*p).path) }
+}
+
+/// The window's current tree (the one handed over last, which a client
+/// holding a provider of an earlier one doesn't see) and the path of `p`'s
+/// node in it, found by its identity: what an action on `p` acts on,
+/// wherever its node is now (rows may have come in above it since the
+/// client read it). `None` when the node is gone: the action fails
+/// (`UIA_E_ELEMENTNOTAVAILABLE`) rather than reaching the node now in its
+/// place.
+///
+/// # Safety
+/// `p` is a provider of a tree that is still alive.
+unsafe fn live_node<'a>(p: *const Provider) -> Option<(&'a A11yNode, Vec<usize>)> {
+    unsafe {
+        let root = live_root((*p).root);
+        let tree = (*root).source.as_deref()?;
+        let path = tree.path_of((*p).identity)?;
+        Some((tree, path))
+    }
 }
 
 fn control_type(role: A11yRole) -> i32 {
@@ -787,16 +812,24 @@ unsafe extern "system" fn invoke(this: *mut c_void) -> Hresult {
         if hwnd.is_null() {
             return E_FAIL;
         }
+        // Where its node is in the window's current tree (gone: nothing to
+        // press).
+        let Some((tree, path)) = live_node(p) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         // Scrolled out of view: the scroll that brings it back, then the
         // click where it lands (see `access::reveal`).
-        if relations::needs_reveal(p)
-            && let Some(events) = relations::activate_events(p)
+        if tree.scroll_into_view_events(&path).is_some()
+            && let Some(events) = tree.activate_events(&path)
         {
             patterns::deliver(p, events);
             return S_OK;
         }
+        let Some(node) = tree.at_path(&path) else {
+            return UIA_E_ELEMENTNOTAVAILABLE;
+        };
         let scale = window_scale(hwnd);
-        let (x, y, w, h) = (*p).bounds;
+        let (x, y, w, h) = node.bounds;
         let cx = ((x + w / 2.0) * scale).round() as i32;
         let cy = ((y + h / 2.0) * scale).round() as i32;
         let lp = (((cy as u32 & 0xFFFF) << 16) | (cx as u32 & 0xFFFF)) as isize;
@@ -1007,9 +1040,23 @@ unsafe fn sibling(p: *mut Provider, offset: isize) -> *mut Provider {
     }
 }
 
+/// `p`'s runtime id: `[UiaAppendRuntimeId, high, low]`, the halves of its
+/// node's identity (UIA prepends the host's runtime id, so it need only be
+/// unique within our fragment).
+///
+/// # Safety
+/// `p` is a live provider.
+unsafe fn runtime_id(p: *const Provider) -> [i32; 3] {
+    let id = unsafe { (*p).identity };
+    [
+        UiaAppendRuntimeId,
+        (id >> 32) as u32 as i32,
+        id as u32 as i32,
+    ]
+}
+
 unsafe extern "system" fn get_runtime_id(this: *mut c_void, ret: *mut *mut c_void) -> Hresult {
-    // A 2-element SAFEARRAY<i4>: [UiaAppendRuntimeId, our unique id] — UIA prepends
-    // the host runtime id, so this need only be unique within our fragment.
+    // A SAFEARRAY<i4> of `runtime_id`.
     unsafe {
         let p = fragment_owner(this);
         // A hosted root takes its window's runtime id.
@@ -1017,14 +1064,15 @@ unsafe extern "system" fn get_runtime_id(this: *mut c_void, ret: *mut *mut c_voi
             *ret = core::ptr::null_mut();
             return S_OK;
         }
-        let sa = SafeArrayCreateVector(VT_I4, 0, 2);
+        // Its node's identity, in two halves: the same element in every
+        // tree while the node lives (see `access::identity`).
+        let parts = runtime_id(p);
+        let sa = SafeArrayCreateVector(VT_I4, 0, parts.len() as u32);
         if !sa.is_null() {
-            let mut idx: i32 = 0;
-            let v0 = UiaAppendRuntimeId;
-            SafeArrayPutElement(sa, &idx, &v0 as *const i32 as *const c_void);
-            idx = 1;
-            let v1 = (*p).runtime_id;
-            SafeArrayPutElement(sa, &idx, &v1 as *const i32 as *const c_void);
+            for (i, v) in parts.iter().enumerate() {
+                let idx = i as i32;
+                SafeArrayPutElement(sa, &idx, v as *const i32 as *const c_void);
+            }
         }
         *ret = sa;
     }
@@ -1249,6 +1297,14 @@ impl UiaTree {
         }
         walk(root, None, 0, &mut flat);
 
+        // Each node's identity, from its parent's for a node built without one.
+        let mut identities: Vec<u64> = Vec::with_capacity(flat.len());
+        for (n, parent, sib) in &flat {
+            identities.push(match parent {
+                Some(pi) => crate::platform::access::identity::of_child(identities[*pi], *sib, n),
+                None => n.root_identity(),
+            });
+        }
         // Fill the Vec once (so its buffer never reallocates), then link by raw
         // pointer into that stable buffer.
         // Each node's path, and whether a scroll container is above it.
@@ -1302,7 +1358,7 @@ impl UiaTree {
                     } else {
                         control_type(n.role)
                     },
-                    runtime_id: i as i32 + 1,
+                    identity: identities[i],
                     bounds: n.bounds,
                     hwnd,
                     invokable: invokable(n.role),

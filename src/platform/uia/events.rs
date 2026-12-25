@@ -146,8 +146,14 @@ pub(crate) unsafe fn raise_planned(planned: PlannedEvents) {
                     free(&b);
                 }
                 UiaEvent::ChildrenInvalidated { .. } => {
-                    let mut id = [UiaAppendRuntimeId, (*p).runtime_id];
-                    UiaRaiseStructureChangedEvent(simple, ChildrenInvalidated, id.as_mut_ptr(), 2);
+                    let mut id = runtime_id(p);
+                    let len = id.len() as i32;
+                    UiaRaiseStructureChangedEvent(
+                        simple,
+                        ChildrenInvalidated,
+                        id.as_mut_ptr(),
+                        len,
+                    );
                 }
                 UiaEvent::ElementSelected { .. } => {
                     UiaRaiseAutomationEvent(simple, UIA_SelectionItem_ElementSelectedEventId);

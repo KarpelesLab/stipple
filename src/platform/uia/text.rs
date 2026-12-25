@@ -628,13 +628,19 @@ unsafe extern "system" fn select(this: *mut c_void) -> Hresult {
             return E_FAIL;
         };
         let (_, (s, e)) = span(r);
-        match n.select_events(logic::byte_at(n, s), logic::byte_at(n, e)) {
-            Some(events) => {
-                deliver(r.provider, events);
-                S_OK
+        let (anchor, caret) = (logic::byte_at(n, s), logic::byte_at(n, e));
+        // The span of the text the client read, selected in the field
+        // where it is now (see `live_node`).
+        let provider = r.provider;
+        super::patterns::with_live(provider, |_, _, live| {
+            match live.select_events(anchor, caret) {
+                Some(events) => {
+                    deliver(provider, events);
+                    S_OK
+                }
+                None => UIA_E_INVALIDOPERATION,
             }
-            None => UIA_E_INVALIDOPERATION,
-        }
+        })
     }
 }
 

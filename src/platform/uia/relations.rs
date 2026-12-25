@@ -90,23 +90,13 @@ pub(super) unsafe fn property(p: *const Provider, id: i32, v: &mut Variant) -> b
     }
 }
 
-/// The events of a click on `p`'s node, brought into view first in the
-/// scroll containers around it.
+/// The events of a click on `p`'s node where it is in the window's current
+/// tree (see `live_node`), brought into view first in the scroll
+/// containers around it; `None` when the node is gone.
 pub(super) unsafe fn activate_events(p: *const Provider) -> Option<Vec<Event>> {
     unsafe {
-        let root = (*(*p).root).source.as_deref()?;
-        root.activate_events(&(*p).path)
-    }
-}
-
-/// Whether `p`'s node needs scrolling into view before a click lands on it.
-pub(super) unsafe fn needs_reveal(p: *const Provider) -> bool {
-    unsafe {
-        (*(*p).root)
-            .source
-            .as_deref()
-            .and_then(|root| root.scroll_into_view_events(&(*p).path))
-            .is_some()
+        let (root, path) = live_node(p)?;
+        root.activate_events(&path)
     }
 }
 
@@ -264,7 +254,9 @@ fn selftest(positions: bool) -> Result<(), String> {
         // where it then is.
         let far = find(UIA_ButtonControlTypeId, "Row 5")?;
         let p = fragment_owner(far);
-        check(needs_reveal(p), "'Row 5' is out of view")?;
+        let out_of_view =
+            live_node(p).is_some_and(|(root, path)| root.scroll_into_view_events(&path).is_some());
+        check(out_of_view, "'Row 5' is out of view")?;
         let events = activate_events(p).unwrap_or_default();
         let wheel = events.iter().any(|e| matches!(e, Event::Scroll { .. }));
         let click = events.iter().rev().find_map(|e| match e {

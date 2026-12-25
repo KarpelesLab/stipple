@@ -681,10 +681,15 @@ pub(crate) enum UiaEvent {
 /// place), then a notification for each alert (toast) that appeared.
 pub(crate) fn events(old: &A11yNode, new: &A11yNode) -> Vec<UiaEvent> {
     let mut out = Vec::new();
-    let node = |t: &A11yNode, p: &[usize]| t.at_path(p).cloned();
+    // A change's path is in `new`; the node it was is the one of its
+    // identity in `old`, wherever it was.
+    let was = |p: &[usize]| {
+        let at = old.path_of(new.identity_at(p)?)?;
+        old.at_path(&at).cloned()
+    };
     for change in changes(old, new) {
         let prop = |path: &Vec<usize>, property, f: &dyn Fn(&A11yNode, &A11yNode) -> Val| {
-            let (a, b) = (node(old, path)?, node(new, path)?);
+            let (a, b) = (was(path)?, new.at_path(path).cloned()?);
             Some(UiaEvent::Property {
                 path: path.clone(),
                 property,
@@ -1288,5 +1293,43 @@ mod tests {
             ..leaf(A11yRole::Text, "abc")
         };
         assert_eq!(format_bounds(&one), vec![0, 3]);
+    }
+
+    #[test]
+    fn a_row_arriving_above_others_invalidates_its_list_and_nothing_else() {
+        let row = |identity, name: &str, on| A11yNode {
+            identity,
+            checked: Some(on),
+            ..leaf(A11yRole::CheckBox, name)
+        };
+        let list = |rows| A11yNode {
+            children: vec![A11yNode {
+                identity: 5,
+                children: rows,
+                ..leaf(A11yRole::List, "")
+            }],
+            ..leaf(A11yRole::Window, "")
+        };
+        let old = list(vec![row(10, "Bold", false), row(11, "Wrap", true)]);
+        let new = list(vec![
+            row(12, "Mono", true),
+            row(10, "Bold", false),
+            row(11, "Wrap", true),
+        ]);
+        // By place, both rows would have been renamed and toggled.
+        assert_eq!(
+            events(&old, &new),
+            vec![UiaEvent::ChildrenInvalidated { path: vec![0] }]
+        );
+        // A moved row that toggled: its own old state, where it is now.
+        let mut toggled = new.clone();
+        toggled.children[0].children[2].checked = Some(false);
+        let found = events(&old, &toggled);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(matches!(
+            &found[1],
+            UiaEvent::Property { path, property: TOGGLE_STATE, old: Val::I4(1), new: Val::I4(0) }
+                if path == &[0, 2]
+        ));
     }
 }

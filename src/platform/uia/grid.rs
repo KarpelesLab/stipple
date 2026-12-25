@@ -266,25 +266,25 @@ iface!(
 unsafe extern "system" fn range_set_value(this: *mut c_void, value: f64) -> Hresult {
     unsafe {
         let p = range_owner(this);
-        let Some(n) = node_of(p) else {
-            return E_FAIL;
-        };
-        let Some(r) = n.range else {
-            return E_FAIL;
-        };
-        if !n.range_settable() {
-            return UIA_E_INVALIDOPERATION;
-        }
-        if !value.is_finite() || value < r.min || value > r.max {
-            return E_INVALIDARG;
-        }
-        match n.set_range_events(value) {
-            Some(events) => {
-                deliver(p, events);
-                S_OK
+        // Its node where it is now (see `live_node`).
+        super::patterns::with_live(p, |_, _, n| {
+            let Some(r) = n.range else {
+                return E_FAIL;
+            };
+            if !n.range_settable() {
+                return UIA_E_INVALIDOPERATION;
             }
-            None => UIA_E_INVALIDOPERATION,
-        }
+            if !value.is_finite() || value < r.min || value > r.max {
+                return E_INVALIDARG;
+            }
+            match n.set_range_events(value) {
+                Some(events) => {
+                    deliver(p, events);
+                    S_OK
+                }
+                None => UIA_E_INVALIDOPERATION,
+            }
+        })
     }
 }
 

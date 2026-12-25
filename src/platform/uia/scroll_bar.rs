@@ -116,16 +116,19 @@ iface!(
 unsafe extern "system" fn set_value(this: *mut c_void, value: f64) -> Hresult {
     unsafe {
         let p = range_owner(this);
-        let Some((n, s)) = bar_of(p) else {
-            return E_FAIL;
-        };
         if !value.is_finite() {
             return E_INVALIDARG;
         }
-        if let Some(events) = n.scroll_by_events(s.to(value)) {
-            deliver(p, events);
-        }
-        S_OK
+        // The bar where it is now (see `live_node`).
+        super::patterns::with_live(p, |_, _, n| {
+            let Some(s) = n.scroll_bar else {
+                return E_FAIL;
+            };
+            if let Some(events) = n.scroll_by_events(s.to(value)) {
+                deliver(p, events);
+            }
+            S_OK
+        })
     }
 }
 

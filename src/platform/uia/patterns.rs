@@ -232,12 +232,30 @@ unsafe fn with_node(p: *mut Provider, f: impl FnOnce(&A11yNode) -> Hresult) -> H
     }
 }
 
-/// Click `p`'s node.
+/// Act on `p`'s node as it is in the window's current tree (`f` gets the
+/// tree, the node's path in it and the node; see `live_node`), or fail
+/// with `UIA_E_ELEMENTNOTAVAILABLE` when the node is gone.
+pub(super) unsafe fn with_live(
+    p: *const Provider,
+    f: impl FnOnce(&A11yNode, &[usize], &A11yNode) -> Hresult,
+) -> Hresult {
+    let Some((root, path)) = (unsafe { live_node(p) }) else {
+        return UIA_E_ELEMENTNOTAVAILABLE;
+    };
+    match root.at_path(&path) {
+        Some(n) => f(root, &path, n),
+        None => UIA_E_ELEMENTNOTAVAILABLE,
+    }
+}
+
+/// Click `p`'s node, where it is now.
 unsafe fn click(p: *mut Provider) -> Hresult {
     unsafe {
-        with_node(p, |n| {
+        with_live(p, |root, path, n| {
             // Brought into view first (see `access::reveal`).
-            let events = super::relations::activate_events(p).unwrap_or_else(|| n.click_events());
+            let events = root
+                .activate_events(path)
+                .unwrap_or_else(|| n.click_events());
             deliver(p, events);
             S_OK
         })
@@ -272,7 +290,7 @@ unsafe extern "system" fn set_value(this: *mut c_void, value: *const u16) -> Hre
     unsafe {
         let p = value_owner(this);
         let text = bstr_to_string(value);
-        with_node(p, |n| {
+        with_live(p, |_, _, n| {
             deliver(p, n.set_text_events(&text));
             S_OK
         })
@@ -464,7 +482,11 @@ iface!(
 unsafe extern "system" fn select_item(this: *mut c_void) -> Hresult {
     unsafe {
         let p = item_owner(this);
-        if node_of(p).is_some_and(|n| n.selected || n.checked == Some(true)) {
+        let on = live_node(p).and_then(|(root, path)| {
+            let n = root.at_path(&path)?;
+            Some(n.selected || n.checked == Some(true))
+        });
+        if on == Some(true) {
             return S_OK;
         }
         click(p)
@@ -553,7 +575,7 @@ unsafe fn set_expanded(this: *mut c_void, open: bool) -> Hresult {
     use crate::platform::event::{ButtonState, KeyCode, Modifiers};
     unsafe {
         let p = expand_owner(this);
-        with_node(p, |n| {
+        with_live(p, |root, path, n| {
             let state = logic::expand_state(n);
             if state == 3 {
                 return UIA_E_INVALIDOPERATION;
@@ -561,8 +583,9 @@ unsafe fn set_expanded(this: *mut c_void, open: bool) -> Hresult {
             if (state == 1) == open {
                 return S_OK;
             }
-            let mut events =
-                super::relations::activate_events(p).unwrap_or_else(|| n.click_events());
+            let mut events = root
+                .activate_events(path)
+                .unwrap_or_else(|| n.click_events());
             if n.role == A11yRole::TreeItem {
                 let code = if open {
                     KeyCode::ArrowRight
@@ -653,12 +676,26 @@ unsafe fn with_scroll(
     }
 }
 
+/// Run `f` on `p`'s node and its scroll state as they are in the window's
+/// current tree (see [`with_live`]).
+unsafe fn with_live_scroll(
+    p: *mut Provider,
+    f: impl FnOnce(&A11yNode, &crate::platform::access::A11yScroll) -> Hresult,
+) -> Hresult {
+    unsafe {
+        with_live(p, |_, _, n| match &n.scroll {
+            Some(s) => f(n, s),
+            None => E_FAIL,
+        })
+    }
+}
+
 /// `Scroll(horizontal, vertical)`: a page or a line along the container's
 /// axis, as a wheel moves it.
 unsafe extern "system" fn scroll(this: *mut c_void, horizontal: i32, vertical: i32) -> Hresult {
     unsafe {
         let p = scroll_owner(this);
-        with_scroll(p, |n, s| {
+        with_live_scroll(p, |n, s| {
             if let Some(events) = n.scroll_by_events(logic::scroll_request(s, horizontal, vertical))
             {
                 deliver(p, events);
@@ -676,7 +713,7 @@ unsafe extern "system" fn set_scroll_percent(
 ) -> Hresult {
     unsafe {
         let p = scroll_owner(this);
-        with_scroll(p, |n, s| {
+        with_live_scroll(p, |n, s| {
             if let Some(events) = logic::scroll_target(s, horizontal, vertical)
                 .and_then(|f| n.scroll_to_fraction_events(f))
             {
@@ -770,14 +807,13 @@ iface!(
 unsafe extern "system" fn scroll_into_view(this: *mut c_void) -> Hresult {
     unsafe {
         let p = scroll_item_owner(this);
-        let Some(root) = (*(*p).root).source.as_deref() else {
-            return E_FAIL;
-        };
-        if let Some(events) = root.scroll_into_view_events(&(*p).path) {
-            deliver(p, events);
-        }
+        with_live(p, |root, path, _| {
+            if let Some(events) = root.scroll_into_view_events(path) {
+                deliver(p, events);
+            }
+            S_OK
+        })
     }
-    S_OK
 }
 
 pub(super) static SCROLL_ITEM_VTBL: ScrollItemVtbl = ScrollItemVtbl {
