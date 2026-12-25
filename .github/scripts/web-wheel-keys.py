@@ -4,7 +4,7 @@
     python3 .github/scripts/web-wheel-keys.py SITE [--chrome PATH] [--out DIR]
 
 SITE is the generated site (tools/site/build.py site) with the scrolldemo,
-tabledemo, rawkeys and clipboarddemo modules. The script serves it, starts
+tabledemo, rawkeys, clipboarddemo and menudemo modules. The script serves it, starts
 headless Chrome with its DevTools port, and drives each example's page
 (examples/NAME.html?embed, the viewport the example's size) through the
 DevTools protocol: Input.dispatchMouseEvent (mouseWheel) and
@@ -35,6 +35,27 @@ read the app's log, which a wasm module has no stdout for:
   Ctrl+C, End, Ctrl+V doubles the field through the browser's own clipboard
   commands (copy and paste events, the clipboard the headless browser keeps),
   which ride along with the keys as puppeteer sends them (see COMMANDS).
+- altgr: AltGr+Q on a German Windows keyboard as Chrome reports it (Ctrl+Alt
+  held, key "@", with its text) types one "@" into the field: the page
+  keeps it from the hidden textarea, whose input event would type it again.
+
+Those run as on Linux, whatever the host: the browser says its platform is
+Linux (Emulation.setUserAgentOverride). Then the same pages again as in a
+browser on a Mac, with the user agent, navigator.platform ("MacIntel") and
+the client hints' platform ("macOS") a Mac's Chrome gives, so web/stipple.js
+tells the module its host is an Apple one and the keyboard follows macOS's
+conventions:
+
+- mac-rawkeys: the menu's Shortcut::cmd('t') is Cmd+T there, which never
+  reaches the raw-keys element, while Ctrl+T, another key on a Mac, does.
+- mac-menus: in menudemo, Cmd+D runs Edit > Add Item (the status line, read
+  from the overlay, says so) and Ctrl+D adds nothing. The overlay doesn't
+  carry the menu's shortcut labels, so the Edit menu's ⌘D is in a
+  screenshot (web-mac-menu.png), not checked.
+- mac-clipboard: Cmd+A selects all, which typing replaces; Cmd+A, Cmd+C,
+  End, Cmd+V doubles the field (with the browser's selectAll, copy and paste
+  commands, see MAC_COMMANDS); Option+Left moves back a word, Cmd+Right to
+  the end of the line.
 
 Screenshots go to OUT (default visual_output). Exits non-zero, printing
 ::error:: lines, when a check fails. Standard library only.
@@ -191,12 +212,43 @@ NAMED = {
 # commands everywhere (the commands replace the key bindings, they don't add
 # to them).
 COMMANDS = {("ctrl", "c"): "copy", ("ctrl", "v"): "paste"}
+# And a Mac's: Cmd with A, C and V (a Mac's Ctrl+C is no copy).
+MAC_COMMANDS = {("meta", "a"): "selectAll", ("meta", "c"): "copy", ("meta", "v"): "paste"}
+
+# What the browser says it runs on (Emulation.setUserAgentOverride): the user
+# agent, navigator.platform, and the client hints' platform
+# (navigator.userAgentData.platform), which web/stipple.js reads. VERSION is
+# the browser's major version.
+HOSTS = {
+    "linux": ("X11; Linux x86_64", "Linux x86_64", "Linux", "", "x86"),
+    "mac": ("Macintosh; Intel Mac OS X 10_15_7", "MacIntel", "macOS", "14.0.0", "arm"),
+}
 
 
 class Page:
     def __init__(self, devtools, base):
         self.dt = devtools
         self.base = base
+        self.commands = COMMANDS
+        product = devtools.call("Browser.getVersion").get("product", "")
+        self.version = product.split("/")[-1].split(".")[0] or "120"
+
+    def host(self, name):
+        """Browse as on `name` (see HOSTS) from the next page on, with its
+        editing commands."""
+        ua, platform, hint, hint_version, arch = HOSTS[name]
+        v = self.version
+        self.dt.call(
+            "Emulation.setUserAgentOverride",
+            userAgent=f"Mozilla/5.0 ({ua}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{v}.0.0.0 Safari/537.36",
+            platform=platform,
+            userAgentMetadata={
+                "brands": [{"brand": "Chromium", "version": v}, {"brand": "Google Chrome", "version": v}],
+                "platform": hint, "platformVersion": hint_version, "architecture": arch,
+                "model": "", "mobile": False,
+            },
+        )
+        self.commands = MAC_COMMANDS if name == "mac" else COMMANDS
 
     def open(self, name, size):
         w, h = size
@@ -264,7 +316,7 @@ class Page:
                 "windowsVirtualKeyCode": vk, "modifiers": held}
         if text:
             down["text"] = down["unmodifiedText"] = text
-        command = next((c for (m, k), c in COMMANDS.items() if m in mods and k == name), None)
+        command = next((c for (m, k), c in self.commands.items() if m in mods and k == name), None)
         if command:
             down["commands"] = [command]
         self.dt.call("Input.dispatchKeyEvent", **down)
@@ -465,22 +517,28 @@ def table(page, out, c):
             f"the sideways bar's value: {start} -> {end}")
 
 
+def rawkeys_line(page, key, mods, held_keys=False):
+    """The raw-keys terminal's first line after `key` with `mods`, then q.
+    The terminal keeps its last five presses (MODS+KEY: `ctrl+Char('d')`),
+    and the overlay names it by the first: so each key goes to a freshly
+    loaded page, after the Tab that focuses the element, with its modifiers
+    held (as the key event's flags, or `held_keys`: pressed as keys too)."""
+    page.open("rawkeys", (800, 440))
+    page.dt.eval("document.querySelector('canvas').focus()")
+    time.sleep(0.3)
+    page.key("Tab")  # focus the element (no raw handler yet)
+    page.key(key, *mods, press_modifiers=held_keys)
+    page.key("q")
+    time.sleep(0.3)
+    return (page.overlay("textbox") or [None])[0]
+
+
 def rawkeys(page, out, c):
-    """interaction-x11's raw keys. The terminal keeps its last five presses
-    (MODS+KEY: `ctrl+Char('d')`), and the overlay names it by the first: so
-    each key goes to a freshly loaded page, after the Tab that focuses the
-    element, with its modifiers held (as the key event's flags; the
-    modifier key's own press is checked once, first)."""
+    """interaction-x11's raw keys (the modifier key's own press is checked
+    once, first)."""
 
     def first_line(key, mods, held_keys):
-        page.open("rawkeys", (800, 440))
-        page.dt.eval("document.querySelector('canvas').focus()")
-        time.sleep(0.3)
-        page.key("Tab")  # focus the element (no raw handler yet)
-        page.key(key, *mods, press_modifiers=held_keys)
-        page.key("q")
-        time.sleep(0.3)
-        return (page.overlay("textbox") or [None])[0]
+        return rawkeys_line(page, key, mods, held_keys)
 
     line = first_line("d", ("ctrl",), True)
     c.check("rawkeys Control", line == "ctrl+Control", f"pressing Control first: {line!r}")
@@ -536,7 +594,110 @@ def clipboard(page, out, c):
     c.check("copy-paste-frame", changed > 60, f"{changed} pixels changed by the paste")
 
 
-TESTS = {"scroll": scroll, "table": table, "rawkeys": rawkeys, "clipboard": clipboard}
+def altgr(page, out, c):
+    """clipboarddemo's field: AltGr's text, typed once."""
+    page.open("clipboarddemo", (640, 240))
+    page.dt.eval("document.querySelector('canvas').focus()")
+    time.sleep(0.3)
+    page.key("Tab")
+    time.sleep(0.3)
+    page.key("End")
+    call = page.dt.call
+    call("Input.dispatchKeyEvent", type="rawKeyDown", key="Control", code="ControlLeft",
+         windowsVirtualKeyCode=17, modifiers=2, location=1)
+    call("Input.dispatchKeyEvent", type="rawKeyDown", key="Alt", code="AltRight",
+         windowsVirtualKeyCode=18, modifiers=3, location=2)
+    call("Input.dispatchKeyEvent", type="keyDown", key="@", code="KeyQ", windowsVirtualKeyCode=81,
+         modifiers=3, text="@", unmodifiedText="q")
+    call("Input.dispatchKeyEvent", type="keyUp", key="@", code="KeyQ", windowsVirtualKeyCode=81, modifiers=3)
+    call("Input.dispatchKeyEvent", type="keyUp", key="Alt", code="AltRight",
+         windowsVirtualKeyCode=18, modifiers=2, location=2)
+    call("Input.dispatchKeyEvent", type="keyUp", key="Control", code="ControlLeft",
+         windowsVirtualKeyCode=17, modifiers=0, location=1)
+    time.sleep(0.5)
+    field = (page.overlay("textbox") or [None])[0]
+    c.check("altgr", field == "Clip@", f"End, AltGr+Q: {field!r}")
+
+
+def mac_rawkeys(page, out, c):
+    """A Mac's browser: the menu's ⌘T is Cmd+T, which runs its command and
+    never reaches the element; Ctrl+T, another key there, does."""
+    line = rawkeys_line(page, "t", ("meta",))
+    c.check("mac rawkeys menu shortcut", line == "Char('q')", f"after Cmd+T, q: {line!r}")
+    line = rawkeys_line(page, "t", ("ctrl",))
+    c.check("mac rawkeys ctrl+t", line == "ctrl+Char('t')", f"the terminal's first line after Ctrl+T: {line!r}")
+    page.snap("web-mac-rawkeys", out)
+
+
+def mac_menus(page, out, c):
+    """menudemo in a Mac's browser: Cmd+D is Edit > Add Item, Ctrl+D nothing.
+    Its status line (`Ready — 0 items, saved`) says what ran."""
+    page.open("menudemo", (640, 420))
+    page.dt.eval("document.querySelector('canvas').focus()")
+    time.sleep(0.3)
+
+    def status():
+        return next((t for t in page.overlay("text") or [] if " items, " in t), None)
+
+    before = status()
+    page.key("d", "meta")
+    time.sleep(0.3)
+    after = status()
+    c.check("mac menu shortcut", bool(after) and after.startswith("Added item 1"), f"Cmd+D: {before!r} -> {after!r}")
+    page.key("d", "ctrl")
+    time.sleep(0.3)
+    c.check("mac menu ctrl", status() == after, f"Ctrl+D: {after!r} -> {status()!r}")
+    # The Edit menu, open: its shortcuts read ⌘D, ⌦, ⌘⌦ and ⌘C (by eye).
+    page.click(72, 14)
+    time.sleep(0.5)
+    page.snap("web-mac-menu", out)
+
+
+def mac_clipboard(page, out, c):
+    """clipboarddemo's field in a Mac's browser, with Cmd for Ctrl."""
+    page.open("clipboarddemo", (640, 240))
+    page.dt.eval("document.querySelector('canvas').focus()")
+    time.sleep(0.3)
+    page.key("Tab")
+    time.sleep(0.3)
+    field = lambda: (page.overlay("textbox") or [None])[0]  # noqa: E731
+    c.check("mac field-focus", field() == "Clip", f"the field holds {field()!r}")
+    page.key("a", "meta")
+    page.type("Yy")
+    time.sleep(0.3)
+    c.check("mac cmd-a", field() == "Yy", f"Cmd+A, Yy: {field()!r}")
+    page.key("a", "meta")
+    page.type("Clip")
+    page.key("a", "meta")
+    page.key("c", "meta")
+    time.sleep(0.3)
+    page.key("End")
+    page.key("v", "meta")
+    time.sleep(0.5)
+    c.check("mac copy-paste", field() == "ClipClip", f"Cmd+A, Clip, Cmd+A, Cmd+C, End, Cmd+V: {field()!r}")
+    # Option moves by word (off a Mac, Alt+Left is a plain Left), and
+    # Cmd+Right goes to the end of the line (off a Mac, one character).
+    page.key("ArrowLeft", "alt")
+    page.type("W")
+    time.sleep(0.3)
+    c.check("mac option-left", field() == "WClipClip", f"Option+Left, W: {field()!r}")
+    page.key("ArrowRight", "meta")
+    page.type("Z")
+    time.sleep(0.3)
+    c.check("mac cmd-right", field() == "WClipClipZ", f"Cmd+Right, Z: {field()!r}")
+    page.snap("web-mac-clip", out)
+
+
+TESTS = {
+    "scroll": scroll,
+    "table": table,
+    "rawkeys": rawkeys,
+    "clipboard": clipboard,
+    "altgr": altgr,
+    "mac-rawkeys": mac_rawkeys,
+    "mac-menus": mac_menus,
+    "mac-clipboard": mac_clipboard,
+}
 
 
 # ---- The browser and the server ----------------------------------------------
@@ -610,6 +771,7 @@ def main():
         for name in (a.only.split(",") if a.only else TESTS):
             print(f"--- {name}", flush=True)
             try:
+                page.host("mac" if name.startswith("mac-") else "linux")
                 TESTS[name](page, a.out, c)
             except Exception as e:  # one example failing to run fails its checks
                 c.check(name, False, f"{type(e).__name__}: {e}")
