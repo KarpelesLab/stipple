@@ -237,7 +237,12 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
 Under sway, a further step (required) has `wtype` hold Shift: Shift+Tab and
 Ctrl+Shift+T reach the raw-keys element while Ctrl+T stays the menu's, and
 Shift+Left, Shift+Home and Ctrl+A select in the field
-([`wheel-keys-wayland.sh`](../.github/scripts/wheel-keys-wayland.sh)). "On
+([`wheel-keys-wayland.sh`](../.github/scripts/wheel-keys-wayland.sh)). Under
+Mutter and KWin (required) the same keys come through each compositor's
+remote-desktop input (Mutter's `org.gnome.Mutter.RemoteDesktop`, KWin's
+libei socket), as evdev key codes in the compositor's own keymap, so the
+physical keys are checked too (`Tab`, `KeyT`)
+([`wheel-keys-desktop.sh`](../.github/scripts/wheel-keys-desktop.sh)). "On
 trial" steps run with `continue-on-error` until they've passed on a runner.
 iOS and Android are build-checked, with their pure mapping code unit-tested
 on Linux.

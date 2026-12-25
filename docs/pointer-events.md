@@ -371,7 +371,22 @@ those checks:
   X11; then it is destroyed and another made, as a mouse unplugged and
   plugged back in, and the wheel must reach the app again.
   [`wheel-keys-wayland.sh`](../.github/scripts/wheel-keys-wayland.sh).
-  Weston, Mutter and KWin get no scripted pointer yet.
+- **Wayland, under Mutter and KWin** (required): neither offers sway's
+  virtual pointer, so each one's own way in for a remote desktop
+  ([`wayland-desktop-input.py`](../.github/scripts/wayland-desktop-input.py)):
+  Mutter's `org.gnome.Mutter.RemoteDesktop` session, and the libei socket
+  KWin hands out on `org.kde.KWin.EIS.RemoteDesktop` (KWin's `eis` plugin,
+  in Ubuntu's `kwin-common`). Into `pointerdemo`: notches as lines each way,
+  sideways too; a finger's pixels in phases on Mutter (KWin passes these on
+  with no `axis_source`, so they arrive as pixels with no phase); the
+  devices removed and made again, and the wheel must reach the app again.
+  Neither compositor has a screenshot protocol a bare client can use, so
+  `scrolldemo` and `tabledemo`, checked by their frames, aren't driven
+  there. [`wheel-keys-desktop.sh`](../.github/scripts/wheel-keys-desktop.sh).
+  Weston isn't driven: a client injects input there only through its test
+  suite's `weston-test` module, which Ubuntu doesn't ship (its VNC and RDP
+  backends take a remote viewer's input, but in place of the headless
+  backend the jobs run).
 
 "On trial" steps run with `continue-on-error` until they've passed on a
 runner; they say what failed (`::error::`) without failing the job.

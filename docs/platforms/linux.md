@@ -218,9 +218,11 @@ GApplication.
   [ime.md](../ime.md)).
 - Input methods (fcitx5, IBus) are wired up on Wayland through `text-input-v3`
   (not yet tried with a real IME in CI), but not yet on X11.
-- On Wayland, CI turns a wheel only under sway (a virtual pointer,
-  `zwlr_virtual_pointer_v1`, required):
-  Weston has no way to inject a pointer outside its own tests, and Mutter's
-  remote-desktop API and KWin's fake input need a session the jobs don't set
-  up yet. X11 is driven with `xdotool` (required). See
+- On Wayland, CI turns a wheel and types modified keys under sway (a
+  virtual pointer, `zwlr_virtual_pointer_v1`, and `wtype`), Mutter (its
+  `org.gnome.Mutter.RemoteDesktop` session) and KWin (the libei socket of
+  its `eis` plugin), all required; not under Weston, where a client injects
+  input only through its test suite's module. KWin passes a remote desktop's
+  smooth scroll on with no `axis_source`, so there it arrives as pixels with
+  no phase. X11 is driven with `xdotool` (required). See
   [pointer-events.md](../pointer-events.md#testing).
