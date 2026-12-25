@@ -4161,7 +4161,7 @@ jobs:
   # and saving a file, and
   # resizing; then index.html#restore checks the app's saved state comes back
   # from sessionStorage after a reload. multi.html (two apps side by side) is
-  # screenshotted too.
+  # screenshotted too, and each half must show its app.
   visual-web:
     name: Visual test (Web / wasm)
     runs-on: ubuntu-latest
@@ -4250,13 +4250,19 @@ jobs:
           chrome --force-dark-mode --virtual-time-budget=20000 \
             --screenshot="$PWD/visual_output/stipple-web.png" "http://localhost:8000/index.html#selftest"
           shot visual_output/stipple-web.png
-          # Two apps on one page, for the record: the selftest's two-apps check
-          # is what verifies the second instance renders. (The simulated clock
-          # never settles on this page, and a real-time capture can fire before
-          # the modules have drawn, so the picture isn't checked.)
-          chrome --force-dark-mode --timeout=8000 --window-size=900,420 \
-            --screenshot="$PWD/visual_output/stipple-web-multi.png" "http://localhost:8000/multi.html" || true
-          shot visual_output/stipple-web-multi.png || echo "::warning::the two-app screenshot caught the page before it drew"
+          # Two apps on one page, each its own instance of the module, under
+          # the simulated clock too: both go idle once the spinner and the
+          # ticks stop (2.6 s in), the clock then runs out the budget at once,
+          # and the picture is the same every run. (Without it the capture is
+          # taken at the page's load event, which doesn't wait for the module
+          # to compile: it often caught a blank page.) Each half of the page
+          # must show its app.
+          chrome --force-dark-mode --virtual-time-budget=20000 --window-size=900,420 \
+            --screenshot="$PWD/visual_output/stipple-web-multi.png" "http://localhost:8000/multi.html"
+          shot visual_output/stipple-web-multi.png
+          convert visual_output/stipple-web-multi.png -crop 2x1@ +repage "$RUNNER_TEMP/multi-half-%d.png"
+          shot "$RUNNER_TEMP/multi-half-0.png"
+          shot "$RUNNER_TEMP/multi-half-1.png"
 
       # An open menu's items carry their place in it (aria-posinset /
       # aria-setsize), noted by the selftest where the long press opened the

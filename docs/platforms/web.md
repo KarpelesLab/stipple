@@ -148,7 +148,9 @@ buttons that open and save a file, and a checkbox, in `Theme::native()`.
 what the app saw: also composition and dead keys, the ARIA overlay (and a click
 on its elements), the theme following the color scheme, and a second app
 started on the same page. CI runs it in headless Chrome, once with a dark and
-once with a light color scheme.
+once with a light color scheme, and screenshots `multi.html` under Chrome's
+simulated clock (`--virtual-time-budget`), which gets through its 20 seconds
+at once when both apps are idle: each half of the picture must show its app.
 
 ## What works
 
@@ -331,8 +333,10 @@ backend's state (it lives in the module) is per canvas and any number of apps
 run side by side, the same module or different ones. The module is fetched and
 compiled once per URL. Each app's overlay, timers, frames and clipboard
 handling are its own; the `paste`, `copy` and `cut` listeners act only for the
-app that has focus. Pass `title: false` so the apps don't fight over
-`document.title`. See `examples/webdemo/multi.html`.
+app that has focus. Like a single app, each goes quiet when nothing in it
+animates: two idle apps on a page set no timer and ask for no animation
+frame. Pass `title: false` so the apps don't fight over `document.title`. See
+`examples/webdemo/multi.html`.
 
 ### Keeping the state across a reload
 
