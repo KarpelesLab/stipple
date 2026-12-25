@@ -24,8 +24,10 @@ thread_local! {
 }
 
 /// `applicationShouldHandleReopen:hasVisibleWindows:`: report it, and let
-/// AppKit go on as it would (bringing a minimized window back).
-extern "C" fn should_handle_reopen(_this: Id, _cmd: Sel, _app: Id, visible: bool) -> bool {
+/// AppKit go on as it would (bringing a minimized window back). The `BOOL`
+/// comes as a byte: a `signed char` on x86_64, where YES needn't be 1.
+extern "C" fn should_handle_reopen(_this: Id, _cmd: Sel, _app: Id, visible: i8) -> bool {
+    let visible = visible != 0;
     crate::platform::window::debug_window(format_args!("reopen, visible windows {visible}"));
     crate::platform::shell::post(Event::Reopen(visible));
     true
