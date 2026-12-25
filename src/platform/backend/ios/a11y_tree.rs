@@ -9,6 +9,7 @@
 //! and column. A control labelled by a caption reads the caption in its
 //! label.
 
+use crate::platform::access::identity::of_child;
 use crate::platform::access::{A11yCell, A11yNode, A11yRole, A11yTable};
 
 /// `UIAccessibilityTraitButton`, `…StaticText`, `…Header` and `…Selected`,
@@ -53,9 +54,12 @@ pub(crate) struct Item {
     pub(crate) table: Option<A11yTable>,
     /// For a table's row, cell or column header, where it is.
     pub(crate) cell: Option<A11yCell>,
-    /// Its place in the tree (child indices from the root), where an
-    /// activation brings it into view (`access::reveal`).
+    /// Its place in the tree (child indices from the root).
     pub(crate) path: Vec<usize>,
+    /// Who its node is (see `access::identity`): what its element stands
+    /// for from one tree to the next, and what an activation, a scroll or
+    /// an adjustment acts on, wherever the node is when it is delivered.
+    pub(crate) identity: u64,
     /// For rich text (its label, a field's value), its node without its
     /// children: the runs its attributed label or value reads in their
     /// languages, built when VoiceOver asks (see [`speech_languages`]).
@@ -155,6 +159,7 @@ fn item(node: &A11yNode) -> Item {
         table: node.table.filter(|_| role == Table),
         cell: node.cell,
         path: Vec::new(),
+        identity: node.identity,
     }
 }
 
@@ -207,6 +212,7 @@ pub(crate) fn flatten(root: &A11yNode) -> Vec<Item> {
     fn walk(
         root: &A11yNode,
         node: &A11yNode,
+        id: u64,
         path: &mut Vec<usize>,
         table: Option<usize>,
         out: &mut Vec<Item>,
@@ -217,19 +223,28 @@ pub(crate) fn flatten(root: &A11yNode) -> Vec<Item> {
             let mut it = item(child);
             it.container = table;
             it.path = path.clone();
+            it.identity = of_child(id, i, child);
             add_caption(root, child, &mut it);
+            let child_id = it.identity;
             out.push(it);
             let inner = if child.role == A11yRole::Table {
                 Some(index)
             } else {
                 table
             };
-            walk(root, child, path, inner, out);
+            walk(root, child, child_id, path, inner, out);
             path.pop();
         }
     }
     let mut out = Vec::new();
-    walk(root, root, &mut Vec::new(), None, &mut out);
+    walk(
+        root,
+        root,
+        root.root_identity(),
+        &mut Vec::new(),
+        None,
+        &mut out,
+    );
     out
 }
 
@@ -268,16 +283,18 @@ pub(crate) fn column_headers(items: &[Item], table: usize, column: usize) -> Vec
 
 /// A scroll container an item sits in (or is), as VoiceOver's
 /// three-finger swipe scrolls it: the container's node without its
-/// children (its bounds and [`scroll`](A11yNode::scroll)).
+/// children (its identity, bounds and [`scroll`](A11yNode::scroll)).
 pub(crate) type Scroller = A11yNode;
 
 /// For each item [`flatten`] gives, in the same order, the scroll containers
 /// around it, innermost first (the node itself first when it is one), that
 /// scroll at all.
 pub(crate) fn scrollers(root: &A11yNode) -> Vec<Vec<Scroller>> {
-    fn walk(node: &A11yNode, around: &mut Vec<Scroller>, out: &mut Vec<Vec<Scroller>>) {
-        for child in &node.children {
+    fn walk(node: &A11yNode, id: u64, around: &mut Vec<Scroller>, out: &mut Vec<Vec<Scroller>>) {
+        for (i, child) in node.children.iter().enumerate() {
+            let child_id = of_child(id, i, child);
             let own = child.scroll.filter(|s| s.scrolls()).map(|s| A11yNode {
+                identity: child_id,
                 scroll: Some(s),
                 ..A11yNode::new(child.role, "", child.bounds)
             });
@@ -286,14 +303,14 @@ pub(crate) fn scrollers(root: &A11yNode) -> Vec<Vec<Scroller>> {
                 around.push(own);
             }
             out.push(around.iter().rev().cloned().collect());
-            walk(child, around, out);
+            walk(child, child_id, around, out);
             if pushed {
                 around.pop();
             }
         }
     }
     let mut out = Vec::new();
-    walk(root, &mut Vec::new(), &mut out);
+    walk(root, root.root_identity(), &mut Vec::new(), &mut out);
     out
 }
 
@@ -573,6 +590,35 @@ mod tests {
         assert!(scroll_target(chip, SCROLL_RIGHT).is_none());
         assert_eq!(page_status(&around[1][0], true), "Page 3 of 4");
         assert_eq!(page_status(&around[1][0], false), "Page 1 of 4");
+        // A container is known by its identity, as its item is: what the
+        // scroll acts on when it is delivered.
+        let items = flatten(&tree);
+        assert_eq!(n.identity, items[3].identity);
+        assert_eq!(tree.path_of(n.identity), Some(vec![1, 1]));
+    }
+
+    #[test]
+    fn an_item_is_known_by_its_nodes_identity_wherever_it_moved() {
+        let row = |identity, name| A11yNode {
+            identity,
+            ..node(A11yRole::Button, name)
+        };
+        let before = flatten(&window(vec![row(10, "Hello"), row(11, "Bye")]));
+        let after = flatten(&window(vec![
+            row(12, "New"),
+            row(10, "Hello"),
+            row(11, "Bye"),
+        ]));
+        let ids = |items: &[Item]| items.iter().map(|i| i.identity).collect::<Vec<_>>();
+        assert_eq!(ids(&before), [10, 11]);
+        assert_eq!(ids(&after), [12, 10, 11]);
+        // Built by hand, without identities: known by place, distinct.
+        let bare = flatten(&window(vec![
+            node(A11yRole::Button, "a"),
+            node(A11yRole::Button, "b"),
+        ]));
+        assert_ne!(bare[0].identity, bare[1].identity);
+        assert!(bare.iter().all(|i| i.identity != 0));
     }
 
     #[test]

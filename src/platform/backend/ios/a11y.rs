@@ -20,8 +20,14 @@
 //! activates the same way (its `accessibilityActivateBlock`, set by
 //! `native::os_views`).
 //!
-//! Elements are kept and updated in place, by position in the tree's reading
-//! order, so VoiceOver's cursor stays on its object across updates. An update
+//! Elements are kept and updated in place, each node's element the one that
+//! showed the node of its identity before (see `access::identity`), so
+//! VoiceOver's cursor stays on its object across updates however the nodes
+//! around it change (a row inserted above it), and an element whose node
+//! went is let go. What VoiceOver asks of an element (an activation, a
+//! scroll, an adjustment) acts on the node of its identity, found in the
+//! tree of the frame shown when it is delivered, and fails once that node
+//! is gone rather than reaching the node now in its place. An update
 //! that changes what VoiceOver reads posts
 //! `UIAccessibilityLayoutChangedNotification`; the first tree, or a dialog
 //! opening or closing, `UIAccessibilityScreenChangedNotification`. An alert
@@ -230,29 +236,35 @@ pub(super) fn speech_of(el: Id) -> Option<A11yNode> {
     })
 }
 
+/// The identity of the node element `this` shows (the one it showed
+/// VoiceOver last; else, not shown yet, the item at its place).
+fn identity_of(s: &Elements, this: Id) -> Option<u64> {
+    let i = item_of(s, this)?;
+    match &s.elements.get(i)?.1 {
+        Some((item, _)) => Some(item.identity),
+        None => Some(s.items.get(i)?.identity),
+    }
+}
+
 /// `accessibilityActivate`: press the node (see [`press`]).
 extern "C" fn activate(this: Id, _cmd: Sel) -> bool {
-    let path = STATE.with(|s| {
-        let s = s.try_borrow().ok()?;
-        let i = item_of(&s, this)?;
-        Some(s.items.get(i)?.path.clone())
-    });
-    path.is_some_and(press)
+    let identity = STATE.with(|s| identity_of(&*s.try_borrow().ok()?, this));
+    identity.is_some_and(press)
 }
 
 /// VoiceOver's double tap on the live control `id` stands for a node (its
 /// `accessibilityActivateBlock`, `native::os_views`): press that node (see
 /// [`press`]). `false` when no node has the control.
 pub(crate) fn activate_native(id: u64) -> bool {
-    let path = STATE.with(|s| {
+    let identity = STATE.with(|s| {
         let s = s.try_borrow().ok()?;
         let item = s.items.iter().find(|item| item.native == Some(id))?;
-        Some(item.path.clone())
+        Some(item.identity)
     });
-    path.is_some_and(press)
+    identity.is_some_and(press)
 }
 
-/// Press the node at `path` after this call returns (VoiceOver may ask from
+/// Press the node of identity `identity` after this call returns (VoiceOver may ask from
 /// inside other work): bring it into view when a scroll container hides it
 /// (the containers' wheels), then click its middle where it then is, and
 /// let the pointer go, as a finger's tap ends. It is a press of the
@@ -260,12 +272,16 @@ pub(crate) fn activate_native(id: u64) -> bool {
 /// fling only stops it, where an activation must press what it names (as
 /// every other platform's bridge does, `access::reveal`). Where the node is
 /// is read when the press is delivered, from the tree of the frame shown
-/// then, so a list that glided on since VoiceOver asked is pressed where
-/// the node now is. Returns whether the node is there.
-fn press(path: Vec<usize>) -> bool {
+/// then, so a list that glided on since VoiceOver asked, or rows that came
+/// in above the node, leave it pressed where the node now is; a node gone
+/// by then is pressed nowhere. Returns whether the node is there.
+fn press(identity: u64) -> bool {
     let there = STATE.with(|s| {
-        s.try_borrow()
-            .is_ok_and(|s| s.root.as_ref().is_some_and(|r| r.at_path(&path).is_some()))
+        s.try_borrow().is_ok_and(|s| {
+            s.root
+                .as_ref()
+                .is_some_and(|r| r.path_of(identity).is_some())
+        })
     });
     if !there {
         return false;
@@ -273,7 +289,7 @@ fn press(path: Vec<usize>) -> bool {
     super::later(move || {
         let events = STATE.with(|s| {
             let s = s.try_borrow().ok()?;
-            s.root.as_ref()?.activate_events(&path)
+            s.root.as_ref()?.activate_events_of(identity)
         });
         let Some(events) = events else {
             return;
@@ -295,9 +311,9 @@ fn press(path: Vec<usize>) -> bool {
 extern "C" fn became_focused(this: Id, _cmd: Sel) {
     let events = STATE.with(|s| {
         let s = s.try_borrow().ok()?;
-        let i = s.elements.iter().position(|(e, _)| *e == this)?;
-        let path = &s.items.get(i)?.path;
-        s.root.as_ref()?.scroll_into_view_events(path)
+        let identity = identity_of(&s, this)?;
+        let root = s.root.as_ref()?;
+        root.act_on(identity, |path, _| root.scroll_into_view_events(path))
     });
     let Some(events) = events else {
         return;
@@ -316,16 +332,28 @@ extern "C" fn became_focused(this: Id, _cmd: Sel) {
 extern "C" fn scroll(this: Id, _cmd: Sel, direction: i64) -> bool {
     let found = STATE.with(|s| {
         let s = s.try_borrow().ok()?;
-        let i = s.elements.iter().position(|(e, _)| *e == this)?;
+        let identity = identity_of(&s, this)?;
+        let i = s.items.iter().position(|it| it.identity == identity)?;
         let (target, forward) = a11y_tree::scroll_target(s.scrollers.get(i)?, direction)?;
-        let events = target.scroll_page_events(forward)?;
-        Some((events, a11y_tree::page_status(target, forward)))
+        target.scroll_page_events(forward)?;
+        Some((
+            target.identity,
+            forward,
+            a11y_tree::page_status(target, forward),
+        ))
     });
-    let Some((events, status)) = found else {
+    let Some((container, forward, status)) = found else {
         return false;
     };
+    // The container's page, from where it is when the scroll is delivered.
     super::later(move || {
-        for event in events {
+        let events = STATE.with(|s| {
+            let s = s.try_borrow().ok()?;
+            s.root
+                .as_ref()?
+                .act_on(container, |_, n| n.scroll_page_events(forward))
+        });
+        for event in events.unwrap_or_default() {
             super::call_handler(event, &super::current_window());
         }
     });
@@ -338,16 +366,25 @@ extern "C" fn scroll(this: Id, _cmd: Sel, direction: i64) -> bool {
 /// `accessibilityIncrement` / `…Decrement` (VoiceOver's swipe up and down
 /// on a slider): step it, after this call returns.
 fn adjust(this: Id, up: bool) {
-    let events = STATE.with(|s| {
+    let identity = STATE.with(|s| {
         let s = s.try_borrow().ok()?;
-        let i = s.elements.iter().position(|(e, _)| *e == this)?;
-        s.items.get(i)?.adjust.as_ref()?.step_range_events(up)
+        let identity = identity_of(&s, this)?;
+        let item = s.items.iter().find(|it| it.identity == identity)?;
+        item.adjust.as_ref()?.step_range_events(up)?;
+        Some(identity)
     });
-    let Some(events) = events else {
+    let Some(identity) = identity else {
         return;
     };
+    // The step, from the slider's value when it is delivered.
     super::later(move || {
-        for event in events {
+        let events = STATE.with(|s| {
+            let s = s.try_borrow().ok()?;
+            s.root
+                .as_ref()?
+                .act_on(identity, |_, n| n.step_range_events(up))
+        });
+        for event in events.unwrap_or_default() {
             super::call_handler(event, &super::current_window());
         }
     });
@@ -361,33 +398,61 @@ extern "C" fn decrement(this: Id, _cmd: Sel) {
     adjust(this, false);
 }
 
-/// Bring the elements up to date with the items: make the missing ones,
-/// release the extra ones, and set what changed.
+/// Bring the elements up to date with the items: each item's element is the
+/// one that showed the node of its identity before; make the missing ones,
+/// release those whose node went, and set what changed.
 fn sync(view: Id) {
     if view.is_null() {
         return;
     }
     // Work out what to do, then message UIKit with the state released, as it
     // may ask the container back.
-    let Some((extra, missing)) = STATE.with(|s| {
+    let Some((mut slots, gone)) = STATE.with(|s| {
         let mut s = s.try_borrow_mut().ok()?;
-        let keep = s.items.len().min(s.elements.len());
-        let extra: Vec<Id> = s.elements.drain(keep..).map(|(e, _)| e).collect();
-        Some((extra, s.items.len() - keep))
+        let s = &mut *s;
+        let current = s.elements.len() == s.items.len()
+            && s.elements.iter().zip(&s.items).all(|((_, shown), item)| {
+                shown
+                    .as_ref()
+                    .is_some_and(|(i, _)| i.identity == item.identity)
+            });
+        if current {
+            // (Nothing came, went or moved: the common case.)
+            let slots = s.elements.drain(..).map(Some).collect::<Vec<_>>();
+            return Some((slots, Vec::new()));
+        }
+        let mut by_identity = std::collections::HashMap::new();
+        let mut gone = Vec::new();
+        for (el, shown) in s.elements.drain(..) {
+            match shown.as_ref().map(|(item, _)| item.identity) {
+                Some(id) if !by_identity.contains_key(&id) => {
+                    by_identity.insert(id, (el, shown));
+                }
+                _ => gone.push(el),
+            }
+        }
+        let slots: Vec<Option<(Id, Option<Shown>)>> = s
+            .items
+            .iter()
+            .map(|item| by_identity.remove(&item.identity))
+            .collect();
+        gone.extend(by_identity.into_values().map(|(el, _)| el));
+        Some((slots, gone))
     }) else {
         return;
     };
-    for el in extra {
+    for el in gone {
         unsafe { msg_void(el, sel("release")) };
     }
-    let made: Vec<Id> = (0..missing)
-        .map(|_| unsafe {
+    for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
+        let el = unsafe {
             let alloc = msg_id(element_class(), sel("alloc"));
             let init: unsafe extern "C" fn(Id, Sel, Id) -> Id =
                 std::mem::transmute(objc_msgSend as *const c_void);
             init(alloc, sel("initWithAccessibilityContainer:"), view)
-        })
-        .collect();
+        };
+        *slot = Some((el, None));
+    }
     // Frames are in screen coordinates, so a view that moved (rotation)
     // updates every element.
     let origin = {
@@ -397,7 +462,7 @@ fn sync(view: Id) {
     let changed: Vec<(Id, Item, Id)> = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let s = &mut *s;
-        s.elements.extend(made.into_iter().map(|e| (e, None)));
+        s.elements = slots.into_iter().flatten().collect();
         let ids: Vec<Id> = s.elements.iter().map(|(e, _)| *e).collect();
         s.elements
             .iter_mut()
