@@ -79,8 +79,9 @@ jobs:
         run: cargo run --example todo -- --selftest target/todo.png
       - name: clippy (audio feature)
         run: cargo clippy --all-targets --features audio -- -D warnings
+      # (Not the AAC tests yet: on trial in the step after the video ones.)
       - name: test (audio feature)
-        run: "cargo test --features audio audio::"
+        run: "cargo test --features audio audio:: -- --skip aac_tests"
       - name: audiodemo selftest (no sound card, the null output)
         run: STIPPLE_AUDIO=null cargo run --example audiodemo -- --selftest --expect-backend null
       # A stream the app writes (Audio::play_stream): held, then its clock
@@ -102,6 +103,26 @@ jobs:
         run: "cargo test --features video video::"
       - name: videoplayer selftest (the MPEG-2 clip decoded in software, off-screen)
         run: cargo run --example videoplayer --features video -- --selftest
+      # oxideav's software decoders (the h264, hevc and av1 features) and AAC
+      # sound (the audio feature): the committed clips decoded frame by frame
+      # (src/video/tests.rs) and their sound tracks, AAC-LC and HE-AAC in MP4,
+      # fragmented MP4 and Matroska (src/video/sound_tests.rs, and
+      # src/audio/decode.rs's aac_tests for play_music's M4A and ADTS); then
+      # the player with the H.264 clip decoded in software. The runner has no
+      # VA-API: every codec goes to software. The tests and the selftest are
+      # on trial until they have passed on the runner: they don't fail the job.
+      - name: clippy (video codecs and AAC)
+        run: cargo clippy --all-targets --features video,audio,h264,hevc,av1 -- -D warnings
+      - name: test (H.264, HEVC and AV1 in software, AAC sound; on trial)
+        continue-on-error: true
+        run: |
+          cargo test --lib --features video,audio,h264,hevc,av1 -- video:: aac_tests \
+            || { echo "::error title=video codecs (on trial)::the software decoders' or AAC's tests failed"; exit 1; }
+      - name: videoplayer selftest (H.264 decoded in software, off-screen; on trial)
+        continue-on-error: true
+        run: |
+          STIPPLE_AUDIO=null cargo run --example videoplayer --features video,audio,h264,hevc,av1 -- --selftest \
+            || { echo "::error title=videoplayer (on trial)::the selftest with the software decoders failed"; exit 1; }
       - name: gamedemo selftest (a seeded game played by script, its score and saves checked)
         run: STIPPLE_AUDIO=null cargo run --example gamedemo -- --selftest
       # The runners have no sound card: ALSA's dummy driver (a card that plays
@@ -168,6 +189,37 @@ jobs:
       - name: Compare with hb-shape (per-font counts at the end)
         run: ./target/debug/examples/shapecheck --check --fonts /usr/share/fonts
 
+  # stipple::video's software decoders on clips ffmpeg makes here
+  # (.github/scripts/video-clips.sh): H.264 at 720p, HEVC Main at 1080p and
+  # Main 10 at 720p, AV1 at 1080p, in MP4 and fragmented MP4, every frame
+  # decoded (a release build, the decoders' threads at most 8; the speed is
+  # in the log), two of each compared with ffmpeg's own decode; their AAC
+  # sound, and HE-AAC and HE-AAC v2 from fdkaac where it installs, at the
+  # decoder's rate and channels, the right length and pitch, as a video
+  # plays it and as play_music reads M4A and ADTS. The runner has no VA-API.
+  # On trial until it has passed on the runner: it doesn't fail the run.
+  video-codecs:
+    name: Video in software (ffmpeg's clips; on trial)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ffmpeg (and fdkaac, for HE-AAC)
+        run: |
+          bash .github/scripts/apt-update.sh -qq
+          sudo apt-get install -y -qq ffmpeg
+          sudo apt-get install -y -qq fdkaac || echo "::warning title=video clips::fdkaac didn't install: no HE-AAC clips"
+          ffmpeg -hide_banner -version | head -1
+      - name: Make the clips
+        run: bash .github/scripts/video-clips.sh "$RUNNER_TEMP/clips"
+      - name: Decode them (release)
+        run: |
+          STIPPLE_VIDEO_CLIPS="$RUNNER_TEMP/clips" cargo test --release --lib \
+            --features video,audio,h264,hevc,av1 clips_made_by_ffmpeg_decode -- --ignored --nocapture \
+            || { echo "::error title=video codecs (on trial)::ffmpeg's clips didn't all decode right"; exit 1; }
+
   # Gamepads on Linux: a virtual pad made through uinput
   # (.github/scripts/uinput-gamepad.py) must show up in `gamepaddemo --list`,
   # read through evdev.
@@ -198,6 +250,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo check (library and examples)
         run: cargo check --examples --features gpu
+      # The codec crates (oxideav-aac, -h264, -h265, -av1, -mp4, -vaapi) ask
+      # for 1.95 too. On trial until it has passed: it doesn't fail the job.
+      - name: cargo check (video and audio codecs; on trial)
+        continue-on-error: true
+        run: |
+          cargo check --lib --features video,audio,h264,hevc,av1 \
+            || { echo "::error title=MSRV (on trial)::the codec features don't build with 1.95"; exit 1; }
 
   # Static Linux binaries (docs/platforms/linux.md#static-builds). fullrust
   # (x86_64-unknown-linux-fullrust, no C library at all): the backends' libc
