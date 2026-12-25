@@ -145,10 +145,27 @@ loop starts. A URL while the app runs starts a second process: there is no
 single-instance forwarding yet. See
 [os-integration.md](../os-integration.md#urls-that-open-the-app).
 
+## File dialogs
+
+`open_file`, `save_file` and `pick_folder` show the shell's own dialog
+(`IFileOpenDialog` / `IFileSaveDialog`, with `FOS_PICKFOLDERS` for a
+folder), modal to the active window, and block until it closes.
+
+CI drives the open and save dialogs from another process, through UI
+Automation (`os-integration-windows`, *File dialogs*,
+`.github/scripts/filedialog-windows.ps1`): `filedialog <open|save>
+--window` opens one from its window's event loop; the script finds the
+app's `#32770` dialog by its title, sets the "File name" box through
+`ValuePattern` (edit 1148 in the open dialog, 1001 in the save one) and
+invokes Open, Save or Cancel through `InvokePattern`. The app must print
+the path, write the file for Save (the script reads it back) and print
+`NONE` for Cancel. The step is on trial: non-blocking until it has passed
+on the runner.
+
 ## Known gaps
 
-- The system clipboard (`CF_UNICODETEXT`) works with Ctrl+C/X/V; file dialogs
-  (`IFileOpenDialog` / `IFileSaveDialog`) are implemented but not exercised in
-  CI, since a modal dialog can't be driven headlessly.
+- The system clipboard (`CF_UNICODETEXT`) works with Ctrl+C/X/V. The file
+  dialogs' CI step is still on trial, and the folder picker isn't driven in
+  CI (see [File dialogs](#file-dialogs)).
 - Ctrl and Windows-key shortcuts are recognised on letters and digits only, so
   punctuation shortcuts such as Ctrl+= don't reach the app yet.

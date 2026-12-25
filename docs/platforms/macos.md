@@ -146,11 +146,31 @@ out). cargo-stipple doesn't build macOS bundles, so the app's own bundle
 carries the key; see
 [os-integration.md](../os-integration.md#urls-that-open-the-app).
 
+## File dialogs
+
+`open_file`, `save_file` and `pick_folder` run `NSOpenPanel` / `NSSavePanel`
+modally (`runModal`), and block until the panel closes; call them from the
+main thread (the event handler runs there).
+
+CI drives the open and save panels from another process
+(`os-integration-macos`, *File dialogs*,
+`.github/scripts/filedialog-macos.sh`): `filedialog <open|save> --window`
+opens one from its window's event loop, and a Swift helper finds the panel
+through the AX API, among the app's windows or those of the open and save
+panel service (where the panel may run, out of the app's process). It opens
+the Go To sheet with Cmd+Shift+G, types the path as key events and presses
+Return, types the name into the save panel's name field, and presses Open,
+Save or Cancel with `AXPress`. The app must print the path, write the file
+for Save (the script reads it back) and print `NONE` for Cancel. The helper
+logs each stage, dumps the panel's tree and takes a screenshot when one
+fails. The step is on trial: non-blocking until it has passed on the
+runner.
+
 ## Known gaps
 
 - Without `App::menu`, the menu bar shows the executable's name and no menus.
-- The system clipboard (`NSPasteboard`) works with Cmd+C/X/V; file dialogs
-  (`NSOpenPanel` / `NSSavePanel`) are implemented but not exercised in CI, since
-  a modal dialog can't be driven headlessly.
+- The system clipboard (`NSPasteboard`) works with Cmd+C/X/V. The file
+  dialogs' CI step is still on trial, and the folder picker isn't driven in
+  CI (see [File dialogs](#file-dialogs)).
 - Scrolling, modifier keys and Command shortcuts are in place, but CI doesn't
   drive them with scripted input yet.

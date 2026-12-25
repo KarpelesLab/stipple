@@ -124,7 +124,17 @@ that these backends report modifier keys. HTML and images too (`CF_HTML`,
 `CF_DIBV5` and `PNG` on Windows; `public.html` and `public.png` on macOS),
 cross-checked with .NET's `Clipboard` / `Set-Clipboard -AsHtml` and
 `osascript`. No primary selection.
-⁵ Implemented, but a modal dialog can't be driven headlessly, so CI only builds it.
+⁵ `IFileOpenDialog` / `IFileSaveDialog` on Windows, `NSOpenPanel` /
+`NSSavePanel` on macOS. CI drives the open and save dialogs from another
+process: `filedialog <open|save> --window` opens one from its window's
+event loop, and the app must print the path it got, write the file for
+Save, and report none for Cancel. On Windows a UI Automation client sets the
+"File name" box and invokes Open, Save or Cancel; on macOS a Swift helper
+goes to the path through the Go To sheet (Cmd+Shift+G, the path typed as
+keys), types the name and presses the button through the AX API. Both steps
+are on trial (non-blocking) until they have passed on the runner. The folder
+picker isn't driven. See [windows.md](platforms/windows.md#file-dialogs) and
+[macos.md](platforms/macos.md#file-dialogs).
 ⁶ CI drives these with scripted input on X11 only; on Wayland, Windows, macOS and
 the web they're implemented and unit-tested but not yet exercised end to end.
 ⁷ Implemented, but CI can't switch the system's appearance, so it's untested end

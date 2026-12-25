@@ -424,7 +424,7 @@ description = "Store, read back and remove secrets with platform::secure_store: 
 needs = "The OS's secret store (the Keychain, Credential Manager, a Secret Service such as GNOME Keyring); the web has none."
 
 [native.filedialog]
-description = "Native file dialog via the xdg-desktop-portal FileChooser (D-Bus), with a built-in mock portal for headless verification."
+description = "Native file dialogs: the xdg-desktop-portal FileChooser over D-Bus (with a built-in mock portal for headless checks), IFileDialog, NSOpenPanel. --window opens one from a window's event loop, as CI drives them."
 needs = "A desktop's file dialog (the portal on Linux, IFileDialog, NSOpenPanel). The web demo opens and saves files in the browser."
 
 [native.glass]
