@@ -4084,6 +4084,24 @@ jobs:
           timeout 300 ./target/release/examples/spritedemo.exe --bench 2>&1 | tee -a visual_output/spritedemo-d3d11.log
           STIPPLE_RENDERER=software timeout 300 ./target/release/examples/spritedemo.exe --bench 2>&1 | tee -a visual_output/spritedemo-d3d11.log
 
+      # The app mode switched while textinput runs under the native theme:
+      # AppsUseLightTheme and SystemUsesLightTheme written as Settings writes
+      # them, then WM_SETTINGCHANGE naming "ImmersiveColorSet" broadcast to
+      # the top-level windows as Settings broadcasts it. Dark, then light
+      # again, must each reach the running app: its log line and its
+      # window's luma (windows-appearance-*.png;
+      # .github/scripts/appearance-windows.ps1).
+      # On trial until it has passed on the runner: it fails loudly
+      # (::error::) when the app doesn't follow, but doesn't fail the job.
+      - name: Follow the system's app mode live (AppsUseLightTheme, ImmersiveColorSet)
+        continue-on-error: true
+        shell: powershell
+        run: |
+          cargo build --release --example textinput
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .github\scripts\appearance-windows.ps1 .\target\release\examples\textinput.exe visual_output
+          exit $LASTEXITCODE
+
       - name: Upload screenshot
         uses: actions/upload-artifact@v4
         if: always()
