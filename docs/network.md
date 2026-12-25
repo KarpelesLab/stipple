@@ -96,8 +96,12 @@ Notes:
   not an offline flash. Before Android 7 (API 24) the network isn't watched.
   Data Saver switched on or off is heard through a receiver of
   `ACTION_RESTRICT_BACKGROUND_CHANGED` (`org.stipple.android.NetworkPolicy`,
-  from the same dex); on Android 11 turning it on comes as a brief offline
-  first (the network blocked, then back).
+  from the same dex). Android 11, like 7, doesn't exempt the app in front
+  from Data Saver unless it holds `android.permission.INTERNET`: such an app
+  (androiddemo) is blocked while Data Saver is on, and turning it on comes
+  as a brief offline first (the receiver finds no active network), then
+  online and constrained (the callback's capabilities). With the permission
+  it's online and constrained, the same network.
 - **Windows**: `INetworkListManager` was the other candidate. Its events
   need a COM sink in an apartment with a message loop, and its connectivity
   flags stay the same when the default network moves between two connected
@@ -128,5 +132,11 @@ Notes:
   then deletes them, and checks the statuses go offline → online → online
   (new network) → online (new network) → offline. CI's Linux job runs it.
 - `examples/androiddemo/test-network.sh` turns an emulator's Wi-Fi and mobile
-  data off and on (`svc wifi`, `svc data`) and checks what androiddemo's
-  `on_network` hook logs.
+  data off and on (`svc wifi`, `svc data`) and Data Saver on and off, and
+  checks what androiddemo's `on_network` hook logs. It starts once Android
+  has Wi-Fi as the validated default network with mobile data up behind it,
+  and when a step's line doesn't come it asks Android (`dumpsys
+  connectivity`): a change Android made that the app didn't hear fails the
+  script, and one the emulator didn't make (its Wi-Fi left unvalidated, its
+  mobile data not back) starts the steps over, up to three times. CI runs it
+  on API 34, 33 and 30 (required).

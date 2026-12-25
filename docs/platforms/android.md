@@ -315,11 +315,14 @@ merged in as Gradle would); see
 [`examples/androidservice`](../../examples/androidservice) has a `Service`,
 a `BroadcastReceiver` and an app widget calling into Rust, and
 `examples/androidservice/test-on-device.sh` checks them on an emulator
-(passed on a local API 34 one; CI packages it (required), runs it on API 34
-without blocking and requires it on API 30); `package-libraries.sh` packages it with
-androidx.startup's AAR, whose provider runs an initializer of the app's
-(passed on a local API 34 emulator; CI packages it so, required, and runs
-it without blocking).
+(CI packages it and runs it on API 34 and API 30, required);
+`package-libraries.sh` packages it with androidx.startup's AAR, whose
+provider runs an initializer of the app's (CI packages it so and runs it on
+API 34, required). Since Android 12 the system lists an app widget's
+provider as the package is installed but parses its provider info only when
+a host first asks for it (the launcher, a moment later), so the script
+waits for the parsed info in `dumpsys appwidget` rather than reading it
+once.
 
 **Reaching the Rust code.** The classes call into the app's library, the
 same `.so` the `NativeActivity` runs: a static initializer loads it with

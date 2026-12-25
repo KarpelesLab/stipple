@@ -7380,16 +7380,16 @@ jobs:
             bash examples/androiddemo/test-open-url.sh visual_output
             # JNI access from the app and an activity started for a result (the VPN consent dialog: backed out of, then agreed to after the activity was recreated under it).
             bash examples/intentresult/test-on-device.sh intentresult.apk visual_output
-            # The default network's changes as Wi-Fi and mobile data go off and on (svc wifi, svc data), heard by App::on_network: it warns, as it fails now and then on each emulator.
-            bash examples/androiddemo/test-network.sh || echo "::warning::test-network.sh failed (network changes; non-blocking)"
+            # The default network's changes as Wi-Fi and mobile data go off and on (svc wifi, svc data) and Data Saver too, heard by App::on_network; a step the emulator's network didn't make (by dumpsys connectivity) starts the steps over, and Android's view of one that didn't pass is kept as android-network-*.log.
+            bash examples/androiddemo/test-network.sh visual_output
             bash .github/billing/android/test-billing.sh stipple.apk visual_output
-            # The app's own Java Service and BroadcastReceiver calling into Rust, the service in a process with no activity: it warns on API 34, where it fails now and then.
-            if [ "${{ matrix.api-level }}" = 34 ]; then bash examples/androidservice/test-on-device.sh "androidservice/Stipple-service-1.0.0-universal.apk" visual_output || echo "::warning::androidservice's Java components didn't reach Rust on the emulator (non-blocking)"; fi
+            # The app's own Java Service, BroadcastReceiver and app widget calling into Rust, the service in a process with no activity.
+            if [ "${{ matrix.api-level }}" = 34 ]; then bash examples/androidservice/test-on-device.sh "androidservice/Stipple-service-1.0.0-universal.apk" visual_output; fi
             # The same before Android 12, where only set_java_vm gives Stipple the JavaVM in the service's process ("before=false"; the secure store and run_on_ui_thread with no activity are among the script's checks).
             if [ "${{ matrix.api-level }}" = 30 ]; then bash examples/androidservice/test-on-device.sh "androidservice/Stipple-service-1.0.0-universal.apk" visual_output; fi
             if [ "${{ matrix.api-level }}" = 30 ]; then grep -q 'java vm known before=false after=true' visual_output/androidservice-logcat.log; fi
-            # The same with AARs and a jar on its Java class path: androidx.startup runs the app's initializer with the library's own resource: it warns, as it fails now and then.
-            if [ "${{ matrix.api-level }}" = 34 ] && [ -f androidservice-libraries/Stipple-service-1.0.0-universal.apk ]; then LIBRARIES=1 bash examples/androidservice/test-on-device.sh "androidservice-libraries/Stipple-service-1.0.0-universal.apk" visual_output || echo "::warning::androidservice with Android libraries didn't pass on the emulator (non-blocking)"; fi
+            # The same with AARs and a jar on its Java class path: androidx.startup runs the app's initializer with the library's own resource.
+            if [ "${{ matrix.api-level }}" = 34 ]; then LIBRARIES=1 bash examples/androidservice/test-on-device.sh "androidservice-libraries/Stipple-service-1.0.0-universal.apk" visual_output; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash .github/a11y/android/test-probe.sh a11yprobe.apk visual_output; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash .github/a11y/android/test-talkback.sh a11yprobe.apk visual_output; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash examples/androiddemo/test-renderer.sh stipple-vk.apk Vulkan visual_output; fi
@@ -7416,10 +7416,12 @@ jobs:
         if: always()
         with:
           name: stipple-android-screenshot-api${{ matrix.api-level }}
+          # (androidservice-*.txt: the dumps examples/androidservice/test-on-device.sh checks.)
           path: |
             visual_output/*.png
             visual_output/*.xml
             visual_output/*.log
+            visual_output/androidservice-*.txt
           if-no-files-found: warn
 
   # The GPU renderer's comparison corpus (src/gpu/compare.rs: every scene on

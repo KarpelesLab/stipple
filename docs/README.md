@@ -754,16 +754,15 @@ clashes with Stipple's own entries are errors). The classes call into the
 app's Rust through `native` methods; Stipple defines no `JNI_OnLoad`.
 `examples/androidservice` (a `Service` started with no activity and a
 `BroadcastReceiver`) passed on a local API 34 emulator and in two CI trial
-runs there (three times in a row each); CI packages it (required) and runs it on
-API 34 without blocking. `android.res` compiles the components' own resources
+runs there (three times in a row each); CI packages it and runs it on API 34
+and API 30 (required). `android.res` compiles the components' own resources
 with `aapt2` (with an `R` class: the example's app widget reads its layout
 and label), and `android.libraries` puts AARs and jars on the Java class
 path, merging their manifests, resources (an `R` class per library) and
 classes as Gradle would; the example packaged with androidx.startup's AAR
 and its dependencies passed on a local API 34 emulator (the library's
 provider runs the app's initializer, which reads the library's own
-resource); CI packages it so (required) and runs it there without
-blocking. See
+resource); CI packages it so and runs it on API 34 (required). See
 [packaging.md](packaging.md#the-apps-own-java-classes-and-components).
 ⁹¹ Online, the transport, metered, constrained (Low Data Mode, Data Saver)
 and a generation that changes with the default network, as `Event::Network`
@@ -774,8 +773,10 @@ script, required); NetworkManager's metering and connection type
 read on the desktop. Android: Wi-Fi, mobile data and Data Saver turned
 off and on on local API 34 and 30 emulators, heard by androiddemo's hook
 (Wi-Fi to cellular a new generation, without an offline between; on API
-30 Data Saver shows a brief offline first). The non-blocking network
-test passed on API 34, 33 and 30 in CI. Windows
+30 Data Saver shows a brief offline first, androiddemo not holding the
+`INTERNET` permission). CI runs the network test on API 34, 33 and 30
+(required); a step the emulator's own network didn't make, by `dumpsys
+connectivity`, starts the steps over. Windows
 (IP Helper's route and connectivity hint notifications), macOS and iOS
 (`nw_path_monitor`) and the web: build-checked; Windows reads the runner's
 Ethernet as online in CI, and macOS reads its network in CI (both
