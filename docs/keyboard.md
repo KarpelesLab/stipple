@@ -186,6 +186,32 @@ an app make the same choice itself.
 - **iOS.** The physical key is `UIKey.keyCode` (a HID usage). A press the app
   uses doesn't go on to UIKit's text system.
 
+## Media keys
+
+The transport keys have names of their own: `KeyCode::MediaPlayPause`,
+`MediaPlay`, `MediaPause`, `MediaStop`, `MediaTrackNext` and
+`MediaTrackPrevious` (the W3C `key` values), and physical keys named by
+their W3C `code` (`"MediaPlayPause"`, `"MediaTrackNext"`…). Those sit on
+HID's Consumer page rather than the keyboard page: their `PhysicalKey` is
+0x0C00 plus their usage there (`MediaPlayPause` is `PhysicalKey(0x0CCD)`).
+
+| Platform | From |
+|---|---|
+| X11, Wayland | the keysyms `XF86AudioPlay` (Play/Pause), `XF86AudioPause`, `XF86AudioStop`, `XF86AudioNext`, `XF86AudioPrev`; the evdev codes `KEY_PLAYPAUSE`, `KEY_NEXTSONG`, `KEY_PREVIOUSSONG`, `KEY_STOPCD`, `KEY_PLAYCD`, `KEY_PAUSECD` |
+| Windows | `VK_MEDIA_PLAY_PAUSE`, `VK_MEDIA_NEXT_TRACK`, `VK_MEDIA_PREV_TRACK`, `VK_MEDIA_STOP`, and their extended scan codes |
+| Android | `KEYCODE_MEDIA_PLAY_PAUSE`, `_PLAY`, `_PAUSE`, `_STOP`, `_NEXT`, `_PREVIOUS` |
+| Web | `KeyboardEvent.key` and `code` `MediaPlayPause`, `MediaPlay`, `MediaPause`, `MediaStop`, `MediaTrackNext`, `MediaTrackPrevious` |
+
+A window gets them as keys while the app has no
+[media session](media-session.md); with one, the system hands them to the
+session as commands (`App::on_media_command`), focused or not. On Windows
+and Android a media key goes on to the system after the window sees it
+(`DefWindowProc`, an unhandled key), so a player in the background still
+hears it, and while the app has a session the window doesn't see it at all.
+On Linux the desktop's media-key daemon usually grabs the keys before any
+window; macOS and iOS hand them to the Now Playing app rather than the
+focused one.
+
 ## Below the App
 
 Apps that drive a backend directly see `Event::RawKey(KeyEvent)` before each

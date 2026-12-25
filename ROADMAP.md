@@ -2121,6 +2121,25 @@ Most input only works on X11 today.
   `navigator.connection` on the web. Run in a network namespace on Linux and
   on API 34 and 30 emulators locally; Windows, macOS, iOS and the web
   build-checked. See [docs/network.md](docs/network.md)._
+- 🚧 System media controls and media keys (`platform::MediaSession`,
+  `App::on_media_command`, `Event::MediaCommand`, #119): _what plays (title,
+  artist, album, artwork, duration, a moving position) and the commands
+  offered, and play, pause, toggle, stop, next, previous and seeking back
+  from the controls, the media keys and headsets, focused or not. An MPRIS
+  player over Stipple's D-Bus client on Linux (the artwork a PNG under
+  `$XDG_RUNTIME_DIR`), `SystemMediaTransportControls` for the main window by
+  COM vtable on Windows, `MPNowPlayingInfoCenter` and
+  `MPRemoteCommandCenter` on macOS and iOS, a `MediaSession` with a
+  dex-built `Callback` on Android, `navigator.mediaSession` through
+  `stipple.js` on the web. The media keys have names (`KeyCode::MediaPlayPause`
+  and the others, W3C `code`s on the Consumer page) on every backend, and go
+  to the system while there's a session. `examples/mediasession` is a pretend
+  player. Build-checked on every target; CI's checks on Linux (`gdbus`,
+  `playerctl`), the web (headless Chrome), Windows (WinRT's session manager)
+  and macOS (MediaRemote) are on trial, not yet seen passing. Left: a
+  `MediaStyle` notification on Android (the shade), runs on iOS and Android,
+  and macOS's media keys as raw keys when no session takes them
+  (`NSSystemDefined`). See [docs/media-session.md](docs/media-session.md)._
 - ✅ Secure storage (`platform::secure_store`, #70): _small secrets by key
   under the app's id. Keychain generic passwords through Security.framework
   with hand-built CFDictionaries (`AfterFirstUnlockThisDeviceOnly`, an

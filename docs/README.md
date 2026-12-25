@@ -111,6 +111,7 @@ How to build, package and run on each platform, and what works there today.
 | Calling the platform's own APIs: JNI access, activities started for a result (`platform::android`) | — | — | — | — | ✅ ⁸⁷ | — |
 | App extensions and app groups' shared containers (`platform::shared_dir`) | — | — | `shared_dir` ¹⁰ | ✅ ⁸⁹ | — | — |
 | The app's own platform code and manifest entries (`cargo-stipple`) | — | — | — | — | Java, dex, AARs and jars, resources, manifest fragment ⁹⁰ | — |
+| System media controls and media keys (`platform::MediaSession`, `App::on_media_command`) | MPRIS ¹⁰⁷ | System Media Transport Controls ¹⁰⁷ | Now Playing ¹⁰⁷ | Now Playing ¹⁰⁷ | `MediaSession` ¹⁰⁷ | Media Session API ¹⁰⁷ |
 | Network status and changes (`platform::network`, `App::on_network`) | netlink, NetworkManager ⁹¹ | IP Helper ⁹¹ | Network.framework ⁹¹ | Network.framework ⁹¹ | `ConnectivityManager` ⁹¹ | `navigator.onLine` ⁹¹ |
 | Secure storage for secrets (`platform::secure_store`) | Secret Service ⁹² | Credential Manager ⁹² | Keychain ⁹² | Keychain ⁹² | Keystore ⁹² | ❌ |
 | Reference app (`examples/mediabrowser`): browse, sort, preview, play, accessible, four languages | ✅ ⁸⁵ | ✅ ⁸⁵ | ✅ ⁸⁵ | — | — | sample folder ⁸⁵ |
@@ -1054,6 +1055,22 @@ background blur). In CI, OpenGL ES and Vulkan matched the CPU under
 dma-bufs and on the Android emulator over the wallpaper. CI compares
 Direct3D 11 (WARP) with the CPU over a magenta window. macOS was checked
 by hand. See [windows-and-cursors.md](windows-and-cursors.md#translucent-windows).
+¹⁰⁷ A `MediaSession` shows the title, artist, album, artwork, duration and
+a moving position, and offers the commands the app picks; they come back
+as `MediaCommand`s to `App::on_media_command`, focused or not, and the
+media keys come to a focused window as `KeyCode::MediaPlayPause` and the
+others while there's no session. Linux: an MPRIS player served by Stipple's
+D-Bus client. Windows: `SystemMediaTransportControls` for the main window,
+by COM vtable. macOS and iOS: `MPNowPlayingInfoCenter` and
+`MPRemoteCommandCenter` (iOS shows the app only while its audio session
+plays). Android: `android.media.session.MediaSession`, without a
+`MediaStyle` notification yet (so not in the shade). Web:
+`navigator.mediaSession` through `stipple.js`. Build-checked on every
+target, the bookkeeping and the MPRIS marshalling unit-tested; CI's checks
+(MPRIS with `gdbus` and `playerctl`, `navigator.mediaSession` in headless
+Chrome, WinRT's session manager on Windows, MediaRemote on macOS) are on
+trial, not yet seen passing; iOS and Android haven't been run. See
+[media-session.md](media-session.md).
 
 Where the clipboard isn't wired up, copy and paste still work inside the app.
 Where file dialogs aren't, `open_file` and friends return `None`, as if cancelled;
@@ -1070,6 +1087,7 @@ they: use `open_file_contents` and `save_file_contents` there.
   password field and color picker
 - [Menus](menus.md): the menu bar, shortcuts and context menus (long press on touch screens)
 - [Tray icons, notifications and opening URLs](os-integration.md): `App::tray`, `notify`, `open_url`, `App::single_instance`, `App::dock_menu`
+- [System media controls and media keys](media-session.md): `platform::MediaSession`, what plays in MPRIS, the System Media Transport Controls, Now Playing, Android's media session and the browser's, and `App::on_media_command`
 - [Network status](network.md): online or offline, Wi-Fi, cellular or a cable, metered and Low Data Mode, and hearing the default network change
 - [In-app purchases](purchases.md): StoreKit and Google Play Billing, products, purchases, restoring, the mock store, and checking purchases on a server
 - [Secure storage](secure-storage.md): `platform::secure_store`: secrets in the Keychain, the Android Keystore, Credential Manager and the Secret Service, sharing them with an app extension, and what each platform protects
