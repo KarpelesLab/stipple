@@ -877,13 +877,22 @@ lets a private bus start it for `gdbus call` (passing locally under Xvfb).
 See [os-integration.md](os-integration.md#one-instance-reopening-and-the-dock).
 
 ⁹⁷ The shared text path shapes each emoji sequence as a whole using
-`GSUB` or Apple Color Emoji's `morx`. Linux, macOS and Windows require
-one caret step per sequence in `fontdemo --emoji`. The Windows runner's
-Segoe UI Emoji splits the family and lacks country flags, so those two
-appearance checks are advisory with Segoe alone. A second Windows run
-requires both with Noto Color Emoji as a fallback. Rendering on iOS,
-Android and the web uses the same code and remains untested there.
-See [fonts.md](fonts.md#emoji-sequences).
+`GSUB` or Apple Color Emoji's `morx`. CI requires the same 14 sequences
+(skin tones, flags, keycaps, ZWJ, a tag flag) to be one emoji wide, in
+color and one caret step, through each platform's own emoji font:
+`fontdemo --emoji` on Linux, macOS and Windows; androiddemo's scripts
+self-test on the API 34, 33 and 30 emulators (Noto Color Emoji, `COLR` v1
+from Android 13, `CBDT` before); touchdemo's self-test in the iOS simulator
+(Apple Color Emoji); webdemo's `index.html#emoji` in headless Chrome. The
+web has no system fonts and the wasm can't read the browser's, so there the
+page hands the app Noto Color Emoji as a fallback; without one, emoji show
+as missing boxes or the text font's monochrome glyphs, still one caret step
+each. On Android, iOS and the web each sequence's ink must also stay in its
+box, which caught Android's `COLR` flags of England, Scotland and Wales
+shading everything around them (fixed). The Windows runner's Segoe UI Emoji
+splits the family and lacks country flags, so those two appearance checks
+are advisory with Segoe alone. A second Windows run requires both with Noto
+Color Emoji as a fallback. See [fonts.md](fonts.md#emoji-sequences).
 
 ⁹⁸ Shared code: each build measures the view's root for the smallest size
 it fits in without overflowing and the largest it has a use for, combines

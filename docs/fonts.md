@@ -1018,7 +1018,12 @@ system fonts use: `sbix` bitmaps (Apple Color Emoji: PNGs on macOS, Apple's
 own LZFSE-compressed `emjc` on iOS, and `flip`, another glyph's bitmap
 mirrored, for its people facing right), `CBDT` bitmaps (Noto Color Emoji),
 and `COLR`/`CPAL` layers (Segoe UI Emoji, Twemoji), both version 0's flat
-layers and version 1's paint graphs (gradients, transforms). A bitmap is
+layers and version 1's paint graphs (gradients, transforms; Noto Color
+Emoji from Android 13). A version 1 glyph is clipped to its clip box (its
+`ClipList` entry), and a paint kept inside another (`SrcIn`, `DestIn`) to
+the other's outline: Android's Noto Color Emoji keeps a gradient inside
+England's, Scotland's and Wales's flags and soft-lights them with it, which
+otherwise shaded everything within four ems of them. A bitmap is
 resampled to the pixels it covers at the window's scale; a layered glyph
 stays vector. Layers in the text's color take the color it is drawn
 in. Both are cached, so a screen of emoji isn't rebuilt every frame.
@@ -1058,10 +1063,12 @@ is also drawn from the color font, even when the text font has a
 monochrome one.
 
 When system fallbacks are enabled, a sequence the app's fonts cannot join
-loads the system's `emoji` family. On Windows, Segoe UI Emoji has the letters
-of a country code but lacks national flags. If a sequence still needs a
-fallback, Stipple tries Noto Color Emoji when installed or available via
-`STIPPLE_FONT_DIRS`. Without a font that joins 🇯🇵, it displays as JP.
+loads the system's `emoji` family. The web has none: a page hands the app
+an emoji font as a fallback in `stipple.js`'s `font` list (see
+[below](#checked-on-each-systems-font) for what shows without one). On
+Windows, Segoe UI Emoji has the letters of a country code but lacks national
+flags. If a sequence still needs a fallback, Stipple tries Noto Color Emoji
+when installed or available via `STIPPLE_FONT_DIRS`. Without a font that joins 🇯🇵, it displays as JP.
 The two letters still take a single caret step. Android 13 and later keeps
 the flags in a font of their own (`NotoColorEmojiFlags.ttf`, a second emoji
 family in `fonts.xml`), which a flag's letters fall back to after `emoji`
@@ -1074,6 +1081,14 @@ need an emoji fallback.
 A selector asking for the text form (U+FE0E, ❤︎) keeps the character out of
 the color font where a text or symbol font has it, drawn in the text's
 color.
+
+CI checks 14 sequences through each platform's own emoji font, each one
+emoji wide, in color and one caret step: `fontdemo --emoji` on Linux, macOS
+and Windows, androiddemo's scripts self-test on the Android API 34, 33 and
+30 emulators, touchdemo's self-test in the iOS simulator, and webdemo's
+`index.html#emoji` in headless Chrome, with Noto Color Emoji handed by the
+page; [Checked on each system's font](#checked-on-each-systems-font) has
+the details.
 
 ### One character to the caret
 
@@ -1196,8 +1211,39 @@ instructions callgrind counts for them).
 
 ### Checked on each system's font
 
-`fontdemo --emoji` draws each sequence through the system fonts on Linux,
-Windows and macOS. It checks for visible ink and verifies that every click
+The same sequences (`examples/fontdemo/emoji_sequences.rs`: 😀, a skin
+tone, 🇯🇵, two keycaps, people joined with skin tones (👩🏽‍💻, 🧑🏻‍🤝‍🧑🏿, 🧑🏽‍🚒), a
+couple with a heart, the rainbow flag, England's tag flag, ❤️, a family and
+the pirate flag) are drawn through each platform's own emoji font, and CI
+requires each to be one emoji wide, in color (gray family silhouettes and a
+black pirate flag allowed) and one caret step, every click landing before
+or after the whole sequence:
+
+| Where | What checks | The emoji font |
+|---|---|---|
+| Linux, macOS, Windows | `fontdemo --emoji` | Noto Color Emoji (`CBDT`), Apple Color Emoji (`sbix`, `morx`), Segoe UI Emoji (`COLR`) |
+| Android, the API 34, 33 and 30 emulators | androiddemo's scripts self-test (`androiddemo: emoji ...` in logcat) | Noto Color Emoji: `COLR` v1 from Android 13 (the flags from `NotoColorEmojiFlags.ttf`), `CBDT` on Android 11 |
+| iOS, the simulator | touchdemo's self-test (`touchdemo: emoji ...`) | Apple Color Emoji (`sbix` bitmaps in `emjc`, `morx`) |
+| Web, headless Chrome | webdemo's `index.html#emoji`, in the wasm | Noto Color Emoji (`CBDT`) handed by the page as the font's fallback |
+
+On Android, iOS and the web, England's flag must also differ from a plain
+black flag, and each sequence's ink stay within its own box (a quarter emoji
+either side of its advance). That caught Android 13's and later flags of
+England, Scotland and Wales drawing their shading, a gradient `SrcIn` keeps
+inside the flag, over everything within four ems of them. Run by hand,
+touchdemo's check passes in the iOS 17.5, 26.3 and 27.1 simulators, and
+androiddemo's through the API 30 and 33 images' fonts as on the API 34
+emulator.
+
+The web has no system fonts, and the wasm can't read the browser's: a page
+gets the system's font files only through the Local Font Access API, which
+Chromium alone has and which asks the user first. Through the page's font
+alone (DejaVu Sans in CI's report, not checked), an emoji the font has is
+drawn in it, in the text's color (😀, ❤), and the rest as a missing box
+each, side by side, their joiners, selectors and tags dropped: 👩🏽‍💻 is three
+boxes. Each sequence is still one caret step.
+
+`fontdemo --emoji` checks for visible ink and verifies that every click
 lands before or after the entire sequence. It checks width and color for
 supported glyphs, allowing gray family silhouettes and a black pirate flag.
 On Windows with Segoe UI Emoji alone, the country flag and wider family
@@ -1277,7 +1323,12 @@ Emoji 17.0.
   and where Backspace takes a cluster whole (`intl` 0.4 has Unicode's emoji
   properties but keeps them to itself); the clusters themselves are exact.
 - In a `COLR` version 1 glyph, sweep gradients draw as one color and
-  composite modes other than source-over approximately.
+  composite modes other than source-over approximately: a paint kept inside
+  another (`SrcIn`, `DestIn`) is clipped to the other's outline, and kept
+  whole where the other is partly transparent; soft light draws the
+  backdrop alone (it moves no channel by more than a quarter, and none at 0
+  or 1), losing what of the source lies outside it; the other blend modes
+  draw the source over the backdrop.
 - A font whose `GDEF` classes no glyph has its glyphs classed glyph by
   glyph, where HarfBuzz classes each character: a glyph the `cmap` gives a
   mark and another character is a base (Hiragino's and AquaKana's accents),
