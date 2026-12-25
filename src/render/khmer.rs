@@ -198,8 +198,9 @@ impl Machine<'_> {
         at
     }
 
-    /// `broken_cluster = (Coeng cn)* (Coeng | syllable_tail)`
+    /// `broken_cluster = Robatic? (Coeng cn)* (Coeng | syllable_tail)`
     fn broken_cluster(&self, mut at: usize) -> Option<usize> {
+        at += usize::from(self.is(at, ROBATIC));
         while self.is(at, COENG)
             && let Some(end) = self.cn(at + 1)
         {
@@ -303,6 +304,14 @@ mod tests {
                 (3, BROKEN_CLUSTER)
             ]
         );
+        // A TRIISAP (a robat) after a vowel sign, or alone, begins a cluster
+        // with no consonant; after a digit (a placeholder), it goes with it.
+        assert_eq!(
+            syllables(&cats("ថិ៊")),
+            [(2, CONSONANT_SYLLABLE), (3, BROKEN_CLUSTER)]
+        );
+        assert_eq!(syllables(&cats("៊")), [(1, BROKEN_CLUSTER)]);
+        assert_eq!(syllables(&cats("៣៌ែ")), [(3, CONSONANT_SYLLABLE)]);
     }
 
     /// `text`'s characters as one syllable's glyphs, each glyph's id its
