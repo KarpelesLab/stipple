@@ -71,27 +71,29 @@ impl<S> Pane<S> {
             return carried;
         };
         let f = Follow { old, new };
-        let focus = |n: &LayoutNode| n.focus;
-        let action = |n: &LayoutNode| n.action;
+        // Each handle followed once, however many hold it.
+        let focus = f.handles(|n: &LayoutNode| n.focus);
+        let action = f.handles(|n: &LayoutNode| n.action);
+        let pointer = f.handles(|n: &LayoutNode| n.pointer);
         // Kept: the focus and what hangs on it.
         let had = self.focused.is_some();
-        self.focused = f.opt_kept(self.focused, focus);
+        self.focused = focus.opt_kept(self.focused);
         if self.focused.is_some() {
             // The same element: the focus didn't move.
             self.focus_seen.0 = self.focused;
         }
         self.revealed = self
             .revealed
-            .and_then(|(id, at, inset)| Some((f.kept(id, focus)?, at, inset)));
-        self.preedit_owner = f.opt_kept(self.preedit_owner, focus);
+            .and_then(|(id, at, inset)| Some((focus.kept(id)?, at, inset)));
+        self.preedit_owner = focus.opt_kept(self.preedit_owner);
         if let Some(back) = &mut self.alert_return {
-            *back = f.opt_kept(*back, focus);
+            *back = focus.opt_kept(*back);
         }
-        self.text_touch.follow(&f);
+        self.text_touch.follow(&f, &focus);
         // By identity only: what would act on another element.
-        self.pressed = f.opt(self.pressed, action);
-        self.hovered = f.opt(self.hovered, action);
-        self.highlights.follow(|id| f.id(id, action));
+        self.pressed = action.opt(self.pressed);
+        self.hovered = action.opt(self.hovered);
+        self.highlights.follow(|id| action.id(id));
         self.dragging = self.dragging.and_then(|(id, bounds, parent, at, rtl)| {
             Some((f.id(id, |n| n.drag)?, bounds, parent, at, rtl))
         });
@@ -100,8 +102,8 @@ impl<S> Pane<S> {
         }
         self.text_selecting = f.opt(self.text_selecting, |n| n.text_pos);
         self.dnd.follow(&f);
-        self.pointer.follow(&f);
-        self.touch.follow(|id| f.id(id, |n| n.pointer));
+        self.pointer.follow(&pointer);
+        self.touch.follow(|id| pointer.id(id));
         carried.lost_focus = had && self.focused.is_none();
         carried
     }

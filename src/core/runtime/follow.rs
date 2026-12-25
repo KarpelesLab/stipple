@@ -375,7 +375,7 @@ pub(crate) struct Follow<'a> {
     pub(crate) new: &'a LayoutNode,
 }
 
-impl Follow<'_> {
+impl<'a> Follow<'a> {
     /// What became of handle `id`, which `get` reads off a node: its
     /// element's handle in the new tree found by its identity; with
     /// `numbered`, for an identity that is its place alone, the element now
@@ -427,13 +427,63 @@ impl Follow<'_> {
         id.and_then(|id| self.id(id, get))
     }
 
+    /// These trees' handles of the kind `get` reads off a node, each
+    /// followed once however many times it is asked about.
+    pub(crate) fn handles<T, G>(self, get: G) -> Handles<'a, T, G> {
+        Handles {
+            follow: self,
+            get,
+            asked: Default::default(),
+        }
+    }
+}
+
+/// [`Follow`] for one kind of handle, which `get` reads off a node, that
+/// follows each handle once: the same one asked about again (the focus,
+/// then the caret it reveals and the field composing; the control hovered,
+/// then its highlight) gets the answer it got, with no new walk over the
+/// trees.
+pub(crate) struct Handles<'a, T, G> {
+    follow: Follow<'a>,
+    get: G,
+    /// Each handle asked about, whether by [`Follow::kept`]'s rule, and its
+    /// handle now.
+    asked: std::cell::RefCell<Vec<(T, bool, Option<T>)>>,
+}
+
+impl<T: Copy + PartialEq, G: Fn(&LayoutNode) -> Option<T>> Handles<'_, T, G> {
+    fn answer(&self, id: T, kept: bool) -> Option<T> {
+        let asked = self
+            .asked
+            .borrow()
+            .iter()
+            .find(|a| a.0 == id && a.1 == kept)
+            .map(|a| a.2);
+        asked.unwrap_or_else(|| {
+            let now = self.follow.follow(id, &self.get, kept).or(id);
+            self.asked.borrow_mut().push((id, kept, now));
+            now
+        })
+    }
+
+    /// [`Follow::id`].
+    pub(crate) fn id(&self, id: T) -> Option<T> {
+        self.answer(id, false)
+    }
+
+    /// [`Follow::kept`].
+    pub(crate) fn kept(&self, id: T) -> Option<T> {
+        self.answer(id, true)
+    }
+
+    /// [`Follow::opt`].
+    pub(crate) fn opt(&self, id: Option<T>) -> Option<T> {
+        id.and_then(|id| self.id(id))
+    }
+
     /// [`kept`](Self::kept) for a handle that may be unset.
-    pub(crate) fn opt_kept<T: Copy + PartialEq>(
-        &self,
-        id: Option<T>,
-        get: impl Fn(&LayoutNode) -> Option<T>,
-    ) -> Option<T> {
-        id.and_then(|id| self.kept(id, get))
+    pub(crate) fn opt_kept(&self, id: Option<T>) -> Option<T> {
+        id.and_then(|id| self.kept(id))
     }
 }
 

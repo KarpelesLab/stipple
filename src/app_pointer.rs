@@ -48,9 +48,16 @@ impl PointerTrack {
     /// the frame just built (see `core::runtime::follow`). An element that
     /// went loses them, as a removed element loses a browser's pointer
     /// capture: what follows goes to whatever is under the pointer.
-    pub(crate) fn follow(&mut self, f: &crate::core::Follow<'_>) {
-        self.capture = f.opt(self.capture, |n| n.pointer);
-        self.hover = f.opt(self.hover, |n| n.pointer);
+    pub(crate) fn follow(
+        &mut self,
+        pointer: &crate::core::runtime::Handles<
+            '_,
+            PointerId,
+            impl Fn(&crate::core::LayoutNode) -> Option<PointerId>,
+        >,
+    ) {
+        self.capture = pointer.opt(self.capture);
+        self.hover = pointer.opt(self.hover);
     }
 }
 

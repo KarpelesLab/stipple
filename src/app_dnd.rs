@@ -69,17 +69,15 @@ impl DndState {
     /// easing levels. One whose element went is forgotten (an in-app drag
     /// whose source went goes on, with no source to tell it ended outside).
     pub(crate) fn follow(&mut self, f: &Follow<'_>) {
-        let source = |n: &LayoutNode| n.drag_source;
-        let drop = |n: &LayoutNode| n.drop;
-        self.press = self
-            .press
-            .and_then(|(id, at)| Some((f.id(id, source)?, at)));
-        self.source = f.opt(self.source, source);
+        let source = f.handles(|n: &LayoutNode| n.drag_source);
+        let drop = f.handles(|n: &LayoutNode| n.drop);
+        self.press = self.press.and_then(|(id, at)| Some((source.id(id)?, at)));
+        self.source = source.opt(self.source);
         self.over = self
             .over
-            .and_then(|(id, accepted, at)| Some((f.id(id, drop)?, accepted, at)));
-        self.target = f.opt(self.target, drop);
-        self.fades.follow(|id| f.id(id, drop));
+            .and_then(|(id, accepted, at)| Some((drop.id(id)?, accepted, at)));
+        self.target = drop.opt(self.target);
+        self.fades.follow(|id| drop.id(id));
     }
 }
 
