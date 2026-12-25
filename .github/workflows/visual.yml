@@ -371,6 +371,28 @@ jobs:
           grep -q 'mediabrowser: selftest ok' $L
           grep -q 'mediabrowser: window ok' $L
 
+      # The desktop's color scheme switched while textinput runs under the
+      # native theme, through the real XDG desktop portal on a private
+      # session bus (dbus-run-session, which the script starts itself):
+      # xdg-desktop-portal with its GTK backend, which serves
+      # org.freedesktop.appearance color-scheme from GSettings (stored by
+      # dconf). `gsettings set org.gnome.desktop.interface color-scheme
+      # prefer-dark`, then prefer-light, must each reach the running app
+      # through the portal's SettingChanged signal: its log line and its
+      # window's luma (x11-appearance-*.png; .github/scripts/appearance-linux.sh).
+      # On trial until it has passed on the runner: it fails loudly
+      # (::error::) when the app doesn't follow, but doesn't fail the job.
+      - name: Follow the desktop's color scheme live (xdg-desktop-portal)
+        continue-on-error: true
+        env:
+          DISPLAY: ":99"
+        run: |
+          kill "$APP_PID" 2>/dev/null || true
+          sudo apt-get install -y dbus xdg-desktop-portal xdg-desktop-portal-gtk gsettings-desktop-schemas \
+            dconf-gsettings-backend dconf-service dconf-cli libglib2.0-bin
+          cargo build --release --example textinput
+          bash .github/scripts/appearance-linux.sh target/release/examples/textinput visual_output
+
       - name: Stop the app and Xvfb
         if: always()
         run: |

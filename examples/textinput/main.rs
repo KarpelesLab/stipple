@@ -10,6 +10,11 @@
 //! where (on Windows, macOS and iOS) the field is the OS's own text control
 //! and its input method composes there; CI's Windows IME job types into it
 //! that way too.
+//!
+//! With `STIPPLE_TEXTINPUT_THEME` set it prints the theme's look as it
+//! starts and each time it changes (`textinput: theme dark` / `light`):
+//! under the native theme the app follows the system's appearance, and CI
+//! switches it while the app runs (`.github/scripts/appearance-*`).
 
 use stipple::prelude::*;
 
@@ -38,8 +43,24 @@ fn echo(buffer: &TextInput) {
     }
 }
 
+/// Print the theme's look as the app starts and when it changes, with
+/// `STIPPLE_TEXTINPUT_THEME` set.
+fn echo_theme(dark: bool) {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<bool>> = Mutex::new(None);
+    if std::env::var_os("STIPPLE_TEXTINPUT_THEME").is_none() {
+        return;
+    }
+    let mut last = LAST.lock().unwrap();
+    if *last != Some(dark) {
+        println!("textinput: theme {}", if dark { "dark" } else { "light" });
+        *last = Some(dark);
+    }
+}
+
 fn view(state: &Form, cx: &mut Cx<Form>) -> Element {
     echo(&state.buffer);
+    echo_theme(cx.theme().is_dark());
     let field = text_field(cx, &state.buffer, |s| &mut s.buffer).height(64.0);
     panel(cx)
         .children(vec![label(cx, "Type here (Tab to focus):"), field])
