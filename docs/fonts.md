@@ -623,13 +623,14 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   and 9, a Devanagari one of 5,000 vowel signs I and viramas 38 and 7. What
   still takes the square of the length is thousands of marks on one base, in
   any script (Latin's too, 0.2 s for 10,000 acutes on an `a`): `oxideav-ttf`
-  looks for each mark's base back over every mark before it. Something
-  both HarfBuzz versions do came with it: a
-  syllable with no base gets no dotted circle where it is numbered as the
-  last that got one (HarfBuzz numbers the syllables 1 to 15 and round
-  again: 15 syllables on, or as a long syllable's first piece). A cluster
-  with no base that starts with RA and VIRAMA (`र्ि`) is shaped whole, its
-  dotted circle at its start, where stipple cut the circle off it.
+  looks for each mark's base back over every mark before it. The Universal
+  Shaping Engine's syllables are matched however long (they were cut at 63
+  characters). Something both HarfBuzz versions do came with it: a syllable
+  with no base gets no dotted circle where it is numbered as the last that
+  got one (HarfBuzz numbers the syllables 1 to 15 and round again: 15
+  syllables on, or as a long syllable's first piece). A cluster with no base
+  that starts with RA and VIRAMA (`र्ि`) is shaped whole, its dotted circle
+  at its start, where stipple cut the circle off it.
 - A font with Apple's `morx` table is shaped with it and not its `GSUB`,
   whatever else it has, as HarfBuzz and Core Text shape it
   (`src/render/morx.rs`): its characters are mapped to glyphs as they come,

@@ -124,6 +124,43 @@ fn joiners_are_left_out_of_the_syllables() {
     assert!(!syllables(&cats[1..], &[false]).1);
 }
 
+/// A syllable is as long as HarfBuzz's machine takes it, however long:
+/// KA and its vowel signs above (a run of one category), Tibetan KA and
+/// the consonants subjoined under it (a repeated group), as one syllable,
+/// in time that grows as the syllable does.
+#[test]
+fn a_syllable_is_matched_whatever_its_length() {
+    for n in [62, 63, 64, 65, 127, 128, 129, 1000, 20_000] {
+        let ulu = format!("\u{1B13}{}", "\u{1B36}".repeat(n));
+        assert_eq!(cut(&ulu), [(n + 1, STANDARD)], "{n}");
+        let subjoined = format!("\u{0F40}{}", "\u{0F90}".repeat(n));
+        assert_eq!(cut(&subjoined), [(n + 1, STANDARD)], "{n}");
+        let broken = "\u{1B36}".repeat(n);
+        assert_eq!(cut(&broken), [(n, BROKEN)], "{n}");
+    }
+    // Ended where the grammar ends it: Chakma KA and 98 vowel signs AA,
+    // then a VIRAMA, which stacks the KA after it with no base.
+    let ended = format!("\u{11107}{}\u{11133}\u{11107}", "\u{11127}".repeat(98));
+    assert_eq!(cut(&ended), [(99, STANDARD), (101, BROKEN)]);
+}
+
+/// A syllable of more than 64 characters is shaped in pieces of 64, as
+/// HarfBuzz 15.2 shapes it (8.3 doesn't): KA (missing, glyph 0) and 70
+/// ULU (glyph 2) get no dotted circle (glyph 1), and 70 ULU alone get one
+/// in each piece.
+#[test]
+fn a_long_syllable_is_shaped_in_pieces_as_harfbuzz_15_2_shapes_it() {
+    use crate::render::shaping::tests::{font, ids};
+    let bali = font(['\u{25CC}', '\u{1B36}'], Vec::new());
+    let ulu = "\u{1B36}".repeat(70);
+    assert_eq!(
+        ids(&bali, &format!("\u{1B13}{ulu}")),
+        [vec![0], vec![2; 70]].concat()
+    );
+    let want = [vec![1], vec![2; 64], vec![1], vec![2; 6]].concat();
+    assert_eq!(ids(&bali, &ulu), want);
+}
+
 /// One syllable of glyphs of `cats`, each glyph's id its index.
 fn syllable(cats: &[u8], kind: u32) -> Vec<Glyph> {
     cats.iter()

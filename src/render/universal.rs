@@ -45,6 +45,9 @@ use super::{Faces, Glyph, RunKind, Tables, USE_STAGES, finish, shape_run};
 use intl::unicode::script::Script;
 use oxideav_scribe::{FaceChain, PositionedGlyph};
 use oxideav_ttf::{RunGlyph, ShapeOptions};
+use std::cell::{Cell, RefCell};
+use std::marker::PhantomData;
+use std::rc::Rc;
 
 #[path = "universal_table.rs"]
 mod table;
@@ -258,8 +261,7 @@ pub(super) fn category(c: char) -> u8 {
 ///
 /// The machine doesn't read the characters of category `CGJ` (joiners,
 /// variation selectors), nor a ZERO WIDTH NON-JOINER before a mark: each
-/// goes with the syllable before it. A match is at most 63 characters
-/// long.
+/// goes with the syllable before it.
 fn syllables(cats: &[u8], marks: &[bool]) -> (Vec<(usize, u32)>, bool) {
     if cats.is_empty() {
         return (Vec::new(), false);
@@ -282,84 +284,332 @@ fn syllables(cats: &[u8], marks: &[bool]) -> (Vec<(usize, u32)>, bool) {
     }
     let mut at = 0;
     while at < seen.len() {
-        let (len, kind) = Machine { cats: &seen, at }.longest();
+        let (len, kind) = longest(&seen, at);
         at += len;
         out.push((read.get(at).copied().unwrap_or(cats.len()), kind));
     }
     (out, lead)
 }
 
-/// Where a match can end: bit `i` for `at + i`.
-type Ends = u64;
-
-/// The empty match.
-const HERE: Ends = 1;
-
-/// HarfBuzz's USE syllable grammar over categories, matched from `at`:
-/// each rule maps the places a match can have reached to those it can
-/// reach after the rule.
-struct Machine<'a> {
-    cats: &'a [u8],
-    at: usize,
+/// The longest match of HarfBuzz's grammar in `cats` from `at`, and its
+/// kind (see [`Machine::longest`]): matched in a word of places, which
+/// holds a match of up to 63 characters, else in twice as many words as
+/// often as a match goes past them.
+fn longest(cats: &[u8], at: usize) -> (usize, u32) {
+    let machine = Machine::<u64>::new(cats, at, 1);
+    let mut found = machine.longest();
+    let mut over = machine.over.get();
+    let mut words = 2;
+    while over {
+        let machine = Machine::<Wide>::new(cats, at, words);
+        found = machine.longest();
+        over = machine.over.get();
+        words *= 2;
+    }
+    found
 }
 
-impl Machine<'_> {
-    /// A character of one of `cats` after each of `ends`.
-    fn one(&self, ends: Ends, cats: u64) -> Ends {
+/// A set of the places a match can end, bit `i` for `at + i` (see
+/// [`Machine`]), in a window of a number of words of 64 places: one
+/// ([`u64`]) for a match of fewer than 64 characters, which most are,
+/// else as many as a match needs ([`Wide`]).
+trait Ends: Clone {
+    /// The empty match, in a window of `words` words.
+    fn here(words: usize) -> Self;
+    fn is_empty(&self) -> bool;
+    fn or(&self, other: &Self) -> Self;
+    fn or_assign(&mut self, other: &Self);
+    /// The places that aren't `other`'s.
+    fn and_not(&self, other: &Self) -> Self;
+    /// The furthest place.
+    fn last(&self) -> Option<usize>;
+    /// A character of one of `cats` after each of `ends` (see
+    /// [`Machine::one`]).
+    fn one(m: &Machine<'_, Self>, ends: &Self, cats: u64) -> Self;
+    /// Any number of them (see [`Machine::star`]).
+    fn star(m: &Machine<'_, Self>, ends: &Self, cats: u64) -> Self;
+}
+
+impl Ends for u64 {
+    fn here(_: usize) -> u64 {
+        1
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == 0
+    }
+
+    fn or(&self, other: &u64) -> u64 {
+        self | other
+    }
+
+    fn or_assign(&mut self, other: &u64) {
+        *self |= other;
+    }
+
+    fn and_not(&self, other: &u64) -> u64 {
+        self & !other
+    }
+
+    fn last(&self) -> Option<usize> {
+        (*self != 0).then(|| 63 - self.leading_zeros() as usize)
+    }
+
+    fn one(m: &Machine<'_, u64>, ends: &u64, cats: u64) -> u64 {
         let mut out = 0;
-        let mut rest = ends & !(1 << 63);
+        let mut rest = *ends;
         while rest != 0 {
             let i = rest.trailing_zeros();
             rest &= rest - 1;
-            if self
-                .cats
-                .get(self.at + i as usize)
-                .is_some_and(|&c| cats & flag(c) != 0)
-            {
-                out |= 2 << i;
+            if m.is(i as usize, cats) {
+                match i {
+                    63 => m.over.set(true),
+                    _ => out |= 2 << i,
+                }
             }
         }
         out
     }
 
+    fn star(m: &Machine<'_, u64>, ends: &u64, cats: u64) -> u64 {
+        m.repeat(ends, |ends| m.one(ends, cats))
+    }
+}
+
+/// [`Ends`] in a window of more than a word: the words from the `lo`th
+/// on, the others empty, so that a set of few places, as [`Machine::repeat`]
+/// adds them, takes few words to work on.
+#[derive(Clone, Debug, Default)]
+struct Wide {
+    lo: usize,
+    words: Vec<u64>,
+}
+
+impl Wide {
+    fn word(&self, k: usize) -> u64 {
+        k.checked_sub(self.lo)
+            .and_then(|k| self.words.get(k))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The word after its last.
+    fn hi(&self) -> usize {
+        self.lo + self.words.len()
+    }
+
+    /// Without its empty words at either end.
+    fn trimmed(mut self) -> Wide {
+        while self.words.last() == Some(&0) {
+            self.words.pop();
+        }
+        let empty = self.words.iter().take_while(|&&w| w == 0).count();
+        self.words.drain(..empty);
+        self.lo = if self.words.is_empty() {
+            0
+        } else {
+            self.lo + empty
+        };
+        self
+    }
+}
+
+impl Ends for Wide {
+    fn here(_: usize) -> Wide {
+        Wide {
+            lo: 0,
+            words: vec![1],
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    fn or(&self, other: &Wide) -> Wide {
+        let mut out = self.clone();
+        out.or_assign(other);
+        out
+    }
+
+    fn or_assign(&mut self, other: &Wide) {
+        if other.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        if other.lo < self.lo {
+            let more = self.lo - other.lo;
+            self.words.splice(0..0, std::iter::repeat_n(0, more));
+            self.lo = other.lo;
+        }
+        if other.hi() > self.hi() {
+            self.words.resize(other.hi() - self.lo, 0);
+        }
+        for (k, &w) in other.words.iter().enumerate() {
+            self.words[other.lo - self.lo + k] |= w;
+        }
+    }
+
+    fn and_not(&self, other: &Wide) -> Wide {
+        let words = self.words.iter().enumerate();
+        Wide {
+            lo: self.lo,
+            words: words.map(|(k, &w)| w & !other.word(self.lo + k)).collect(),
+        }
+        .trimmed()
+    }
+
+    fn last(&self) -> Option<usize> {
+        let &w = self.words.last()?;
+        Some((self.hi() - 1) * 64 + 63 - w.leading_zeros() as usize)
+    }
+
+    fn one(m: &Machine<'_, Wide>, ends: &Wide, cats: u64) -> Wide {
+        let mask = m.mask(cats);
+        let mut out = vec![0; ends.words.len() + 1];
+        for (k, &w) in ends.words.iter().enumerate() {
+            let x = w & mask.word(ends.lo + k);
+            out[k] |= x << 1;
+            out[k + 1] |= x >> 63;
+        }
+        if ends.hi() == m.words && out.pop().is_some_and(|w| w != 0) {
+            m.over.set(true);
+        }
+        Wide {
+            lo: ends.lo,
+            words: out,
+        }
+        .trimmed()
+    }
+
+    /// Parabix's MatchStar: `((ends & mask) + mask) ^ mask | ends`, the
+    /// sum carried from word to word: adding a place in a run of the
+    /// categories' characters carries to the run's end.
+    fn star(m: &Machine<'_, Wide>, ends: &Wide, cats: u64) -> Wide {
+        let mask = m.mask(cats);
+        let mut out = Vec::with_capacity(ends.words.len() + 1);
+        let mut carry = false;
+        let mut k = ends.lo;
+        while k < m.words && (k < ends.hi() || carry) {
+            let (e, mk) = (ends.word(k), mask.word(k));
+            let (sum, first) = (e & mk).overflowing_add(mk);
+            let (sum, second) = sum.overflowing_add(u64::from(carry));
+            carry = first || second;
+            out.push((sum ^ mk) | e);
+            k += 1;
+        }
+        if carry {
+            m.over.set(true);
+        }
+        Wide {
+            lo: ends.lo,
+            words: out,
+        }
+        .trimmed()
+    }
+}
+
+/// HarfBuzz's USE syllable grammar over categories, matched from `at`:
+/// each rule maps the places a match can have reached to those it can
+/// reach after the rule. A match that could go past the window of
+/// `words` words of places sets `over`.
+struct Machine<'a, E> {
+    cats: &'a [u8],
+    at: usize,
+    words: usize,
+    over: Cell<bool>,
+    /// The places whose character is of one of some categories, for
+    /// [`Wide`].
+    masks: RefCell<Vec<(u64, Rc<Wide>)>>,
+    ends: PhantomData<E>,
+}
+
+impl<'a, E: Ends> Machine<'a, E> {
+    fn new(cats: &'a [u8], at: usize, words: usize) -> Self {
+        Machine {
+            cats,
+            at,
+            words,
+            over: Cell::new(false),
+            masks: RefCell::new(Vec::new()),
+            ends: PhantomData,
+        }
+    }
+
+    /// Whether the character at `at + i` is of one of `cats`.
+    fn is(&self, i: usize, cats: u64) -> bool {
+        self.cats
+            .get(self.at + i)
+            .is_some_and(|&c| cats & flag(c) != 0)
+    }
+
+    /// The places of the window whose character is of one of `cats`.
+    fn mask(&self, cats: u64) -> Rc<Wide> {
+        if let Some((_, mask)) = self.masks.borrow().iter().find(|(of, _)| *of == cats) {
+            return mask.clone();
+        }
+        let mut words = vec![0u64; self.words];
+        let places = (self.words * 64).min(self.cats.len().saturating_sub(self.at));
+        for i in (0..places).filter(|&i| self.is(i, cats)) {
+            words[i / 64] |= 1 << (i % 64);
+        }
+        let mask = Rc::new(Wide { lo: 0, words });
+        self.masks.borrow_mut().push((cats, mask.clone()));
+        mask
+    }
+
+    /// A character of one of `cats` after each of `ends`.
+    fn one(&self, ends: &E, cats: u64) -> E {
+        E::one(self, ends, cats)
+    }
+
     /// `cats?`
-    fn opt(&self, ends: Ends, cats: u64) -> Ends {
-        ends | self.one(ends, cats)
+    fn opt(&self, ends: &E, cats: u64) -> E {
+        ends.or(&self.one(ends, cats))
     }
 
     /// `cats*`
-    fn star(&self, ends: Ends, cats: u64) -> Ends {
-        self.repeat(ends, |ends| self.one(ends, cats))
+    fn star(&self, ends: &E, cats: u64) -> E {
+        E::star(self, ends, cats)
     }
 
     /// `cats+`
-    fn plus(&self, ends: Ends, cats: u64) -> Ends {
-        self.star(self.one(ends, cats), cats)
+    fn plus(&self, ends: &E, cats: u64) -> E {
+        self.star(&self.one(ends, cats), cats)
     }
 
-    /// `rule*`
-    fn repeat(&self, mut ends: Ends, rule: impl Fn(Ends) -> Ends) -> Ends {
+    /// `rule*`: `rule` from the places it reached last, as long as it
+    /// reaches others (what a rule reaches from some places is what it
+    /// reaches from each).
+    fn repeat(&self, ends: &E, rule: impl Fn(&E) -> E) -> E {
+        let mut all = ends.clone();
+        let mut last = ends.clone();
         loop {
-            let more = ends | rule(ends);
-            if more == ends {
-                return ends;
+            last = rule(&last).and_not(&all);
+            if last.is_empty() {
+                return all;
             }
-            ends = more;
+            all.or_assign(&last);
         }
     }
 
     /// `cats*` for each of `each`, in turn.
-    fn stars(&self, ends: Ends, each: &[u8]) -> Ends {
-        each.iter().fold(ends, |ends, &c| self.star(ends, flag(c)))
+    fn stars(&self, ends: &E, each: &[u8]) -> E {
+        each.iter()
+            .fold(ends.clone(), |ends, &c| self.star(&ends, flag(c)))
     }
 
     /// `consonant_modifiers = CMAbv* CMBlw* ((h B | SUB) CMAbv* CMBlw*)*`,
     /// `h = H | HVM | IS | Sk`
-    fn consonant_modifiers(&self, ends: Ends) -> Ends {
+    fn consonant_modifiers(&self, ends: &E) -> E {
         let h = flag(H) | flag(HVM) | flag(IS) | flag(SK);
-        let modifiers = |ends| self.stars(ends, &[CMABV, CMBLW]);
-        self.repeat(modifiers(ends), |ends| {
-            modifiers(self.one(self.one(ends, h), flag(B)) | self.one(ends, flag(SUB)))
+        let modifiers = |ends: &E| self.stars(ends, &[CMABV, CMBLW]);
+        self.repeat(&modifiers(ends), |ends| {
+            let joined = self.one(&self.one(ends, h), flag(B));
+            modifiers(&joined.or(&self.one(ends, flag(SUB))))
         })
     }
 
@@ -367,107 +617,114 @@ impl Machine<'_> {
     /// dependent_vowels vowel_modifiers (Sk B)*`, with `medial_consonants =
     /// MPre? MAbv? MBlw? MPst?`, `dependent_vowels = VPre* VAbv* VBlw*
     /// VPst* | H` and `vowel_modifiers = HVM? VMPre* VMAbv* VMBlw* VMPst*`
-    fn middle(&self, ends: Ends) -> Ends {
+    fn middle(&self, ends: &E) -> E {
         let ends = self.consonant_modifiers(ends);
         let ends = [MPRE, MABV, MBLW, MPST]
             .iter()
-            .fold(ends, |ends, &c| self.opt(ends, flag(c)));
-        let ends = self.stars(ends, &[VPRE, VABV, VBLW, VPST]) | self.one(ends, flag(H));
-        let ends = self.stars(self.opt(ends, flag(HVM)), &[VMPRE, VMABV, VMBLW, VMPST]);
-        self.repeat(ends, |ends| self.one(self.one(ends, flag(SK)), flag(B)))
+            .fold(ends, |ends, &c| self.opt(&ends, flag(c)));
+        let ends = self
+            .stars(&ends, &[VPRE, VABV, VBLW, VPST])
+            .or(&self.one(&ends, flag(H)));
+        let ends = self.stars(&self.opt(&ends, flag(HVM)), &[VMPRE, VMABV, VMBLW, VMPST]);
+        self.repeat(&ends, |ends| self.one(&self.one(ends, flag(SK)), flag(B)))
     }
 
     /// `complex_syllable_tail = complex_syllable_middle final_consonants
     /// final_modifiers`, with `final_consonants = FAbv* FBlw* FPst*` and
     /// `final_modifiers = FMAbv* FMBlw* | FMPst?`
-    fn complex_tail(&self, ends: Ends) -> Ends {
-        let ends = self.stars(self.middle(ends), &[FABV, FBLW, FPST]);
-        self.stars(ends, &[FMABV, FMBLW]) | self.opt(ends, flag(FMPST))
+    fn complex_tail(&self, ends: &E) -> E {
+        let ends = self.stars(&self.middle(ends), &[FABV, FBLW, FPST]);
+        self.stars(&ends, &[FMABV, FMBLW])
+            .or(&self.opt(&ends, flag(FMPST)))
     }
 
     /// `(HN N)*`
-    fn numbers(&self, ends: Ends) -> Ends {
-        self.repeat(ends, |ends| self.one(self.one(ends, flag(HN)), flag(N)))
+    fn numbers(&self, ends: &E) -> E {
+        self.repeat(ends, |ends| self.one(&self.one(ends, flag(HN)), flag(N)))
     }
 
     /// `number_joiner_terminated_cluster_tail = (HN N)* HN`
-    fn number_joiner_tail(&self, ends: Ends) -> Ends {
-        self.one(self.numbers(ends), flag(HN))
+    fn number_joiner_tail(&self, ends: &E) -> E {
+        self.one(&self.numbers(ends), flag(HN))
     }
 
     /// `numeral_cluster_tail = (HN N)+`
-    fn numeral_tail(&self, ends: Ends) -> Ends {
-        self.numbers(self.one(self.one(ends, flag(HN)), flag(N)))
+    fn numeral_tail(&self, ends: &E) -> E {
+        self.numbers(&self.one(&self.one(ends, flag(HN)), flag(N)))
     }
 
     /// `symbol_cluster_tail = SMAbv+ SMBlw* | SMBlw+`
-    fn symbol_tail(&self, ends: Ends) -> Ends {
-        self.star(self.plus(ends, flag(SMABV)), flag(SMBLW)) | self.plus(ends, flag(SMBLW))
+    fn symbol_tail(&self, ends: &E) -> E {
+        self.star(&self.plus(ends, flag(SMABV)), flag(SMBLW))
+            .or(&self.plus(ends, flag(SMBLW)))
     }
 
     /// `virama_terminated_cluster_tail = consonant_modifiers (IS | RK)`
-    fn virama_tail(&self, ends: Ends) -> Ends {
-        self.one(self.consonant_modifiers(ends), flag(IS) | flag(RK))
+    fn virama_tail(&self, ends: &E) -> E {
+        self.one(&self.consonant_modifiers(ends), flag(IS) | flag(RK))
     }
 
     /// `sakot_terminated_cluster_tail = complex_syllable_middle Sk`
-    fn sakot_tail(&self, ends: Ends) -> Ends {
-        self.one(self.middle(ends), flag(SK))
+    fn sakot_tail(&self, ends: &E) -> E {
+        self.one(&self.middle(ends), flag(SK))
     }
 
     /// `tail = complex_syllable_tail | sakot_terminated_cluster_tail |
     /// symbol_cluster_tail | virama_terminated_cluster_tail`
-    fn tail(&self, ends: Ends) -> Ends {
+    fn tail(&self, ends: &E) -> E {
         self.complex_tail(ends)
-            | self.sakot_tail(ends)
-            | self.symbol_tail(ends)
-            | self.virama_tail(ends)
+            .or(&self.sakot_tail(ends))
+            .or(&self.symbol_tail(ends))
+            .or(&self.virama_tail(ends))
     }
 
     /// `hieroglyph_cluster = SB* G HR? HM? SE* (J SB* (G HR? HM? SE*)?)*`
-    fn hieroglyph(&self) -> Ends {
-        let glyph = |ends| {
-            let ends = self.opt(self.opt(self.one(ends, flag(G)), flag(HR)), flag(HM));
-            self.star(ends, flag(SE))
+    fn hieroglyph(&self, here: &E) -> E {
+        let glyph = |ends: &E| {
+            let ends = self.opt(&self.opt(&self.one(ends, flag(G)), flag(HR)), flag(HM));
+            self.star(&ends, flag(SE))
         };
-        let ends = glyph(self.star(HERE, flag(SB)));
-        self.repeat(ends, |ends| {
-            let joined = self.star(self.one(ends, flag(J)), flag(SB));
-            joined | glyph(joined)
+        let ends = glyph(&self.star(here, flag(SB)));
+        self.repeat(&ends, |ends| {
+            let joined = self.star(&self.one(ends, flag(J)), flag(SB));
+            joined.or(&glyph(&joined))
         })
     }
 
     /// The longest match from `at`, and its kind: each rule (but the
     /// lone `FMPst`) with an optional ZWNJ after it.
     fn longest(&self) -> (usize, u32) {
+        let here = E::here(self.words);
         // `complex_syllable_start = (R | CS)? (B | GB)`
-        let start = self.one(self.opt(HERE, flag(R) | flag(CS)), flag(B) | flag(GB));
-        let number = self.one(HERE, flag(N));
-        let symbol = self.one(HERE, flag(O) | flag(GB) | flag(SB));
-        let repha = self.opt(HERE, flag(R));
+        let start = self.one(&self.opt(&here, flag(R) | flag(CS)), flag(B) | flag(GB));
+        let number = self.one(&here, flag(N));
+        let symbol = self.one(&here, flag(O) | flag(GB) | flag(SB));
+        let repha = self.opt(&here, flag(R));
+        let broken = self
+            .tail(&repha)
+            .or(&self.number_joiner_tail(&repha))
+            .or(&self.numeral_tail(&repha));
         let rules = [
-            (self.virama_tail(start), VIRAMA_TERMINATED),
-            (self.sakot_tail(start), SAKOT_TERMINATED),
-            (self.complex_tail(start), STANDARD),
-            (self.number_joiner_tail(number), NUMBER_JOINER_TERMINATED),
-            (number | self.numeral_tail(number), NUMERAL),
-            (symbol | self.tail(symbol), SYMBOL),
-            (self.hieroglyph(), HIEROGLYPH),
-            (self.one(HERE, flag(FMPST)), NON_CLUSTER),
-            (
-                self.tail(repha) | self.number_joiner_tail(repha) | self.numeral_tail(repha),
-                BROKEN,
-            ),
+            (self.virama_tail(&start), VIRAMA_TERMINATED),
+            (self.sakot_tail(&start), SAKOT_TERMINATED),
+            (self.complex_tail(&start), STANDARD),
+            (self.number_joiner_tail(&number), NUMBER_JOINER_TERMINATED),
+            (number.or(&self.numeral_tail(&number)), NUMERAL),
+            (symbol.or(&self.tail(&symbol)), SYMBOL),
+            (self.hieroglyph(&here), HIEROGLYPH),
+            (self.one(&here, flag(FMPST)), NON_CLUSTER),
+            (broken, BROKEN),
         ];
         let mut best = (0, NON_CLUSTER);
         for (ends, kind) in rules {
             let ends = match kind {
                 NON_CLUSTER => ends,
-                _ => self.opt(ends, flag(ZWNJ)),
+                _ => self.opt(&ends, flag(ZWNJ)),
             };
-            let len = 64 - ends.leading_zeros() as usize;
-            if len > best.0 + 1 {
-                best = (len - 1, kind);
+            if let Some(len) = ends.last()
+                && len > best.0
+            {
+                best = (len, kind);
             }
         }
         if best.0 == 0 { (1, NON_CLUSTER) } else { best }
