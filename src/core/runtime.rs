@@ -253,8 +253,11 @@ pub struct DropId(pub(crate) u32);
 pub struct DragSourceId(pub(crate) u32);
 
 /// An opaque handle to a scroll container. The app keeps a scroll offset per id
-/// (adjusted by wheel events) and re-applies it each frame; the id is stable as
-/// long as the view registers scroll containers in the same order.
+/// (adjusted by wheel events) and re-applies it each frame. Ids are handed out
+/// in registration order; between builds the app moves each offset to its
+/// container's id in the new build, found by the container's identity (see
+/// [`Element::key`](crate::core::Element::key)), so a container inserted
+/// before a keyed one doesn't take its offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScrollId(pub(crate) u32);
 

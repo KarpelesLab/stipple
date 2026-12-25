@@ -227,24 +227,44 @@ reorders, so their state follows them. `Cx::interaction` needs a key.
 The keyboard focus follows the same identity. After each build the focused
 element is found again by the identity it had in the frame before, so rows
 inserted above it, or reordered around it, leave the focus on it when it is
-keyed, though the handlers registered before it changed. So do the other things
-the window keeps on an element from one frame to the next: a button held down,
-the hover, a slider being dragged, text being selected, an in-app drag's source
-and the drop target under it, the field an input method is composing in (its
-composition goes on), a paste whose text comes later, the context menu open,
-and the live OS control a field is under the native theme. An element that goes
-(or stops taking focus) takes the focus with it: nothing is
-focused, as on the platforms when a focused control goes away, rather than the
-element now in its place (an autofocus element leaving still gives the focus
-back to where it was). A button held down whose element went no longer clicks.
+keyed, though the handlers registered before it changed. So does the rest of
+what the window keeps on an element from one frame to the next, each by one of
+two rules, by what losing it or handing it to the wrong element would cost:
+
+- **Kept**: the focus, the field an input method is composing in (its
+  composition goes on), the focus a message box gives back, a paste whose text
+  comes later, a scroll container's offset (with its scroll bar and a fling of
+  it), and the live OS control a field or a button is under the native theme.
+  Losing one would drop the user's work, so an unkeyed element is also found by
+  its handle's number (below).
+- **By identity only**: a button held down (released over another, it would
+  click that one), the hover, a slider being dragged, text being selected with
+  the pointer, an in-app drag's source and the drop target under it, a pinch,
+  the context menu open (another row's could delete that row). Losing one costs
+  a gesture at most.
+
+An element that goes (or stops taking focus) takes the focus with it: nothing
+is focused, as on the platforms when a focused control goes away, rather than
+the element now in its place (an autofocus element leaving still gives the
+focus back to where it was). A button held down whose element went no longer
+clicks; a keyed list that went takes its scroll offset with it.
 
 An unkeyed element's identity is its place, so what that gives depends on where
-the change is. Something appearing or going before it among its unkeyed
-siblings, or before one of its unkeyed ancestors, makes it another element: the
-focus stays with the place, on the element there now if it takes focus, else
-nowhere. A change outside its nearest keyed ancestor leaves it as it was: key
-the list or the form (its rows' paths then start there) and a banner appearing
-above it, buttons and all, leaves the focus where it is.
+the change is. A change outside its nearest keyed ancestor leaves it as it was:
+key the list or the form (its rows' paths then start there) and a banner
+appearing above it, buttons, fields and scrollers and all, leaves its focus and
+offsets where they are. Below a keyed ancestor, something appearing or going
+before it among its unkeyed siblings makes it another element: what it held
+stays with the place. With no key at all (on it or above it), what is kept also
+goes by the order handlers were registered in, as before identities: where its
+place finds nothing that takes the focus (or the offset), or where a node along
+the path to it gained or lost children (an error label appearing above an
+unkeyed form, its fields in a column of their own or right under the label),
+the element now holding the same handle takes it, so the field keeps the focus
+and the composition, and the list its offset. A change that leaves its place
+(a field coming into a toolbar beside the form) has it follow the place. So a
+scroller inserted before an unkeyed list at the same level still takes the
+list's offset: key the list.
 
 States come from where elements were in the frame on screen, worked out again
 on each pointer, button, focus and drag event. On platforms that report the

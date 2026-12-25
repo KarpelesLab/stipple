@@ -64,8 +64,8 @@ item's id, the row is the same node wherever it moves.
 
 **The keyboard focus is the node's too.** After each build the app finds
 the focused element again by its identity, so the node a screen reader
-was told is focused stays focused when rows come in above it, and one
-that goes takes the focus with it (nothing is focused, rather than the
+was told is focused stays focused when rows come in above it, and a keyed
+one that goes takes the focus with it (nothing is focused, rather than the
 node now in its place). See [Keyboard focus](#keyboard-focus).
 
 Every bridge names its elements by identity and acts on it:
@@ -547,9 +547,14 @@ a list's rows are part of a list that takes focus as a whole).
   it: nothing is focused until Tab or a click gives it to something, and
   no node of the accessibility tree is focused, rather than the neighbour
   now in its place. An unkeyed element is its place below its nearest keyed
-  ancestor (see [Element identity](animation.md#element-identity)): rows
-  inserted before it among its unkeyed siblings leave the focus with the
-  place, while a change outside that ancestor leaves it alone.
+  ancestor (see [Element identity](animation.md#element-identity)): a
+  change outside that ancestor leaves it alone, and rows inserted before
+  it among its unkeyed siblings leave the focus with the place. With no
+  key at all on it or above it, the focus also goes by the order fields
+  were registered in, as before identities, where the place finds no field
+  or something before it moved the place: an error label appearing above
+  an unkeyed form leaves the focus, and the composition, in the field being
+  typed in, its fields in a column of their own or right under the label.
 - A click or a tap doesn't focus a button, as AppKit's buttons and the web's
   `:focus-visible` behave: a pointer user never sees a ring left on the
   button they clicked. A click on a button takes the focus away from a field,
@@ -587,9 +592,12 @@ leaves no focus on a button and that a modal dialog keeps Tab inside it;
 `src/focus_tests.rs` checks autofocus, focus by key and a dialog's Enter and
 Escape; `src/focus_identity_tests.rs` checks that focus stays on a keyed
 button or field when rows come in above it or reorder around it, typing and
-an input method's composition included, that a focused row that goes leaves
-nothing focused, what an unkeyed row's place gives, and that a button held
-down and an open context menu stay their row's.
+an input method's composition included, that a focused keyed row that goes
+leaves nothing focused, what an unkeyed row's place gives, that an error
+label above an unkeyed form leaves the focus and the composition in the
+field and a field coming into a toolbar beside the form leaves it there by
+its place, and that a button held down and an open context menu stay their
+row's.
 
 ## Windows
 
