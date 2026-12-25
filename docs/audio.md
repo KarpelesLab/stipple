@@ -3,8 +3,10 @@
 `stipple::audio` plays sound effects and music on every platform, through
 each operating system's own audio API: a mixer of any number of voices, each
 with its own volume, pan and speed, in volume groups a settings screen can
-turn up and down. `examples/audiodemo` plays synthesized effects and a
-generated tune, with a slider per group.
+turn up and down, and sound the app decodes itself, written into a stream
+as it comes. `examples/audiodemo` plays synthesized effects and a
+generated tune, with a slider per group; `examples/audiostream` writes a
+tune into a stream a chunk at a time and follows its clock.
 
 <!-- live: audiodemo -->
 
@@ -79,6 +81,8 @@ only the encoded file in memory (see
   a `fade_in`. The voice handle can `stop()` (over 5 ms), `fade_out(d)`,
   `fade_to(volume, d)`, `set_volume`, `set_pan`, `set_speed`, `pause()`,
   `resume()`, and tell whether it `is_playing()` or `is_paused()`.
+  `PlayParams::paused(true)` starts it held at its first frame until
+  `resume()`, to start it with something else.
   `position()` says where in its sound it is (as of the output's last
   buffer; for streamed music, the time played since it started), and
   `seek(at)` jumps there, for a player's elapsed time and seek bar (sounds
@@ -90,6 +94,9 @@ only the encoded file in memory (see
   loops between two times: the first pass plays from the top, so an intro
   can come before the loop. Music plays in `Group::MUSIC` unless told
   otherwise, and returns a `Voice` like any sound.
+- **`Audio::play_stream(rate, channels, PlayParams)`** plays sound the app
+  decodes itself, written into a `StreamWriter` as it comes: see
+  [below](#sound-the-app-decodes).
 - **Groups.** Every voice plays in one. `Group::MASTER` scales all of them;
   `Group::MUSIC` and `Group::EFFECTS` (the default for `play`) are built in;
   `audio.group("voices")` makes another (up to 32 in all). Each has a
@@ -109,6 +116,87 @@ samples exactly. For the best quality load effects with `Audio::load`.
 
 **Clipping.** The mix is clamped to full scale. Many loud voices at once
 will clip; keep effect volumes below 1 when a lot plays together.
+
+## Sound the app decodes
+
+An app whose sound arrives as a stream (AAC from a video service's
+segments, a call, an emulator's or a synthesizer's output, speech) decodes
+it itself and writes the samples into a stream the mixer plays, a voice
+like any other: in its group, at its volume, held with the app in the
+background, converted to the output's rate as it plays.
+
+```rust,no_run
+use std::time::Duration;
+use stipple::audio::{Audio, Group, PlayParams};
+
+# fn decode_next() -> Option<Vec<f32>> { None }
+let audio = Audio::shared();
+// Held until the first picture is ready, so both start together.
+let params = PlayParams::default().group(Group::MUSIC).paused(true);
+let (voice, mut writer) = audio.play_stream(48_000, 2, params);
+let clock = writer.clock(); // for the code that draws
+
+std::thread::spawn(move || {
+    while let Some(chunk) = decode_next() {
+        let mut rest = &chunk[..]; // interleaved, two samples a frame
+        while !rest.is_empty() && !writer.is_closed() {
+            let taken = writer.write(rest); // what there's room for
+            rest = &rest[taken..];
+            if !rest.is_empty() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    writer.end(); // what's written plays out, then the voice ends
+});
+
+voice.resume();
+// Each frame: the time being heard, which the picture follows.
+let heard = clock.played().saturating_sub(audio.output_latency());
+```
+
+- **Writing.** `write(&samples)` takes interleaved `f32`, `channels` a
+  frame, as many whole frames as there's room for, and returns how many
+  samples it took; it never waits. The stream holds about a second
+  (a power of two of frames: 65 536 at 44.1 and 48 kHz), and
+  `free_frames()` says how much of it is free: that's the back-pressure,
+  and a decoder that waits for room decodes as the sound plays rather
+  than ahead of it. `buffered()` is what's written and not yet taken. A
+  mono stream pans as a mono sound does (−3 dB each side in the centre);
+  of more than two channels the first two play. Samples that aren't
+  numbers play as silence.
+- **The end.** `end()`, or dropping the writer, lets what's written play
+  out; then the voice ends. A voice that's stopped (`Voice::stop`,
+  `stop_all`) closes its writer: `is_closed()` turns true and `write`
+  takes nothing.
+- **Running dry.** While the writer is behind, the voice plays silence and
+  goes on when frames come. Once something has played, that's an underrun
+  (counted in `Audio::stats()`); the silence before the first frame, or
+  after a flush, isn't.
+- **The clock.** `writer.clock()` gives a `StreamClock` (cheap to clone,
+  read from any thread): `played()` is the time into the stream the output
+  has taken, the stream's own frames, so silence (running dry, a pause of
+  the voice, its group or the mixer, a stopped output) doesn't count.
+  Between two of the device's buffers it moves on with the time, as far as
+  the last buffer went. Less `Audio::output_latency()`, it's what is being
+  heard ([below](#latency)). `Voice::position()` says the same.
+- **A flush** (`flush(position)`: a seek, a change of channel) drops what's
+  written and not yet taken, and its room is free at once, even while the
+  voice is held. It doesn't click: the last frame heard fades to silence
+  over 5 ms while the frames written next rise from silence over as long (the
+  same happens where the stream ran dry). `position` is where the stream now
+  stands: the clock reads it at once and goes on from there as the new
+  frames play. A voice held while it's flushed starts exactly on the first
+  new frame, with no fade.
+- **Starting held.** `PlayParams::paused(true)` holds the voice at its first
+  frame: write some, and `resume()` it when the first picture shows.
+  `looping` doesn't apply (a stream has no end to go back from); the other
+  `PlayParams` do, `speed` included (the stream is then taken faster or
+  slower than real time, and its clock with it).
+
+On the web, which has no threads, the app writes from a timer or its
+frame, on the page's main thread, as `audiostream` does (every 20 ms; the
+script processor takes 1024 frames at a time).
 
 ## Formats
 
@@ -320,10 +408,12 @@ output has played of that voice, less the output's latency, so the picture
 waits whenever the output does: a paused group, the app in the background,
 an interruption.
 
-**The output's latency** is how long after the output asks the mixer for a
-buffer that buffer's start is heard, as far as the output can tell. Only
-the video's clock uses it (it isn't public). Each output works it out as
-it plays, so it follows a change of device:
+**The output's latency** (`Audio::output_latency()`) is how long after the
+output asks the mixer for a buffer that buffer's start is heard, as far as
+the output can tell: a video's clock, and the app's own picture shown with
+a [stream it writes](#sound-the-app-decodes), subtract it from what the
+output has taken. Each output works it out as it plays, so it follows a
+change of device (ask each time; it's cheap):
 
 | Output | Latency |
 |---|---|
@@ -332,7 +422,7 @@ it plays, so it follows a change of device:
 | AAudio | from the stream's timestamps (`AAudioStream_getTimestamp`: a frame and when it was played, against the frames written), taken in the data callback four times a second and smoothed; the buffer's size until the stream has a timestamp |
 | Core Audio, macOS | the output device's buffer, safety offset and latency and its first stream's latency (the HAL's properties), at the device's rate; asked again after a second |
 | Core Audio, iOS | the `AVAudioSession`'s `outputLatency` plus its `IOBufferDuration`; asked again after a second |
-| Web Audio | none: nothing reads it there (the browser keeps a `<video>`'s sound and picture together itself) |
+| Web Audio | from each callback to its buffer's `playbackTime`, plus the context's `baseLatency` and `outputLatency` where the browser has them (`stipple.js` hands it to the module before each buffer; an older `stipple.js` gives none) |
 | null, offline | none |
 
 ALSA's was run (muted), and AAudio's on the API 34 emulator with no host
@@ -342,7 +432,8 @@ ran about 0.17 s behind the frames the output had asked for, where
 the figure itself wasn't printed). WASAPI's and Core Audio's compile
 for their targets and have never run: a call that fails, or a value that
 can't be one (above two seconds), leaves the latency at what it was, zero
-at first. None has been checked against what is heard.
+at first. The web's hasn't run either. None has been checked against what
+is heard.
 
 ## Threads at exit
 
@@ -353,7 +444,8 @@ thread is told to stop when the voice ends or is stopped and ends within
 10 ms; it isn't waited for, and it runs nothing but Stipple's decoders
 over the track's bytes, so a process may leave while it is still there. A
 video's is waited for ([video.md](video.md#closing)), since it reads the
-video's file.
+video's file. A stream the app writes has no thread of Stipple's: the
+app's own threads write it.
 
 ## The web and autoplay
 
@@ -370,7 +462,15 @@ thread as the browser asks for audio.
 `Audio::offline(rate)` and `render` give a mixer with no device, rendered
 on demand: the mixer's tests use it to check mixing, the pan law, group
 volumes, looping, fades, rate conversion, streaming with loop points and
-voices ending, exactly. `audiodemo --selftest` opens the real output, plays
+voices ending, exactly. Streams the app writes are tested the same way:
+exact playback, back-pressure, the end, starting held, the clock across
+rates and pauses, flushes while playing, while held and before the first
+frame, and no step at a flush or where it ran dry larger than a 440 Hz
+sine's own. `audiostream --selftest` plays one on the real output: held,
+then its clock against real time with the writer on another thread, a
+flush, a pause, the end to the last frame and a stop (CI runs it on the
+null output and through ALSA, on trial until it has passed there).
+`audiodemo --selftest` opens the real output, plays
 for half a second and checks the output pulled about as many frames as that
 takes (`--expect-backend alsa` also checks which output opened), then
 interrupts the session in the system's place (`session::simulate`, hidden

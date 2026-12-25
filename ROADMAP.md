@@ -3667,6 +3667,22 @@ game needs on top:
   `try_lock`ed queue; gains ramp per 256 frames. WAV built in; Ogg Vorbis,
   MP3, FLAC and Opus behind the `audio` feature. `Audio::offline` renders
   without a device; unit-tested exactly. See `docs/audio.md`.*
+- ✅ Sound the app decodes itself (a stream from the network, a call, an
+  emulator), played through the mixer, with a clock a picture follows.
+  *`Audio::play_stream(rate, channels, PlayParams)` → a `Voice` and a
+  `StreamWriter`: `write` takes interleaved `f32` as there's room (about a
+  second; `free_frames` is the back-pressure) and never waits, `end` lets
+  it play out, `flush(position)` drops what's unplayed with a 5 ms fade out
+  and in (running dry fades the same) and sets where the stream stands; the
+  writer's `StreamClock` says what the output has played, less
+  `Audio::output_latency()` what is heard (on the web from the script
+  processor's `playbackTime`). `PlayParams::paused` starts any voice held.
+  The ring's reader takes frames by compare-and-swap, so a flush frees the
+  room at once, even while held. Unit-tested on the offline mixer;
+  `examples/audiostream` (also on the web) and its `--selftest`, in CI on
+  the null output and through ALSA, on trial until it has passed there.
+  `PcmStream` stays private: the writer covers a pull model and the web.
+  See [docs/audio.md](docs/audio.md#sound-the-app-decodes).*
 - ✅ Pausing and resuming with the app's lifecycle, and following the audio
   session on iOS and Android (interruptions, the silent switch).
   *`Lifecycle::Background` stops every output (the unit and an inactive

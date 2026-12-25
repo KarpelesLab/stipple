@@ -103,7 +103,7 @@ How to build, package and run on each platform, and what works there today.
 | Hidden windows draw no frames (`Event::Occluded`) | ✅ ⁸⁴ | ✅ ⁸⁴ | ✅ ⁸⁴ | in the background ⁸⁴ | ✅ ⁸⁴ | ✅ ⁸⁴ |
 | Message boxes | drawn ⁴⁴ | native ⁴⁴ | native ⁴⁴ | native ³ | drawn ⁴⁴ | native ¹⁰ |
 | Secure password entry | IME off | IME off | `EnableSecureEventInput` ¹⁰ | IME off | IME off | IME off |
-| Sound: effects, streamed music, volume groups (`stipple::audio`) | ALSA ⁷¹ | WASAPI ⁷¹ | Core Audio ⁷¹ | Core Audio ⁷¹ | AAudio ⁷¹ | Web Audio ⁷¹ |
+| Sound: effects, streamed music, volume groups, streams the app decodes itself (`stipple::audio`) | ALSA ⁷¹ | WASAPI ⁷¹ | Core Audio ⁷¹ | Core Audio ⁷¹ | AAudio ⁷¹ | Web Audio ⁷¹ |
 | Camera: live preview, every frame, torch, zoom, focus, lenses (`stipple::camera`) | ❌ | ❌ | AVFoundation ⁷² | AVFoundation ⁷² | Camera2 NDK ⁷² | `getUserMedia` ⁷² |
 | Runtime permissions (`platform::permission`) | — | — | camera, microphone ⁷² | ✅ ⁷² | ✅ ⁷² | ✅ ⁷² |
 | Video playback, decoded in hardware (`stipple::video`) | VA-API ⁹⁵ | Media Foundation ⁹⁵ | VideoToolbox ⁹⁵ | VideoToolbox ⁹⁵ | MediaCodec ⁹⁵ | `<video>` ⁹⁵ |
@@ -593,6 +593,11 @@ stand-in `AudioContext`. Windows is build-checked. An emulated call
 paused and resumed Android's AAudio stream. The new iOS simulator test
 posts synthetic interruptions with silent output. A call and audible
 recovery still need an iPhone. See [audio.md](audio.md#ios-interruptions).
+Streams the app writes (`Audio::play_stream`: back-pressure, the end,
+flushes, the clock) are unit-tested on the offline mixer the same way, and
+`audiostream --selftest` is in CI on the null output and through ALSA, on
+trial; the web's latency (the page's `playbackTime`) hasn't been run. See
+[audio.md](audio.md#sound-the-app-decodes).
 
 ⁷² The macOS camera was run (`cameraview`'s self-test sees frames with a
 picture from a MacBook's camera, and the permission prompt answers). On the
@@ -1094,7 +1099,7 @@ they: use `open_file_contents` and `save_file_contents` there.
 - [Closing, quitting, focus and attention](window-lifecycle.md): asking before a window closes or the app quits, window focus, attention requests, the bell, Wayland title bars, and mobile apps going to the background
 - [The camera and permissions](camera.md): `stipple::camera`'s live preview, frames on a capture thread, torch, zoom, focus and lenses; asking for the camera, microphone, notifications, photos and location
 - [Video](video.md): `stipple::video`: playing MP4 and Matroska files decoded in hardware (VideoToolbox, VA-API, Media Foundation, MediaCodec) or software (MPEG-2), `video_view`, and frames drawn on the GPU without a copy
-- [Sound](audio.md): `stipple::audio`: sound effects, streamed music, volume groups, the formats, each platform's output, latency, and the web's autoplay rule
+- [Sound](audio.md): `stipple::audio`: sound effects, streamed music, volume groups, streams the app decodes itself and their clock, the formats, each platform's output, latency, and the web's autoplay rule
 - [Rendering on the GPU](gpu.md): `stipple::gpu` under `App::render_with`, what it draws how, how close it is to the software renderer, where it's the default, and hidden windows
 - [High-DPI](high-dpi.md): logical and physical pixels, and where the scale comes from
 - [CI and screenshots](ci.md): what CI checks, and how screenshots reach this repository
