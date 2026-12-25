@@ -61,6 +61,36 @@ final class StippleRealTouchTests: XCTestCase {
         return (false, last)
     }
 
+    /// Bring `app` back to the foreground, and say whether it came.
+    /// XCUITest's `activate()` records a failure of its own when it doesn't
+    /// see the app in front within about 30 s. On CI's simulator it once
+    /// timed out after Safari had opened ("Timed out attempting to launch
+    /// app", run 51804078603), and the screenshot taken just after showed
+    /// touchdemo in front, ticking. So that timeout is expected here, not a
+    /// failure: whether the app came back is read from its state, with a
+    /// second try from the home screen.
+    private func bringBack(_ app: XCUIApplication) -> Bool {
+        let options = XCTExpectedFailure.Options()
+        options.isStrict = false
+        options.issueMatcher = { issue in
+            self.log("activate() said: \(issue.compactDescription)")
+            return true
+        }
+        for attempt in 1...2 {
+            if attempt == 2 {
+                XCUIDevice.shared.press(.home)
+            }
+            XCTExpectFailure("activate() can time out on CI's simulator", options: options) {
+                app.activate()
+            }
+            if app.wait(for: .runningForeground, timeout: 20) {
+                return true
+            }
+            log("after activate() try \(attempt): app state \(app.state.rawValue)")
+        }
+        return false
+    }
+
     /// The number after `prefix` in `label`.
     private func number(_ label: String, _ prefix: String) -> Int? {
         guard label.hasPrefix(prefix) else { return nil }
@@ -345,8 +375,7 @@ final class StippleRealTouchTests: XCTestCase {
             } else {
                 problem = "Safari didn't come to the foreground (state \(safari.state.rawValue))"
             }
-            app.activate()
-            if app.wait(for: .runningForeground, timeout: 20) {
+            if bringBack(app) {
                 let (opened, label) = waitLabel(text(app, "Open: "), 5) { $0 == "Open: Ok(())" }
                 log("back in the app: \"\(label)\"")
                 if !opened && problem == nil {
