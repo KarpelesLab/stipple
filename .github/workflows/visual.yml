@@ -7397,6 +7397,8 @@ jobs:
             # The same with AARs and a jar on its Java class path: androidx.startup runs the app's initializer with the library's own resource.
             if [ "${{ matrix.api-level }}" = 34 ]; then LIBRARIES=1 bash examples/androidservice/test-on-device.sh "androidservice-libraries/Stipple-service-1.0.0-universal.apk" visual_output; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash .github/a11y/android/test-probe.sh a11yprobe.apk visual_output; fi
+            # A row activated through the accessibility framework the moment a flick of the list ends, while it glides on, is the row the app taps (the probe's Menu service flicks with dispatchGesture and clicks with ACTION_CLICK): not blocking until it has passed on CI's emulators.
+            if [ "${{ matrix.api-level }}" = 34 ]; then bash .github/a11y/android/test-fling.sh a11yprobe.apk visual_output 20 || echo "::warning::test-fling.sh failed (a row activated right after a flick; non-blocking)"; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash .github/a11y/android/test-talkback.sh a11yprobe.apk visual_output; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash examples/androiddemo/test-renderer.sh stipple-vk.apk Vulkan visual_output; fi
             if [ "${{ matrix.api-level }}" = 34 ]; then bash examples/androiddemo/test-renderer.sh stipple-gl.apk "OpenGL ES" visual_output; fi

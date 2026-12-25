@@ -9,30 +9,45 @@
 // through every window's node tree (getWindows()) for a visible node whose
 // text or description is that text, and clicks it (or the nearest clickable
 // node holding it). What it finds and does goes to logcat under the
-// `a11yprobe` tag, as "menu ..." lines. It does nothing else: enabled on its
-// own, it leaves the app alone (Probe walks the app's tree as soon as it
-// connects).
+// `a11yprobe` tag, as "menu ..." lines.
+//
+// On `am broadcast -a org.stipple.a11yprobe.FLING_CLICK --es prefix Row` it
+// flicks the scrollable list holding the app's "Row N" nodes towards its
+// middle with a gesture of its own (dispatchGesture: half the list's height in
+// 40 ms, clear of its bottom, which may lie under the navigation bar) and,
+// the moment the gesture ends, while the list glides on, clicks the row the
+// drag brought to the list's middle (ACTION_CLICK, as TalkBack's double
+// tap), logging which (.github/a11y/android/test-fling.sh checks the app
+// tapped that row). It does nothing else: enabled on its own, it leaves the
+// app alone (Probe walks the app's tree as soon as it connects).
 package org.stipple.a11yprobe;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
+import java.util.ArrayList;
 import java.util.List;
 
 public class Menu extends AccessibilityService {
     static final String ACTION = "org.stipple.a11yprobe.CLICK";
+    static final String FLING = "org.stipple.a11yprobe.FLING_CLICK";
     /** Context.RECEIVER_EXPORTED (API 33): the shell's broadcast reaches it. */
     static final int RECEIVER_EXPORTED = 0x2;
 
     BroadcastReceiver receiver;
+    final Handler handler = new Handler(Looper.getMainLooper());
 
     static void log(String line) {
         Log.i(Probe.TAG, "menu " + line);
@@ -43,6 +58,11 @@ public class Menu extends AccessibilityService {
         receiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
+                if (FLING.equals(intent.getAction())) {
+                    String prefix = intent.getStringExtra("prefix");
+                    flingClick(prefix == null ? "Row" : prefix);
+                    return;
+                }
                 String text = intent.getStringExtra("text");
                 if (text != null) {
                     click(text);
@@ -50,6 +70,7 @@ public class Menu extends AccessibilityService {
             }
         };
         IntentFilter filter = new IntentFilter(ACTION);
+        filter.addAction(FLING);
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, filter, RECEIVER_EXPORTED);
         } else {
@@ -114,5 +135,122 @@ public class Menu extends AccessibilityService {
             }
         }
         return null;
+    }
+
+    /** The app's window's root node (the target package's). */
+    AccessibilityNodeInfo appRoot() {
+        for (AccessibilityWindowInfo w : getWindows()) {
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root != null && root.getPackageName() != null
+                    && Probe.TARGET.contentEquals(root.getPackageName())) {
+                return root;
+            }
+        }
+        return getRootInActiveWindow();
+    }
+
+    /** The nodes labelled `prefix N`, read afresh from the app (not the cache). */
+    static void rows(AccessibilityNodeInfo n, String prefix, List<AccessibilityNodeInfo> out) {
+        String label = Probe.label(n);
+        if (label.startsWith(prefix + " ") && n.refresh()) {
+            out.add(n);
+            return;
+        }
+        for (int i = 0; i < n.getChildCount(); i++) {
+            AccessibilityNodeInfo c = n.getChild(i);
+            if (c != null) {
+                rows(c, prefix, out);
+            }
+        }
+    }
+
+    /** The N of a `prefix N` row. */
+    static int number(AccessibilityNodeInfo row, String prefix) {
+        try {
+            return Integer.parseInt(Probe.label(row).substring(prefix.length() + 1).trim());
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Flick the list holding the `prefix N` rows towards its middle (up while
+     * the row in its middle is in the first half of the rows, down after),
+     * and click the row the drag brings to its middle the moment the gesture
+     * ends.
+     */
+    void flingClick(final String prefix) {
+        AccessibilityNodeInfo root = appRoot();
+        List<AccessibilityNodeInfo> found = new ArrayList<>();
+        if (root != null) {
+            rows(root, prefix, found);
+        }
+        AccessibilityNodeInfo list = found.isEmpty() ? null : found.get(0).getParent();
+        while (list != null && !list.isScrollable()) {
+            list = list.getParent();
+        }
+        if (list == null) {
+            log("fling: no scrollable list of \"" + prefix + " N\" rows (" + found.size()
+                    + " found)");
+            return;
+        }
+        final Rect lb = new Rect();
+        list.getBoundsInScreen(lb);
+        AccessibilityNodeInfo middle = null;
+        float off = Float.MAX_VALUE;
+        for (AccessibilityNodeInfo row : found) {
+            Rect b = new Rect();
+            row.getBoundsInScreen(b);
+            if (Math.abs(b.exactCenterY() - lb.exactCenterY()) < off) {
+                middle = row;
+                off = Math.abs(b.exactCenterY() - lb.exactCenterY());
+            }
+        }
+        boolean up = middle == null || number(middle, prefix) < found.size() / 2;
+        float x = lb.exactCenterX();
+        // Clear of the list's bottom, which may lie under the navigation
+        // bar, where a swipe up goes home.
+        float top = lb.top + lb.height() * 0.05f;
+        float bottom = lb.top + lb.height() * 0.55f;
+        // The content follows the finger: the row this far below the
+        // middle (above, flicking down) is in the middle as the finger
+        // lifts, and glides on from there.
+        float drag = bottom - top;
+        float aim = lb.exactCenterY() + (up ? drag : -drag);
+        AccessibilityNodeInfo target = null;
+        Rect at = new Rect();
+        float nearest = Float.MAX_VALUE;
+        for (AccessibilityNodeInfo row : found) {
+            Rect b = new Rect();
+            row.getBoundsInScreen(b);
+            float d = Math.abs(b.exactCenterY() - aim);
+            if (d < nearest) {
+                target = row;
+                at = b;
+                nearest = d;
+            }
+        }
+        final AccessibilityNodeInfo row = target;
+        final String before = at.toShortString();
+        Path path = new Path();
+        path.moveTo(x, up ? bottom : top);
+        path.lineTo(x, up ? top : bottom);
+        GestureDescription gesture = new GestureDescription.Builder()
+                .addStroke(new GestureDescription.StrokeDescription(path, 0, 40))
+                .build();
+        boolean sent = dispatchGesture(gesture, new GestureResultCallback() {
+            @Override
+            public void onCompleted(GestureDescription d) {
+                boolean done = row.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                log("fling click \"" + Probe.label(row) + "\" (at " + before
+                        + " before the flick) -> " + done);
+            }
+
+            @Override
+            public void onCancelled(GestureDescription d) {
+                log("fling cancelled");
+            }
+        }, handler);
+        log("fling " + (up ? "up" : "down") + " over " + lb.toShortString() + " -> " + sent);
     }
 }

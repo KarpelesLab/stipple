@@ -2,10 +2,11 @@
 //! (see [`classes`](super::classes)) gives TalkBack (and `uiautomator`) one
 //! virtual view per node of the app's accessibility tree, with its role (as
 //! the class name of the closest Android widget), text, state and screen
-//! bounds, and acts on them: click, focus and select tap the node, scroll
-//! forward and backward scroll it (any scroll container, plain or a list,
-//! a page at a time, offered only where it can go), and set text replaces a
-//! field's text. A scroll container that scrolled sends `TYPE_VIEW_SCROLLED`.
+//! bounds, and acts on them: click, focus and select press the node with
+//! the pointer (a list gliding from a fling takes it as a press of the row,
+//! where a finger would only stop the list), scroll forward and backward
+//! scroll it (any scroll container, plain or a list, a page at a time,
+//! offered only where it can go), and set text replaces a field's text. A scroll container that scrolled sends `TYPE_VIEW_SCROLLED`.
 //! A slider, progress bar or number input has its `RangeInfo` (a slider's
 //! and a number input's set with `ACTION_SET_PROGRESS`, or stepped with
 //! scroll forward and backward, as a `SeekBar` is), and a moved one sends
@@ -21,9 +22,13 @@
 //! The UI thread flattens each new tree into [`TREE`] (virtual view ids are
 //! the nodes' indices in tree order; the root, the window, is the host view
 //! itself) and asks the main thread to announce the change. The provider's
-//! methods run on the main thread and read it from there. An alert (a toast)
-//! appearing is announced too: a `TYPE_ANNOUNCEMENT` event from its node,
-//! with its message, which TalkBack speaks.
+//! methods run on the main thread and read it from there. An action is only
+//! decided there (whether it applies): the node's path goes to the UI
+//! thread, which works out the events (where to press) as it takes it, from
+//! the tree of the frame it drew last ([`resolve`]). The UI thread may draw
+//! frames in between, and a gliding list moves on by a row or more in one.
+//! An alert (a toast) appearing is announced too: a `TYPE_ANNOUNCEMENT`
+//! event from its node, with its message, which TalkBack speaks.
 
 use std::sync::Mutex;
 
@@ -36,7 +41,7 @@ use crate::geometry::Point;
 use crate::platform::access::{
     A11yCell, A11yFont, A11yNode, A11yRange, A11yRole, A11yRuns, A11yScroll, A11yTable,
 };
-use crate::platform::event::{ButtonState, Event, KeyCode, Modifiers, PointerButton, ScrollDelta};
+use crate::platform::event::{ButtonState, Event, KeyCode, Modifiers, ScrollDelta};
 
 /// `AccessibilityNodeProvider.HOST_VIEW_ID`.
 const HOST_VIEW_ID: i32 = -1;
@@ -972,48 +977,61 @@ fn show_on_screen(jni: &Jni) -> Option<i32> {
     *ID.get_or_init(|| jni.static_int(c"android/R$id", c"accessibilityActionShowOnScreen"))
 }
 
-/// The events that bring node `path` into view, then tap it there (`tap`:
-/// with the tap), from the tree the nodes came from.
-fn revealed(path: &[usize], tap: bool) -> Option<Vec<Event>> {
+/// What an action on a node does, worked out by the UI thread as it takes
+/// it (see [`resolve`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Act {
+    /// Press it (click, focus, select): brought into view when a scroll
+    /// container hides it, clicked at its middle, and the pointer let go,
+    /// as a finger's tap ends.
+    Press,
+    /// Step a slider (a number input) forward or back.
+    Step(bool),
+    /// Set a slider's (a number input's) value.
+    Progress(f64),
+    /// Scroll a container a page forward or back.
+    Page(bool),
+    /// Scroll it into view (nothing when it shows already).
+    Show,
+}
+
+/// Have the UI thread do `act` on node `path` (see [`resolve`]).
+fn post(path: &[usize], act: Act) {
+    post_command(Command::A11y(path.to_vec(), act));
+}
+
+/// The events of `act` on node `path`, on the UI thread as it takes the
+/// action: worked out from the tree of the frame shown then, not from the
+/// one the main thread had when the action came in. A list gliding from a
+/// fling moves on with every frame, a row or more at a fling's speed, and
+/// the UI thread may draw one before it takes the action: a press worked
+/// out on the main thread would land where the node was, on the next row.
+/// Nothing when the tree has no node there any more.
+pub(super) fn resolve(path: &[usize], act: Act) -> Vec<Event> {
     let t = tree();
-    let root = t.source.as_ref()?;
-    if tap {
-        root.activate_events(path)
-    } else {
-        root.scroll_into_view_events(path)
-    }
-}
-
-/// Tap `node`, brought into view first when a scroll container hides it.
-fn tap_node(node: &Node) {
-    match revealed(&node.path, true) {
-        Some(events) => {
-            for event in events.into_iter().chain([Event::PointerLeft]) {
-                post_command(Command::Deliver(event));
-            }
-        }
-        None => tap(node.center),
-    }
-}
-
-/// Tap `at` (logical pixels), as a finger would.
-fn tap(at: Point) {
-    for event in [
-        Event::PointerMoved { position: at },
-        Event::PointerButton {
-            button: PointerButton::Left,
-            state: ButtonState::Pressed,
-            position: at,
-        },
-        Event::PointerButton {
-            button: PointerButton::Left,
-            state: ButtonState::Released,
-            position: at,
-        },
-        Event::PointerLeft,
-    ] {
-        post_command(Command::Deliver(event));
-    }
+    let Some(root) = t.source.as_ref() else {
+        return Vec::new();
+    };
+    let node = || t.nodes.iter().skip(1).find(|n| n.path == path);
+    let events = match act {
+        Act::Press => root.activate_events(path).map(|mut events| {
+            events.push(Event::PointerLeft);
+            events
+        }),
+        Act::Step(forward) => node().and_then(|n| n.a11y().step_range_events(forward)),
+        Act::Progress(v) => node().and_then(|n| n.a11y().set_range_events(v)),
+        Act::Page(forward) => node().map(|n| {
+            let (dx, dy) = scroll_wheel(n, forward);
+            vec![
+                Event::PointerMoved { position: n.center },
+                Event::Scroll {
+                    delta: ScrollDelta::pixels(dx, dy),
+                },
+            ]
+        }),
+        Act::Show => root.scroll_into_view_events(path),
+    };
+    events.unwrap_or_default()
 }
 
 /// Act on node `id`. Returns whether the action applies.
@@ -1047,7 +1065,7 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
             true
         }
         ACTION_CLICK | ACTION_FOCUS | ACTION_SELECT => {
-            tap_node(&node);
+            post(&node.path, Act::Press);
             if action == ACTION_CLICK {
                 send_event(jni, id, TYPE_VIEW_CLICKED);
             }
@@ -1057,28 +1075,20 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
         ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD
             if node.adjustable() && !scrollable(&node) =>
         {
-            match node
-                .a11y()
-                .step_range_events(action == ACTION_SCROLL_FORWARD)
-            {
-                Some(events) => {
-                    for e in events {
-                        post_command(Command::Deliver(e));
-                    }
-                    true
-                }
-                None => false,
+            let forward = action == ACTION_SCROLL_FORWARD;
+            if node.a11y().step_range_events(forward).is_none() {
+                return false;
             }
+            post(&node.path, Act::Step(forward));
+            true
         }
         ACTION_SET_PROGRESS if node.adjustable() => {
-            let Some(events) =
-                progress_value(jni, args).and_then(|v| node.a11y().set_range_events(v))
+            let Some(v) =
+                progress_value(jni, args).filter(|&v| node.a11y().set_range_events(v).is_some())
             else {
                 return false;
             };
-            for e in events {
-                post_command(Command::Deliver(e));
-            }
+            post(&node.path, Act::Progress(v));
             true
         }
         ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD if scrollable(&node) => {
@@ -1087,20 +1097,12 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
             if !(if forward { ahead } else { back }) {
                 return false;
             }
-            let (dx, dy) = scroll_wheel(&node, forward);
-            post_command(Command::Deliver(Event::PointerMoved {
-                position: node.center,
-            }));
-            post_command(Command::Deliver(Event::Scroll {
-                delta: ScrollDelta::pixels(dx, dy),
-            }));
+            post(&node.path, Act::Page(forward));
             true
         }
         _ if Some(action) == show_on_screen(jni) && node.in_scroller => {
             // Scrolled until it shows (nothing when it does already).
-            for event in revealed(&node.path, false).unwrap_or_default() {
-                post_command(Command::Deliver(event));
-            }
+            post(&node.path, Act::Show);
             true
         }
         ACTION_SET_TEXT if editable(node.role) => {
@@ -1117,7 +1119,7 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
                 })
                 .flatten()
                 .unwrap_or_default();
-            tap(node.center);
+            post(&node.path, Act::Press);
             let ctrl = Modifiers {
                 ctrl: true,
                 ..Modifiers::default()
