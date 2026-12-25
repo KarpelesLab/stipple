@@ -356,3 +356,23 @@ khmr-robat-digit: ៣៌ែ
 # alone, with nothing before them: its default shaper's, no dotted circle.
 [NotoSansZanabazarSquare-Regular.ttf]
 zanb-marks-alone: 𑨇
+
+# Myanmar, cut into syllables and put in order as HarfBuzz's Myanmar
+# shaper does: an anusvara before the vowel sign below it, two vowel
+# signs drawn before the consonant in the reverse of their order (Shan's
+# E too), a variation selector kept after its sign, the vowel sign E
+# before a digit; a dotted circle under a sign with no consonant, a kinzi
+# with none after it, a medial after the medial RA, a mark after a
+# joiner, and a consonant stacked after a vowel sign or an ASAT. Not a
+# visarga before a Pwo tone, a superscript digit, nor U+1026 in a string
+# without marks: HarfBuzz 8.3 cuts or composes those otherwise than 15.2.
+[NotoSansMyanmar-Regular.ttf NotoSerifMyanmar-Regular.ttf]
+mymr-anusvara: ကုံ တုံး ဆုံး လုံ့
+mymr-two-pre: ကေႄ ပႄေ ၵႄႈ ႁႄး
+mymr-selector: က\u{FE00}ေ ကေ\u{FE00}ႄ
+mymr-placeholder: ၁ါ ၂ေ ၀ြ
+mymr-broken: ါ ေ ် ှ က ါ ကါါ
+mymr-kinzi-alone: င်္ င်္ါ ကင်္
+mymr-medial-order: ကြျ ပြျ ၜ ၝ ၞ
+mymr-joiners: က\u{200D}ါ က\u{200C}ေ
+mymr-stack-broken: ကေ္က ကု္က ကျ်္က
