@@ -3,7 +3,7 @@
 //! [`FocusId`](super::FocusId)), the control pressed or hovered (an
 //! [`ActionId`](super::ActionId)), the slider dragged, the text being
 //! selected, the drag source, the field composing input-method text, the
-//! context menu open.
+//! context menu open, the scroll containers' offsets.
 //!
 //! A handle is numbered in the order the view registered its handler, so it
 //! names whichever element registered as many before it: rows inserted
@@ -24,7 +24,7 @@
 //!   and losing costs little: a press (it would click another control), a
 //!   drag, a hover, an open context menu.
 //! - [`Follow::kept`]: for what losing would drop the user's work or a live
-//!   control (the focus, a composition). An identity with
+//!   control (the focus, a composition, a scroll position). An identity with
 //!   no key in it (on the element or above it) is its place alone, which
 //!   something appearing before it among its unkeyed siblings or ancestors
 //!   changes (an error label above an unkeyed form): where that place finds
@@ -33,9 +33,9 @@
 //!   now holding the same number takes it, as before identities, when there
 //!   is one. A keyed element that is gone takes it with it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use super::LayoutNode;
+use super::{LayoutNode, ScrollId};
 use crate::core::ElementKey;
 use crate::core::element::{Element, ElementKind};
 
@@ -410,6 +410,126 @@ impl Follow<'_> {
     }
 }
 
+/// The marks of the nodes of `tree` that `pick` picks, each with what it
+/// gives for it, in tree order.
+pub(crate) fn marks<T>(tree: &LayoutNode, pick: &dyn Fn(&LayoutNode) -> Vec<T>) -> Vec<(T, Mark)> {
+    fn walk<'a, T>(
+        tree: &LayoutNode,
+        n: &'a LayoutNode,
+        chain: &mut Vec<&'a LayoutNode>,
+        pick: &dyn Fn(&LayoutNode) -> Vec<T>,
+        out: &mut Vec<(T, Mark)>,
+    ) {
+        if n.ghost {
+            return;
+        }
+        chain.push(n);
+        let picked = pick(n);
+        if !picked.is_empty()
+            && let Some(mark) = Mark::of(tree, chain)
+        {
+            out.extend(picked.into_iter().map(|t| (t, mark.clone())));
+        }
+        for c in &n.children {
+            walk(tree, c, chain, pick, out);
+        }
+        chain.pop();
+    }
+    let mut out = Vec::new();
+    walk(tree, tree, &mut Vec::new(), pick, &mut out);
+    out
+}
+
+/// The two places a scroll container's handle is kept on its node: its own
+/// scrolling, and a vertical container's sideways scrolling.
+const SCROLL_SLOTS: [fn(&LayoutNode) -> Option<ScrollId>; 2] = [|n| n.scroll, |n| n.scroll_x];
+
+/// Where each scroll container's handle was in a frame, noted before the
+/// pages off stage lose theirs (see `presence::retire_offstage`), so their
+/// offsets follow them too.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ScrollMarks(Vec<((ScrollId, usize), Mark)>);
+
+impl ScrollMarks {
+    /// The scroll containers of `tree`.
+    pub(crate) fn of(tree: &LayoutNode) -> Self {
+        ScrollMarks(marks(tree, &|n| {
+            SCROLL_SLOTS
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, get)| Some((get(n)?, slot)))
+                .collect()
+        }))
+    }
+}
+
+/// Where the scroll containers of the frame before went in the frame just
+/// built, by the rule of [`Follow::kept`] (a scroll position is the user's).
+#[derive(Debug, Default)]
+pub(crate) struct ScrollMoves {
+    /// Each container of the frame before that is still there, and its
+    /// handle now.
+    to: HashMap<ScrollId, ScrollId>,
+    /// The containers of the frame before that are gone.
+    gone: HashSet<ScrollId>,
+}
+
+impl ScrollMoves {
+    /// Where the containers `before` noted went in `new`.
+    pub(crate) fn new(before: &ScrollMarks, new: &LayoutNode) -> Self {
+        let mut moves = ScrollMoves::default();
+        let found: Vec<(ScrollId, Followed<ScrollId>)> = before
+            .0
+            .iter()
+            .map(|((id, slot), mark)| (*id, mark.follow(new, *id, &SCROLL_SLOTS[*slot], true)))
+            .collect();
+        // Those found by their elements first: a handle numbered so in the
+        // new tree is theirs, not one's taken by its number.
+        for (id, f) in &found {
+            if let Followed::Moved(now) = f {
+                moves.to.insert(*id, *now);
+            }
+        }
+        for (id, f) in &found {
+            if let Followed::Numbered(now) = f
+                && !moves.to.values().any(|taken| taken == now)
+            {
+                moves.to.insert(*id, *now);
+            }
+        }
+        moves.gone = found
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !moves.to.contains_key(id))
+            .collect();
+        moves
+    }
+
+    /// Whether every container kept its handle (nothing moved).
+    pub(crate) fn is_still(&self) -> bool {
+        self.gone.is_empty() && self.to.iter().all(|(id, now)| id == now)
+    }
+
+    /// Container `id`'s handle now: `None` once it is gone, `id` itself for
+    /// one that wasn't in the frame before (unless that handle is another's
+    /// now).
+    pub(crate) fn get(&self, id: ScrollId) -> Option<ScrollId> {
+        match self.to.get(&id) {
+            Some(&now) => Some(now),
+            None if self.gone.contains(&id) => None,
+            None => (!self.to.values().any(|&now| now == id)).then_some(id),
+        }
+    }
+
+    /// `map`, keyed by container handle, with each entry under its
+    /// container's handle now (a gone container's dropped).
+    pub(crate) fn map<V>(&self, map: HashMap<ScrollId, V>) -> HashMap<ScrollId, V> {
+        map.into_iter()
+            .filter_map(|(id, v)| Some((self.get(id)?, v)))
+            .collect()
+    }
+}
+
 /// The element of `el` (which is `id`, as lowering it would make it) whose
 /// identity is `identity`, before the tree is lowered: worked out as lowering
 /// does (an element's key, else its place under its parent), so the view's
@@ -719,6 +839,93 @@ mod tests {
             follow.follow(was[2], |n| n.focus, true),
             Followed::Moved(is[2])
         );
+    }
+
+    /// A column of `count` scroll containers, each with a row, keyed by
+    /// their index when `keyed`, under a banner with a scroller of its own
+    /// when `banner`.
+    fn scrollers(banner: bool, count: usize, keyed: bool) -> LayoutNode {
+        let theme = Theme::light();
+        let mut cx: Cx<()> = Cx::new(&theme);
+        let mut top = Vec::new();
+        if banner {
+            top.push(
+                crate::widgets::scroll(&mut cx)
+                    .child(text("banner"))
+                    .height(20.0),
+            );
+        }
+        for i in 0..count {
+            let s = crate::widgets::scroll(&mut cx)
+                .child(text("row").height(100.0))
+                .height(50.0);
+            top.push(if keyed { s.key(("list", i)) } else { s });
+        }
+        lowered(Element::stack(Axis::Vertical, top))
+    }
+
+    fn scroll_ids(n: &LayoutNode) -> Vec<ScrollId> {
+        let mut out: Vec<ScrollId> = n.scroll.into_iter().collect();
+        for c in &n.children {
+            out.extend(scroll_ids(c));
+        }
+        out
+    }
+
+    #[test]
+    fn scroll_containers_follow_their_elements_and_their_numbers_where_unkeyed() {
+        // Keyed lists: a banner with a scroller of its own above them takes
+        // the first number; each list keeps its own.
+        let old = scrollers(false, 2, true);
+        let new = scrollers(true, 2, true);
+        let (was, is) = (scroll_ids(&old), scroll_ids(&new));
+        let moves = ScrollMoves::new(&ScrollMarks::of(&old), &new);
+        assert_eq!(moves.get(was[0]), Some(is[1]));
+        assert_eq!(moves.get(was[1]), Some(is[2]));
+        assert!(!moves.is_still());
+        let offsets = moves.map(HashMap::from([(was[0], 10.0), (was[1], 20.0)]));
+        assert_eq!(offsets, HashMap::from([(is[1], 10.0), (is[2], 20.0)]));
+        // The banner and the second list go: the first list takes the
+        // first number back; the second, keyed, loses its offset; the
+        // banner's (unkeyed) would go by its number, which is the list's.
+        let fewer = scrollers(false, 1, true);
+        let moves = ScrollMoves::new(&ScrollMarks::of(&new), &fewer);
+        let now = scroll_ids(&fewer);
+        assert_eq!(moves.get(is[1]), Some(now[0]));
+        assert_eq!(moves.get(is[2]), None);
+        assert_eq!(moves.get(is[0]), None, "the banner's scroller went");
+        // Unkeyed, the lists are known by place: the first list's place is
+        // the banner's scroller's now, which takes its offset (key the
+        // lists); a label above them (no scroller) leaves the numbers, and
+        // they keep their offsets by them.
+        let old = scrollers(false, 2, false);
+        let new = scrollers(true, 2, false);
+        let (was, is) = (scroll_ids(&old), scroll_ids(&new));
+        let moves = ScrollMoves::new(&ScrollMarks::of(&old), &new);
+        assert_eq!(moves.get(was[0]), Some(is[0]));
+        let theme = Theme::light();
+        let mut cx: Cx<()> = Cx::new(&theme);
+        let label_above = lowered(Element::stack(
+            Axis::Vertical,
+            vec![
+                text("Offline"),
+                crate::widgets::scroll(&mut cx)
+                    .child(text("row"))
+                    .height(50.0),
+                crate::widgets::scroll(&mut cx)
+                    .child(text("row"))
+                    .height(50.0),
+            ],
+        ));
+        let moves = ScrollMoves::new(&ScrollMarks::of(&old), &label_above);
+        assert_eq!(scroll_ids(&label_above), was);
+        assert_eq!(
+            (moves.get(was[0]), moves.get(was[1])),
+            (Some(was[0]), Some(was[1]))
+        );
+        // Nothing changed: still.
+        let moves = ScrollMoves::new(&ScrollMarks::of(&old), &scrollers(false, 2, false));
+        assert!(moves.is_still());
     }
 
     #[test]

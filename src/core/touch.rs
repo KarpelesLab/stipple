@@ -681,6 +681,32 @@ impl TouchGestures {
         }
     }
 
+    /// Give the scroll containers the gesture scrolls to their handles in
+    /// the frame just built (`to` maps one from the frame before, `None` for
+    /// a container that went): the ones a finger down may scroll, the one
+    /// it scrolls and the one flinging. A finger scrolling a container that
+    /// went is ignored until it lifts; a fling of one stops.
+    pub(crate) fn follow_scroll(&mut self, to: impl Fn(ScrollId) -> Option<ScrollId>) {
+        match &mut self.state {
+            State::Pending { targets, .. } => {
+                targets.scroll.vertical = targets.scroll.vertical.and_then(&to);
+                targets.scroll.horizontal = targets.scroll.horizontal.and_then(&to);
+            }
+            State::Dragging { id, target, .. } => match to(*target) {
+                Some(now) => *target = now,
+                None => {
+                    let id = *id;
+                    self.state = State::Settling { id };
+                }
+            },
+            State::Flinging { target, .. } => match to(*target) {
+                Some(now) => *target = now,
+                None => self.state = State::Idle,
+            },
+            _ => {}
+        }
+    }
+
     /// Whether a fling is running (the app keeps asking for frames).
     pub fn flinging(&self) -> bool {
         matches!(self.state, State::Flinging { .. })

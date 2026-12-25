@@ -209,6 +209,10 @@ impl<S: 'static> App<S> {
             ..
         } = self;
         let pane = &mut panes[idx];
+        // The frame the gesture works in is up to date first: the
+        // containers it scrolls follow their elements into it (see
+        // `app_follow`), so the one it names is the one it scrolls.
+        pane.ensure_tree(state, theme, font.get());
         let now = pane.touch_now();
         let mut gestures = std::mem::take(&mut pane.touch);
         let action = gestures.touch(&touch, now, |p| pane.touch_targets(p));
@@ -318,6 +322,12 @@ impl<S: 'static> App<S> {
             ..
         } = self;
         let pane = &mut panes[idx];
+        if !pane.touch.flinging() {
+            return false;
+        }
+        // Built first: the fling's container follows its element into the
+        // frame it scrolls (see `app_follow`).
+        pane.ensure_tree(state, theme, font.get());
         let now = pane.touch_now();
         let Some((target, delta)) = pane.touch.tick(now) else {
             return false;

@@ -10,8 +10,9 @@
 //!   last scrolled into view, the field composing input-method text, the
 //!   focus a drawn message box gives back, the field whose touch handles
 //!   show and the handle being dragged), a paste whose text comes later
-//!   (it goes where the focus went), and the live OS controls (see
-//!   `core::native_host`).
+//!   (it goes where the focus went), the scroll containers' offsets with
+//!   their bars' state and a finger scrolling or flinging one, and the live
+//!   OS controls (see `core::native_host`).
 //! - **By identity only** ([`Follow::id`]): handed to another element it
 //!   would act on that one, and losing it costs a gesture at most. The
 //!   control pressed (released, it would click another) and the one
@@ -23,7 +24,7 @@
 //!   losing one only snaps a picture.
 
 use crate::Pane;
-use crate::core::runtime::Who;
+use crate::core::runtime::{ScrollMoves, Who};
 use crate::core::{ContextId, Element, ElementKey, Follow, LayoutNode, OverlaySpec};
 use crate::widgets::menus::MenuRoot;
 
@@ -33,6 +34,9 @@ use crate::widgets::menus::MenuRoot;
 pub(crate) struct Carried {
     /// The focus was lost: its element went (or takes no focus now).
     pub(crate) lost_focus: bool,
+    /// Scroll containers' handles moved: the view read their offsets by the
+    /// handles they had, and is built again with them.
+    pub(crate) scrolls_moved: bool,
 }
 
 impl<S> Pane<S> {
@@ -48,12 +52,21 @@ impl<S> Pane<S> {
 
     /// After a build's layout, before anything works from its handles:
     /// move what the window keeps by handle from the tree before
-    /// (`self.tree`) to the elements'
+    /// (`self.tree`, and where its scroll containers were) to the elements'
     /// handles in `new`, by each one's rule (see the [module docs](self)).
     pub(crate) fn follow_handles(&mut self, new: &LayoutNode) -> Carried {
         // A focus moved since the last frame counts as moved.
         self.focus_serial();
         let mut carried = Carried::default();
+        // The scroll containers (theirs were noted before pages went off
+        // stage, so those keep their offsets too).
+        let moves = ScrollMoves::new(&self.scroll_marks, new);
+        if !moves.is_still() {
+            carried.scrolls_moved = true;
+            self.scroll_offsets = moves.map(std::mem::take(&mut self.scroll_offsets));
+            self.scroll_bars.follow(&moves);
+            self.touch.follow_scroll(|id| moves.get(id));
+        }
         let Some(old) = self.tree.as_ref() else {
             return carried;
         };

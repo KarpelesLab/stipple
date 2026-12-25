@@ -60,6 +60,22 @@ pub(crate) struct ScrollBars {
 }
 
 impl ScrollBars {
+    /// Give the bars' state (the one hovered, the press held on one, when
+    /// each showed and the offsets they were drawn at) to their containers'
+    /// handles in the frame just built (see `core::runtime::follow`): a bar
+    /// whose container went is forgotten.
+    pub(crate) fn follow(&mut self, moves: &crate::core::runtime::ScrollMoves) {
+        self.hover = self
+            .hover
+            .and_then(|(id, part)| Some((moves.get(id)?, part)));
+        self.held = self.held.and_then(|mut h| {
+            h.id = moves.get(h.id)?;
+            Some(h)
+        });
+        self.active = moves.map(std::mem::take(&mut self.active));
+        self.seen = moves.map(std::mem::take(&mut self.seen));
+    }
+
     /// Whether a press on a bar is held (its moves and release are the
     /// bar's).
     pub(crate) fn holding(&self) -> bool {

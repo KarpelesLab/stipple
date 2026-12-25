@@ -106,6 +106,8 @@ mod scroll_bar_more_tests;
 #[cfg(test)]
 mod scroll_bar_tests;
 #[cfg(test)]
+mod scroll_identity_tests;
+#[cfg(test)]
 mod select_tests;
 pub mod style;
 #[cfg(test)]
@@ -516,6 +518,9 @@ struct Pane<S> {
     // Per-container scroll offsets (vertical, logical px), adjusted by wheel
     // events and re-applied + clamped each frame by `apply_scroll`.
     scroll_offsets: std::collections::HashMap<crate::core::ScrollId, f64>,
+    // Where each scroll container was in the frame built last (pages off
+    // stage included), for its offset to follow it into the next.
+    scroll_marks: crate::core::runtime::ScrollMarks,
     // Scroll requests from handlers (`Cx::scroll_requests`), applied to
     // `scroll_offsets` before the next build.
     scroll_requests: crate::core::ScrollRequests,
@@ -704,6 +709,7 @@ impl<S: 'static> Pane<S> {
             option_sent: Default::default(),
             memo_cache: Default::default(),
             scroll_offsets: std::collections::HashMap::new(),
+            scroll_marks: Default::default(),
             scroll_requests: crate::core::ScrollRequests::default(),
             scroll_fits: Vec::new(),
             last_pointer: Point::new(0.0, 0.0),
@@ -1783,9 +1789,10 @@ impl<S: 'static> Pane<S> {
         crate::core::promote_tap_focus(&mut tree, &self.catchers);
         app_select::stamp(&mut tree, &self.read_sel, self.select_menu, &theme);
         self.modal_layers = modal_layers;
-        // What the window keeps by handle (the focus, the press, the drag…)
-        // goes to the same elements' handles in this frame, found by their
-        // identities: not to whatever got the same numbers.
+        // What the window keeps by handle (the focus, the press, the drag,
+        // the scroll offsets…) goes to the same elements' handles in this
+        // frame, found by their identities: not to whatever got the same
+        // numbers.
         self.note_focus_inside();
         let followed = self.follow_handles(&tree);
         // Focus goes into a drawn message box while it's up, and back after.
@@ -1834,6 +1841,9 @@ impl<S: 'static> Pane<S> {
         let offsets = &self.scroll_offsets;
         self.presence
             .update(&mut tree, &presence, old, offsets, now, size);
+        // Where the scroll containers are, pages off stage included, before
+        // those lose their handles: the next frame's offsets follow them.
+        self.scroll_marks = crate::core::runtime::ScrollMarks::of(&tree);
         // Off-stage subtrees (pages behind the shown one) were laid out and
         // scrolled; nothing draws, hits or reads them from here on.
         if crate::core::presence::retire_offstage(&mut tree, self.focused) {
@@ -1879,9 +1889,11 @@ impl<S: 'static> Pane<S> {
         self.plan_native_views(&mut tree);
         self.tree = Some(tree);
         self.dirty = false;
-        if entered.is_some() || refocused || refit {
+        if entered.is_some() || refocused || refit || followed.scrolls_moved {
             // Built before it had focus: again, with its focused look (or
-            // for the height a container turned out to have).
+            // for the height a container turned out to have, or with the
+            // offsets of containers whose handles moved, which the view read
+            // by their handles before).
             self.dirty = true;
             crate::platform::frame::request();
         }
