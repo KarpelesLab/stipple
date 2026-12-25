@@ -7273,6 +7273,108 @@ jobs:
             visual_output/*.log
           if-no-files-found: warn
 
+  # Intel Macs, on GitHub's Intel runner (x86_64): the examples' self-tests
+  # that exit on their own (.github/scripts/intel-macos.sh: windows, the
+  # accessibility tree, a drop, menus, the reference app, an NSAlert, fonts,
+  # frame pacing, Metal, the real AppKit controls), then the x86_64 iOS
+  # simulator (visual-ios's window marker and nativegallery self-test). On
+  # x86_64 a method returning a struct over 16 bytes (an NSRect, a
+  # UIEdgeInsets) is sent through objc_msgSend_stret, which arm64 doesn't
+  # have (objc::msg_send); with a send cast wrongly the apps crash as they
+  # start, which no arm64 job sees. On trial until it has passed on the
+  # runner: it fails loudly (::error::) but doesn't fail the workflow.
+  intel-mac:
+    name: Intel Mac (x86_64 macOS and iOS simulator)
+    runs-on: macos-15-intel
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the macOS examples (release)
+        run: |
+          cargo build --release --features mtl --example asyncdemo --example canvasdemo \
+            --example window --example dropdemo --example menudemo --example mediabrowser \
+            --example sessionsdemo --example fontdemo --example framepacing --example spritedemo \
+            --example nativegallery
+      - name: The macOS examples' self-tests
+        timeout-minutes: 20
+        env:
+          OUT_DIR: visual_output
+        run: bash .github/scripts/intel-macos.sh target/release/examples
+      # The simulator's checks run whatever the macOS ones gave.
+      - name: Build window and nativegallery for the x86_64 iOS simulator
+        id: ios-build
+        if: ${{ !cancelled() }}
+        run: cargo build --release --target x86_64-apple-ios --example window --example nativegallery
+      - name: Bundle, boot a simulator, launch, and read the runtime marker
+        if: ${{ !cancelled() && steps.ios-build.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          mkdir -p visual_output Stipple.app
+          cp target/x86_64-apple-ios/release/examples/window Stipple.app/window
+          cat > Stipple.app/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>window</string>
+            <key>CFBundleIdentifier</key><string>com.karpeleslab.stipple</string>
+            <key>CFBundleName</key><string>Stipple</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>LSRequiresIPhoneOS</key><true/>
+            <key>UILaunchScreen</key><dict/>
+            <key>UIApplicationSupportsIndirectInputEvents</key><true/>
+            <key>UIApplicationSceneManifest</key><dict>
+              <key>UIApplicationSupportsMultipleScenes</key><false/>
+            </dict>
+            <key>UIDeviceFamily</key><array><integer>1</integer></array>
+            <key>MinimumOSVersion</key><string>15.0</string>
+          </dict></plist>
+          PLIST
+          xcrun simctl list runtimes
+          DEV=$(xcrun simctl list devices available -j | python3 -c "import sys,json;d=json.load(sys.stdin)['devices'];ids=[x['udid'] for rt,devs in d.items() if 'iOS' in rt for x in devs if x.get('isAvailable') and 'iPhone' in x['name']];print(ids[0] if ids else '')")
+          echo "device=$DEV"
+          [ -n "$DEV" ] || { echo "::error::Intel Mac: no iPhone simulator on the runner"; exit 1; }
+          echo "DEV=$DEV" >> "$GITHUB_ENV"
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b || true
+          xcrun simctl install "$DEV" Stipple.app
+          xcrun simctl launch "$DEV" com.karpeleslab.stipple || true
+          sleep 15
+          xcrun simctl io "$DEV" screenshot visual_output/stipple-ios-x86_64.png || true
+          DATA=$(xcrun simctl get_app_container "$DEV" com.karpeleslab.stipple data)
+          cat "$DATA/tmp/stipple-ios.txt" || true
+          grep -qE "Stipple iOS: window shown, framebuffer [1-9][0-9]*x[1-9][0-9]*" "$DATA/tmp/stipple-ios.txt" \
+            || { echo "::error::Intel Mac: the window example drew no frame in the x86_64 iOS simulator"; exit 1; }
+      - name: Real OS controls in the x86_64 iOS simulator (nativegallery self-test)
+        if: ${{ !cancelled() && env.DEV != '' }}
+        timeout-minutes: 10
+        run: |
+          cp target/x86_64-apple-ios/release/examples/nativegallery Stipple.app/window
+          xcrun simctl terminate "$DEV" com.karpeleslab.stipple || true
+          xcrun simctl install "$DEV" Stipple.app
+          SIMCTL_CHILD_NATIVEGALLERY_SELFTEST=1 xcrun simctl launch "$DEV" com.karpeleslab.stipple
+          DATA=$(xcrun simctl get_app_container "$DEV" com.karpeleslab.stipple data)
+          for i in $(seq 1 120); do
+            grep -q 'selftest:' "$DATA/tmp/nativegallery.log" 2>/dev/null && break
+            sleep 1
+          done
+          cat "$DATA/tmp/nativegallery.log" || true
+          grep -q 'nativegallery selftest: passed' "$DATA/tmp/nativegallery.log" \
+            || { echo "::error::Intel Mac: nativegallery's self-test didn't pass in the x86_64 iOS simulator"; exit 1; }
+      - name: Upload the logs and the screenshot
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stipple-intel-mac
+          path: visual_output
+          if-no-files-found: warn
+
   # Store packaging with cargo-stipple (tools/package, docs/packaging.md): a
   # simulator .app and a device .app with an ad hoc .ipa for touchdemo, from
   # examples/touchdemo/package.toml. The bundle is checked (plists, the
