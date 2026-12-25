@@ -172,11 +172,10 @@ jobs:
   # audio plays through the runner's libasound (ALSA's dummy driver where the
   # kernel has it, else PipeWire's ALSA plugin) and the X11 and Wayland
   # backends run under Xvfb and headless sway. A static musl
-  # build can't load libraries: null audio, still a window. Not blocking yet.
+  # build can't load libraries: null audio, still a window.
   static-linux:
     name: Static Linux (fullrust, static musl)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable

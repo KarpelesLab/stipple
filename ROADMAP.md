@@ -635,8 +635,8 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   and plays through the system's libasound, loaded through its own `ld.so`.
   _Verified locally: `audiodemo --selftest --expect-backend alsa`, the
   window example's hints, icon, cursor and keyboard under Xvfb; CI builds
-  and runs them non-blocking. Not yet: the GPU renderers in fullrust builds
-  (Vulkan's `vkGetInstanceProcAddr` pointers would need dldota's
+  and runs them, blocking the build. Not yet: the GPU renderers in fullrust
+  builds (Vulkan's `vkGetInstanceProcAddr` pointers would need dldota's
   thread-pointer trampolines, which dlsym 0.1 doesn't expose for pointers
   it didn't look up; `gl` links EGL), VA-API there, PulseAudio's ALSA
   plugin (libpulse's priority-inheriting mutexes abort under dldota's one

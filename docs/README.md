@@ -971,8 +971,8 @@ PulseAudio system, whose libpulse can't run there, the null output plays).
 The GPU renderers and VA-API aren't available in that build (frames render
 on the CPU). A static musl build
 plays through the null output. Verified under Xvfb and with ALSA locally;
-CI's `static-linux` job (non-blocking) builds with the fullrust action and
-runs the same checks, plus headless sway. See
+CI's `static-linux` job builds with the fullrust action and runs the same
+checks, plus headless sway. See
 [platforms/linux.md](platforms/linux.md#static-builds).
 
 ¹⁰⁶ What is behind the window shows through wherever the app paints with
