@@ -7,6 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.12...stipple-v0.0.13) - 2026-12-25
+
+### Added
+
+- *(examples)* filedialog opens its dialog from a window with --window, and save writes the file
+
+### Fixed
+
+- *(ci)* the sway wheel and keys script ends its virtual pointer even while an app holds the FIFO
+- *(ci)* the web wheel and keys script sends no native key code, so Ctrl+C and Ctrl+V reach the page on Linux
+- *(wayland)* a pointer that comes back to the seat reaches the app again
+- *(render)* a COLR v1 paint kept inside another is clipped to its outline, and a glyph to its clip box
+- *(build)* a frame whose view read by handles that moved is built again before it is drawn
+- *(linux)* the theme reads the portal's color scheme on portals older than 1.18 too
+- *(android)* a scroll bar is set with ACTION_SET_PROGRESS and stepped a page with scroll forward and backward
+- *(uia)* a scroll bar's value moving raises its RangeValue change, and SetValue past its range is refused
+- *(uia)* a child that comes in tells of itself with ChildAdded, and a window's root raises its structure changes with no runtime id
+
+### Other
+
+- Mutter and KWin's wheel and modified keys are driven in CI, Weston's aren't and why
+- *(wayland)* Mutter and KWin drive the wheel and modified keys through their remote-desktop input
+- *(wayland)* the sway wheel and keys step is required, its pointer coming back included
+- the UIA scroll-bar actions, the Windows and Linux appearance checks and the macOS file dialogs are required
+- *(wayland)* the wheel and keys step sizes each window as the X11 jobs' is, should sway configure it otherwise
+- footnote 6 and the input docs say what CI drives with real input where, and which steps are on trial
+- *(wayland)* a virtual pointer gives headless sway a wheel, a finger scroll and a drag, and wtype holds Shift and Ctrl, on trial
+- *(macos)* CGEvents scroll in lines and pixels and hold Command, Control and Shift over the X11 jobs' examples, on trial
+- *(windows)* SendInput's wheel, sideways wheel and modified keys drive the X11 jobs' examples, on trial
+- *(web)* Chrome's own wheel and modified keys reach the apps on the site, through the DevTools input domain
+- *(fonts)* what checks the emoji sequences on each platform, and what the web shows without an emoji font
+- *(web)* webdemo's index.html#emoji checks the emoji sequences through an emoji font the page hands it, and CI requires it
+- *(ios)* touchdemo's self-test checks the emoji sequences through Apple Color Emoji, and CI requires it
+- *(android)* androiddemo's scripts self-test checks every emoji sequence fontdemo --emoji checks
+- *(fontdemo)* the emoji sequences and their check live in emoji_sequences.rs, for other examples to include
+- *(identity)* a build that read scroll offsets or drop states by handles that moved is built again before the frame is drawn
+- *(rebuild)* the first frame after handles move shows what the view read by the right ones
+- *(android)* the night mode check tells a recreation during the switches from one at start
+- *(appearance)* what CI now checks of a live appearance switch, and which checks are required
+- *(macos)* a light/dark appearance switch reaches a running app, checked on trial
+- *(windows)* a light/dark app mode switch announced as Settings announces it reaches a running app, checked on trial
+- *(x11)* a color-scheme change through the real desktop portal reaches a running app, checked on trial
+- *(android)* night mode switched while androiddemo runs turns its theme dark and back, in the same process
+- *(accessibility)* what each platform's scroll bar acts with, and which CI checks drive the range actions, required or on trial
+- *(android)* the API 34 job sets androiddemo's list scroll bar through the accessibility framework and checks the list moved
+- *(uia)* an on-trial step sets touchdemo's list scroll bar through RangeValue and checks the list moved
+- *(uia)* uiademo --scroll-bars drives the scroll bars' RangeValue through their COM interfaces
+- *(dialogs)* the macOS helper empties a field through AX before typing, and takes a search-styled Go To field
+- *(examples)* filedialog's save writes the bytes CI checks for, and open and none write nothing
+- *(dialogs)* footnote 5 and the platform pages say CI drives the open and save dialogs, on trial
+- *(dialogs)* the open and save dialogs are driven from outside on Windows and macOS, on trial
+- *(ios)* the real-touch test reads whether touchdemo came back from Safari by its state, not by activate()'s own timeout
+- *(uia)* the structure-changed check logs which kinds came
+- *(accessibility)* the structure changes a tree swap raises on UIA, and which ones tell of a toast
+- *(uia)* a toast coming into touchdemo's view plans a ChildAdded from its layer, and no live control is made again
+
 ## [0.0.12](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.11...stipple-v0.0.12) - 2026-12-25
 
 ### Added
