@@ -1,12 +1,14 @@
-// Drive macOS's own open and save panels (NSOpenPanel / NSSavePanel) from
-// outside the app, for CI, as a user would: through the AX API and the
-// keyboard. The panels may run out of process (the open and save panel
-// service), so the panel is looked for among the app's windows and the
-// service's; its elements are read the same way either way.
+// Drive macOS's own open and save panels (NSOpenPanel / NSSavePanel, and
+// the open panel choosing a folder) from outside the app, for CI, as a user
+// would: through the AX API and the keyboard. The panels may run out of
+// process (the open and save panel service), so the panel is looked for
+// among the app's windows and the service's; its elements are read the
+// same way either way.
 //
 //   filedialog-macos trusted               whether this process may use the AX API
 //   filedialog-macos <pid> open <file>     go to <file> (Cmd+Shift+G), press Open
 //   filedialog-macos <pid> save <file>     go to <file>'s folder, name it, press Save
+//   filedialog-macos <pid> folder <dir>    go to <dir> (Cmd+Shift+G), press Open
 //   filedialog-macos <pid> cancel          press Cancel
 //
 // "Go to" empties the Go To sheet's field through AX, types the path into
@@ -36,9 +38,10 @@ if args.first == "trusted" {
     exit(trusted ? 0 : 1)
 }
 guard args.count >= 2, let pid = pid_t(args[0]),
-      ["open", "save", "cancel"].contains(args[1]),
+      ["open", "save", "folder", "cancel"].contains(args[1]),
       args[1] == "cancel" || args.count >= 3 else {
-    print("usage: filedialog-macos trusted | <pid> open <file> | <pid> save <file> | <pid> cancel")
+    print("usage: filedialog-macos trusted | <pid> open <file> | <pid> save <file> | "
+        + "<pid> folder <dir> | <pid> cancel")
     exit(2)
 }
 let action = args[1]
@@ -267,7 +270,7 @@ func isPanel(_ w: AXUIElement) -> Bool {
         return true
     }
     let b = buttons(w)
-    return b["Cancel"] != nil && (b["Open"] != nil || b["Save"] != nil)
+    return b["Cancel"] != nil && ["Open", "Save", "Choose", "Select"].contains { b[$0] != nil }
 }
 
 var panelOwner = "app"
@@ -300,7 +303,7 @@ func closed(_ panel: AXUIElement) -> Bool {
 func defaultButton(_ panel: AXUIElement) -> AXUIElement? {
     if let b = element(panel, kAXDefaultButtonAttribute) { return b }
     let b = buttons(panel)
-    return b["Open"] ?? b["Save"]
+    return b["Open"] ?? b["Save"] ?? b["Choose"] ?? b["Select"]
 }
 
 func cancelButton(_ panel: AXUIElement) -> AXUIElement? {
@@ -497,6 +500,29 @@ case "open":
         open = defaultButton(panel) ?? open
     }
     log("Open: \(describe(open))")
+    guard press(open, "Open") else {
+        dump(panel, "Open didn't press")
+        exit(6)
+    }
+case "folder":
+    // In the folder, with nothing selected, Open chooses the folder itself
+    // (the panel can choose folders and not files).
+    guard goTo(panel, target, avoid: nil) else {
+        log("couldn't go to \(target)")
+        shot("goto-failed")
+        exit(5)
+    }
+    shot("went-to")
+    if closed(panel) {
+        log("the panel closed on going to the folder")
+        exit(0)
+    }
+    guard let open = defaultButton(panel) else {
+        dump(panel, "no Open button")
+        exit(6)
+    }
+    log("Open: \(describe(open))")
+    if !enabled(open) { dump(panel, "Open is disabled in the folder") }
     guard press(open, "Open") else {
         dump(panel, "Open didn't press")
         exit(6)

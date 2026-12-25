@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
-# Drive macOS's own open and save panels (NSOpenPanel / NSSavePanel) from
-# outside examples/filedialog, as a user would, and check what the app got.
+# Drive macOS's own open and save panels (NSOpenPanel / NSSavePanel, and
+# the open panel choosing a folder) from outside examples/filedialog, as a
+# user would, and check what the app got.
 #
-#   bash .github/scripts/filedialog-macos.sh <filedialog binary>
+#   bash .github/scripts/filedialog-macos.sh <filedialog binary> [case...]
 #
-# For each case `filedialog <open|save> --window` opens the panel from its
-# window's event loop, and a Swift helper (filedialog-macos.swift) finds the
-# panel through the AX API (among the app's windows or the open and save
-# panel service's), goes to a path through the Go To sheet (Cmd+Shift+G),
-# names the file for Save, and presses Open, Save or Cancel. Then the app
-# must print the path (Open), the path and the file written there with the
-# expected bytes (Save), or NONE (Cancel). Each failure is a "::error::"
-# line; the exit status is 1 if there was one. OUT_DIR (default
+# The cases are open, save, cancel (the default: those three), folder and
+# folder-cancel. For each, `filedialog <open|save|folder> --window` opens
+# the panel from its window's event loop, and a Swift helper
+# (filedialog-macos.swift) finds the panel through the AX API (among the
+# app's windows or the open and save panel service's), goes to a path
+# through the Go To sheet (Cmd+Shift+G), names the file for Save, and
+# presses Open, Save or Cancel. Then the app must print the path (Open),
+# the path and the file written there with the expected bytes (Save), the
+# folder and the file in it (folder), or NONE (Cancel). Each failure is a
+# "::error::" line; the exit status is 1 if there was one. OUT_DIR (default
 # visual_output) gets the logs and the helper's screenshots.
 set -uo pipefail
 
 app="$1"
+shift
+cases=("$@")
+[ ${#cases[@]} -gt 0 ] || cases=(open save cancel)
 out=${OUT_DIR:-visual_output}
 mkdir -p "$out" target
 helper=target/filedialog-macos
@@ -50,6 +56,11 @@ save="$dir/saved-by-dialog.txt"
 rm -f "$save"
 # What examples/filedialog writes (SAVED there).
 saved="Saved by stipple's filedialog example."
+# The folder to choose, with a file in it that the app must list.
+folder="$dir/a-folder"
+mkdir -p "$folder"
+echo "a file in the folder" > "$folder/in-the-folder.txt"
+none="NONE: no file chosen (cancelled, or no dialog here)"
 
 run_case() { # run_case <name> <mode> <helper action> [path]
   local name=$1 mode=$2
@@ -80,30 +91,52 @@ run_case() { # run_case <name> <mode> <helper action> [path]
   esac
 }
 has() { grep -qxF -- "$2" "$1" || { error "missing from $(basename "$1"): $2"; }; }
+cancelled() { # cancelled <name>: NONE, and no path
+  has "$out/filedialog-$1.log" "$none"
+  if grep -q '^PICKED:' "$out/filedialog-$1.log"; then
+    error "$1: the app printed a path"
+  fi
+}
 
-run_case open open open "$pick"
-has "$out/filedialog-open.log" "PICKED: $pick"
-has "$out/filedialog-open.log" "filedialog: event loop exited"
-
-run_case save save save "$save"
-has "$out/filedialog-save.log" "PICKED: $save"
-has "$out/filedialog-save.log" "WROTE: $((${#saved} + 1)) bytes"
-if [ ! -f "$save" ]; then
-  error "save: no file at $save"
-elif [ "$(cat "$save")" != "$saved" ] || [ "$(wc -c < "$save" | tr -d ' ')" != "$((${#saved} + 1))" ]; then
-  error "save: $save holds \"$(cat "$save")\", not \"$saved\""
-else
-  echo "ok: $save holds what the app wrote"
-fi
-
-run_case cancel open cancel
-has "$out/filedialog-cancel.log" "NONE: no file chosen (cancelled, or no dialog here)"
-if grep -q '^PICKED:' "$out/filedialog-cancel.log"; then
-  error "cancel: the app printed a path"
-fi
+for c in "${cases[@]}"; do
+  case "$c" in
+    open)
+      run_case open open open "$pick"
+      has "$out/filedialog-open.log" "PICKED: $pick"
+      has "$out/filedialog-open.log" "filedialog: event loop exited"
+      ;;
+    save)
+      run_case save save save "$save"
+      has "$out/filedialog-save.log" "PICKED: $save"
+      has "$out/filedialog-save.log" "WROTE: $((${#saved} + 1)) bytes"
+      if [ ! -f "$save" ]; then
+        error "save: no file at $save"
+      elif [ "$(cat "$save")" != "$saved" ] || [ "$(wc -c < "$save" | tr -d ' ')" != "$((${#saved} + 1))" ]; then
+        error "save: $save holds \"$(cat "$save")\", not \"$saved\""
+      else
+        echo "ok: $save holds what the app wrote"
+      fi
+      ;;
+    cancel)
+      run_case cancel open cancel
+      cancelled cancel
+      ;;
+    folder)
+      run_case folder folder folder "$folder"
+      has "$out/filedialog-folder.log" "PICKED: $folder"
+      has "$out/filedialog-folder.log" "ENTRY: in-the-folder.txt"
+      has "$out/filedialog-folder.log" "filedialog: event loop exited"
+      ;;
+    folder-cancel)
+      run_case folder-cancel folder cancel
+      cancelled folder-cancel
+      ;;
+    *) error "no case \"$c\" (open, save, cancel, folder, folder-cancel)" ;;
+  esac
+done
 
 if [ "$fail" != 0 ]; then
   echo "filedialog-macos: FAILED"
   exit 1
 fi
-echo "filedialog-macos: open, save and cancel passed"
+echo "filedialog-macos: passed (${cases[*]})"

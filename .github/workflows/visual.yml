@@ -6234,6 +6234,20 @@ jobs:
           cargo build --release --example filedialog
           bash .github/scripts/filedialog-macos.sh target/release/examples/filedialog
 
+      # The open panel choosing a folder (canChooseDirectories), the same way:
+      # `filedialog folder --window` picks through pick_folder_then; the
+      # helper goes to the folder through the Go To sheet and presses Open
+      # (or Cancel). The app must print the folder and list the file the
+      # script put in it, or print NONE. On trial: non-blocking
+      # (continue-on-error) until it has passed on the runner; then it joins
+      # the step above.
+      - name: File dialogs, the folder picker (NSOpenPanel) through the AX API
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          OUT_DIR: visual_output
+        run: bash .github/scripts/filedialog-macos.sh target/release/examples/filedialog folder folder-cancel
+
       - name: Upload the alert screenshot and log
         uses: actions/upload-artifact@v4
         if: always()
