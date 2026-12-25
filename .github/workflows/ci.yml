@@ -247,8 +247,11 @@ jobs:
       - name: fullrust under Xvfb (window hints, icon, cursor, keyboard, timers)
         run: |
           B=target/x86_64-unknown-linux-fullrust/release/examples
-          Xvfb :99 -screen 0 1024x768x24 &
-          sleep 2
+          # Xvfb writes its display number to fd 3 once it serves clients
+          # (which took over 10 s in some runs): wait for it, up to 60 s.
+          Xvfb :99 -screen 0 1024x768x24 -displayfd 3 3> xvfb.display &
+          for _ in $(seq 600); do [ -s xvfb.display ] && break; sleep 0.1; done
+          [ -s xvfb.display ] || { echo "::error::Xvfb did not start in 60 s"; exit 1; }
           export DISPLAY=:99
           STIPPLE_X11_DEBUG=1 $B/window > window.log 2>&1 &
           WIN=$!
