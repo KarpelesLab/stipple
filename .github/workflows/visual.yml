@@ -7519,6 +7519,8 @@ jobs:
             if [ "${{ matrix.api-level }}" = 34 ]; then bash examples/androiddemo/test-renderer.sh stipple-gl.apk "OpenGL ES" visual_output; fi
             # platform::secure_store: a round trip through an AndroidKeyStore key, the value sealed in no_backup/, kept across process death, a changed file read as corrupt.
             bash examples/androiddemo/test-secure-store.sh stipple.apk visual_output
+            # Night mode switched while androiddemo runs (cmd uimode night yes, then no): its native theme turns dark and back in the same process, logged and screenshotted (android-appearance-*.png). Required: it passed three runs in a row on an API 34 emulator.
+            if [ "${{ matrix.api-level }}" = 34 ]; then bash .github/scripts/appearance-android.sh stipple.apk visual_output; fi
 
       # Text attribute runs as spans: androiddemo's "Type your name:" reads
       # as a Spanned with LocaleSpan(en-GB) on "Type", StyleSpan(BOLD) on

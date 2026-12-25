@@ -41,6 +41,11 @@
 //!   `App::restore_state`);
 //! - `androiddemo: lifecycle Background` / `Foreground` / `LowMemory` as the
 //!   app goes to the background, comes back, or is asked to free memory;
+//! - `androiddemo: theme dark|light background=#rrggbb` in the first frame
+//!   and whenever the theme's look changes: the app runs under
+//!   `Theme::native()`, which follows night mode while it runs
+//!   (`adb shell cmd uimode night yes`, which
+//!   `.github/scripts/appearance-android.sh` switches);
 //! - `androiddemo: scrolled to N` as a finger drag (`adb shell input swipe`)
 //!   scrolls the list at the bottom of the screen, and `androiddemo: row N
 //!   tapped` if one of its rows is tapped (a swipe must not tap one);
@@ -159,6 +164,9 @@ mod app {
     static STRIP_OFFSET: AtomicU64 = AtomicU64::new(0);
     /// The safe area and orientation last logged.
     static SAFE: Mutex<String> = Mutex::new(String::new());
+    /// Whether the theme was dark in the frame last built (`None` before the
+    /// first).
+    static DARK: Mutex<Option<bool>> = Mutex::new(None);
     /// When the greeting last started a system drag (a press calls its drag
     /// handler on every move).
     static DRAG_STARTED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -202,6 +210,16 @@ mod app {
     fn view(state: &State, cx: &mut Cx<State>) -> Element {
         FRAMES.fetch_add(1, Ordering::Relaxed);
         let theme = *cx.theme();
+        let mut dark = DARK.lock().unwrap();
+        if *dark != Some(theme.is_dark()) {
+            println!(
+                "androiddemo: theme {} background={}",
+                if theme.is_dark() { "dark" } else { "light" },
+                theme.palette.background.to_hex()
+            );
+            *dark = Some(theme.is_dark());
+        }
+        drop(dark);
         if state.scripts {
             return scripts_page(cx, &theme);
         }
