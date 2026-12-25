@@ -7,7 +7,7 @@ use super::*;
 fn cut(text: &str) -> Vec<(usize, u32)> {
     let cats: Vec<u8> = text.chars().map(category).collect();
     let marks: Vec<bool> = text.chars().map(intl::unicode::is_mark).collect();
-    syllables(&cats, &marks)
+    syllables(&cats, &marks).0
 }
 
 #[test]
@@ -118,6 +118,10 @@ fn joiners_are_left_out_of_the_syllables() {
     // What comes before the first character read stands alone.
     assert_eq!(cut("\u{200D}\u{1B13}"), [(1, NON_CLUSTER), (2, STANDARD)]);
     assert_eq!(cut(""), []);
+    // What comes before stands alone, and is no syllable to HarfBuzz.
+    let cats: Vec<u8> = "\u{200D}\u{1B13}".chars().map(category).collect();
+    assert!(syllables(&cats, &[false, false]).1);
+    assert!(!syllables(&cats[1..], &[false]).1);
 }
 
 /// One syllable of glyphs of `cats`, each glyph's id its index.

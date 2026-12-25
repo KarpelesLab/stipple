@@ -31,6 +31,9 @@
 //! - last the presentation forms and the ligatures on by default, which
 //!   the caller applies with the positioning.
 //!
+//! A syllable of more than 64 characters is shaped in pieces of 64, as
+//! HarfBuzz 15.2 shapes it (see [`super::pieces`]).
+//!
 //! The Indic scripts are shaped so too in a font that lists them under
 //! Microsoft's tags for this engine (`dev3`, `bng3` …). A font that lists
 //! the script's substitutions under the default script or Latin is shaped
@@ -249,15 +252,17 @@ pub(super) fn category(c: char) -> u8 {
 /// The text's syllables, given each character's category (`cats`) and
 /// whether it is a Unicode mark (`marks`): each one's end (exclusive) and
 /// kind, as HarfBuzz's syllable machine cuts them (the longest match at
-/// each place, the first rule listed on a tie).
+/// each place, the first rule listed on a tie); and whether the first is
+/// what comes before the first character the machine reads, which stands
+/// on its own but is no syllable to HarfBuzz.
 ///
 /// The machine doesn't read the characters of category `CGJ` (joiners,
 /// variation selectors), nor a ZERO WIDTH NON-JOINER before a mark: each
 /// goes with the syllable before it. A match is at most 63 characters
 /// long.
-pub(super) fn syllables(cats: &[u8], marks: &[bool]) -> Vec<(usize, u32)> {
+fn syllables(cats: &[u8], marks: &[bool]) -> (Vec<(usize, u32)>, bool) {
     if cats.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let read: Vec<usize> = (0..cats.len())
         .filter(|&i| match cats[i] {
@@ -271,7 +276,8 @@ pub(super) fn syllables(cats: &[u8], marks: &[bool]) -> Vec<(usize, u32)> {
     let seen: Vec<u8> = read.iter().map(|&i| cats[i]).collect();
     let mut out = Vec::new();
     // What comes before the first character read stands on its own.
-    if read.first().is_none_or(|&first| first > 0) {
+    let lead = read.first().is_none_or(|&first| first > 0);
+    if lead {
         out.push((read.first().copied().unwrap_or(cats.len()), NON_CLUSTER));
     }
     let mut at = 0;
@@ -280,7 +286,7 @@ pub(super) fn syllables(cats: &[u8], marks: &[bool]) -> Vec<(usize, u32)> {
         at += len;
         out.push((read.get(at).copied().unwrap_or(cats.len()), kind));
     }
-    out
+    (out, lead)
 }
 
 /// Where a match can end: bit `i` for `at + i`.
@@ -474,7 +480,9 @@ impl Machine<'_> {
 /// one before it when that one was isolated or final, and the one before
 /// becomes initial or medial. A ZWNJ in a syllable keeps it from joining
 /// the next, a syllable whose base is a placeholder (`GB`) from joining
-/// either.
+/// either. `cuts` are the syllables (each one's end and kind, in the low
+/// bits), the pieces of a long one each a syllable (see
+/// [`super::pieces`]).
 fn topographical(cats: &[u8], cuts: &[(usize, u32)]) -> Vec<u32> {
     let mut masks = vec![0; cats.len()];
     let (mut last_start, mut last) = (0, None);
@@ -482,7 +490,7 @@ fn topographical(cats: &[u8], cuts: &[(usize, u32)]) -> Vec<u32> {
     for &(end, kind) in cuts {
         let base = start + usize::from(matches!(cats[start], R | CS));
         let alone = base < end && cats[base] == GB;
-        if alone || matches!(kind, HIEROGLYPH | NON_CLUSTER | SYMBOL) {
+        if alone || matches!(kind & 0xF, HIEROGLYPH | NON_CLUSTER | SYMBOL) {
             last = None;
         } else {
             let join = matches!(last, Some(Form::Fina | Form::Isol));
@@ -538,7 +546,10 @@ pub(super) fn shape(
     let count = chars.len();
     let cats: Vec<u8> = chars.iter().map(|&c| category(c)).collect();
     let marks: Vec<bool> = chars.iter().map(|&c| intl::unicode::is_mark(c)).collect();
-    let cuts = syllables(&cats, &marks);
+    // HarfBuzz's syllables, a long one in pieces, each numbered as it
+    // numbers them (see `Glyph::syllable`).
+    let (cuts, lead) = syllables(&cats, &marks);
+    let cuts = super::pieces(&cuts, lead);
     let forms = if joining::joins(script) {
         joining::forms(&chars, script)
             .into_iter()
@@ -552,9 +563,9 @@ pub(super) fn shape(
     // first in its syllable until the syllable is reordered.
     let mut glyphs: Vec<(u16, Glyph)> = Vec::with_capacity(count + 1);
     let mut mapped: Vec<(u16, u16)> = vec![(0, 0); count];
-    let mut start = 0;
-    for (n, &(end, cut)) in cuts.iter().enumerate() {
-        let syllable = (n as u32) << 4 | cut;
+    let (mut start, mut last) = (0, 0);
+    for &(end, number) in &cuts {
+        let syllable = (start as u32) << 8 | number;
         // The face of the first character a face has (past a dotted
         // circle put between two vowels), else of the syllable before (a
         // ZWNJ on its own).
@@ -564,10 +575,11 @@ pub(super) fn shape(
             .chain(&chars[start..end])
             .find_map(|&c| faces.first_with(c))
             .map_or(glyphs.last().map_or(idx, |g| g.0), |(idx, _)| idx);
-        if cut == BROKEN
+        if super::takes_circle(number, BROKEN, last)
             && faces.info(main).morx.is_none()
             && let Some(gid) = faces.glyph(main, DOTTED_CIRCLE)
         {
+            last = number;
             glyphs.push((
                 main,
                 Glyph {
@@ -676,21 +688,30 @@ fn substitute_run(
             gl = glyphs(stage(&gl, USE_STAGES[1]));
         }
     }
-    // A dotted circle goes after the repha of its syllable.
-    for circle in circles {
-        if let Some(mut at) = gl.iter().position(|g| g.syllable == circle.syllable) {
-            while gl
-                .get(at)
-                .is_some_and(|g| g.syllable == circle.syllable && g.cat == R)
-            {
+    // A dotted circle goes after the repha of its syllable (the circles in
+    // the order of their syllables).
+    if !circles.is_empty() {
+        let mut with = Vec::with_capacity(gl.len() + circles.len());
+        let mut done = 0;
+        for circle in circles {
+            let of = |g: &Glyph| g.syllable == circle.syllable;
+            let Some(first) = gl[done..].iter().position(of) else {
+                continue;
+            };
+            let mut at = done + first;
+            while gl.get(at).is_some_and(|g| of(g) && g.cat == R) {
                 at += 1;
             }
-            gl.insert(at, circle);
+            with.extend_from_slice(&gl[done..at]);
+            with.push(circle);
+            done = at;
         }
+        with.extend_from_slice(&gl[done..]);
+        gl = with;
     }
-    for syllable in gl.chunk_by_mut(|a, b| a.syllable == b.syllable) {
-        reorder(syllable);
-    }
+    // A syllable its dotted circle (or a lookup) made longer than HarfBuzz
+    // takes one is reordered in pieces, as HarfBuzz reorders it.
+    super::for_each_syllable(&mut gl, reorder);
     match &tables.gsub {
         Some((script, listed)) if USE_STAGES[2].iter().any(|(f, _)| listed.contains(f)) => {
             super::substitute_glyphs(font, &gl, *script, USE_STAGES[2])
@@ -703,17 +724,22 @@ fn substitute_run(
 /// syllable taken for a glyph of category `cat` (HarfBuzz's
 /// `record_rphf_use`, `record_pref_use`): the first among the syllable's
 /// first glyphs whose mask shares a bit with `within`, or among all of
-/// them for 0.
+/// them for 0; in a syllable a lookup made longer than HarfBuzz takes one,
+/// in each piece (see [`super::for_each_syllable`]).
 fn taken(mut shaped: Vec<(Glyph, bool)>, within: u32, cat: u8) -> Vec<Glyph> {
-    for syllable in shaped.chunk_by_mut(|a, b| a.0.syllable == b.0.syllable) {
-        if let Some((g, _)) = syllable
-            .iter_mut()
-            .take_while(|(g, _)| within == 0 || g.mask & within != 0)
-            .find(|(_, substituted)| *substituted)
-        {
-            g.cat = cat;
-        }
-    }
+    super::for_each_syllable_of(
+        &mut shaped,
+        |g| g.0.syllable,
+        |syllable| {
+            if let Some((g, _)) = syllable
+                .iter_mut()
+                .take_while(|(g, _)| within == 0 || g.mask & within != 0)
+                .find(|(_, substituted)| *substituted)
+            {
+                g.cat = cat;
+            }
+        },
+    );
     glyphs(shaped)
 }
 

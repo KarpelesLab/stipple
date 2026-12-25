@@ -52,6 +52,10 @@
 //!   RA before the consonant, a kinzi after it, a dotted circle under a
 //!   sign with no consonant.
 //!
+//! In the Indic scripts, Khmer, Myanmar and the Universal Shaping Engine's,
+//! a syllable of more than 64 characters is shaped in pieces of 64, each
+//! one a syllable, as HarfBuzz 15.2 shapes it ([`pieces`]).
+//!
 //! Which of those a run of these scripts goes through is the font's to
 //! decide, as HarfBuzz decides it, from the script tags its `GSUB` lists
 //! ([`Shaper::of`]): a font that lists an Indic script, Myanmar or a
@@ -2354,8 +2358,11 @@ struct Glyph {
     mask: u32,
     /// The index of the character it comes from.
     from: u32,
-    /// Its syllable (Telugu, Kannada): a number, shifted 4 bits, and the
-    /// syllable's kind.
+    /// Its syllable (the Indic scripts, Khmer, Myanmar, the Universal
+    /// Shaping Engine's): the index of the syllable's first character,
+    /// shifted 8 bits, then HarfBuzz's number for it (`syllable()`: a
+    /// serial number, shifted 4 bits, and the syllable's kind; see
+    /// [`pieces`]). A syllable HarfBuzz cuts is that many syllables here.
     syllable: u32,
     /// Its category and position in its syllable (see [`indic`]; for
     /// [`universal`], `pos` is whether it is a later part of a glyph a
@@ -2366,6 +2373,142 @@ struct Glyph {
     ligated: bool,
     /// Whether its syllable starts a word (see [`indic`]).
     word_start: bool,
+}
+
+/// The most glyphs HarfBuzz takes for one syllable
+/// (`HB_MAX_SYLLABLE_LENGTH`). Since 14.3 it walks a longer one (to
+/// reorder it, to mask its glyphs) a piece of so many glyphs at a time
+/// ([`for_each_syllable`]), which bounds the time the reordering takes
+/// (its sorts and moves take the square of a syllable's length); since
+/// 15.2 it also cuts it into syllables of so many to begin with
+/// ([`pieces`]), so that its dotted circles and the features it applies
+/// per syllable see those pieces. 8.3 does neither.
+const MAX_SYLLABLE: usize = 64;
+
+/// The syllables HarfBuzz 15.2 shapes the text in, from those of its
+/// syllable machine (`cuts`: each one's end and kind): each one's end and
+/// HarfBuzz's number for it (`syllable()`), a serial number from 1 to 15
+/// and round again, shifted 4 bits, and its kind. One of more than
+/// [`MAX_SYLLABLE`] characters is cut into pieces of so many and one of
+/// the rest, each a syllable of the same kind (`hb_syllabic_record_cut`):
+/// all but the last numbered in turn with the two lowest numbers that are
+/// neither its own, which the last piece keeps, nor the syllable's before.
+/// With `lead`, the first of `cuts` is what comes before the first
+/// syllable (the joiners the Universal Shaping Engine's machine doesn't
+/// read), which has no number.
+fn pieces(cuts: &[(usize, u32)], lead: bool) -> Vec<(usize, u32)> {
+    let mut out = Vec::with_capacity(cuts.len());
+    let (mut start, mut before, mut n) = (0, 0, 0);
+    for (i, &(end, kind)) in cuts.iter().enumerate() {
+        if lead && i == 0 {
+            out.push((end, kind));
+            start = end;
+            continue;
+        }
+        let serial = n % 15 + 1;
+        n += 1;
+        if end - start > MAX_SYLLABLE {
+            let serials = cut_serials(before, serial);
+            let mut at = start;
+            let mut j = 0;
+            while end - at > MAX_SYLLABLE {
+                at += MAX_SYLLABLE;
+                out.push((at, serials[j] << 4 | kind));
+                j ^= 1;
+            }
+        }
+        out.push((end, serial << 4 | kind));
+        (start, before) = (end, serial);
+    }
+    out
+}
+
+/// The two serial numbers HarfBuzz gives in turn to the pieces of a cut
+/// syllable but its last: the lowest that are neither `before`, the
+/// syllable's before, nor `own`, the syllable's, which its last piece keeps.
+fn cut_serials(before: u32, own: u32) -> [u32; 2] {
+    let mut serials = [0; 2];
+    let mut serial = 1;
+    for s in &mut serials {
+        while serial == before || serial == own {
+            serial += 1;
+        }
+        *s = serial;
+        serial += 1;
+    }
+    serials
+}
+
+/// `glyphs`' syllables cut again where [`for_each_syllable`] would cut one
+/// longer than [`MAX_SYLLABLE`] glyphs (a dotted circle put in, a glyph a
+/// lookup split), as [`pieces`] cuts the characters, so that the
+/// features applied per syllable after see those pieces
+/// (`hb_syllabic_record_cut`, HarfBuzz's Indic shaper before its initial
+/// reordering).
+fn cut_syllables(glyphs: &mut [Glyph]) {
+    let mut start = 0;
+    while start < glyphs.len() {
+        let syllable = glyphs[start].syllable;
+        let end = glyphs[start..]
+            .iter()
+            .position(|g| g.syllable != syllable)
+            .map_or(glyphs.len(), |n| start + n);
+        if end - start > MAX_SYLLABLE {
+            let before = start
+                .checked_sub(1)
+                .map_or(0, |i| glyphs[i].syllable >> 4 & 0xF);
+            let serials = cut_serials(before, syllable >> 4 & 0xF);
+            let mut at = start;
+            let mut j = 0;
+            while end - at > MAX_SYLLABLE {
+                for g in &mut glyphs[at..at + MAX_SYLLABLE] {
+                    g.syllable = syllable & !0xF0 | serials[j] << 4;
+                }
+                at += MAX_SYLLABLE;
+                j ^= 1;
+            }
+        }
+        start = end;
+    }
+}
+
+/// `f` on the glyphs of each syllable of `glyphs` in turn (those of one
+/// syllable follow each other), at most [`MAX_SYLLABLE`] of them at a
+/// time, as HarfBuzz walks the syllables (`foreach_syllable`): a syllable
+/// that grew longer since it was cut (see [`pieces`]) is taken in pieces
+/// of so many.
+fn for_each_syllable(glyphs: &mut [Glyph], f: impl FnMut(&mut [Glyph])) {
+    for_each_syllable_of(glyphs, |g| g.syllable, f);
+}
+
+/// [`for_each_syllable`] over `items`, `syllable` giving an item's.
+fn for_each_syllable_of<T>(
+    items: &mut [T],
+    syllable: impl Fn(&T) -> u32,
+    mut f: impl FnMut(&mut [T]),
+) {
+    let mut start = 0;
+    while start < items.len() {
+        let of = syllable(&items[start]);
+        let limit = items.len().min(start + MAX_SYLLABLE);
+        let end = items[start..limit]
+            .iter()
+            .position(|item| syllable(item) != of)
+            .map_or(limit, |n| start + n);
+        f(&mut items[start..end]);
+        start = end;
+    }
+}
+
+/// Whether HarfBuzz puts a dotted circle at the start of the syllable
+/// `syllable` (see [`Glyph::syllable`]), of the kind `broken` has no base,
+/// the syllable it last put one in being `last` (0 for none)
+/// (`hb_syllabic_insert_dotted_circles`). It tells syllables apart by
+/// their number only, so a syllable with no base numbered as the last that
+/// got one (15 syllables on, or a piece of a cut syllable, see [`pieces`])
+/// gets none.
+fn takes_circle(syllable: u32, broken: u32, last: u32) -> bool {
+    syllable & 0xF == broken && syllable & 0xFF != last & 0xFF
 }
 
 /// `glyphs` after the lookups of `features`, each with its mask (0 for the
@@ -2793,8 +2936,8 @@ fn shape_joining(
 /// A run of an Indic script or Khmer (normalized: a vowel sign written in
 /// two parts split into them where the font has them), its characters
 /// mapped to glyphs here (a dotted circle put before a vowel sign with no
-/// consonant), cut into syllables and shaped as HarfBuzz shapes them
-/// ([`indic`], [`khmer`]). Each
+/// consonant), cut into syllables (a long one in [`pieces`]) and shaped as
+/// HarfBuzz shapes them ([`indic`], [`khmer`]). Each
 /// syllable is drawn by the first face that has its first character;
 /// `before` is the character before the run, if any. A face with `morx` and
 /// no `GSUB` is shaped through its `morx` alone.
@@ -2812,28 +2955,29 @@ fn shape_indic(
         true => (khmer::category(c), 0),
         false => indic::props(c),
     };
-    let cut = |props: &[(u8, u8)]| {
-        let cats: Vec<u8> = props.iter().map(|p| p.0).collect();
-        match khmer {
-            true => khmer::syllables(&cats),
-            false => indic::syllables(&cats),
-        }
-    };
     let broken = if khmer {
         khmer::BROKEN_CLUSTER
     } else {
         indic::BROKEN_CLUSTER
     };
     let mut props: Vec<(u8, u8)> = chars.iter().map(|&c| props_of(c)).collect();
-    let mut cuts = cut(&props);
+    let cats: Vec<u8> = props.iter().map(|p| p.0).collect();
+    let cuts = match khmer {
+        true => khmer::syllables(&cats),
+        false => indic::syllables(&cats),
+    };
+    // HarfBuzz's syllables, a long one in pieces, each numbered as it
+    // numbers them (see `Glyph::syllable`).
+    let mut cuts = pieces(&cuts, false);
     // A dotted circle at the start of a syllable that has no base (after
     // its repha, Malayalam's DOT REPH), as HarfBuzz puts one, where the
     // face that draws the syllable has one.
     const DOTTED_CIRCLE: char = '\u{25CC}';
-    if cuts.iter().any(|&(_, kind)| kind == broken) {
+    if cuts.iter().any(|&(_, syllable)| syllable & 0xF == broken) {
         let mut with: Vec<char> = Vec::with_capacity(chars.len() + 2);
-        let mut start = 0;
-        for &(end, kind) in &cuts {
+        let mut ends = Vec::with_capacity(cuts.len());
+        let (mut start, mut last) = (0, 0);
+        for &(end, syllable) in &cuts {
             let repha = match khmer {
                 true => 0,
                 false => props[start..end]
@@ -2842,25 +2986,27 @@ fn shape_indic(
                     .count(),
             };
             with.extend(&chars[start..start + repha]);
-            if kind == broken
+            if takes_circle(syllable, broken, last)
                 && let Some((idx, _)) = faces.first_with(chars[start])
                 && faces.info(idx).morx.is_none()
                 && faces.glyph(idx, DOTTED_CIRCLE).is_some()
             {
                 with.push(DOTTED_CIRCLE);
+                last = syllable;
             }
             with.extend(&chars[start + repha..end]);
+            ends.push((with.len(), syllable));
             start = end;
         }
         chars = with;
         props = chars.iter().map(|&c| props_of(c)).collect();
-        cuts = cut(&props);
+        cuts = ends;
     }
     // Each syllable's characters from the face of its first (past a dotted
     // circle put in), where it has them.
     let mut glyphs: Vec<(u16, Glyph)> = Vec::with_capacity(chars.len());
     let mut start = 0;
-    for (n, &(end, kind)) in cuts.iter().enumerate() {
+    for &(end, number) in &cuts {
         let first = chars[start..end]
             .iter()
             .find(|&&c| c != DOTTED_CIRCLE)
@@ -2886,7 +3032,7 @@ fn shape_indic(
                 Glyph {
                     gid,
                     from: i as u32,
-                    syllable: (n as u32) << 4 | kind,
+                    syllable: (start as u32) << 8 | number,
                     cat,
                     pos,
                     word_start,

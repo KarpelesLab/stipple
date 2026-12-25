@@ -1325,3 +1325,52 @@ fn the_script_tag_is_picked_as_harfbuzz_picks_it() {
     assert_eq!(face(&[b"DFLT"]).shaper(Script::Balinese), Shaper::Default);
     assert_eq!(face(&[]).shaper(Script::Balinese), Shaper::Use);
 }
+
+/// HarfBuzz 15.2 cuts a syllable of more than 64 characters into pieces
+/// of 64 and one of the rest, each a syllable of the same kind numbered
+/// apart from its neighbours: all but the last with the two lowest
+/// numbers that are neither the syllable's nor the one's before, in turn,
+/// the last with the syllable's own. Its machines number the syllables 1
+/// to 15 and round again.
+#[test]
+fn a_long_syllable_is_cut_into_pieces_numbered_as_harfbuzz_numbers_them() {
+    let cuts = [(1, 2), (1 + 64 * 2 + 3, 5), (1 + 64 * 2 + 4, 1)];
+    assert_eq!(
+        pieces(&cuts, false),
+        [
+            (1, 1 << 4 | 2),
+            (65, 3 << 4 | 5),
+            (129, 4 << 4 | 5),
+            (132, 2 << 4 | 5),
+            (133, 3 << 4 | 1)
+        ]
+    );
+    // 64 characters are one piece; the first syllable has none before it.
+    assert_eq!(pieces(&[(64, 1)], false), [(64, 1 << 4 | 1)]);
+    assert_eq!(
+        pieces(&[(65, 1)], false),
+        [(64, 2 << 4 | 1), (65, 1 << 4 | 1)]
+    );
+    // The 16th syllable is numbered 1; what comes before the first
+    // syllable (`lead`) is numbered 0, and not counted.
+    let ones: Vec<(usize, u32)> = (1..=16).map(|end| (end, 0)).collect();
+    assert_eq!(pieces(&ones, false)[15], (16, 1 << 4));
+    assert_eq!(pieces(&ones, true)[..2], [(1, 0), (2, 1 << 4)]);
+    // A syllable longer still, cut again where glyphs were put in: a piece
+    // of 65 glyphs after one numbered 1 and its own numbered 2.
+    let glyph = |syllable| Glyph {
+        syllable,
+        ..Glyph::default()
+    };
+    let mut glyphs = vec![glyph(1 << 4 | 4)];
+    glyphs.extend(std::iter::repeat_n(glyph(1 << 8 | 2 << 4 | 4), 65));
+    cut_syllables(&mut glyphs);
+    let numbers: Vec<u32> = glyphs.iter().map(|g| g.syllable).collect();
+    assert_eq!(numbers[1..65], [1 << 8 | 3 << 4 | 4; 64]);
+    assert_eq!(numbers[65], 1 << 8 | 2 << 4 | 4);
+    // Walked 64 glyphs at a time.
+    let mut lengths = Vec::new();
+    let mut same = vec![glyph(0); 130];
+    for_each_syllable(&mut same, |s| lengths.push(s.len()));
+    assert_eq!(lengths, [64, 64, 2]);
+}

@@ -16,9 +16,10 @@
 //! (`hb-ot-shaper-indic-machine.rl`), each script's virama, reph and
 //! below-base forms its `indic_configs`. Each feature applies to each
 //! syllable on its own, as HarfBuzz applies them, but the ligatures on by
-//! default.
+//! default. A syllable of more than 64 characters is shaped in pieces of
+//! 64, as HarfBuzz 15.2 shapes it (see [`super::pieces`]).
 
-use super::{FaceShaping, Glyph, Tables, substitute_glyphs};
+use super::{FaceShaping, Glyph, Tables, for_each_syllable, substitute_glyphs};
 use intl::unicode::script::Script;
 use intl::unicode::{
     IndicPositionalCategory as Ipc, IndicSyllabicCategory as Isc, indic_positional_category,
@@ -566,6 +567,10 @@ pub(super) fn shape(
             };
         }
     }
+    // A syllable its dotted circle (or `locl`, `ccmp`) made longer than
+    // HarfBuzz takes one is cut again, so that the basic features and the
+    // final reordering see the pieces the initial reordering does.
+    super::cut_syllables(&mut glyphs);
     for_each_syllable(&mut glyphs, |syllable| {
         if !matches!(
             syllable[0].syllable & 0xF,
@@ -629,21 +634,6 @@ fn each_syllable(
         out.extend(substitute_glyphs(font, syllable, script, features));
     }
     out
-}
-
-/// `f` on each syllable of `glyphs` (the glyphs of one syllable follow each
-/// other).
-fn for_each_syllable(glyphs: &mut [Glyph], mut f: impl FnMut(&mut [Glyph])) {
-    let mut start = 0;
-    while start < glyphs.len() {
-        let syllable = glyphs[start].syllable;
-        let end = glyphs[start..]
-            .iter()
-            .position(|g| g.syllable != syllable)
-            .map_or(glyphs.len(), |n| start + n);
-        f(&mut glyphs[start..end]);
-        start = end;
-    }
 }
 
 /// Whether the lookups of `feature` under `script` would substitute
@@ -1257,15 +1247,68 @@ mod tests {
         assert_eq!(props('\u{D4E}').0, REPHA, "Malayalam DOT REPH");
     }
 
+    /// `n` of `s`.
+    fn times(s: &str, n: usize) -> String {
+        s.repeat(n)
+    }
+
+    /// `n` glyphs `gid`.
+    fn run(gid: u16, n: usize) -> Vec<u16> {
+        vec![gid; n]
+    }
+
+    /// A syllable of more than 64 characters is cut into pieces of 64, as
+    /// HarfBuzz 15.2 cuts it (8.3 doesn't): each piece of a syllable with
+    /// no base gets a dotted circle (glyph 1); a piece its circle made 65
+    /// long is reordered as two, so the vowel sign I (glyph 2) left over
+    /// stays after the circle the others went before; and `ccmp`, applied
+    /// per syllable, forms no ligature (glyph 1 too) across pieces.
+    #[test]
+    fn a_long_syllable_is_shaped_in_pieces_as_harfbuzz_15_2_shapes_it() {
+        use crate::render::shaping::tests::{font, ids, layout_table, ligature};
+        let deva = font(['\u{25CC}', '\u{93F}'], Vec::new());
+        let want = [run(2, 63), vec![1, 2], run(2, 6), vec![1]].concat();
+        assert_eq!(ids(&deva, &times("\u{93F}", 70)), want);
+        // KA (missing, glyph 0), 70 I: pieces of KA and 63, and of 7.
+        let gsub = layout_table(b"dev2", &[(b"ccmp", 4, 0, ligature(2, 2, 1))]);
+        let ccmp = font(['\u{25CC}', '\u{93F}'], vec![(b"GSUB", gsub)]);
+        let want = [vec![2], run(1, 31), vec![0, 2], run(1, 3)].concat();
+        assert_eq!(
+            ids(&ccmp, &format!("\u{915}{}", times("\u{93F}", 70))),
+            want
+        );
+    }
+
+    /// HarfBuzz tells the syllables it puts a dotted circle in by their
+    /// numbers, 1 to 15 and round again: a syllable with no base numbered
+    /// as the last that got one gets none. So does the first piece of a
+    /// long one, numbered 1 after a syllable numbered 1 got one.
+    #[test]
+    fn a_dotted_circle_goes_in_syllables_numbered_apart() {
+        use crate::render::shaping::tests::{font, ids};
+        let deva = font(['\u{25CC}', '\u{93F}'], Vec::new());
+        let i = "\u{93F}";
+        let want = [vec![2, 1], run(0, 14), vec![2]].concat();
+        assert_eq!(ids(&deva, &format!("{i}{}{i}", times(" ", 14))), want);
+        let want = [vec![2, 1], run(0, 13), vec![2, 1]].concat();
+        assert_eq!(ids(&deva, &format!("{i}{}{i}", times(" ", 13))), want);
+        let want = [vec![2, 1, 0], run(2, 70), vec![1]].concat();
+        assert_eq!(ids(&deva, &format!("{i} {}", times(i, 70))), want);
+    }
+
     /// A vowel sign drawn first takes its `init` form (glyph 0 here) after
     /// a dotted circle, as HarfBuzz tells a word's start from the glyph the
     /// syllable before ends with once reordered: a vowel sign with no
-    /// consonant is drawn before its circle.
+    /// consonant is drawn before its circle. So does the piece a long
+    /// syllable's circle pushed out of the piece before.
     #[test]
     fn a_vowel_sign_after_a_dotted_circle_starts_a_word() {
         use crate::render::shaping::tests::{font, ids, layout_table, single_subst};
         let gsub = layout_table(b"bng2", &[(b"init", 1, 0, single_subst(2, 0))]);
         let beng = font(['\u{25CC}', '\u{9C7}'], vec![(b"GSUB", gsub)]);
         assert_eq!(ids(&beng, "\u{9C7}\u{995}\u{9C7}"), [0, 1, 0, 0]);
+        let piece = [run(2, 63), vec![1, 0]].concat();
+        let want = [vec![0], piece[1..].to_vec(), piece].concat();
+        assert_eq!(ids(&beng, &times("\u{9C7}", 128)), want);
     }
 }

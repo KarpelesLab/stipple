@@ -22,8 +22,8 @@
 //! (U+1CF5, U+1CF6) consonants, 15.2 consonants with a stacker; and it
 //! knows nothing of the digits of Myanmar Extended-C (U+116D0–U+116E3),
 //! placeholders in 15.2. 15.2 also cuts a syllable of more than 64
-//! characters into pieces of 64, which 8.3 doesn't and neither does
-//! stipple.
+//! characters into pieces of 64, which 8.3 doesn't; stipple does as 15.2
+//! (see [`super::pieces`]).
 
 use super::{Faces, Glyph, RunKind, Tables};
 use intl::unicode::script::Script;
@@ -69,8 +69,8 @@ const BEFORE_SUB: u8 = 7;
 const BELOW_C: u8 = 8;
 const AFTER_SUB: u8 = 9;
 
-// The kinds of syllable, in the low bits of a glyph's syllable; the bits
-// above are the index of the syllable's first character.
+// The kinds of syllable, in the low bits of a glyph's syllable (see
+// `Glyph::syllable`).
 const CONSONANT_SYLLABLE: u32 = 0;
 const BROKEN_CLUSTER: u32 = 1;
 const NON_MYANMAR_CLUSTER: u32 = 2;
@@ -401,7 +401,7 @@ pub(super) fn shape_run(
     let mut faces = Faces::new(chain);
     let mut glyphs: Vec<(u16, Glyph)> = Vec::with_capacity(chars.len());
     let mut start = 0;
-    for (end, kind) in syllables(&cats) {
+    for (end, number) in super::pieces(&syllables(&cats), false) {
         let main = faces.first_with(chars[start]).map(|(idx, _)| idx);
         for (i, &c) in chars.iter().enumerate().take(end).skip(start) {
             let in_main = main.and_then(|idx| Some((idx, faces.glyph(idx, c)?)));
@@ -415,7 +415,7 @@ pub(super) fn shape_run(
                 Glyph {
                     gid,
                     from: i as u32,
-                    syllable: (start as u32) << 4 | kind,
+                    syllable: (start as u32) << 8 | number,
                     cat: cats[i],
                     ..Glyph::default()
                 },
@@ -475,38 +475,37 @@ fn shape(font: &oxideav_ttf::Font<'_>, tables: &Tables, mut glyphs: Vec<Glyph>) 
         if let Some(dotted) = font.glyph_index('\u{25CC}').filter(|&g| g != 0) {
             glyphs = with_dotted_circles(glyphs, dotted);
         }
-        let mut start = 0;
-        while start < glyphs.len() {
-            let syllable = glyphs[start].syllable;
-            let end = glyphs[start..]
-                .iter()
-                .position(|g| g.syllable != syllable)
-                .map_or(glyphs.len(), |n| start + n);
-            if syllable & 0xF != NON_MYANMAR_CLUSTER {
-                reorder(&mut glyphs[start..end]);
+        // A syllable its dotted circle (or `locl`, `ccmp`) made longer than
+        // HarfBuzz takes one is reordered in pieces, as HarfBuzz reorders
+        // it.
+        super::for_each_syllable(&mut glyphs, |syllable| {
+            if syllable[0].syllable & 0xF != NON_MYANMAR_CLUSTER {
+                reorder(syllable);
             }
-            start = end;
-        }
+        });
     }
     glyphs
 }
 
 /// `glyphs` with a dotted circle (glyph `dotted`) at the start of each
 /// cluster with no consonant, as HarfBuzz puts one after `ccmp`
-/// (`hb_syllabic_insert_dotted_circles`): before the glyph that comes from
-/// the cluster's first character, which a face of its own may draw.
+/// (`hb_syllabic_insert_dotted_circles`, see [`super::takes_circle`]):
+/// before the glyph that comes from the cluster's first character, which
+/// a face of its own may draw.
 fn with_dotted_circles(glyphs: Vec<Glyph>, dotted: u16) -> Vec<Glyph> {
     let starts = |i: usize, g: &Glyph| {
         g.syllable & 0xF == BROKEN_CLUSTER
-            && g.from == g.syllable >> 4
+            && g.from == g.syllable >> 8
             && (i == 0 || glyphs[i - 1].syllable != g.syllable)
     };
     if !glyphs.iter().enumerate().any(|(i, g)| starts(i, g)) {
         return glyphs;
     }
     let mut out = Vec::with_capacity(glyphs.len() + 1);
+    let mut last = 0;
     for (i, &g) in glyphs.iter().enumerate() {
-        if starts(i, &g) {
+        if starts(i, &g) && super::takes_circle(g.syllable, BROKEN_CLUSTER, last) {
+            last = g.syllable;
             out.push(Glyph {
                 gid: dotted,
                 mask: g.mask,

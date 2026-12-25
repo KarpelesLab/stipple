@@ -8,7 +8,9 @@
 //! COENG RO alone; `blwf`, `abvf`, `pstf` on all but the syllable's first
 //! character; `cfar` after a COENG RO), and last the presentation forms
 //! with the ligatures on by default (not `liga`, which HarfBuzz leaves off
-//! for Khmer), which the caller applies with the positioning.
+//! for Khmer), which the caller applies with the positioning. A syllable
+//! of more than 64 characters is shaped in pieces of 64, as HarfBuzz 15.2
+//! shapes it (see [`super::pieces`]).
 
 use super::{Glyph, Tables};
 use intl::unicode::{
@@ -230,18 +232,13 @@ pub(super) fn shape(
 ) -> Vec<Glyph> {
     let listed = tables.gsub.as_ref().map_or(&[][..], |(_, l)| &l[..]);
     let cfar = listed.contains(b"cfar");
-    let mut start = 0;
-    while start < glyphs.len() {
-        let syllable = glyphs[start].syllable;
-        let end = glyphs[start..]
-            .iter()
-            .position(|g| g.syllable != syllable)
-            .map_or(glyphs.len(), |n| start + n);
-        if syllable & 0xF != NON_KHMER_CLUSTER {
-            reorder(&mut glyphs[start..end], cfar);
+    // A syllable its dotted circle made longer than HarfBuzz takes one is
+    // reordered in two pieces, as HarfBuzz reorders it.
+    super::for_each_syllable(&mut glyphs, |syllable| {
+        if syllable[0].syllable & 0xF != NON_KHMER_CLUSTER {
+            reorder(syllable, cfar);
         }
-        start = end;
-    }
+    });
     match &tables.gsub {
         Some((script, listed)) if FIRST.iter().any(|(f, _)| listed.contains(f)) => {
             super::indic::substitute_syllables(font, &glyphs, *script, FIRST)
@@ -343,5 +340,20 @@ mod tests {
         let mut gl = syllable("កេ");
         reorder(&mut gl, false);
         assert_eq!(gl.iter().map(|g| g.from).collect::<Vec<_>>(), [1, 0]);
+    }
+
+    /// A syllable of more than 64 characters is cut into pieces of 64, as
+    /// HarfBuzz 15.2 cuts it (8.3 doesn't), each with its dotted circle
+    /// (glyph 1). A piece its circle made 65 long is reordered as two, as
+    /// HarfBuzz reorders it, and the first glyph of each is masked as a
+    /// syllable's first: `abvf` makes the others TOANDAKHIAT (glyph 2)
+    /// glyph 1, and the one left over stays itself.
+    #[test]
+    fn a_long_syllable_is_shaped_in_pieces_as_harfbuzz_15_2_shapes_it() {
+        use crate::render::shaping::tests::{font, ids, layout_table, single_subst};
+        let gsub = layout_table(b"khmr", &[(b"abvf", 1, 0, single_subst(2, 1))]);
+        let khmer = font(['\u{25CC}', '\u{17CD}'], vec![(b"GSUB", gsub)]);
+        let want = [vec![1; 64], vec![2], vec![1; 7]].concat();
+        assert_eq!(ids(&khmer, &"\u{17CD}".repeat(70)), want);
     }
 }

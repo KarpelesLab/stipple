@@ -116,8 +116,8 @@ fn marks_go_where_microsofts_rules_put_them() {
 fn a_cluster_with_no_consonant_gets_a_dotted_circle() {
     let text = "က\u{1031}\u{102B}";
     let mut glyphs = syllable(text);
-    for (g, (end, kind)) in glyphs.iter_mut().zip([(1, 0), (3, 1), (3, 1)]) {
-        g.syllable = (if end == 1 { 0 } else { 1 }) << 4 | kind;
+    for (g, (start, kind)) in glyphs.iter_mut().zip([(0, 0), (1, 1), (1, 1)]) {
+        g.syllable = start << 8 | (start + 1) << 4 | kind;
     }
     let glyphs = with_dotted_circles(glyphs, 99);
     let ids: Vec<u16> = glyphs.iter().map(|g| g.gid).collect();
@@ -130,10 +130,32 @@ fn a_cluster_with_no_consonant_gets_a_dotted_circle() {
     let later = syllable("\u{102B}\u{102B}")
         .into_iter()
         .map(|g| Glyph {
-            syllable: 1 << 4 | BROKEN_CLUSTER,
+            syllable: 1 << 8 | 2 << 4 | BROKEN_CLUSTER,
             from: g.from + 2,
             ..g
         })
         .collect();
     assert_eq!(with_dotted_circles(later, 99).len(), 2);
+}
+
+/// A syllable of more than 64 characters is cut into pieces of 64, as
+/// HarfBuzz 15.2 cuts it (8.3 doesn't): each piece of one with no
+/// consonant gets a dotted circle (glyph 1), the vowel signs E (glyph 2)
+/// drawn before it; a piece its circle made 65 long is reordered as two,
+/// so the E left over stays after the circle. `pstf`, applied per
+/// syllable, forms no ligature (glyph 1 too) of two AA across pieces.
+#[test]
+fn a_long_syllable_is_shaped_in_pieces_as_harfbuzz_15_2_shapes_it() {
+    use crate::render::shaping::tests::{font, ids, layout_table, ligature};
+    let mymr = font(['\u{25CC}', '\u{1031}'], Vec::new());
+    let want = [vec![2; 63], vec![1, 2], vec![2; 6], vec![1]].concat();
+    assert_eq!(ids(&mymr, &"\u{1031}".repeat(70)), want);
+    // KA (missing, glyph 0), 70 AA: pieces of KA and 63, and of 7.
+    let gsub = layout_table(b"mym2", &[(b"pstf", 4, 0, ligature(2, 2, 1))]);
+    let pstf = font(['\u{25CC}', '\u{102B}'], vec![(b"GSUB", gsub)]);
+    let want = [vec![0], vec![1; 31], vec![2], vec![1; 3], vec![2]].concat();
+    assert_eq!(
+        ids(&pstf, &format!("\u{1000}{}", "\u{102B}".repeat(70))),
+        want
+    );
 }

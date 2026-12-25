@@ -554,7 +554,10 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   together, each syllable on its own (`pref` on the COENG RO alone, `blwf`,
   `abvf` and `pstf` on all
   but the syllable's first character, `cfar` after a COENG RO); then the
-  presentation forms with the default ligatures, but `liga`.
+  presentation forms with the default ligatures, but `liga`. HarfBuzz
+  15.2 moves only one COENG RO, and only the first or second coeng of the
+  syllable (`ក្ក្ក្រ`, `ក្រ្រ`); stipple moves them as 8.3 does, which
+  moves those too.
 - Myanmar is mapped to glyphs by stipple and shaped as HarfBuzz's Myanmar
   shaper shapes it (`src/render/myanmar.rs`): cut into syllables by its
   grammar over each character's category (HarfBuzz's, of Myanmar's
@@ -572,8 +575,7 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   HarfBuzz 8.3 ends a syllable at a Pwo tone after a visarga (`ကၢးၣ`),
   which 15.2 takes in it, takes the superscript digits (`²`) for
   visargas, and leaves `ဦ` (U+1026) in its parts in text with no mark,
-  which 15.2 composes again; stipple does as 15.2. Not done: 15.2's cut
-  of a syllable of more than 64 characters into pieces; a
+  which 15.2 composes again; stipple does as 15.2. Not done: a
   default-ignorable character in a substitution's context (a variation
   selector, a ZWNJ), which HarfBuzz steps over and `oxideav-ttf` doesn't;
   and HarfBuzz's refusal to match a context from a consonant a ligature
@@ -601,6 +603,33 @@ vowel sign takes on its consonant with contextual lookups under `clig` and
   there, the lookup engine, `oxideav-ttf`, doesn't (positioning steps over
   them, below). HarfBuzz 8.3 shaped the scripts new in Unicode 16 and
   17 with its default shaper, and took a space for a syllable's base.
+- A syllable of more than 64 characters, in the Indic scripts, Khmer,
+  Myanmar and the Universal Shaping Engine's scripts, is shaped as HarfBuzz
+  15.2 shapes it (`pieces` in `src/render/shaping.rs`): cut into pieces of
+  64 characters and one of the rest, each a syllable of the syllable's kind,
+  so that each piece of one with no base gets a dotted circle of its own, is
+  reordered on its own, and the features applied per syllable act within it;
+  a piece its dotted circle (or a lookup) made longer than 64 glyphs is
+  reordered in two, as HarfBuzz walks it. HarfBuzz 8.3 shapes the syllable
+  whole (14.3 to 15.1 reorder it in pieces but cut nothing), so the corpus,
+  which CI checks against 8.3, holds no such syllable: the unit tests beside
+  each shaper hold 15.2's answers, and 1,911 strings of 17 Noto fonts (each
+  kind of syllable 1 to 200 times as long) match hb-shape 15.2, but for the
+  Khmer ones with a COENG RO 15.2 doesn't move (above). HarfBuzz added the
+  limit in 14.3 because an unbounded syllable made its reordering take the
+  square of its length; so did stipple's: a run of `shapecheck` on a Myanmar
+  syllable of 10,000 characters (KA, 2,500 stacked KAs, 5,000 vowel signs E)
+  took 54 ms and takes 6 (hb-shape 7), a Khmer one of 5,000 stacked KAs 58
+  and 9, a Devanagari one of 5,000 vowel signs I and viramas 38 and 7. What
+  still takes the square of the length is thousands of marks on one base, in
+  any script (Latin's too, 0.2 s for 10,000 acutes on an `a`): `oxideav-ttf`
+  looks for each mark's base back over every mark before it. Something
+  both HarfBuzz versions do came with it: a
+  syllable with no base gets no dotted circle where it is numbered as the
+  last that got one (HarfBuzz numbers the syllables 1 to 15 and round
+  again: 15 syllables on, or as a long syllable's first piece). A cluster
+  with no base that starts with RA and VIRAMA (`र्ि`) is shaped whole, its
+  dotted circle at its start, where stipple cut the circle off it.
 - A font with Apple's `morx` table is shaped with it and not its `GSUB`,
   whatever else it has, as HarfBuzz and Core Text shape it
   (`src/render/morx.rs`): its characters are mapped to glyphs as they come,
