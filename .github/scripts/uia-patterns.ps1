@@ -8,16 +8,28 @@
 # tree. UIA's notification event (what announces the toast) has no .NET
 # client API, so only the toast's element is checked here; NVDA's script
 # listens for its speech.
+#
+# With -ScrollBars it checks touchdemo's scroll bars instead, in an app of
+# its own: the list's vertical ScrollBar's RangeValue (its numbers, then
+# SetValue to the maximum and to the middle, Value read back each time),
+# the list really moving (the app's offset, a row's BoundingRectangle and
+# the list's ScrollPattern percent) and the bar's RangeValue.Value
+# property-changed event. ON TRIAL: CI runs it in a step of its own
+# that may fail ("UI Automation scroll bars' range actions (on trial)" in
+# .github/workflows/visual.yml) until it has passed on the runner; the
+# maintainer then makes that step required.
 param(
   [string]$Exe = ".\target\release\examples\touchdemo.exe",
   [string]$Out = "visual_output",
-  [string]$Title = "Stipple Touch"
+  [string]$Title = "Stipple Touch",
+  [switch]$ScrollBars
 )
 $ErrorActionPreference = "Stop"
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
-$log = Join-Path $Out "uia-patterns-app.log"
+$part = if ($ScrollBars) { "uia-scrollbars" } else { "uia-patterns" }
+$log = Join-Path $Out "$part-app.log"
 $proc = Start-Process -FilePath $Exe -PassThru -RedirectStandardOutput $log `
-  -RedirectStandardError (Join-Path $Out "uia-patterns-app.err")
+  -RedirectStandardError (Join-Path $Out "$part-app.err")
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -29,11 +41,15 @@ using System;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
 public static class Seen {
-  public static int Properties, Structure;
-  public static string Last = "";
+  public static int Properties, Structure, Ranges;
+  public static string Last = "", LastRange = "";
   public static void OnProperty(object s, AutomationPropertyChangedEventArgs e) {
     System.Threading.Interlocked.Increment(ref Properties);
     Last = e.Property.ProgrammaticName + "=" + e.NewValue;
+    if (e.Property == RangeValuePattern.ValueProperty) {
+      LastRange = "" + e.NewValue;
+      System.Threading.Interlocked.Increment(ref Ranges);
+    }
   }
   // Which kinds came (ChildAdded, ChildrenInvalidated, ...), for the log.
   static readonly System.Collections.Generic.List<string> Kinds = new System.Collections.Generic.List<string>();
@@ -112,18 +128,7 @@ function Pane([bool]$horizontal) {
   $null
 }
 
-try {
-  $win = FindWindow
-  if ($win -eq $null) { throw "no '$Title' window for process $($proc.Id) through UIA" }
-  Start-Sleep -Seconds 2
-  $props = @(
-    [System.Windows.Automation.TogglePattern]::ToggleStateProperty,
-    [System.Windows.Automation.ValuePattern]::ValueProperty,
-    $A::NameProperty,
-    [System.Windows.Automation.ScrollPattern]::VerticalScrollPercentProperty
-  )
-  [Seen]::Watch($win, [System.Windows.Automation.AutomationProperty[]]$props)
-
+function PatternChecks {
   # The field: Value and Text.
   $field = Find $C::Edit
   $value = Pattern $field ([System.Windows.Automation.ValuePattern]::Pattern)
@@ -228,6 +233,117 @@ try {
     Write-Host "note: UIA's notification event (the toast's announcement) has no .NET client API; NVDA's script listens for it"
   }
 }
+
+# The list's vertical scroll bar, found afresh, and its RangeValue pattern.
+function VerticalBar() {
+  $cond = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, $C::ScrollBar)
+  foreach ($e in $script:win.FindAll($T::Descendants, $cond)) {
+    if ($e.Current.Orientation -eq [System.Windows.Automation.OrientationType]::Vertical) {
+      return $e
+    }
+  }
+  $null
+}
+function RangeOf($bar) { Pattern $bar ([System.Windows.Automation.RangeValuePattern]::Pattern) }
+# The offset the app last logged ("touchdemo: scrolled to N"), or -1.
+function LoggedOffset() {
+  $m = Select-String -Path $log -Pattern '^touchdemo: scrolled to (\d+)$' | Select-Object -Last 1
+  if ($m -eq $null) { return -1 }
+  [double]$m.Matches[0].Groups[1].Value
+}
+# Wait for the app to log an offset within a pixel of $want.
+function Await-Offset([double]$want) {
+  for ($i = 0; $i -lt 40; $i++) {
+    if ([math]::Abs((LoggedOffset) - $want) -le 1) { return $true }
+    Start-Sleep -Milliseconds 250
+  }
+  $false
+}
+function RowTop($name) {
+  $row = Find $C::Button "^$name$"
+  if ($row -eq $null) { return [double]::NaN }
+  $row.Current.BoundingRectangle.Top
+}
+
+# ON TRIAL (see the top): the list's scroll bar, set through RangeValue.
+function ScrollBarChecks {
+  $bar = VerticalBar
+  $range = RangeOf $bar
+  Check ($range -ne $null) "a vertical ScrollBar (the list's) with the RangeValue pattern"
+  if ($range -eq $null) { return }
+  $r = $range.Current
+  Write-Host "uia: the list's bar: Value $($r.Value) in $($r.Minimum)..$($r.Maximum), SmallChange $($r.SmallChange), LargeChange $($r.LargeChange), IsReadOnly $($r.IsReadOnly)"
+  $max = $r.Maximum
+  Check ($r.Minimum -eq 0 -and $max -gt 0 -and $r.Value -eq 0) "it ranges from 0 to its largest offset ($max), at 0"
+  Check ($r.SmallChange -gt 0 -and $r.LargeChange -gt $r.SmallChange -and -not $r.IsReadOnly) "a line and a page as its changes, settable"
+  $pane = Pane $false
+  Check ($pane -ne $null) "the list is a vertically scrollable Pane beside it"
+  $top0 = RowTop "Row 29"
+  Write-Host "uia: Row 29's top at $top0"
+
+  # SetValue to the end, then to the middle: each time the app scrolls
+  # there, the bar reads it back, the list's ScrollPattern percent follows
+  # and Row 29 moves by as much.
+  $moves = @()
+  $was = 0.0
+  $top = $top0
+  foreach ($step in @(@{ Want = $max; Percent = 100; What = "the maximum" }, @{ Want = $max / 2; Percent = 50; What = "the middle" })) {
+    $want = $step.Want
+    $before = [Seen]::Ranges
+    $range = RangeOf (VerticalBar)
+    try {
+      $range.SetValue($want)
+      $set = $true
+    } catch {
+      $set = $false
+      Write-Host "uia: SetValue($want) threw: $($_.Exception.Message)"
+    }
+    Check $set "SetValue($want), $($step.What), is taken"
+    Check (Await-Offset $want) "the app scrolled the list to $([math]::Round($want)) (logged $(LoggedOffset))"
+    Start-Sleep -Milliseconds 500
+    $range = RangeOf (VerticalBar)
+    $value = if ($range -eq $null) { -1 } else { $range.Current.Value }
+    Check ([math]::Abs($value - $want) -le 1) "the bar's Value reads $value again (asked $want)"
+    $scroll = Pattern (Pane $false) ([System.Windows.Automation.ScrollPattern]::Pattern)
+    $percent = if ($scroll -eq $null) { -1 } else { $scroll.Current.VerticalScrollPercent }
+    Check ([math]::Abs($percent - $step.Percent) -le 1) "the list's VerticalScrollPercent reads $percent ($($step.Percent) wanted)"
+    $now = RowTop "Row 29"
+    $moves += , @(($top - $now), ($want - $was))
+    Write-Host "uia: Row 29's top at $now (moved $($top - $now) on screen for $($want - $was) logical pixels)"
+    for ($i = 0; $i -lt 20 -and [Seen]::Ranges -le $before; $i++) { Start-Sleep -Milliseconds 250 }
+    Check ([Seen]::Ranges -gt $before) "a RangeValue.Value property-changed event came (last: $([Seen]::LastRange))"
+    $top = $now
+    $was = $want
+  }
+  # The rows moved with the bar: up by its whole range first, then back
+  # down by half of it, on screen as many physical pixels per logical one
+  # (the window's scale) each time.
+  $down = $moves[0][0]
+  $back = $moves[1][0]
+  Check ($down -gt 0) "Row 29 moved up as the bar went to the maximum ($down)"
+  Check ($down -gt 0 -and $back -lt 0 -and [math]::Abs(-$back / $down - 0.5) -lt 0.05) "it moved back down by half as much as the bar went to the middle ($back of $down)"
+
+  # A value past the end is refused (ArgumentOutOfRange / E_INVALIDARG).
+  $range = RangeOf (VerticalBar)
+  $refused = $false
+  try { $range.SetValue($max + 50) } catch { $refused = $true; Write-Host "uia: SetValue($($max + 50)) refused: $($_.Exception.GetType().Name)" }
+  Check $refused "SetValue past the maximum is refused"
+}
+
+try {
+  $win = FindWindow
+  if ($win -eq $null) { throw "no '$Title' window for process $($proc.Id) through UIA" }
+  Start-Sleep -Seconds 2
+  $props = @(
+    [System.Windows.Automation.TogglePattern]::ToggleStateProperty,
+    [System.Windows.Automation.ValuePattern]::ValueProperty,
+    $A::NameProperty,
+    [System.Windows.Automation.ScrollPattern]::VerticalScrollPercentProperty,
+    [System.Windows.Automation.RangeValuePattern]::ValueProperty
+  )
+  [Seen]::Watch($win, [System.Windows.Automation.AutomationProperty[]]$props)
+  if ($ScrollBars) { ScrollBarChecks } else { PatternChecks }
+}
 finally {
   [System.Windows.Automation.Automation]::RemoveAllEventHandlers()
   Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
@@ -235,5 +351,6 @@ finally {
   Write-Host "=== touchdemo log ==="
   Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 30
 }
-if ($failures.Count -gt 0) { throw "UIA pattern checks failed: $($failures -join '; ')" }
-Write-Host "UIA pattern checks passed"
+$what = if ($ScrollBars) { "UIA scroll bar checks (on trial)" } else { "UIA pattern checks" }
+if ($failures.Count -gt 0) { throw "$what failed: $($failures -join '; ')" }
+Write-Host "$what passed"

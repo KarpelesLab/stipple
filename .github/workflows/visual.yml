@@ -3537,6 +3537,40 @@ jobs:
           .github\scripts\uia-roles.ps1 -Exe target\release\examples\touchdemo.exe `
             -Title "Stipple Touch" -Out visual_output -Expect "ScrollBar|*","Pane|*"
 
+      # ON TRIAL (allowed to fail until it has passed on the runner; the
+      # maintainer then drops continue-on-error to make it required): the
+      # scroll bars' range actions. In-process (uiademo --scroll-bars), a
+      # bar's Orientation and RangeValue numbers through the pattern's
+      # interface, SetValue to the end, the middle and past the end (refused),
+      # the container's Scroll pattern and the RangeValue change a scroll
+      # plans. From outside (uia-patterns.ps1 -ScrollBars, touchdemo of its
+      # own): SetValue on the list's vertical ScrollBar to its maximum, then
+      # to the middle; each time the app logs the offset, Value reads it
+      # back, the list's VerticalScrollPercent follows, "Row 29" moves on
+      # screen by as much and a RangeValue.Value property change comes.
+      - name: UI Automation scroll bars' range actions (on trial)
+        continue-on-error: true
+        shell: powershell
+        run: |
+          $failed = @()
+          try {
+            & .\target\release\examples\uiademo.exe --scroll-bars
+            if ($LASTEXITCODE -ne 0) { $failed += "uiademo --scroll-bars" }
+          } catch {
+            Write-Host $_
+            $failed += "uiademo --scroll-bars"
+          }
+          try {
+            .github\scripts\uia-patterns.ps1 .\target\release\examples\touchdemo.exe visual_output -ScrollBars
+          } catch {
+            Write-Host $_
+            $failed += "uia-patterns.ps1 -ScrollBars"
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "::error title=UIA scroll bars (on trial)::$($failed -join ', ') failed"
+            throw "UIA scroll bar checks (on trial) failed: $($failed -join ', ')"
+          }
+
       # Relations in-process (uiademo --relations): a combo box's ControllerFor
       # names its list, a flat tree's item has its Level, and an Invoke on a
       # row scrolled out of view scrolls, then clicks inside the viewport.
