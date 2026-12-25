@@ -27,9 +27,11 @@
 //!
 //! VoiceOver reads the control itself (the view's accessibility container
 //! vends it in place of the node it stands for), named with the node's name,
-//! a button with the button trait, and its frame on screen set each frame;
-//! its double tap is a tap at the control's middle, which the app's view
-//! takes.
+//! a button with the button trait, and its frame on screen set each frame.
+//! Its double tap on a button presses the node, as the node's own element
+//! does (`accessibilityActivateBlock`, iOS 17): UIKit's activation of a
+//! button is a tap at its middle, which the app's view takes as a finger,
+//! and a finger on a list still gliding from a fling only stops it.
 //!
 //! A select is a `UIButton` with a `UIMenu` (`ios_select`). The controls in
 //! a scroll area are subviews of its clipping container (`apple_clips`),
@@ -230,6 +232,73 @@ fn app_takes_touches(control: NativeControl, menu: bool) -> bool {
     }
 }
 
+unsafe extern "C" {
+    static _NSConcreteStackBlock: c_void;
+    fn _Block_copy(block: *const c_void) -> *mut c_void;
+    fn _Block_release(block: *const c_void);
+}
+
+#[repr(C)]
+struct BlockDescriptor {
+    reserved: usize,
+    size: usize,
+}
+
+/// A button's `accessibilityActivateBlock` (`^BOOL(void)`), holding the
+/// control's id.
+#[repr(C)]
+struct ActivateBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*mut ActivateBlock) -> bool,
+    descriptor: *const BlockDescriptor,
+    id: u64,
+}
+
+static ACTIVATE_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<ActivateBlock>(),
+};
+
+/// The block's body: VoiceOver double-tapped the button.
+unsafe extern "C" fn activate_invoke(block: *mut ActivateBlock) -> bool {
+    let id = unsafe { (*block).id };
+    crate::platform::backend::ios::activate_native_view(id)
+}
+
+/// Have VoiceOver's double tap on `button` (live control `id`, whose
+/// touches are the app's view's) press the node it stands for, as an
+/// element's activation does (`backend::ios::a11y`): `accessibilityActivate`
+/// answers YES through its `accessibilityActivateBlock` (iOS 17). UIKit's
+/// own answers NO for a button, and VoiceOver then taps the button's middle,
+/// which is a finger to the app's view: on a list still gliding from a fling
+/// that only stops the list. Before iOS 17 VoiceOver taps.
+unsafe fn activates_its_node(button: Id, id: u64) {
+    unsafe {
+        if !responds(button, "setAccessibilityActivateBlock:") {
+            return;
+        }
+        // On the stack, as a block literal starts; the button keeps a copy
+        // (with the id), freed with it.
+        let literal = ActivateBlock {
+            isa: &raw const _NSConcreteStackBlock,
+            flags: 0,
+            reserved: 0,
+            invoke: activate_invoke,
+            descriptor: &ACTIVATE_DESCRIPTOR,
+            id,
+        };
+        let block = _Block_copy((&raw const literal).cast());
+        if block.is_null() {
+            return;
+        }
+        let block: Id = block.cast();
+        msg!(button, "setAccessibilityActivateBlock:", (block: Id) -> ());
+        _Block_release(block.cast_const().cast());
+    }
+}
+
 /// Whether a button's menu can be opened from code
 /// (`UIControl.performPrimaryAction`, iOS 17.4).
 fn opens_menus() -> bool {
@@ -354,6 +423,9 @@ impl ViewBackend for Uikit {
             if app_takes_touches(v.control, v.menu.is_some()) {
                 let no = false;
                 msg!(control, "setUserInteractionEnabled:", (no: bool) -> ());
+                if let NativeControl::Button { .. } = v.control {
+                    activates_its_node(control, v.id);
+                }
             }
             // Over the frame's layer, and over a Metal layer added later.
             let layer: Id = msg!(control, "layer", () -> Id);

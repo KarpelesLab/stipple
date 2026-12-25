@@ -264,9 +264,14 @@ in screen coordinates (`accessibilityFrame`, converted through the window;
 `accessibilityFrameInContainerSpace` only works while UIKit's accessibility
 runtime is loaded, so it isn't used). Containers (groups, lists,
 toolbars) are elements VoiceOver doesn't stop on; their children are. A
-double tap (`accessibilityActivate`) taps the middle of the node, so buttons
-click and fields take focus; a node scrolled out of view is scrolled into it
-first, and VoiceOver's cursor landing on one scrolls it into view too. A
+double tap (`accessibilityActivate`) presses the middle of the node, so
+buttons click and fields take focus, with the pointer events a tap gives
+rather than as a finger: a finger landing on a list still gliding from a
+fling only stops it, where an activation presses the node in it (as every
+platform's bridge does). Where the node is is read when the press is
+delivered, so a list that glided on in between is pressed where the node is
+then. A node scrolled out of view is scrolled into it first, and VoiceOver's
+cursor landing on one scrolls it into view too. A
 table's element is a data table (`UIAccessibilityContainerDataTable`)
 holding its cells, and a control labelled by a caption reads the caption in
 its label. Elements are updated in place as the tree
@@ -512,8 +517,12 @@ animation. The view's accessibility elements vend the
 control itself where it stands for a node, so VoiceOver reads the `UISwitch`
 once, with the row's label; a button carries the button trait and every
 control its frame on screen whether or not UIKit's accessibility runtime is
-loaded, and VoiceOver's double tap (a tap at the control's middle) lands on
-the app's view, which runs the element's handler.
+loaded, and VoiceOver's double tap on a button (a select too) presses the
+node it stands for, as an element's activation does (the button's
+`accessibilityActivateBlock`, iOS 17 and later: UIKit's own activation of a
+button is a tap at its middle, which the app's view would take as a finger,
+only stopping a list still gliding). Before iOS 17, and on a switch or a
+slider, UIKit's activation stands.
 
 A `select` is a `UIButton` (the same configuration as the other buttons, glass
 on iOS 26, with the pop-up indicator) whose `UIMenu` is its primary action,

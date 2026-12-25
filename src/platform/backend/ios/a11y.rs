@@ -10,10 +10,15 @@
 //! used: UIKit only converts it while its accessibility runtime is loaded (a
 //! screen reader running), and reads back a zero frame otherwise. The
 //! elements are a subclass built at run time (`StippleAccessibilityElement`)
-//! whose `accessibilityActivate` (VoiceOver's double tap) taps the middle of
-//! its node, through the touch path, and whose `accessibilityTraits` adds a
-//! `UITextField`'s to a text field's (UIKit has no public text-entry trait),
-//! so VoiceOver says "text field" and XCUITest finds it among `textFields`.
+//! whose `accessibilityActivate` (VoiceOver's double tap) presses the middle
+//! of its node with the pointer events a tap gives, not as a finger (one
+//! landing on a list still gliding from a fling only stops it, and an
+//! activation must press what it names), and whose `accessibilityTraits`
+//! adds a `UITextField`'s to a text field's (UIKit has no public text-entry
+//! trait), so VoiceOver says "text field" and XCUITest finds it among
+//! `textFields`. A live button the container vends in a node's place
+//! activates the same way (its `accessibilityActivateBlock`, set by
+//! `native::os_views`).
 //!
 //! Elements are kept and updated in place, by position in the tree's reading
 //! order, so VoiceOver's cursor stays on its object across updates. An update
@@ -32,7 +37,8 @@
 //! An activation of an element scrolled out of view, and VoiceOver's cursor
 //! landing on one (`accessibilityElementDidBecomeFocused`), bring it into
 //! view first (`access::reveal`: every scroll container on the way to it,
-//! by a wheel), so the tap lands on it where it then is.
+//! by a wheel), so the press lands on it where it then is: where the node
+//! is is read when the press is delivered, from the frame shown then.
 //!
 //! A table's element is a data table (`UIAccessibilityContainerDataTable`,
 //! `accessibilityContainerType` `UIAccessibilityContainerTypeDataTable`):
@@ -56,7 +62,6 @@ use super::{
 };
 use crate::geometry::Point;
 use crate::platform::access::A11yNode;
-use crate::platform::event::TouchPhase;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
@@ -75,9 +80,6 @@ unsafe extern "C" {
 
 /// `NSNotFound`.
 const NOT_FOUND: isize = isize::MAX;
-
-/// The touch id accessibility taps use.
-const ACTIVATE_TOUCH: u64 = u64::MAX - 1;
 
 /// What an element last showed: its item, and the view's position on screen.
 type Shown = (Item, (f64, f64));
@@ -228,33 +230,61 @@ pub(super) fn speech_of(el: Id) -> Option<A11yNode> {
     })
 }
 
-/// `accessibilityActivate`: tap the middle of the node, after this call
-/// returns (VoiceOver may ask from inside other work). A node scrolled out
-/// of view is brought into it first (the scroll containers' wheels), and
-/// tapped where it then is.
+/// `accessibilityActivate`: press the node (see [`press`]).
 extern "C" fn activate(this: Id, _cmd: Sel) -> bool {
-    let found = STATE.with(|s| {
+    let path = STATE.with(|s| {
         let s = s.try_borrow().ok()?;
-        let i = s.elements.iter().position(|(e, _)| *e == this)?;
-        let item = s.items.get(i)?;
-        let revealed = s.root.as_ref().and_then(|root| root.reveal(&item.path));
-        Some(match revealed {
-            Some(r) => (r.events, r.at),
-            None => {
-                let (x, y, w, h) = item.frame;
-                (Vec::new(), Point::new(x + w / 2.0, y + h / 2.0))
-            }
-        })
+        let i = item_of(&s, this)?;
+        Some(s.items.get(i)?.path.clone())
     });
-    let Some((events, at)) = found else {
+    path.is_some_and(press)
+}
+
+/// VoiceOver's double tap on the live control `id` stands for a node (its
+/// `accessibilityActivateBlock`, `native::os_views`): press that node (see
+/// [`press`]). `false` when no node has the control.
+pub(crate) fn activate_native(id: u64) -> bool {
+    let path = STATE.with(|s| {
+        let s = s.try_borrow().ok()?;
+        let item = s.items.iter().find(|item| item.native == Some(id))?;
+        Some(item.path.clone())
+    });
+    path.is_some_and(press)
+}
+
+/// Press the node at `path` after this call returns (VoiceOver may ask from
+/// inside other work): bring it into view when a scroll container hides it
+/// (the containers' wheels), then click its middle where it then is, and
+/// let the pointer go, as a finger's tap ends. It is a press of the
+/// pointer, not a finger: a finger landing on a list still gliding from a
+/// fling only stops it, where an activation must press what it names (as
+/// every other platform's bridge does, `access::reveal`). Where the node is
+/// is read when the press is delivered, from the tree of the frame shown
+/// then, so a list that glided on since VoiceOver asked is pressed where
+/// the node now is. Returns whether the node is there.
+fn press(path: Vec<usize>) -> bool {
+    let there = STATE.with(|s| {
+        s.try_borrow()
+            .is_ok_and(|s| s.root.as_ref().is_some_and(|r| r.at_path(&path).is_some()))
+    });
+    if !there {
         return false;
-    };
+    }
     super::later(move || {
-        for event in events {
-            super::call_handler(event, &super::current_window());
+        let events = STATE.with(|s| {
+            let s = s.try_borrow().ok()?;
+            s.root.as_ref()?.activate_events(&path)
+        });
+        let Some(events) = events else {
+            return;
+        };
+        let win = super::current_window();
+        for event in events
+            .into_iter()
+            .chain([crate::platform::Event::PointerLeft])
+        {
+            super::call_handler(event, &win);
         }
-        super::touch_input(TouchPhase::Started, &[(ACTIVATE_TOUCH, at)]);
-        super::touch_input(TouchPhase::Ended, &[(ACTIVATE_TOUCH, at)]);
     });
     true
 }

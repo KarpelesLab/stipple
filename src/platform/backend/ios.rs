@@ -948,9 +948,11 @@ pub mod simulate {
 
     /// Activate the element at `index`, as VoiceOver's double tap does:
     /// `accessibilityActivate`, and where the element doesn't activate
-    /// itself that way (a live OS control), a tap at its middle, to the view
-    /// UIKit's hit test finds there (the app's view, which takes a live
-    /// button's touches, or a control, which then gets its tap's action).
+    /// itself that way (a live OS control that has no activation of its
+    /// own: a slider, or a button before iOS 17), a tap at its middle, to
+    /// the view UIKit's hit test finds there (the app's view, which takes a
+    /// live button's touches, or a control, which then gets its tap's
+    /// action).
     pub fn activate_accessibility_element(index: usize) {
         /// The finger a double tap's tap is.
         const TAP: u64 = u64::MAX - 3;
@@ -1294,6 +1296,13 @@ thread_local! {
 /// control's action, `native::os_views`).
 pub(crate) fn send_event(event: Event) {
     call_handler(event, &current_window());
+}
+
+/// VoiceOver activated live control `id` (`native::os_views`): press the
+/// node it stands for, as its accessibility element would. Returns whether
+/// a node has it.
+pub(crate) fn activate_native_view(id: u64) -> bool {
+    a11y::activate_native(id)
 }
 
 /// Invoke the stashed Rust handler (if any). Called from inside the handler,

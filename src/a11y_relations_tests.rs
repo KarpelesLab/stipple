@@ -260,3 +260,68 @@ fn activating_an_item_scrolled_out_of_view_presses_it() {
     deliver(&mut app, after.focus_events_at(&first).unwrap());
     assert_eq!(app.state().tapped, Some(0));
 }
+
+#[test]
+fn activating_an_item_while_its_list_glides_presses_it() {
+    // A screen reader's activation is a press of the pointer at the node's
+    // middle, as every bridge hands it over (iOS's elements and live
+    // buttons, Android's click, AXPress, UIA's Invoke, AT-SPI's action, the
+    // web overlay's click): a list still gliding from a fling takes it as a
+    // press, where a finger landing on it only stops it.
+    use crate::geometry::Point;
+    use crate::platform::{A11yRole, Touch, TouchPhase};
+    let ms = std::time::Duration::from_millis;
+    let finger = |phase, y| Touch {
+        id: 1,
+        phase,
+        position: Point::new(150.0, y),
+    };
+    let flick = |app: &mut App<Feed>| {
+        // Up 150 px in 50 ms: a fling of a few thousand px/s.
+        app.touch(finger(TouchPhase::Started, 180.0));
+        for i in 1..=5 {
+            crate::platform::time::test_clock::advance(ms(10));
+            app.touch(finger(TouchPhase::Moved, 180.0 - 30.0 * f64::from(i)));
+        }
+        app.touch(finger(TouchPhase::Ended, 30.0));
+        crate::platform::time::test_clock::advance(ms(16));
+        assert!(app.advance_fling(), "the list glides on");
+        assert!(app.panes[0].touch.flinging());
+    };
+    // An item well inside the list's 200 px, as the frame shows it.
+    let shown = |tree: &A11yNode| {
+        (0..30)
+            .map(|i| named(tree, A11yRole::Button, &format!("Item {i}")))
+            .enumerate()
+            .find(|(_, p)| {
+                let (_, y, _, h) = tree.at_path(p).unwrap().bounds;
+                y >= 40.0 && y + h <= 160.0
+            })
+            .expect("an item in view")
+    };
+    let mut app = App::new(Feed::default(), feed)
+        .no_font()
+        .logical_size(Size::new(300.0, 400.0));
+    app.render_once();
+    flick(&mut app);
+    let tree = platform_tree(&mut app);
+    let (n, item) = shown(&tree);
+    deliver(&mut app, tree.activate_events(&item).unwrap());
+    assert_eq!(app.state().tapped, Some(n));
+    assert!(app.panes[0].touch.flinging(), "the press doesn't stop it");
+
+    // A finger landing on the same item instead stops the list, and
+    // doesn't press it.
+    let mut app = App::new(Feed::default(), feed)
+        .no_font()
+        .logical_size(Size::new(300.0, 400.0));
+    app.render_once();
+    flick(&mut app);
+    let tree = platform_tree(&mut app);
+    let (_, item) = shown(&tree);
+    let (_, y, _, h) = tree.at_path(&item).unwrap().bounds;
+    app.touch(finger(TouchPhase::Started, y + h / 2.0));
+    app.touch(finger(TouchPhase::Ended, y + h / 2.0));
+    assert_eq!(app.state().tapped, None);
+    assert!(!app.panes[0].touch.flinging());
+}
