@@ -3885,9 +3885,8 @@ jobs:
       # frames that change under the wheel, the table's sideways wheel with
       # its frozen column, raw keys with their modifiers, Shift-select,
       # Ctrl+A, Ctrl+C and Ctrl+V. See .github/scripts/wheel-keys-windows.ps1.
-      # On trial until it has passed on the runner: it doesn't fail the job.
-      - name: The wheel and modified keys (SendInput, on trial)
-        continue-on-error: true
+      # Required: every check passed on the runner.
+      - name: The wheel and modified keys (SendInput)
         shell: powershell
         run: |
           cargo build --release --example pointerdemo --example scrolldemo --example tabledemo --example rawkeys --example clipboarddemo

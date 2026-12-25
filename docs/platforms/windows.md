@@ -173,6 +173,13 @@ the path, write the file for Save (the script reads it back) and print
 `NONE` for Cancel. The step is on trial: non-blocking until it has passed
 on the runner.
 
+## Real input in CI
+
+`SendInput` drives the wheel (both ways, sideways, a precision touchpad's
+quarter notch) and keys with Ctrl or Shift held into the examples, and the
+step is required. See [pointer-events.md](../pointer-events.md#testing) and
+[keyboard.md](../keyboard.md#testing).
+
 ## Known gaps
 
 - The system clipboard (`CF_UNICODETEXT`) works with Ctrl+C/X/V. The file
@@ -180,7 +187,3 @@ on the runner.
   CI (see [File dialogs](#file-dialogs)).
 - Ctrl and Windows-key shortcuts are recognised on letters and digits only, so
   punctuation shortcuts such as Ctrl+= don't reach the app yet.
-- The wheel (both ways, sideways, a touchpad's partial notch) and keys with
-  Ctrl or Shift held are driven in CI through `SendInput`, but that step is
-  on trial: it doesn't fail the job until it has passed on a runner. See
-  [pointer-events.md](../pointer-events.md#testing).

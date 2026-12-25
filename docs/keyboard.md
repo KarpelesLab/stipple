@@ -223,7 +223,7 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   and Ctrl+V go through the browser's own copy and paste. What the app
   shows is read from the ARIA overlay.
   [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
-- **Windows** (on trial): `SendInput` keys with their scan codes: the left
+- **Windows** (required): `SendInput` keys with their scan codes: the left
   Control, Ctrl+D, Shift+A with its text, Tab and Shift+Tab with the left
   Shift's side, each with its physical key; Ctrl+T runs the menu's command;
   Ctrl+C reaches `Get-Clipboard`.

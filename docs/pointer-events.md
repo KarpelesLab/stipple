@@ -350,7 +350,7 @@ those checks:
   stdout for `pointerdemo` to print to, so the page's ARIA overlay is read
   instead (the scroll bars' `aria-valuenow`).
   [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
-- **Windows** (on trial): `SendInput`'s `MOUSEEVENTF_WHEEL` and
+- **Windows** (required): `SendInput`'s `MOUSEEVENTF_WHEEL` and
   `MOUSEEVENTF_HWHEEL`: a notch is a line each way, sideways too, and a
   precision touchpad's quarter notch a quarter line; Shift+right-click and
   Ctrl+click carry their modifiers; `scrolldemo` and `tabledemo` as on X11,
