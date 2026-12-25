@@ -71,7 +71,8 @@
 # The edge swipe needs a navigation bar: an emulator made without a device
 # profile has hardware keys instead (`hw.mainKeys=yes` in its config.ini),
 # so no back gesture, and the swipe is skipped. STIPPLE_ANDROID_STRICT=1 (CI,
-# which sets `hw.mainKeys=no`) fails instead.
+# which sets `hw.mainKeys=no`) fails instead, and fails when the keyboard's
+# inset doesn't reach the app (a warning without it).
 set -euo pipefail
 
 apk="${1:?usage: test-on-device.sh app.apk [screenshot-dir]}"
@@ -616,9 +617,12 @@ wait_for 'androiddemo: code "4006381333931"' 60
 # (performEditorAction(IME_ACTION_DONE)), which submits the field.
 wait_for "stipple: input connection self-test: inputType 0x2, imeOptions 0x12000006, action 6" 30
 wait_for "androiddemo: code submitted 4006381333931" 20
-# The keyboard's inset reaches the app while it shows (a warning if the
-# emulator showed none).
-if ! log | grep -qE "Stipple Android: keyboard inset [1-9]"; then
+# The keyboard's inset reaches the app while it shows: required with
+# STIPPLE_ANDROID_STRICT=1 (CI), a warning otherwise (an emulator may show
+# no keyboard).
+if [ "$strict" = 1 ]; then
+  wait_for "Stipple Android: keyboard inset [1-9]" 20 >/dev/null
+elif ! log | grep -qE "Stipple Android: keyboard inset [1-9]"; then
   echo "::warning::no keyboard inset was reported"
 fi
 adb exec-out screencap -p > "$shots/android-number-field.png"
