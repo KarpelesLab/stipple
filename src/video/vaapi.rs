@@ -1,35 +1,68 @@
-//! H.264 through VA-API (Linux), the GPU's hardware decoder, by
-//! `oxideav-vaapi` (libva loaded at run time; its H.264 front end fills the
-//! picture, matrix and slice parameters from `oxideav-bitstream`'s parser).
+//! H.264, HEVC (Main, Main 10) and AV1 (profile 0, 8 and 10 bits) through
+//! VA-API (Linux), the GPU's hardware decoder, by `oxideav-vaapi` (libva
+//! loaded at run time; its front ends fill the picture, matrix and slice
+//! parameters from `oxideav-bitstream`'s parsers).
 //!
-//! Each picture is read back from its surface once (`vaGetImage`, NV12)
-//! and handed over as pixels. Exporting the surface itself as a `dma-buf`
-//! (`vaExportSurfaceHandle`) would skip that copy, but the bridge reuses a
-//! picture's surface as soon as the next one is decoded unless the picture
-//! is a reference, while the player holds a few frames ahead and the
-//! renderer the last ones; that needs surfaces the player can keep.
+//! Each picture is read back from its surface once (`vaGetImage`, NV12, or
+//! P010 taken to 8 bits) and handed over as pixels. Exporting the surface
+//! itself as a `dma-buf` (`vaExportSurfaceHandle`) would skip that copy,
+//! but the bridge reuses a picture's surface as soon as the next one is
+//! decoded unless the picture is a reference, while the player holds a few
+//! frames ahead and the renderer the last ones; that needs surfaces the
+//! player can keep.
 
-use super::nal::{parse_avcc, split_units};
+use super::nal::{parse_avcc, parse_hvcc, split_units};
 use super::player::{Coded, Decoded, FrameDecoder};
 use super::{VideoError, nv12};
 use crate::geometry::PhysicalSize;
 use oxideav_core::CodecParameters;
 use oxideav_vaapi::Display;
-use oxideav_vaapi::h264::{H264Decoder, H264Picture};
+use oxideav_vaapi::av1::Av1Decoder;
+use oxideav_vaapi::h264::H264Decoder;
+use oxideav_vaapi::hevc::HevcDecoder;
 use oxideav_vaapi::session::{DecodeError, Planes};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
+/// The bridge's front end for the stream's codec. (`None` only while it
+/// is being opened again, and after that failed.)
+enum Front {
+    H264(Option<Box<H264Decoder>>),
+    Hevc(Option<Box<HevcDecoder>>),
+    Av1(Option<Box<Av1Decoder>>),
+}
+
+/// A picture the front end returned: where to read it, and what it is.
+struct Picture {
+    /// The visible rectangle: left, top, width, height.
+    crop: (u32, u32, u32, u32),
+    /// More than 8 bits: read as P010.
+    deep: bool,
+    /// Decoded to be shown (not only referred to).
+    shown: bool,
+    /// The front end's own record, to read it with.
+    of: Pic,
+}
+
+enum Pic {
+    H264(oxideav_vaapi::h264::H264Picture),
+    Hevc(oxideav_vaapi::hevc::HevcPicture),
+    Av1(oxideav_vaapi::av1::Av1Picture),
+}
+
 pub(super) struct VaDecoder {
-    /// (`None` only while it is being opened again, and after that failed.)
-    decoder: Option<H264Decoder>,
-    /// The parameter sets, fed again after a reset.
+    front: Front,
+    /// H.264 and HEVC: the parameter sets, fed again after a reopen, and
+    /// the units' length size. AV1: its configuration OBUs.
     sets: Vec<Vec<u8>>,
     len_size: usize,
-    /// Pictures come out in decode order, one per packet: each takes the
-    /// oldest packet's time.
+    /// H.264's pictures come out in decode order, one per packet: each
+    /// takes the oldest packet's time.
     times: VecDeque<Duration>,
+    /// HEVC's picture is finished when the next one starts: the time of
+    /// the packet whose picture is in progress.
+    current: Option<Duration>,
     last: Duration,
     out: Vec<Decoded>,
 }
@@ -63,40 +96,98 @@ fn open_display() -> Result<Display, VideoError> {
     Err(VideoError::Unsupported(format!("no VA-API device ({why})")))
 }
 
+/// What a driver that won't take the stream says, as the player hears it:
+/// another decoder may.
+fn refused(e: DecodeError) -> VideoError {
+    match e {
+        DecodeError::Unsupported(m) => VideoError::Unsupported(format!("VA-API: {m}")),
+        // The driver wouldn't make the configuration, the surfaces or the
+        // context (out of decoders or of memory, as a busy GPU is): there's
+        // no decoding with it, though it lists the profile.
+        DecodeError::Va(e) => {
+            VideoError::Unsupported(format!("VA-API: no decoder for the stream ({e})"))
+        }
+        e => va_err(e),
+    }
+}
+
+/// An AV1 configuration's OBUs: an `av1C` record's (after its 4 bytes;
+/// MP4 and Matroska carry one), or the bytes as they are.
+fn av1_config_obus(extradata: &[u8]) -> &[u8] {
+    match extradata {
+        [0x81, _, _, _, rest @ ..] => rest,
+        other => other,
+    }
+}
+
+/// The end-of-sequence NAL unit: the picture after it starts a new coded
+/// video sequence (its RASL pictures skipped), as after a seek.
+const HEVC_EOS: [u8; 2] = [36 << 1, 1];
+
 impl VaDecoder {
     pub(super) fn new(params: &CodecParameters) -> Result<Self, VideoError> {
-        let (sets, len_size) = parse_avcc(&params.extradata).ok_or_else(|| {
-            VideoError::Unsupported("H.264 without its configuration record".into())
-        })?;
+        let codec = params.codec_id.as_str();
+        let (front, sets, len_size) = match codec {
+            "h264" => {
+                let (sets, len) = parse_avcc(&params.extradata).ok_or_else(|| {
+                    VideoError::Unsupported("H.264 without its configuration record".into())
+                })?;
+                (Front::H264(None), sets, len as usize)
+            }
+            "hevc" | "h265" => {
+                let (sets, len) = parse_hvcc(&params.extradata).ok_or_else(|| {
+                    VideoError::Unsupported("HEVC without its configuration record".into())
+                })?;
+                (Front::Hevc(None), sets, len as usize)
+            }
+            "av1" => {
+                let obus = av1_config_obus(&params.extradata).to_vec();
+                (Front::Av1(None), vec![obus], 0)
+            }
+            other => return Err(VideoError::Unsupported(format!("VA-API: {other}"))),
+        };
         let mut me = Self {
-            decoder: Some(H264Decoder::new(open_display()?)),
+            front,
             sets,
-            len_size: len_size as usize,
+            len_size,
             times: VecDeque::new(),
+            current: None,
             last: Duration::ZERO,
             out: Vec::new(),
         };
-        me.start()?;
+        me.open()?;
         Ok(me)
     }
 
-    /// Feed the parameter sets and make the session (a driver that can't
-    /// decode the stream says so here).
-    fn start(&mut self) -> Result<(), VideoError> {
-        let decoder = self.decoder.as_mut().ok_or_else(closed)?;
-        decoder
-            .decode(self.sets.iter().map(|s| s.as_slice()))
-            .map_err(va_err)?;
-        decoder.prepare().map_err(|e| match e {
-            DecodeError::Unsupported(m) => VideoError::Unsupported(format!("VA-API: {m}")),
-            // The driver wouldn't make the configuration, the surfaces or
-            // the context (out of decoders or of memory, as a busy GPU
-            // is): there's no decoding with it, though it lists the profile.
-            DecodeError::Va(e) => {
-                VideoError::Unsupported(format!("VA-API: no decoder for the stream ({e})"))
+    /// Open a display and the front end on it, feed it the stream's
+    /// configuration and make the session (a driver that can't decode the
+    /// stream says so here).
+    fn open(&mut self) -> Result<(), VideoError> {
+        let display = open_display()?;
+        let sets = self.sets.iter().map(Vec::as_slice);
+        match &mut self.front {
+            Front::H264(d) => {
+                let d = d.insert(Box::new(H264Decoder::new(display)));
+                d.decode(sets).map_err(va_err)?;
+                d.prepare().map_err(refused)
             }
-            e => va_err(e),
-        })
+            Front::Hevc(d) => {
+                let d = d.insert(Box::new(HevcDecoder::new(display)));
+                d.decode(sets).map_err(va_err)?;
+                d.prepare().map_err(refused)
+            }
+            Front::Av1(d) => {
+                let d = d.insert(Box::new(Av1Decoder::new(display)));
+                let seq = Av1Decoder::find_sequence_header(&self.sets[0])
+                    .map_err(va_err)?
+                    .ok_or_else(|| {
+                        VideoError::Unsupported(
+                            "VA-API: AV1 without a sequence header in its configuration".into(),
+                        )
+                    })?;
+                d.prepare(seq).map_err(refused)
+            }
+        }
     }
 
     /// Close the display and open another (a seek the decoder couldn't
@@ -104,32 +195,50 @@ impl VaDecoder {
     /// two of this video's (`nvidia-vaapi-driver` can be told to refuse a
     /// second, `NVD_MAX_INSTANCES`).
     fn reopen(&mut self) -> Result<(), VideoError> {
-        self.decoder = None;
-        self.decoder = Some(H264Decoder::new(open_display()?));
-        self.start()
+        match &mut self.front {
+            Front::H264(d) => *d = None,
+            Front::Hevc(d) => *d = None,
+            Front::Av1(d) => *d = None,
+        }
+        self.open()
     }
 
-    /// Read the pictures back and keep them.
-    fn take(&mut self, pictures: Vec<H264Picture>) -> Result<(), VideoError> {
+    /// Read the pictures back and keep them, each at `time` (or the
+    /// oldest packet's, for H.264's).
+    fn take(&mut self, pictures: Vec<Picture>, time: Option<Duration>) -> Result<(), VideoError> {
         for pic in pictures {
-            let time = self.times.pop_front().unwrap_or(self.last);
+            let time = match time {
+                Some(t) => t,
+                None => self.times.pop_front().unwrap_or(self.last),
+            };
             self.last = time;
             let (_, _, w, h) = pic.crop;
             let (w, h) = (w as usize, h as usize);
-            if w == 0 || h == 0 {
+            if w == 0 || h == 0 || !pic.shown {
                 continue;
             }
-            let mut luma = vec![0u8; w * h];
-            let mut chroma = vec![0u8; w.div_ceil(2) * 2 * h.div_ceil(2)];
-            let cs = w.div_ceil(2) * 2;
-            self.decoder
-                .as_mut()
-                .ok_or_else(closed)?
-                .read(&pic, &mut Planes::new(&mut luma, w, &mut chroma, cs))
-                .map_err(va_err)?;
+            let bytes = if pic.deep { 2 } else { 1 };
+            let (ls, cs) = (w * bytes, w.div_ceil(2) * 2 * bytes);
+            let mut luma = vec![0u8; ls * h];
+            let mut chroma = vec![0u8; cs * h.div_ceil(2)];
+            let mut planes = Planes::new(&mut luma, ls, &mut chroma, cs);
+            let read = match (&mut self.front, &pic.of) {
+                (Front::H264(Some(d)), Pic::H264(p)) => d.read(p, &mut planes),
+                (Front::Hevc(Some(d)), Pic::Hevc(p)) => d.read(p, &mut planes),
+                (Front::Av1(Some(d)), Pic::Av1(p)) => d.read(p, &mut planes),
+                _ => return Err(closed()),
+            };
+            read.map_err(va_err)?;
+            if pic.deep {
+                // P010: each sample's 10 bits at the top of 16; the high
+                // byte is its 8.
+                luma = luma.as_chunks::<2>().0.iter().map(|s| s[1]).collect();
+                chroma = chroma.as_chunks::<2>().0.iter().map(|s| s[1]).collect();
+            }
             let size = PhysicalSize::new(w as u32, h as u32);
             let color = nv12::default_color(size.height);
-            if let Some(image) = nv12::image(size, (&luma, w), (&chroma, cs), color) {
+            let (ls, cs) = (w, w.div_ceil(2) * 2);
+            if let Some(image) = nv12::image(size, (&luma, ls), (&chroma, cs), color) {
                 self.out.push(Decoded { time, image });
             }
         }
@@ -137,16 +246,70 @@ impl VaDecoder {
     }
 }
 
+fn h264_pictures(v: Vec<oxideav_vaapi::h264::H264Picture>) -> Vec<Picture> {
+    v.into_iter()
+        .map(|p| Picture {
+            crop: p.crop,
+            deep: false,
+            shown: true,
+            of: Pic::H264(p),
+        })
+        .collect()
+}
+
+fn hevc_pictures(v: Vec<oxideav_vaapi::hevc::HevcPicture>) -> Vec<Picture> {
+    v.into_iter()
+        .map(|p| Picture {
+            crop: p.crop,
+            deep: p.bit_depth > 8,
+            shown: p.output,
+            of: Pic::Hevc(p),
+        })
+        .collect()
+}
+
+fn av1_picture(p: oxideav_vaapi::av1::Av1Picture) -> Picture {
+    Picture {
+        crop: (0, 0, p.width, p.height),
+        deep: p.bit_depth > 8,
+        shown: true,
+        of: Pic::Av1(p),
+    }
+}
+
 impl FrameDecoder for VaDecoder {
     fn send(&mut self, packet: Coded<'_>) -> Result<(), VideoError> {
-        self.times
-            .push_back(packet.pts.unwrap_or(self.last + Duration::from_millis(33)));
-        let units = split_units(packet.data, self.len_size);
-        match self.decoder.as_mut().ok_or_else(closed)?.decode(units) {
-            Ok(pictures) => self.take(pictures),
-            // A picture this bridge can't decode (field coding) is skipped.
-            Err(DecodeError::Unsupported(_)) => Ok(()),
-            Err(e) => Err(va_err(e)),
+        let pts = packet.pts.unwrap_or(self.last + Duration::from_millis(33));
+        let len_size = self.len_size;
+        match &mut self.front {
+            Front::H264(d) => {
+                self.times.push_back(pts);
+                let units = split_units(packet.data, len_size);
+                match d.as_mut().ok_or_else(closed)?.decode(units) {
+                    Ok(pictures) => self.take(h264_pictures(pictures), None),
+                    // A picture this bridge can't decode (field coding) is
+                    // skipped.
+                    Err(DecodeError::Unsupported(_)) => Ok(()),
+                    Err(e) => Err(va_err(e)),
+                }
+            }
+            Front::Hevc(d) => {
+                let units = split_units(packet.data, len_size);
+                let done = d.as_mut().ok_or_else(closed)?.decode(units);
+                // What this packet finished is the last one's picture.
+                let time = self.current.replace(pts).unwrap_or(pts);
+                match done {
+                    Ok(pictures) => self.take(hevc_pictures(pictures), Some(time)),
+                    Err(DecodeError::Unsupported(_)) => Ok(()),
+                    Err(e) => Err(va_err(e)),
+                }
+            }
+            Front::Av1(d) => match d.as_mut().ok_or_else(closed)?.decode(packet.data) {
+                // One temporal unit a packet, showing at most one frame.
+                Ok(Some(p)) => self.take(vec![av1_picture(p)], Some(pts)),
+                Ok(None) | Err(DecodeError::Unsupported(_)) => Ok(()),
+                Err(e) => Err(va_err(e)),
+            },
         }
     }
 
@@ -155,37 +318,69 @@ impl FrameDecoder for VaDecoder {
     }
 
     fn flush(&mut self) -> Result<(), VideoError> {
-        let pictures = self
-            .decoder
-            .as_mut()
-            .ok_or_else(closed)?
-            .flush()
-            .map_err(va_err)?;
-        self.take(pictures)
+        match &mut self.front {
+            Front::H264(d) => {
+                let pictures = d.as_mut().ok_or_else(closed)?.flush().map_err(va_err)?;
+                self.take(h264_pictures(pictures), None)
+            }
+            Front::Hevc(d) => {
+                let pictures = d.as_mut().ok_or_else(closed)?.flush().map_err(va_err)?;
+                let time = self.current.take().unwrap_or(self.last);
+                self.take(hevc_pictures(pictures), Some(time))
+            }
+            Front::Av1(_) => Ok(()),
+        }
     }
 
     /// The display, its context and its surfaces are kept: the picture in
     /// progress is finished and forgotten with the ones waiting, and the
-    /// IDR picture a seek lands on empties the reference pictures as any
-    /// IDR does. Only a decoder that can't finish its picture is opened
-    /// again. (A display per seek, and so per loop of a looping video, is
-    /// a CUDA context made and destroyed each time on NVIDIA's driver: a
-    /// quarter of a second on an idle GPU, seconds on a busy one, and a
-    /// seek that fails whenever the driver won't start another.)
+    /// picture a seek lands on (an IDR, an IRAP after an end of sequence, a
+    /// key frame) starts afresh as any does. Only a decoder that can't
+    /// finish its picture is opened again. (A display per seek, and so per
+    /// loop of a looping video, is a CUDA context made and destroyed each
+    /// time on NVIDIA's driver: a quarter of a second on an idle GPU,
+    /// seconds on a busy one, and a seek that fails whenever the driver
+    /// won't start another.)
     fn reset(&mut self) -> Result<(), VideoError> {
         self.times.clear();
+        self.current = None;
         self.out.clear();
-        match self.decoder.as_mut().map(H264Decoder::flush) {
-            Some(Ok(_)) => Ok(()),
+        let finished = match &mut self.front {
+            Front::H264(d) => d.as_mut().map(|d| d.flush().map(drop)),
+            Front::Hevc(d) => d.as_mut().map(|d| {
+                d.flush()?;
+                d.decode([HEVC_EOS.as_slice()]).map(drop)
+            }),
+            Front::Av1(d) => d.as_ref().map(|_| Ok(())),
+        };
+        match finished {
+            Some(Ok(())) => Ok(()),
             _ => self.reopen(),
         }
     }
 
     fn reorder_depth(&self) -> usize {
-        4
+        match self.front {
+            // Decoded in decode order: B-frames come before the reference
+            // shown before them.
+            Front::H264(_) | Front::Hevc(_) => 4,
+            Front::Av1(_) => 0,
+        }
     }
 
     fn name(&self) -> &'static str {
         "VA-API"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn an_av1_configuration_gives_its_obus() {
+        // av1C: marker and version, profile and level, flags, no delay;
+        // then a sequence header OBU.
+        let av1c = [0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0b, 0x00];
+        assert_eq!(super::av1_config_obus(&av1c), &[0x0a, 0x0b, 0x00]);
+        assert_eq!(super::av1_config_obus(&[0x0a, 0x0b]), &[0x0a, 0x0b]);
     }
 }

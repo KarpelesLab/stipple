@@ -23,7 +23,6 @@ pub(super) fn parse_avcc(r: &[u8]) -> Option<(Vec<Vec<u8>>, i32)> {
 
 /// The parameter sets (VPS, SPS, PPS) and NAL length size of an `hvcC`
 /// record.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(super) fn parse_hvcc(r: &[u8]) -> Option<(Vec<Vec<u8>>, i32)> {
     if r.len() < 23 {
         return None;
