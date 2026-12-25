@@ -7214,8 +7214,8 @@ jobs:
   # and API 30 (the Back key and onBackPressed, no predictive back) run the
   # quick checks: the tap, the pinch where uinput exists (not on 30), the
   # accessibility nodes, Back handled through the callback or the key, the
-  # edge swipe and a cancelled one, the lifecycle, and a declined Back going
-  # to the system.
+  # edge swipe and a cancelled one, the lifecycle, the floating edit menu's
+  # Copy over a typed word, and a declined Back going to the system.
   # Screenshots and the uiautomator dump are uploaded as an artifact.
   visual-android:
     name: Visual test (Android emulator, API ${{ matrix.api-level }})
@@ -7260,9 +7260,9 @@ jobs:
         run: STIPPLE_APK_FEATURES=gl bash examples/androiddemo/build-apk.sh x86_64 stipple-gl.apk
 
       # An accessibility service standing in for TalkBack, and watching
-      # TalkBack itself: see .github/a11y/android/Probe.java.
+      # TalkBack itself: see .github/a11y/android/Probe.java. (Its Menu
+      # service clicks the floating edit menu on every API level.)
       - name: Build the accessibility probe APK
-        if: matrix.api-level == 34
         run: bash .github/a11y/android/build-probe.sh a11yprobe.apk
 
       # An app calling Android itself through stipple::platform::android:
@@ -7346,8 +7346,8 @@ jobs:
           # The floating edit menu's Copy, in a window uiautomator doesn't
           # read: the probe's Menu accessibility service clicks it, and the
           # clipboard probe reads the copied word back (test-on-device.sh,
-          # not in quick mode; required).
-          STIPPLE_A11Y_PROBE: ${{ matrix.api-level == 34 && 'a11yprobe.apk' || '' }}
+          # on every API level, over the word quick mode types; required).
+          STIPPLE_A11Y_PROBE: a11yprobe.apk
           STIPPLE_CLIP_PROBE: clipprobe.apk
         with:
           api-level: ${{ matrix.api-level }}

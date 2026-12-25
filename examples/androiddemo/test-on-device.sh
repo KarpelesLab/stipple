@@ -66,13 +66,15 @@
 #    passes, and its Scripts page is screenshot (android-scripts.png).
 #
 # STIPPLE_ANDROID_QUICK=1 runs only what differs between Android releases
-# (1, 2, 5, 6, 10 and 15), as CI does on its older emulators.
+# (1, 2, 5, 6, 10 and 15, and the floating edit menu of 7, over "Stipple"
+# typed into the name field), as CI does on its older emulators.
 #
 # The edge swipe needs a navigation bar: an emulator made without a device
 # profile has hardware keys instead (`hw.mainKeys=yes` in its config.ini),
 # so no back gesture, and the swipe is skipped. STIPPLE_ANDROID_STRICT=1 (CI,
 # which sets `hw.mainKeys=no`) fails instead, and fails when the keyboard's
-# inset doesn't reach the app (a warning without it).
+# inset doesn't reach the app or the input method service's dump doesn't
+# show the number field's inputType (warnings without it).
 set -euo pipefail
 
 apk="${1:?usage: test-on-device.sh app.apk [screenshot-dir]}"
@@ -486,6 +488,117 @@ done
 wait_for "androiddemo: lifecycle LowMemory" 20
 sleep 2
 
+# Editing with a finger: a long press on the name field selects its word and
+# the system's edit menu (a floating ActionMode) shows, with the system's own
+# Cut / Copy / Paste / Select All; a click on its Copy reaches the app, and
+# the word is on the clipboard. The menu is a window of its own, which
+# `uiautomator dump` doesn't read (it reads the active window only): with
+# STIPPLE_A11Y_PROBE (.github/a11y/android/build-probe.sh's APK), its Menu
+# accessibility service finds Copy among every window's nodes and clicks it,
+# and with STIPPLE_CLIP_PROBE (.github/clip/android/build-clip.sh's APK),
+# another app reads the clipboard back; the check must pass then (CI sets
+# both on every API level). Without the first, a tap on a Copy that
+# uiautomator finds, and a warning if it can't (it doesn't on API 34: the
+# toolbar's window isn't the active one).
+a11y_probe="${STIPPLE_A11Y_PROBE:-}"
+clip_probe="${STIPPLE_CLIP_PROBE:-}"
+plog() { adb logcat -d -s a11yprobe:I 2>/dev/null || true; }
+wait_quiet() {
+  local i
+  for ((i = 0; i < $2; i++)); do
+    (($(count "$1") > 0)) && return 0
+    sleep 1
+  done
+  return 1
+}
+# Wait up to $2 seconds for a probe line matching $1.
+wait_probe() {
+  local i
+  for ((i = 0; i < $2; i++)); do
+    plog | grep -qE "$1" && return 0
+    sleep 1
+  done
+  return 1
+}
+menu_off() {
+  adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
+  adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
+}
+# The word the long press selects in "Stipple日本!": a Latin word ends
+# where the Han text after it begins (UAX #29), so the press, on the Latin
+# letters, selects "Stipple".
+edit_menu_word="Stipple"
+edit_menu_check() {
+  local b x1 y1 x2 y2
+  if [ -n "$a11y_probe" ]; then
+    adb install -r "$a11y_probe" >/dev/null \
+      || { adb uninstall org.stipple.a11yprobe >/dev/null; adb install "$a11y_probe" >/dev/null; }
+    adb shell settings put secure enabled_accessibility_services \
+      org.stipple.a11yprobe/org.stipple.a11yprobe.Menu
+    adb shell settings put secure accessibility_enabled 1
+    wait_probe "menu connected" 30 || { echo "the Menu accessibility service didn't connect" >&2; return 1; }
+  fi
+  adb shell uiautomator dump /sdcard/stipple-ui.xml >/dev/null 2>&1 || return 1
+  b="$(adb shell cat /sdcard/stipple-ui.xml | sed 's/<node/\n<node/g' \
+    | grep -E 'class="android.widget.EditText"' | head -1 \
+    | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p' || true)"
+  [ -n "$b" ] || { echo "no text field node" >&2; return 1; }
+  read -r x1 y1 x2 y2 <<< "$b"
+  # A quarter of the way in, on "Stipple".
+  local x=$((x1 + (x2 - x1) / 4)) y=$(((y1 + y2) / 2))
+  adb shell input swipe "$x" "$y" "$x" "$y" 800
+  wait_quiet "stipple: edit menu shown: Cut,Copy,Paste" 15 || { echo "no edit menu shown" >&2; return 1; }
+  sleep 2
+  adb exec-out screencap -p > "$shots/android-edit-menu.png"
+  adb shell uiautomator dump /sdcard/stipple-ui.xml >/dev/null 2>&1 || true
+  adb shell cat /sdcard/stipple-ui.xml > "$shots/android-edit-menu-ui.xml" || true
+  if [ -n "$a11y_probe" ]; then
+    adb shell am broadcast -a org.stipple.a11yprobe.CLICK -p org.stipple.a11yprobe --es text Copy >/dev/null
+    wait_probe 'menu (click "Copy"|no "Copy")' 10 || true
+    plog | grep -E "menu (looking|window|click|no )" | sed 's/.*a11yprobe: //' || true
+    plog | grep -qE 'menu click "Copy" .* -> true' || { echo "the Menu service didn't click Copy" >&2; return 1; }
+  else
+    tap_node 'text="Copy"' || { echo "no Copy item on screen" >&2; return 1; }
+  fi
+  wait_quiet "stipple: edit menu picked Copy" 10 || { echo "Copy didn't reach the app" >&2; return 1; }
+  wait_quiet "stipple: edit menu closed" 10 || { echo "the edit menu stayed" >&2; return 1; }
+  menu_off
+  [ -n "$clip_probe" ] || return 0
+  # Another app, in front, reads the clipboard: the word the long press
+  # selected.
+  adb install -r "$clip_probe" >/dev/null \
+    || { adb uninstall org.stipple.clip >/dev/null; adb install "$clip_probe" >/dev/null; }
+  sleep 2
+  adb shell am start -W -n org.stipple.clip/.Read >/dev/null
+  local i read=""
+  for ((i = 0; i < 15; i++)); do
+    read="$(adb logcat -d -s stipple-clip:I 2>/dev/null | grep -E "stipple-clip: read" | tail -1 || true)"
+    [ -n "$read" ] && break
+    sleep 1
+  done
+  echo "android: after the edit menu's Copy, another app ${read#*stipple-clip: }"
+  adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null
+  wait_top "$pkg" 20 || return 1
+  sleep 1
+  grep -qF "stipple-clip: read \"$edit_menu_word\"" <<< "$read" \
+    || { echo "the clipboard doesn't hold \"$edit_menu_word\"" >&2; return 1; }
+}
+# Run the check: required with the probe, a warning without it (uiautomator
+# can't reach the menu's window).
+run_edit_menu_check() {
+  if edit_menu_check; then
+    echo "android: a long press selected a word, the floating edit menu's Copy reached the app${clip_probe:+, and another app read the word from the clipboard}"
+  else
+    menu_off
+    log | grep -E "edit menu|androiddemo: text" | tail -10 || true
+    if [ -n "$a11y_probe" ]; then
+      echo "the floating edit menu check failed" >&2
+      exit 1
+    fi
+    echo "::warning::the floating edit menu check didn't pass"
+  fi
+}
+
 # The checks from here to the declined Back are the same on every release:
 # not in quick mode. (The block isn't indented: it's most of the script.)
 if [ "$quick" != 1 ]; then
@@ -597,8 +710,9 @@ adb exec-out screencap -p > "$shots/android-typed.png"
 # (6, with no fullscreen or extract UI: 0x12000006).
 adb shell input keyevent KEYCODE_TAB
 wait_for "stipple: input connection created \(inputType 0x2, imeOptions 0x12000006" 20
-# The system's input method service sees the same editor (its dump's format
-# varies between releases: a warning if it can't be found).
+# The system's input method service sees the same editor: required with
+# STIPPLE_ANDROID_STRICT=1 (CI, where API 34 runs this; its dump's format
+# varies between releases), a warning otherwise.
 ime_seen=""
 for _ in 1 2 3 4 5; do
   if adb shell dumpsys input_method | grep -qE "inputType=0x2( |$)"; then
@@ -608,8 +722,12 @@ for _ in 1 2 3 4 5; do
   sleep 1
 done
 if [ -z "$ime_seen" ]; then
-  echo "::warning::dumpsys input_method doesn't show inputType=0x2"
   adb shell dumpsys input_method | grep -E "inputType|imeOptions" | head -10 || true
+  if [ "$strict" = 1 ]; then
+    echo "dumpsys input_method doesn't show inputType=0x2" >&2
+    exit 1
+  fi
+  echo "::warning::dumpsys input_method doesn't show inputType=0x2"
 fi
 adb shell input text "4006381333931"
 wait_for 'androiddemo: code "4006381333931"' 60
@@ -627,111 +745,7 @@ elif ! log | grep -qE "Stipple Android: keyboard inset [1-9]"; then
 fi
 adb exec-out screencap -p > "$shots/android-number-field.png"
 
-# Editing with a finger: a long press on the name field selects its word and
-# the system's edit menu (a floating ActionMode) shows, with the system's own
-# Cut / Copy / Paste / Select All; a click on its Copy reaches the app, and
-# the word is on the clipboard. The menu is a window of its own, which
-# `uiautomator dump` doesn't read (it reads the active window only): with
-# STIPPLE_A11Y_PROBE (.github/a11y/android/build-probe.sh's APK), its Menu
-# accessibility service finds Copy among every window's nodes and clicks it,
-# and with STIPPLE_CLIP_PROBE (.github/clip/android/build-clip.sh's APK),
-# another app reads the clipboard back; the check must pass then. Without
-# the first, a tap on a Copy that uiautomator finds, and a warning if it
-# can't.
-a11y_probe="${STIPPLE_A11Y_PROBE:-}"
-clip_probe="${STIPPLE_CLIP_PROBE:-}"
-plog() { adb logcat -d -s a11yprobe:I 2>/dev/null || true; }
-wait_quiet() {
-  local i
-  for ((i = 0; i < $2; i++)); do
-    (($(count "$1") > 0)) && return 0
-    sleep 1
-  done
-  return 1
-}
-# Wait up to $2 seconds for a probe line matching $1.
-wait_probe() {
-  local i
-  for ((i = 0; i < $2; i++)); do
-    plog | grep -qE "$1" && return 0
-    sleep 1
-  done
-  return 1
-}
-menu_off() {
-  adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
-  adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
-}
-# The word the long press selects in "Stipple日本!": a Latin word ends
-# where the Han text after it begins (UAX #29), so the press, on the Latin
-# letters, selects "Stipple".
-edit_menu_word="Stipple"
-edit_menu_check() {
-  local b x1 y1 x2 y2
-  if [ -n "$a11y_probe" ]; then
-    adb install -r "$a11y_probe" >/dev/null \
-      || { adb uninstall org.stipple.a11yprobe >/dev/null; adb install "$a11y_probe" >/dev/null; }
-    adb shell settings put secure enabled_accessibility_services \
-      org.stipple.a11yprobe/org.stipple.a11yprobe.Menu
-    adb shell settings put secure accessibility_enabled 1
-    wait_probe "menu connected" 30 || { echo "the Menu accessibility service didn't connect" >&2; return 1; }
-  fi
-  adb shell uiautomator dump /sdcard/stipple-ui.xml >/dev/null 2>&1 || return 1
-  b="$(adb shell cat /sdcard/stipple-ui.xml | sed 's/<node/\n<node/g' \
-    | grep -E 'class="android.widget.EditText"' | head -1 \
-    | sed -n 's/.*bounds="\[\([0-9]*\),\([0-9]*\)\]\[\([0-9]*\),\([0-9]*\)\]".*/\1 \2 \3 \4/p' || true)"
-  [ -n "$b" ] || { echo "no text field node" >&2; return 1; }
-  read -r x1 y1 x2 y2 <<< "$b"
-  # A quarter of the way in, on "Stipple".
-  local x=$((x1 + (x2 - x1) / 4)) y=$(((y1 + y2) / 2))
-  adb shell input swipe "$x" "$y" "$x" "$y" 800
-  wait_quiet "stipple: edit menu shown: Cut,Copy,Paste" 15 || { echo "no edit menu shown" >&2; return 1; }
-  sleep 2
-  adb exec-out screencap -p > "$shots/android-edit-menu.png"
-  adb shell uiautomator dump /sdcard/stipple-ui.xml >/dev/null 2>&1 || true
-  adb shell cat /sdcard/stipple-ui.xml > "$shots/android-edit-menu-ui.xml" || true
-  if [ -n "$a11y_probe" ]; then
-    adb shell am broadcast -a org.stipple.a11yprobe.CLICK -p org.stipple.a11yprobe --es text Copy >/dev/null
-    wait_probe 'menu (click "Copy"|no "Copy")' 10 || true
-    plog | grep -E "menu (looking|window|click|no )" | sed 's/.*a11yprobe: //' || true
-    plog | grep -qE 'menu click "Copy" .* -> true' || { echo "the Menu service didn't click Copy" >&2; return 1; }
-  else
-    tap_node 'text="Copy"' || { echo "no Copy item on screen" >&2; return 1; }
-  fi
-  wait_quiet "stipple: edit menu picked Copy" 10 || { echo "Copy didn't reach the app" >&2; return 1; }
-  wait_quiet "stipple: edit menu closed" 10 || { echo "the edit menu stayed" >&2; return 1; }
-  menu_off
-  [ -n "$clip_probe" ] || return 0
-  # Another app, in front, reads the clipboard: the word the long press
-  # selected.
-  adb install -r "$clip_probe" >/dev/null \
-    || { adb uninstall org.stipple.clip >/dev/null; adb install "$clip_probe" >/dev/null; }
-  sleep 2
-  adb shell am start -W -n org.stipple.clip/.Read >/dev/null
-  local i read=""
-  for ((i = 0; i < 15; i++)); do
-    read="$(adb logcat -d -s stipple-clip:I 2>/dev/null | grep -E "stipple-clip: read" | tail -1 || true)"
-    [ -n "$read" ] && break
-    sleep 1
-  done
-  echo "android: after the edit menu's Copy, another app ${read#*stipple-clip: }"
-  adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null
-  wait_top "$pkg" 20 || return 1
-  sleep 1
-  grep -qF "stipple-clip: read \"$edit_menu_word\"" <<< "$read" \
-    || { echo "the clipboard doesn't hold \"$edit_menu_word\"" >&2; return 1; }
-}
-if edit_menu_check; then
-  echo "android: a long press selected a word, the floating edit menu's Copy reached the app${clip_probe:+, and another app read the word from the clipboard}"
-else
-  menu_off
-  log | grep -E "edit menu|androiddemo: text" | tail -10 || true
-  if [ -n "$a11y_probe" ]; then
-    echo "the floating edit menu check failed" >&2
-    exit 1
-  fi
-  echo "::warning::the floating edit menu check didn't pass"
-fi
+run_edit_menu_check
 
 if ! adb shell pidof "$pkg" >/dev/null || log | grep -q "panicked"; then
   echo "the app crashed" >&2
@@ -915,6 +929,16 @@ if [ -z "$new_pid" ] || [ "$new_pid" = "$old_pid" ] || adb logcat -d | grep -qE 
   exit 1
 fi
 sleep 2
+fi
+# Quick mode skipped the typing above: the floating edit menu, which differs
+# between releases, gets a word typed into the name field to select.
+if [ "$quick" = 1 ]; then
+  adb shell input keyevent KEYCODE_TAB
+  sleep 1
+  adb shell input text "Stipple"
+  wait_for 'androiddemo: text "Stipple"' 90
+  sleep 2
+  run_edit_menu_check
 fi
 # The checks below look for their own lines.
 adb logcat -c

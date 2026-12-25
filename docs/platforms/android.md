@@ -438,16 +438,18 @@ suggestions and autocorrect work as in any Android app:
   selection; `onActionItemClicked` hands the pick to the App
   (`Event::EditAction`). Logged as `stipple: edit menu shown: ...`,
   `picked ...` and `closed`. Before Android 8 the App draws its own menu.
-  CI's emulator script (API 34) long-presses the name field and clicks the
-  menu's Copy, and another app then reads the selected word from the
-  clipboard ("Stipple": a Latin word ends where the Han text after it
-  begins); required. The toolbar is a window of its own, which
+  CI's emulator script long-presses the name field and clicks the menu's
+  Copy, and another app then reads the selected word from the clipboard
+  ("Stipple": a Latin word ends where the Han text after it begins), on
+  API 34, 33 and 30; required. The toolbar is a window of its own, which
   `uiautomator dump` doesn't read (it reads the active window only), so the
   click comes from an accessibility service of the probe's APK
   (`.github/a11y/android/src/org/stipple/a11yprobe/Menu.java`): it asks for
   every interactive window (`flagRetrieveInteractiveWindows`), and on
   `am broadcast -a org.stipple.a11yprobe.CLICK --es text Copy` finds the
-  item among their node trees (`getWindows()`) and clicks it.
+  item among their node trees (`getWindows()`) and clicks it, looking again
+  for up to five seconds while none has it (right after the service
+  connects, the list of windows can come empty).
 
 `stipple::platform::backend::android::input_connection_self_test()` drives
 the focused field's connection as a keyboard would and logs what it reads
@@ -1149,13 +1151,16 @@ count must come back.
   profile such as `pixel_6`). The script turns gesture navigation on if it's
   off (`cmd overlay enable ...navbar.gestural`) and skips the swipe, with the
   reason, when SystemUI's edge handler is still off;
-  `STIPPLE_ANDROID_STRICT=1` fails instead.
+  `STIPPLE_ANDROID_STRICT=1` fails instead, and also when the keyboard's
+  inset doesn't reach the app or `dumpsys input_method` doesn't show the
+  number field's `inputType=0x2` (warnings without it).
 - **The screen checks** (a non-zero safe area, the requested orientation
   and `FLAG_KEEP_SCREEN_ON` in `dumpsys`) are reported;
   `STIPPLE_ANDROID_SCREEN_STRICT=1` makes them fatal. CI sets both.
 - **`STIPPLE_ANDROID_QUICK=1`** runs only what differs between releases:
   the tap and the pinch, the accessibility nodes, Back (handled, the edge
-  swipe, a cancelled one, declined), and the lifecycle.
+  swipe, a cancelled one, declined), the lifecycle, and the floating edit
+  menu (over "Stipple", typed into the name field first).
 
 `examples/androiddemo/test-input.sh` then checks mobile input depth on the
 same device: a finger long-presses the greeting (a drag source of a text),
