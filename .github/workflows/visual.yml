@@ -5768,9 +5768,9 @@ jobs:
         run: |
           cargo build --release --example sessionsdemo
           New-Item -ItemType Directory -Force -Path visual_output | Out-Null
-          $p = Start-Process -FilePath .\target\release\examples\sessionsdemo.exe -ArgumentList '--alert-selftest' `
-            -RedirectStandardOutput visual_output\alert.log -RedirectStandardError visual_output\alert-err.log -PassThru
-          Start-Sleep -Seconds 4
+          # Compile the helpers before the app starts: Add-Type can take
+          # seconds on a cold runner, and the dialog is up for only
+          # STIPPLE_ALERT_HOLD_MS.
           Add-Type -AssemblyName System.Drawing
           Add-Type @"
           using System;
@@ -5778,21 +5778,37 @@ jobs:
           public struct RECT { public int Left, Top, Right, Bottom; }
           public static class Win {
             [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowW(string cls, string title);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
             [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
           }
           "@
           [Win]::SetProcessDPIAware() | Out-Null
-          # The task dialog is a "#32770" window titled like the box.
-          $dlg = [Win]::FindWindowW('#32770', 'Stipple Sessions')
-          if ($dlg -eq [IntPtr]::Zero) { Write-Host "::warning::no task dialog window found" } else {
+          $p = Start-Process -FilePath .\target\release\examples\sessionsdemo.exe -ArgumentList '--alert-selftest' `
+            -RedirectStandardOutput visual_output\alert.log -RedirectStandardError visual_output\alert-err.log -PassThru
+          # The task dialog is a "#32770" window titled like the box: wait
+          # for it to show (up to 20 s), then give it a second to paint.
+          $dlg = [IntPtr]::Zero
+          $deadline = (Get-Date).AddSeconds(20)
+          while ($dlg -eq [IntPtr]::Zero -and (Get-Date) -lt $deadline -and -not $p.HasExited) {
+            Start-Sleep -Milliseconds 100
+            $found = [Win]::FindWindowW('#32770', 'Stipple Sessions')
+            if ($found -ne [IntPtr]::Zero -and [Win]::IsWindowVisible($found)) { $dlg = $found }
+          }
+          $shot = $false
+          if ($dlg -ne [IntPtr]::Zero) {
+            Start-Sleep -Seconds 1
             $r = New-Object RECT
             [Win]::GetWindowRect($dlg, [ref]$r) | Out-Null
             $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
             $bmp = New-Object System.Drawing.Bitmap($w, $h)
             [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
-            $bmp.Save((Join-Path $PWD 'visual_output\stipple-windows-alert.png'))
-            Write-Host "Saved the alert (${w}x${h})"
+            # Still up after the capture, so the capture is of the dialog.
+            if ([Win]::IsWindowVisible($dlg)) {
+              $bmp.Save((Join-Path $PWD 'visual_output\stipple-windows-alert.png'))
+              Write-Host "Saved the alert (${w}x${h})"
+              $shot = $true
+            }
           }
           if (-not $p.WaitForExit(30000)) { Stop-Process -Id $p.Id -Force; throw 'sessionsdemo did not exit' }
           Get-Content visual_output\alert.log; Get-Content visual_output\alert-err.log
@@ -5800,6 +5816,7 @@ jobs:
           if ($log -notmatch 'TaskDialogIndirect hr=0x0 button=101') { throw 'the task dialog did not answer button 101' }
           if ($log -notmatch 'sessionsdemo: answered button=Some\(1\)') { throw 'the answer did not reach the app' }
           if ($log -notmatch 'sessionsdemo: event loop exited') { throw 'the app did not exit' }
+          if (-not $shot) { throw 'no task dialog window to screenshot' }
 
       - name: Upload the alert screenshot and logs
         uses: actions/upload-artifact@v4
