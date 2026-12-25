@@ -34,6 +34,7 @@
 //! (the `visual-fonts` job) look at fixed places.
 
 mod emoji;
+mod emoji_sequences;
 mod scripts;
 
 use stipple::prelude::*;

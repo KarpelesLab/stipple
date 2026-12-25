@@ -1,184 +1,48 @@
 //! `--emoji`: emoji sequences drawn through the system's fonts, off screen.
 //!
-//! Each sequence (a skin tone, a flag, a keycap, ZWJ sequences, a tag flag,
-//! a heart with its selector) is measured and drawn after a Latin letter in
-//! the system's default font, which loads the system's emoji family for it
-//! (Apple Color Emoji's `sbix` and `morx` on macOS, Segoe UI Emoji's `COLR`
-//! on Windows, Noto Color Emoji's `CBDT` on Linux). A sequence passes when
-//! it is one emoji wide (one glyph, not its parts side by side), drawn in
-//! color, and one character to the caret (a click lands before or after it,
-//! never inside). With Segoe UI Emoji the country flag may draw as letters
-//! and the family may be wider. Both must still draw and have the same
-//! caret stops as on other systems. With `--emoji-strict` (Windows CI
-//! with Noto Color Emoji available as a fallback), the country flag must
-//! be in color, the tag flag must differ from a plain black flag, and
-//! the family must be one emoji wide.
+//! The sequences and their check are `emoji_sequences.rs`'s (which
+//! androiddemo, touchdemo on iOS and webdemo share): each is measured and
+//! drawn after a Latin letter in the system's default font, which loads the
+//! system's emoji family for it (Apple Color Emoji's `sbix` and `morx` on
+//! macOS, Segoe UI Emoji's `COLR` on Windows, Noto Color Emoji's `CBDT` on
+//! Linux). A sequence passes when it is one emoji wide (one glyph, not its
+//! parts side by side), drawn in color, and one character to the caret (a
+//! click lands before or after it, never inside). With Segoe UI Emoji the
+//! country flag may draw as letters and the family may be wider. Both must
+//! still draw and have the same caret stops as on other systems. With
+//! `--emoji-strict` (Windows CI with Noto Color Emoji available as a
+//! fallback), the country flag must be in color, the tag flag must differ
+//! from a plain black flag, and the family must be one emoji wide.
 //!
 //! A heart with the text selector (U+FE0E) is reported, not checked: it is
 //! drawn in the text's color where a text font has it. `--emoji-sweep FILE`
 //! also reports how many sequences of a Unicode `emoji-test.txt` are one
 //! emoji wide, and lists those that aren't (newer than the font, mostly).
 
+use crate::emoji_sequences::{self as sequences, FAMILY, JAPAN, Rules, SEQUENCES, SIZE};
 use stipple::prelude::*;
-use stipple::render::{Scene, SoftwareRenderer, TextDirection, TextPaint};
-
-const SIZE: f64 = 40.0;
-
-#[derive(Clone, Copy)]
-enum Appearance {
-    Colored,
-    // The pirate flag is black and some fonts draw families in gray.
-    Joined,
-    // Segoe UI Emoji lacks country flags, and the family on Windows CI
-    // measures wider than the other sequences. Report their appearance.
-    Report,
-}
-
-use Appearance::{Colored, Joined, Report};
-
-const FAMILY: &str = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
-const JAPAN: &str = "\u{1F1EF}\u{1F1F5}";
-const ENGLAND: &str = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
-
-const SEQUENCES: &[(&str, &str, Appearance)] = &[
-    ("grinning face", "\u{1F600}", Colored),
-    ("skin tone", "\u{1F44D}\u{1F3FD}", Colored),
-    ("flag", JAPAN, Colored),
-    ("keycap", "1\u{FE0F}\u{20E3}", Colored),
-    (
-        "technologist",
-        "\u{1F469}\u{1F3FD}\u{200D}\u{1F4BB}",
-        Colored,
-    ),
-    (
-        "couple with heart",
-        "\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F468}",
-        Colored,
-    ),
-    (
-        "rainbow flag",
-        "\u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
-        Colored,
-    ),
-    ("England", ENGLAND, Colored),
-    ("heart", "\u{2764}\u{FE0F}", Colored),
-    (
-        "people holding hands",
-        "\u{1F9D1}\u{1F3FB}\u{200D}\u{1F91D}\u{200D}\u{1F9D1}\u{1F3FF}",
-        Colored,
-    ),
-    (
-        "firefighter",
-        "\u{1F9D1}\u{1F3FD}\u{200D}\u{1F692}",
-        Colored,
-    ),
-    ("keycap #", "#\u{FE0F}\u{20E3}", Colored),
-    ("family", FAMILY, Joined),
-    ("pirate flag", "\u{1F3F4}\u{200D}\u{2620}\u{FE0F}", Joined),
-];
-
-/// The caret positions a click anywhere along `a{seq}b` can give: those
-/// around the sequence, when it is one character to the caret.
-fn caret_stops(font: &Font, seq: &str) -> (Vec<usize>, Vec<usize>) {
-    let text = format!("a{seq}b");
-    let layout = font.layout(&text, SIZE, TextDirection::Ltr, None);
-    let mut stops: Vec<usize> = (0..=(layout.size().width as usize + 4) * 2)
-        .map(|x| layout.index_at(Point::new(x as f64 / 2.0, SIZE / 2.0)))
-        .collect();
-    stops.dedup();
-    (stops, vec![0, 1, 1 + seq.len(), text.len()])
-}
-
-/// Ink on the white background, and how much of it is saturated.
-fn ink(pm: &Pixmap) -> (usize, usize) {
-    let size = pm.size();
-    let (mut marked, mut colored) = (0, 0);
-    for y in 0..size.height {
-        for x in 0..size.width {
-            let [r, g, b, _] = pm.pixel(x, y).unwrap();
-            let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
-            marked += usize::from(lo < 250);
-            colored += usize::from(hi - lo > 24);
-        }
-    }
-    (marked, colored)
-}
-
-fn draw(font: &Font, text: &str, width: f64) -> Pixmap {
-    let mut scene = Scene::new(Size::new(width, SIZE * 1.6));
-    scene.fill_text(
-        text,
-        Point::new(4.0, 4.0),
-        &TextPaint::new(font, SIZE, Color::BLACK),
-    );
-    SoftwareRenderer::new()
-        .background(Color::WHITE)
-        .render(scene, ScaleFactor::IDENTITY)
-}
 
 /// Run the checks, printing a line per sequence; `out` saves the strip of
 /// every sequence there.
 pub fn check(out: Option<&str>, strict: bool) -> Result<(), String> {
     let font = Font::system_default().ok_or("no system font")?;
-    let one = font.measure("\u{1F600}", SIZE).width;
-    let letter = font.measure("a", SIZE).width;
-    let mut failed = Vec::new();
-    for &(name, seq, appearance) in SEQUENCES {
-        let width = font.measure(&format!("a{seq}"), SIZE).width - letter;
-        let appearance = if cfg!(windows) && !strict && matches!(seq, JAPAN | FAMILY) {
-            Report
+    let rules = Rules {
+        report_only: if cfg!(windows) && !strict {
+            &[JAPAN, FAMILY]
         } else {
-            appearance
-        };
-        let pm = draw(&font, seq, SIZE * 3.0);
-        let (marked, color) = ink(&pm);
-        // An unsupported tag flag can still be a single, colored glyph.
-        let plain_flag = seq == ENGLAND && pm == draw(&font, "\u{1F3F4}", SIZE * 3.0);
-        if plain_flag {
-            println!("fontdemo: emoji England: same image as a plain black flag");
-        }
-        let single = (width - one).abs() < one * 0.25;
-        let expected = match appearance {
-            Colored => single && color > 100 && !(strict && plain_flag),
-            Joined => single,
-            Report => true,
-        };
-        let note = if matches!(appearance, Report) {
-            " (width and color reported only)"
-        } else {
-            ""
-        };
-        let (stops, want) = caret_stops(&font, seq);
-        println!(
-            "fontdemo: emoji {name}: {width:.1} wide (one emoji {one:.1}), {color} colored pixels ({marked} inked){note}, caret stops {stops:?}"
-        );
-        // Even a sequence drawn as its parts must be visible and have
-        // just one caret step.
-        if width <= 0.0 || marked == 0 || !expected || stops != want {
-            failed.push(name);
-        }
-    }
-    // The text selector: the heart as a text font draws it, in the text's
-    // color (black here), where one has it. Reported only.
-    let text_heart = "\u{2764}\u{FE0E}";
-    println!(
-        "fontdemo: emoji text heart (U+FE0E): {:.1} wide, {} colored pixels",
-        font.measure(&format!("a{text_heart}"), SIZE).width - letter,
-        ink(&draw(&font, text_heart, SIZE * 3.0)).1
-    );
+            &[]
+        },
+        tag_flag: strict,
+        in_box: false,
+    };
+    let checked = sequences::check(&font, &rules, |line| println!("fontdemo: emoji {line}"));
     if let Some(path) = out {
         let strip: String = SEQUENCES.iter().map(|s| s.1).collect::<Vec<_>>().join(" ");
         let text = format!("a{strip}");
-        let pm = draw(&font, &text, font.measure(&text, SIZE).width.ceil() + 8.0);
+        let pm = sequences::draw(&font, &text, font.measure(&text, SIZE).width.ceil() + 8.0);
         pm.save_png(path).map_err(|e| e.to_string())?;
     }
-    if one < SIZE * 0.5 {
-        return Err(format!("the plain emoji is only {one:.1} wide"));
-    }
-    if !failed.is_empty() {
-        return Err(format!("appearance or caret check failed: {failed:?}"));
-    }
-    Ok(())
+    checked
 }
 
 /// Report how many of the fully-qualified sequences of Unicode's
@@ -208,7 +72,7 @@ pub fn sweep(path: &str) -> Result<(), String> {
         }
         multi += 1;
         let width = font.measure(&format!("a{seq}"), SIZE).width - letter;
-        let (stops, want) = caret_stops(&font, &seq);
+        let (stops, want) = sequences::caret_stops(&font, &seq);
         if (width - one).abs() >= one * 0.25 || stops != want {
             split.push(format!(
                 "{} ({:.1} wide{})",
