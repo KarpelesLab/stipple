@@ -18,6 +18,13 @@
 //! [`stop`](Session::stop) closes the device (another app may take the
 //! camera while this one is in the background) and
 //! [`start`](Session::start) opens it again.
+//!
+//! The camera service turns an app away for a moment as it comes to the
+//! front, as `CAMERA_DISABLED`: it doesn't count it as active until the
+//! activity manager says so, which can be after its activity was resumed.
+//! Opening is asked again then, for up to two seconds ([`may_clear`]), so a
+//! camera opened as the app starts (or as the permission prompt closes)
+//! opens all the same; a refusal that won't clear fails at once.
 
 use super::{
     CameraError, CameraOptions, CameraStatus, Caps, Frame, FrameFormat, Lens, Plane, Session, Sink,
@@ -25,7 +32,7 @@ use super::{
 use crate::geometry::{PhysicalSize, Point};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[path = "android/hwbuf.rs"]
 mod hwbuf;
@@ -492,6 +499,103 @@ fn os(what: &str, status: i32) -> CameraError {
     CameraError::Os(format!("{what} failed ({status})"))
 }
 
+// ---- Opening, asked again while the refusal may clear -----------------------
+
+/// `ACameraManager_openCamera`'s refusals (`NdkCameraError.h`).
+const ERROR_CAMERA_IN_USE: i32 = -10010;
+const ERROR_MAX_CAMERA_IN_USE: i32 = -10011;
+const ERROR_CAMERA_DISABLED: i32 = -10012;
+const ERROR_PERMISSION_DENIED: i32 = -10013;
+
+/// How long a refusal that may clear by itself is asked again for.
+const OPEN_RETRY_FOR: Duration = Duration::from_secs(2);
+
+/// Whether the camera service may let the camera open if asked again soon.
+///
+/// - `CAMERA_DISABLED` is its answer to an app it doesn't count as active,
+///   and to one whose camera app-op says `ignore`. Both happen to an app
+///   that has just come to the front: the activity manager can say its uid
+///   is active only after its activity was resumed (a race the service
+///   waits out for 300 ms only, b/109950150), and a permission just granted
+///   reaches the app-op a moment later (the system synchronizes the two on
+///   its busy `FgThread`). A device policy that disables the camera answers
+///   the same; that one still fails, once the time is up.
+/// - `CAMERA_IN_USE` and `MAX_CAMERA_IN_USE`: an app with priority over this
+///   one has the camera, as when the user has just switched from it and it's
+///   letting go.
+///
+/// Anything else (the permission refused, no such camera) won't clear.
+fn may_clear(status: i32) -> bool {
+    matches!(
+        status,
+        ERROR_CAMERA_IN_USE | ERROR_MAX_CAMERA_IN_USE | ERROR_CAMERA_DISABLED
+    )
+}
+
+/// What a refusal of `ACameraManager_openCamera` tells the app.
+fn open_error(status: i32) -> CameraError {
+    match status {
+        ERROR_PERMISSION_DENIED => CameraError::NotPermitted,
+        ERROR_CAMERA_IN_USE => {
+            CameraError::Os(format!("another app is using the camera ({status})"))
+        }
+        ERROR_MAX_CAMERA_IN_USE => CameraError::Os(format!("too many cameras are open ({status})")),
+        ERROR_CAMERA_DISABLED => CameraError::Os(format!(
+            "the camera is disabled, by a device policy or while the app isn't in front ({status})"
+        )),
+        _ => os("opening the camera", status),
+    }
+}
+
+/// Open camera `id` through `manager` into `device`, asking again (with a
+/// growing pause, for up to [`OPEN_RETRY_FOR`]) while the camera service's
+/// refusal [may clear](may_clear) by itself. The refusal, if it never
+/// opens.
+unsafe fn open_camera(
+    lib: &Lib,
+    manager: P,
+    id: &CStr,
+    callbacks: *mut DeviceCallbacks,
+    device: &mut P,
+) -> Result<(), i32> {
+    let start = Instant::now();
+    let tries = std::cell::Cell::new(0u32);
+    let result = super::retry::retry(
+        OPEN_RETRY_FOR,
+        || {
+            tries.set(tries.get() + 1);
+            match unsafe {
+                lib.cam
+                    .open_camera(manager, id.as_ptr(), callbacks, &mut *device)
+            } {
+                ACAMERA_OK if !device.is_null() => Ok(()),
+                r => Err(r),
+            }
+        },
+        |&r| may_clear(r),
+        || start.elapsed(),
+        std::thread::sleep,
+        |&r, n| {
+            if n == 1 {
+                eprintln!(
+                    "stipple: camera {} refused ({r}), asking again for up to {} s",
+                    id.to_string_lossy(),
+                    OPEN_RETRY_FOR.as_secs()
+                );
+            }
+        },
+    );
+    let n = tries.get();
+    if n > 1 {
+        let ms = start.elapsed().as_millis();
+        match result {
+            Ok(()) => eprintln!("stipple: camera opened on try {n}, after {ms} ms"),
+            Err(r) => eprintln!("stipple: camera still refused ({r}) after {n} tries, {ms} ms"),
+        }
+    }
+    result
+}
+
 impl NdkSession {
     /// Open the device and stream into a new reader.
     fn open_device(&mut self, lib: &Lib) -> Result<(), CameraError> {
@@ -523,17 +627,9 @@ impl NdkSession {
                 return Err(CameraError::NoCamera);
             }
             let callbacks: *mut DeviceCallbacks = &mut *o._device_callbacks;
-            let r = lib
-                .cam
-                .open_camera(o.manager, self.info.id.as_ptr(), callbacks, &mut o.device);
-            if r != ACAMERA_OK || o.device.is_null() {
+            if let Err(r) = open_camera(lib, o.manager, &self.info.id, callbacks, &mut o.device) {
                 close(lib, self.ctx, o);
-                return Err(if r == -10013 {
-                    // ACAMERA_ERROR_PERMISSION_DENIED.
-                    CameraError::NotPermitted
-                } else {
-                    os("opening the camera", r)
-                });
+                return Err(open_error(r));
             }
             let (w, h) = self.size;
             let r = hwbuf::new_reader(lib, w, h, AIMAGE_FORMAT_YUV_420_888, &mut o.reader);

@@ -64,6 +64,8 @@
 
 mod frame;
 mod preview;
+#[cfg(any(target_os = "android", test))]
+mod retry;
 
 pub(crate) use frame::yuv_to_rgb;
 pub use frame::{Frame, FrameFormat, Plane, PreviewMapping};
@@ -537,6 +539,12 @@ impl Camera {
     /// web, where the browser asks as the camera opens. On the web frames
     /// start once the user answered; [`status`](Self::status) says
     /// [`Starting`](CameraStatus::Starting) until then.
+    ///
+    /// On Android the system turns the camera away for a moment as the app
+    /// comes to the front (just started, or the permission just granted):
+    /// `open` asks again then, for up to two seconds, before it answers, and
+    /// says [`CameraError::Os`] if the camera is still refused (another app
+    /// has it, or a device policy disables it).
     pub fn open(options: CameraOptions) -> Result<Camera, CameraError> {
         #[cfg(not(target_arch = "wasm32"))]
         {

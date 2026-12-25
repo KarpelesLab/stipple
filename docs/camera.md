@@ -242,7 +242,16 @@ the lens can't.
   others (USB, Continuity Camera) as `External`.
 - **Android.** Needs Android 7 (API 24) for the NDK camera. The frame size is
   the `YUV_420_888` output closest to the one asked for; the rotation comes
-  from the sensor's orientation and the display's rotation.
+  from the sensor's orientation and the display's rotation. The camera
+  service turns an app away for a moment as it comes to the front
+  (`CAMERA_DISABLED`): it doesn't count the app as active until the activity
+  manager says so, which can come after the activity was resumed, and a
+  permission just granted reaches the camera's app-op a moment later. So
+  `open` (and `start`, coming back from the background) asks again while
+  the refusal is one that clears by itself (disabled, or in use by an app
+  with priority), for up to two seconds, and only then says `Os`; a camera
+  opened as the app starts, or as the permission prompt closes, opens. A
+  refusal that won't clear (no permission, no such camera) fails at once.
 - **Web.** The page must be served over HTTPS (or from `localhost`). Frames
   are read back from a canvas, which costs a copy per frame; the browser
   turns the stream upright itself.
@@ -256,7 +265,10 @@ the lens can't.
   opening says so cleanly, without a crash.
 - Android emulator (required): the APK built from `cameraview_android`,
   the permission granted with `pm grant`, and frames from the emulator's
-  virtual camera that aren't blank read back from logcat; then the APK built
+  virtual camera that aren't blank read back from logcat; then the camera
+  service made to turn the app away as it starts (`cmd media.camera
+  set-uid-state idle`, lifted once it was refused), and the camera opening
+  all the same, asked again; then the APK built
   with `gl` and with `vk` (`examples/cameraview/test-gpu.sh`), each
   drawing with its API and its preview taking the camera's buffers (Vulkan
   with `debug.stipple.vk_ahb` set).
