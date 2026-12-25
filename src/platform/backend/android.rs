@@ -344,37 +344,49 @@ pub(crate) fn log(msg: &str) {
 
 /// Send the process's stdout and stderr to logcat, line by line, so `println!`
 /// and Stipple's own diagnostics show up in `adb logcat`. Done once.
+///
+/// Each stream gets its own pipe, and its lines are put back together apart
+/// from the other's. stdout is line-buffered and writes a whole line at once,
+/// but stderr isn't buffered, so `eprintln!` writes a line in pieces (each
+/// argument, then the newline); through one shared pipe, a `println!` from
+/// another thread could land between them and cut the line in two.
 fn redirect_stdio() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let mut fds = [0 as c_int; 2];
-        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
-            return;
-        }
-        let (rd, wr) = (fds[0], fds[1]);
-        unsafe {
-            dup2(wr, 1);
-            dup2(wr, 2);
-            close(wr);
-        }
-        let _ = std::thread::Builder::new()
-            .name("stipple-stdio".into())
-            .spawn(move || {
-                let mut pending = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    let n = unsafe { read(rd, buf.as_mut_ptr().cast(), buf.len()) };
-                    if n <= 0 {
-                        break;
-                    }
-                    pending.extend_from_slice(&buf[..n as usize]);
-                    while let Some(i) = pending.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = pending.drain(..=i).collect();
-                        log(String::from_utf8_lossy(&line[..i]).trim_end());
-                    }
-                }
-            });
+        forward_to_logcat(1, "stipple-stdout");
+        forward_to_logcat(2, "stipple-stderr");
     });
+}
+
+/// Point file descriptor `fd` at a new pipe, and log what comes out of it, a
+/// line at a time, on a thread called `name`.
+fn forward_to_logcat(fd: c_int, name: &str) {
+    let mut fds = [0 as c_int; 2];
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+        return;
+    }
+    let (rd, wr) = (fds[0], fds[1]);
+    unsafe {
+        dup2(wr, fd);
+        close(wr);
+    }
+    let _ = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let mut pending = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = unsafe { read(rd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                pending.extend_from_slice(&buf[..n as usize]);
+                while let Some(i) = pending.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = pending.drain(..=i).collect();
+                    log(String::from_utf8_lossy(&line[..i]).trim_end());
+                }
+            }
+        });
 }
 
 // ---- The activity, shared with the Java main thread -------------------------
