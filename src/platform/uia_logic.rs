@@ -384,6 +384,29 @@ pub(crate) fn scroll_target(s: &A11yScroll, horizontal: f64, vertical: f64) -> O
     (p >= 0.0).then(|| (p / 100.0).clamp(0.0, 1.0))
 }
 
+/// A scroll bar's RangeValue numbers, in [`range_numbers`]' order: `(value,
+/// minimum, maximum, small change, large change)`. The value is its
+/// container's offset, from 0 to the largest; a small change is a line and
+/// a large one a page, what the container's Scroll pattern moves by.
+pub(crate) fn bar_numbers(s: &A11yScroll) -> (f64, f64, f64, f64, f64) {
+    (
+        s.offset,
+        0.0,
+        s.max.max(0.0),
+        crate::platform::event::SCROLL_LINE_PX,
+        s.page(),
+    )
+}
+
+/// The offset `SetValue(value)` on a scroll bar scrolls its container to;
+/// `None` for a value outside its range (`E_INVALIDARG`, as for a slider).
+/// Half a pixel past either end is taken as that end: the maximum a client
+/// read may have been rounded.
+pub(crate) fn bar_target(s: &A11yScroll, value: f64) -> Option<f64> {
+    let max = s.max.max(0.0);
+    (value.is_finite() && (-0.5..=max + 0.5).contains(&value)).then(|| value.clamp(0.0, max))
+}
+
 // ---- Text units ------------------------------------------------------------
 
 /// A `TextUnit`, as the ranges here move by it.
@@ -835,9 +858,11 @@ pub(crate) fn events(old: &A11yNode, new: &A11yNode) -> Vec<UiaEvent> {
                     });
                 }
             }
+            // A slider's value, or a scroll bar's (its container's offset).
             A11yChange::Range(p) => {
                 out.extend(prop(p, RANGE_VALUE_VALUE, &|_, n| {
-                    Val::R8(n.range.map_or(0.0, |r| r.value))
+                    let bar = n.scroll_bar.map(|s| bar_numbers(&s).0);
+                    Val::R8(n.range.map(|r| r.value).or(bar).unwrap_or(0.0))
                 }));
             }
         }
@@ -1046,6 +1071,62 @@ mod tests {
         assert_eq!(scroll_target(&v, NO_SCROLL, 50.0), Some(0.5));
         assert_eq!(scroll_target(&v, 30.0, NO_SCROLL), None);
         assert_eq!(scroll_target(&h, 150.0, NO_SCROLL), Some(1.0));
+    }
+
+    #[test]
+    fn a_scroll_bar_ranges_over_its_containers_offsets() {
+        let line = crate::platform::event::SCROLL_LINE_PX;
+        let v = scroll(50.0, false);
+        // Value, minimum, maximum, small change (a line), large (a page).
+        assert_eq!(bar_numbers(&v), (50.0, 0.0, 200.0, line, 80.0));
+        // A page is what the container's Scroll pattern moves by too.
+        assert_eq!(bar_numbers(&v).4, scroll_request(&v, -1, 3));
+        assert_eq!(bar_numbers(&v).3, scroll_request(&v, -1, 4));
+        assert_eq!(bar_target(&v, 200.0), Some(200.0));
+        assert_eq!(bar_target(&v, 100.0), Some(100.0));
+        assert_eq!(bar_target(&v, 0.0), Some(0.0));
+        // A maximum read rounded is still the end.
+        assert_eq!(bar_target(&v, 200.4), Some(200.0));
+        assert_eq!(bar_target(&v, -0.3), Some(0.0));
+        assert_eq!(bar_target(&v, 201.0), None);
+        assert_eq!(bar_target(&v, -1.0), None);
+        assert_eq!(bar_target(&v, f64::NAN), None);
+        assert_eq!(bar_target(&v, f64::INFINITY), None);
+    }
+
+    #[test]
+    fn a_scroll_raises_the_containers_percent_and_its_bars_value() {
+        let pane = |offset| A11yNode {
+            children: vec![A11yNode {
+                scroll: Some(scroll(offset, false)),
+                children: vec![
+                    leaf(A11yRole::Button, "Row 0"),
+                    A11yNode {
+                        scroll_bar: Some(scroll(offset, false)),
+                        ..leaf(A11yRole::ScrollBar, "")
+                    },
+                ],
+                ..leaf(A11yRole::Group, "")
+            }],
+            ..leaf(A11yRole::Window, "")
+        };
+        assert_eq!(
+            events(&pane(0.0), &pane(200.0)),
+            vec![
+                UiaEvent::Property {
+                    path: vec![0],
+                    property: SCROLL_VERTICAL_PERCENT,
+                    old: Val::R8(0.0),
+                    new: Val::R8(100.0),
+                },
+                UiaEvent::Property {
+                    path: vec![0, 1],
+                    property: RANGE_VALUE_VALUE,
+                    old: Val::R8(0.0),
+                    new: Val::R8(200.0),
+                },
+            ]
+        );
     }
 
     #[test]

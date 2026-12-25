@@ -2,9 +2,11 @@
 //! [`A11yRole::ScrollBar`](crate::platform::A11yRole::ScrollBar) is a
 //! `ScrollBar` control with its `Orientation`, and the `RangeValue` pattern
 //! (`IRangeValueProvider`): its value is the container's offset (logical
-//! pixels from its start), from 0 to the largest; setting it scrolls the
-//! container there, through the wheel the other scroll actions use (see
-//! `platform::access::actions`).
+//! pixels from its start), from 0 to the largest (`uia_logic::bar_numbers`);
+//! setting it scrolls the container there, through the wheel the other
+//! scroll actions use (see `platform::access::actions`), and a value
+//! outside the range is invalid (`uia_logic::bar_target`). Its value moving
+//! raises a `RangeValue.Value` property change (`uia_logic::events`).
 
 use super::patterns::{deliver, iface, iface_qi};
 use super::*;
@@ -37,25 +39,13 @@ unsafe fn bar_of(p: *const Provider) -> Option<(&'static A11yNode, A11yScroll)> 
     Some((n, n.scroll_bar?))
 }
 
-/// What a scroll bar's range values are: `(value, minimum, maximum, large
-/// change, small change)`.
-pub(crate) fn range(s: &A11yScroll) -> (f64, f64, f64, f64, f64) {
-    (
-        s.offset,
-        0.0,
-        s.max.max(0.0),
-        s.page(),
-        crate::platform::event::SCROLL_LINE_PX,
-    )
-}
-
 /// Answer scroll bar property `id` of `p` into `v`; false when `id` isn't
 /// one of them (or `p` isn't a scroll bar).
 pub(super) unsafe fn property(p: *const Provider, id: i32, v: &mut Variant) -> bool {
     let Some((_, s)) = (unsafe { bar_of(p) }) else {
         return false;
     };
-    let (value, min, max, large, small) = range(&s);
+    let (value, min, max, small, large) = logic::bar_numbers(&s);
     let r8 = |v: &mut Variant, x: f64| {
         v.vt = VT_R8;
         v.val = x.to_bits();
@@ -112,19 +102,20 @@ iface!(
     range_release
 );
 
-/// `SetValue`: scroll the bar's container to that offset.
+/// `SetValue`: scroll the bar's container to that offset (nothing when it
+/// is there already); a value outside the range is invalid.
 unsafe extern "system" fn set_value(this: *mut c_void, value: f64) -> Hresult {
     unsafe {
         let p = range_owner(this);
-        if !value.is_finite() {
-            return E_INVALIDARG;
-        }
         // The bar where it is now (see `live_node`).
         super::patterns::with_live(p, |_, _, n| {
             let Some(s) = n.scroll_bar else {
                 return E_FAIL;
             };
-            if let Some(events) = n.scroll_by_events(s.to(value)) {
+            let Some(to) = logic::bar_target(&s, value) else {
+                return E_INVALIDARG;
+            };
+            if let Some(events) = n.scroll_by_events(s.to(to)) {
                 deliver(p, events);
             }
             S_OK
@@ -146,7 +137,7 @@ unsafe fn double(
         let Some((_, s)) = bar_of(p) else {
             return missing(p);
         };
-        *ret = pick(range(&s));
+        *ret = pick(logic::bar_numbers(&s));
         S_OK
     }
 }
@@ -160,10 +151,10 @@ unsafe extern "system" fn get_minimum(this: *mut c_void, r: *mut f64) -> Hresult
 unsafe extern "system" fn get_maximum(this: *mut c_void, r: *mut f64) -> Hresult {
     unsafe { double(this, r, |r| r.2) }
 }
-unsafe extern "system" fn get_large_change(this: *mut c_void, r: *mut f64) -> Hresult {
+unsafe extern "system" fn get_small_change(this: *mut c_void, r: *mut f64) -> Hresult {
     unsafe { double(this, r, |r| r.3) }
 }
-unsafe extern "system" fn get_small_change(this: *mut c_void, r: *mut f64) -> Hresult {
+unsafe extern "system" fn get_large_change(this: *mut c_void, r: *mut f64) -> Hresult {
     unsafe { double(this, r, |r| r.4) }
 }
 unsafe extern "system" fn get_is_read_only(this: *mut c_void, r: *mut i32) -> Hresult {

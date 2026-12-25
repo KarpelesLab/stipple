@@ -1369,15 +1369,17 @@ impl UiaTree {
         }
         // Fill the Vec once (so its buffer never reallocates), then link by raw
         // pointer into that stable buffer.
-        // Each node's path, and whether a scroll container is above it.
+        // Each node's path, and whether a scroll container is above it (a
+        // container's own scroll bar stays in its view: it is a scroll item
+        // only of a container around that one).
         let mut paths: Vec<(Vec<usize>, bool)> = Vec::with_capacity(flat.len());
-        for (_, parent, sib) in &flat {
+        for (n, parent, sib) in &flat {
             let entry = match parent {
                 Some(pi) => {
                     let (pp, under) = &paths[*pi];
                     let mut path = pp.clone();
                     path.push(*sib);
-                    let scrolls = flat[*pi].0.scroll.is_some();
+                    let scrolls = flat[*pi].0.scroll.is_some() && n.scroll_bar.is_none();
                     (path, *under || scrolls)
                 }
                 None => (Vec::new(), false),

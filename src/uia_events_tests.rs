@@ -11,6 +11,10 @@
 //! provider's own structure events, which have to come from inside the
 //! window's fragment (a `ChildAdded` on what came in), not only from its
 //! root, the window's own element.
+//!
+//! A scroll bar set through its RangeValue pattern (what `SetValue` does,
+//! without the COM) scrolls its list there, and the swap raises the bar's
+//! `RangeValue.Value` beside the list's Scroll percent.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -26,7 +30,7 @@ use crate::platform::native::{NativeView, NativeViewEvent};
 use crate::platform::uia_logic::{self, UiaEvent};
 use crate::platform::{ControlFlow, Event, Window, WindowId};
 use crate::render::Surface;
-use crate::style::Theme;
+use crate::style::{ScrollBarLook, Theme};
 use crate::widgets::{
     TextInput, ToastKind, Toasts, button, checkbox, column, label, row, text_field, toasts,
 };
@@ -142,24 +146,36 @@ fn path_to(n: &A11yNode, pred: &dyn Fn(&A11yNode) -> bool) -> Option<Vec<usize>>
     })
 }
 
-#[test]
-fn a_toast_coming_in_is_told_from_inside_the_window_whose_live_controls_stay() {
-    // touchdemo's theme.
+/// touchdemo's theme.
+fn demo_theme() -> Theme {
+    Theme::native().native_text_editing(false)
+}
+
+/// touchdemo's app in `theme` in a window that hosts live OS controls, and
+/// the handler that drives it.
+fn demo_window(theme: Theme) -> (Handler, HostWindow, Rc<RefCell<Seen>>) {
     let app = App::new(Demo::default(), view)
         .no_font()
-        .theme(Theme::native().native_text_editing(false))
+        .theme(theme)
         .logical_size(Size::new(360.0, 720.0));
     let (_, handler) = app.into_handler();
-    let mut handler: Handler = Box::new(handler);
     let seen = Rc::new(RefCell::new(Seen::default()));
     let window = HostWindow { seen: seen.clone() };
-    let frames = |handler: &mut Handler| {
-        for _ in 0..30 {
-            crate::platform::time::test_clock::advance(std::time::Duration::from_millis(16));
-            handler(Event::RedrawRequested, &window);
-        }
-    };
-    frames(&mut handler);
+    (Box::new(handler), window, seen)
+}
+
+/// Half a second of frames, on the test clock.
+fn frames(handler: &mut Handler, window: &HostWindow) {
+    for _ in 0..30 {
+        crate::platform::time::test_clock::advance(std::time::Duration::from_millis(16));
+        handler(Event::RedrawRequested, window);
+    }
+}
+
+#[test]
+fn a_toast_coming_in_is_told_from_inside_the_window_whose_live_controls_stay() {
+    let (mut handler, window, seen) = demo_window(demo_theme());
+    frames(&mut handler, &window);
     let before = seen.borrow().trees.last().cloned().expect("a tree");
     let live: Vec<NativeView> = seen.borrow().views.last().cloned().unwrap_or_default();
     let (trees_before, views_before) = (seen.borrow().trees.len(), seen.borrow().views.len());
@@ -178,7 +194,7 @@ fn a_toast_coming_in_is_told_from_inside_the_window_whose_live_controls_stay() {
             }
         }
     }
-    frames(&mut handler);
+    frames(&mut handler, &window);
 
     // The trees the window was handed since, up to the first with the toast.
     let seen = seen.borrow();
@@ -211,4 +227,99 @@ fn a_toast_coming_in_is_told_from_inside_the_window_whose_live_controls_stay() {
     for views in &seen.views[views_before..] {
         assert_eq!(ids(views), ids(&live), "the live controls kept their ids");
     }
+}
+
+#[test]
+fn setting_the_lists_scroll_bar_scrolls_it_and_raises_the_bars_value() {
+    // Windows' bar (arrow buttons at its ends), a classic one, an overlay
+    // and a touch screen's: the wheel at the bar reaches the list each time.
+    for look in [
+        ScrollBarLook::WINDOWS,
+        ScrollBarLook::CLASSIC,
+        ScrollBarLook::OVERLAY,
+        ScrollBarLook::TOUCH,
+    ] {
+        set_the_lists_bar(demo_theme().scroll_bar(look));
+    }
+}
+
+fn set_the_lists_bar(theme: Theme) {
+    let (mut handler, window, seen) = demo_window(theme);
+    frames(&mut handler, &window);
+    let first = seen.borrow().trees.last().cloned().expect("a tree");
+    let is_bar = |n: &A11yNode| n.scroll_bar.is_some_and(|s| !s.horizontal);
+    let bar_path = path_to(&first, &is_bar).expect("the list's vertical bar");
+    let pane_path = bar_path[..bar_path.len() - 1].to_vec();
+    let s = first.at_path(&bar_path).unwrap().scroll_bar.unwrap();
+    let (value, min, max, small, large) = uia_logic::bar_numbers(&s);
+    assert_eq!((value, min), (0.0, 0.0));
+    assert!(max > 0.0 && large > small, "{:?}", (max, small, large));
+    // Where a row is, read from a tree.
+    let top_of = |t: &A11yNode, name: &str| {
+        let p = path_to(t, &|n| n.name == name).expect(name);
+        t.at_path(&p).unwrap().bounds.1
+    };
+
+    let mut shown = first.clone();
+    for (want, percent) in [(max, 100.0), (max / 2.0, 50.0)] {
+        // SetValue(want) on the bar where it is now (as the provider reads
+        // its live node): a wheel at the bar.
+        let bar = shown.at_path(&bar_path).unwrap().clone();
+        let s = bar.scroll_bar.unwrap();
+        let to = uia_logic::bar_target(&s, want).expect("in its range");
+        let from = shown.clone();
+        let trees_before = seen.borrow().trees.len();
+        for e in bar.scroll_by_events(s.to(to)).expect("a scroll") {
+            handler(e, &window);
+        }
+        frames(&mut handler, &window);
+        let trees = seen.borrow().trees[trees_before..].to_vec();
+        let now = trees.last().cloned().expect("a tree after the scroll");
+        let got = now.at_path(&bar_path).unwrap().scroll_bar.unwrap();
+        assert!((got.offset - want).abs() < 0.5, "{} for {want}", got.offset);
+        // The list moved by as much: its last row came up with it.
+        let moved = top_of(&from, "Row 29") - top_of(&now, "Row 29");
+        assert!(
+            (moved - (want - s.offset)).abs() < 0.5,
+            "Row 29 moved {moved} for {}",
+            want - s.offset
+        );
+        // The swaps raised the list's percent and the bar's value, ending
+        // where it is.
+        let mut planned = Vec::new();
+        let mut was = &from;
+        for t in &trees {
+            planned.extend(uia_logic::events(was, t));
+            was = t;
+        }
+        let last = |property| {
+            planned.iter().rev().find_map(|e| match e {
+                UiaEvent::Property {
+                    path,
+                    property: p,
+                    new,
+                    ..
+                } if *p == property && (path == &bar_path || path == &pane_path) => {
+                    Some((path.clone(), new.clone()))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(
+            last(uia_logic::RANGE_VALUE_VALUE),
+            Some((bar_path.clone(), uia_logic::Val::R8(got.offset))),
+            "{planned:?}"
+        );
+        match last(uia_logic::SCROLL_VERTICAL_PERCENT) {
+            Some((path, uia_logic::Val::R8(p))) => {
+                assert_eq!(path, pane_path);
+                assert!((p - percent).abs() < 0.1, "{p}% for {percent}%");
+            }
+            other => panic!("no Scroll percent change on the list: {other:?} {planned:?}"),
+        }
+        shown = now;
+    }
+    // Past the end is refused (`E_INVALIDARG`), as for a slider.
+    let s = shown.at_path(&bar_path).unwrap().scroll_bar.unwrap();
+    assert_eq!(uia_logic::bar_target(&s, max + 1.0), None);
 }

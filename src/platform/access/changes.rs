@@ -28,7 +28,8 @@ pub(crate) enum A11yChange {
     TextSelection(Vec<usize>),
     /// It scrolled, or its content's length changed.
     Scrolled(Vec<usize>),
-    /// Its range value moved (a slider, a progress bar, a spin button).
+    /// Its range value moved (a slider, a progress bar, a spin button), or
+    /// a scroll bar's (its container scrolled).
     Range(Vec<usize>),
     /// Its children changed: some added or removed, or of other roles.
     Children(Vec<usize>),
@@ -110,7 +111,13 @@ fn walk(old: &A11yNode, new: &A11yNode, id: u64, path: &mut Vec<usize>, out: &mu
     if moved {
         out.push(A11yChange::Scrolled(here()));
     }
-    if new.range.is_some() && old.range.map(|r| r.value) != new.range.map(|r| r.value) {
+    let bar_moved = match (old.scroll_bar, new.scroll_bar) {
+        (Some(a), Some(b)) => (a.offset - b.offset).abs() > 0.5,
+        _ => false,
+    };
+    if (new.range.is_some() && old.range.map(|r| r.value) != new.range.map(|r| r.value))
+        || bar_moved
+    {
         out.push(A11yChange::Range(here()));
     }
     let (pairs, reshaped) = pair_children(old, new, id);
@@ -183,6 +190,36 @@ mod tests {
                 A11yChange::Selected(vec![2, 0]),
             ]
         );
+    }
+
+    #[test]
+    fn a_scroll_moves_the_container_and_its_bar() {
+        let at = |offset| A11yScroll {
+            offset,
+            max: 100.0,
+            viewport: 50.0,
+            horizontal: false,
+            rtl: false,
+        };
+        let pane = |offset| {
+            window(vec![A11yNode {
+                scroll: Some(at(offset)),
+                children: vec![
+                    leaf(A11yRole::Button, "Row 0"),
+                    A11yNode {
+                        scroll_bar: Some(at(offset)),
+                        ..leaf(A11yRole::ScrollBar, "")
+                    },
+                ],
+                ..leaf(A11yRole::Group, "")
+            }])
+        };
+        assert_eq!(
+            changes(&pane(0.0), &pane(60.0)),
+            vec![A11yChange::Scrolled(vec![0]), A11yChange::Range(vec![0, 1])]
+        );
+        // Less than half a pixel is no move.
+        assert!(changes(&pane(0.0), &pane(0.25)).is_empty());
     }
 
     #[test]

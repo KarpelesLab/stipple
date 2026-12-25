@@ -1,6 +1,7 @@
 //! The UIA events a tree swap raises, beyond the focus change: property
 //! changes (a label's Name, a field's Value, a checkbox's ToggleState, an
-//! item's expanded and selected state, a container's scroll percent),
+//! item's expanded and selected state, a container's scroll percent, a
+//! slider's or a scroll bar's range value),
 //! structure changes where children came or went (`ChildrenInvalidated` on
 //! their container, `ChildAdded` on each that came in, `ChildRemoved` for
 //! each that went, or the bulk events for many),
