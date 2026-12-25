@@ -7,6 +7,10 @@
 //! where a finger would only stop the list), scroll forward and backward
 //! scroll it (any scroll container, plain or a list, a page at a time,
 //! offered only where it can go), and set text replaces a field's text. A scroll container that scrolled sends `TYPE_VIEW_SCROLLED`.
+//! A scroll bar has its `RangeInfo` (its container's offset, from 0 to the
+//! largest) and, where its container scrolls, is set with
+//! `ACTION_SET_PROGRESS` (an offset) or stepped a page with scroll forward
+//! and backward, as a `SeekBar` is: each scrolls its container there.
 //! A slider, progress bar or number input has its `RangeInfo` (a slider's
 //! and a number input's set with `ACTION_SET_PROGRESS`, or stepped with
 //! scroll forward and backward, as a `SeekBar` is), and a moved one sends
@@ -142,8 +146,16 @@ impl Node {
         A11yNode {
             focused: self.focused,
             range: self.range,
+            scroll_bar: self.bar,
             ..A11yNode::new(self.role, self.name.clone(), self.logical)
         }
+    }
+
+    /// A scroll bar whose container scrolls: where it is. A screen reader
+    /// may set it (`ACTION_SET_PROGRESS`) or step it a page (scroll forward
+    /// and backward), as a `SeekBar`'s value.
+    fn settable_bar(&self) -> Option<A11yScroll> {
+        self.bar.filter(|s| s.scrolls())
     }
 
     /// The node as its text's runs are built from.
@@ -313,7 +325,14 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
         for (i, c) in n.children.iter().enumerate() {
             at.path.push(i);
             let child = crate::platform::access::identity::of_child(identity, i, c);
+            // A container's own scroll bar stays in its view: it is shown
+            // on screen only by a container around that one.
+            let inner = at.in_scroller;
+            if c.scroll_bar.is_some() {
+                at.in_scroller = was;
+            }
             children.push(walk(c, child, id, at, out));
+            at.in_scroller = inner;
             at.path.pop();
         }
         at.in_scroller = was;
@@ -545,17 +564,19 @@ fn scrollable(n: &Node) -> bool {
     }
 }
 
-/// Which ways node `n` can scroll: `(back, forward)`.
+/// Which ways node `n` (a scroll container, or a scroll bar: its
+/// container) can scroll: `(back, forward)`.
 fn scroll_ways(n: &Node) -> (bool, bool) {
-    match n.scroll {
+    match n.scroll.or(n.bar) {
         Some(s) => (s.offset > 0.5, s.offset < s.max - 0.5),
         None => (true, true),
     }
 }
 
-/// The wheel `(dx, dy)` that scrolls node `n` a page forward or back.
+/// The wheel `(dx, dy)` that scrolls node `n` (a scroll container, or a
+/// scroll bar's container) a page forward or back.
 fn scroll_wheel(n: &Node, forward: bool) -> (f64, f64) {
-    match n.scroll {
+    match n.scroll.or(n.bar) {
         Some(s) => {
             let page = if forward { s.page() } else { -s.page() };
             s.wheel(s.to(s.offset + page))
@@ -809,6 +830,16 @@ fn node_info(jni: &Jni, id: i32) -> Option<JObject> {
     if editable(role) {
         actions.push(ACTION_SET_TEXT);
     }
+    // A scroll bar steps its container a page, the ways it can go.
+    if node.settable_bar().is_some() {
+        let (back, forward) = scroll_ways(&node);
+        if forward {
+            actions.push(ACTION_SCROLL_FORWARD);
+        }
+        if back {
+            actions.push(ACTION_SCROLL_BACKWARD);
+        }
+    }
     // A slider steps with scroll forward and backward, as a `SeekBar`.
     if node.adjustable() && !scrollable(&node) {
         let a = node.a11y();
@@ -843,7 +874,7 @@ fn node_info(jni: &Jni, id: i32) -> Option<JObject> {
             &[JValue { l: action }],
         );
     }
-    if node.adjustable() && sdk_int(jni) >= SET_PROGRESS_SDK {
+    if (node.adjustable() || node.settable_bar().is_some()) && sdk_int(jni) >= SET_PROGRESS_SDK {
         let _ = add_standard_action(jni, info, ACTION_SET_PROGRESS);
     }
     Some(info)
@@ -1042,8 +1073,11 @@ pub(super) enum Act {
     Step(bool),
     /// Set a slider's (a number input's) value.
     Progress(f64),
-    /// Scroll a container a page forward or back.
+    /// Scroll a container (a scroll bar's) a page forward or back.
     Page(bool),
+    /// Scroll a scroll bar's container to that offset (clamped to its
+    /// range), from where it is then.
+    Offset(f64),
     /// Scroll it into view (nothing when it shows already).
     Show,
 }
@@ -1079,6 +1113,7 @@ pub(super) fn resolve(identity: u64, act: Act) -> Vec<Event> {
         }),
         Act::Step(forward) => node().and_then(|n| n.a11y().step_range_events(forward)),
         Act::Progress(v) => node().and_then(|n| n.a11y().set_range_events(v)),
+        Act::Offset(v) => node().and_then(|n| n.a11y().scroll_by_events(n.bar?.to(v))),
         Act::Page(forward) => node().map(|n| {
             let (dx, dy) = scroll_wheel(n, forward);
             vec![
@@ -1145,7 +1180,23 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
             post(&node, Act::Progress(v));
             true
         }
-        ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD if scrollable(&node) => {
+        // A scroll bar: its container set to an offset (nothing to do where
+        // it is already), or stepped a page.
+        ACTION_SET_PROGRESS if node.settable_bar().is_some() => {
+            let Some(v) = progress_value(jni, args).filter(|&v| {
+                v.is_finite()
+                    && node
+                        .settable_bar()
+                        .is_some_and(|bar| bar.to(v).abs() >= 0.5)
+            }) else {
+                return false;
+            };
+            post(&node, Act::Offset(v));
+            true
+        }
+        ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD
+            if scrollable(&node) || node.settable_bar().is_some() =>
+        {
             let forward = action == ACTION_SCROLL_FORWARD;
             let (back, ahead) = scroll_ways(&node);
             if !(if forward { ahead } else { back }) {
