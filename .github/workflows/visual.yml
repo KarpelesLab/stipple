@@ -6103,7 +6103,7 @@ jobs:
       # doesn't close it). The app must print the path, write the file for
       # Save, list the folder's file for a folder (pick_folder_then), and
       # print NONE when cancelled. Required: all five cases passed on the
-      # runner (probe run 51843095260).
+      # runner (probe runs 51843095260 and 51846643793).
       - name: File dialogs (IFileOpenDialog / IFileSaveDialog) through UI Automation
         timeout-minutes: 10
         shell: powershell
