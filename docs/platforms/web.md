@@ -153,6 +153,20 @@ once with a light color scheme, and screenshots `multi.html` under Chrome's
 simulated clock (`--virtual-time-budget`), which gets through its 20 seconds
 at once when both apps are idle: each half of the picture must show its app.
 
+Events a page script makes are untrusted and skip the browser's own input
+handling, so CI also drives four examples on the built site with the
+browser's own wheel and keys:
+[`.github/scripts/web-wheel-keys.py`](../../.github/scripts/web-wheel-keys.py)
+starts headless Chrome with its DevTools port and sends
+`Input.dispatchMouseEvent` (`mouseWheel`) and `Input.dispatchKeyEvent` with
+Ctrl, Shift, Alt and Meta into `scrolldemo`, `tabledemo`, `rawkeys` and
+`clipboarddemo`, with the X11 jobs' checks: what the canvas shows, and what
+the ARIA overlay says where those read the app's output (a wasm module has
+no stdout). See [pointer-events.md](../pointer-events.md#testing) and
+[keyboard.md](../keyboard.md#testing). Standard-library Python, like
+`check.py`; run it on a built site with
+`python3 .github/scripts/web-wheel-keys.py target/site`.
+
 ## What works
 
 | | How |
@@ -161,12 +175,12 @@ at once when both apps are idle: each half of the picture must show its app.
 | High-DPI | `devicePixelRatio` is the scale factor; the canvas's backing store is its CSS size times the ratio. A `ResizeObserver` and a `resolution` media query follow size and ratio changes (`Event::Resized`, `Event::ScaleFactorChanged`) |
 | Pointer | pointer events, captured while a button is down; right-click opens context menus instead of the browser's |
 | Touch | touch events (each of `changedTouches`, by `identifier`) go through the app's gestures as on iOS and Android: touch scrolling and flings on both axes, a long press for the context menu, pinches; the first finger is also the pointer. The canvas has `touch-action: none` and no long-press callout, so the browser neither scrolls nor zooms the page under it. See [pointer-events.md](../pointer-events.md#touch-gestures) |
-| Keyboard | `keydown`'s `key` and modifiers: text, editing and navigation keys, F1–F12 and Ctrl/Cmd shortcuts. The browser keeps its own shortcuts (F5, Ctrl+R and so on) |
+| Keyboard | `keydown`'s `key` and modifiers: text, editing and navigation keys, F1–F12 and Ctrl/Cmd shortcuts. The browser keeps its own shortcuts (F5, Ctrl+R and so on). Menu shortcuts are Ctrl ones on every system (the build doesn't know the page runs on a Mac); select all, copy, cut and paste take Ctrl or Cmd (Meta). CI types into the site's examples with Chrome's own keys (above) |
 | Input methods and dead keys | see below |
 | Accessibility | see below |
 | Dark mode and accent | see below |
 | Several apps on a page | see below |
-| Scrolling | `wheel` events, in pixels, lines or pages |
+| Scrolling | `wheel` events, in pixels, lines or pages. CI turns Chrome's own wheel over the site's examples (above) |
 | Cursor shapes | the canvas's `style.cursor`, from `CursorIcon` |
 | Timers and `AppHandle::update` | one `setTimeout` at the earliest deadline, which calls back into the module |
 | Animation | `requestAnimationFrame` paces the frame clock, and stops when nothing animates |

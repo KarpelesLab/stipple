@@ -135,8 +135,23 @@ keys), types the name and presses the button through the AX API. Both steps
 are on trial (non-blocking) until they have passed on the runner. The folder
 picker isn't driven. See [windows.md](platforms/windows.md#file-dialogs) and
 [macos.md](platforms/macos.md#file-dialogs).
-⁶ CI drives these with scripted input on X11 only; on Wayland, Windows, macOS and
-the web they're implemented and unit-tested but not yet exercised end to end.
+⁶ CI drives these with real input events and checks what the apps did with
+them (frames that change under the wheel, the table's frozen column holding
+still while it scrolls sideways, each key's modifiers, a selection typed over,
+the clipboard). Required: X11 (`xdotool`: the wheel and its sideways buttons,
+Ctrl and Shift), the web (headless Chrome's own wheel and keys through its
+DevTools input domain, Ctrl, Shift, Alt and Meta) and sway's Ctrl keys
+(`wtype`). On trial until they've passed on a runner (they don't fail the job
+yet): Windows (`SendInput`: wheel notches, sideways, a touchpad's quarter
+notch; Ctrl and Shift), macOS (posted `CGEvent`s: a wheel's lines, a
+trackpad's pixels and gesture phases; Command, Control and Shift) and sway's
+wheel and Shift (a virtual pointer, `zwlr_virtual_pointer_v1`, which also
+checks a pointer coming back to the seat). Weston, Mutter and KWin aren't
+driven: Weston has no way to inject a pointer outside its own test suite, and
+Mutter's remote-desktop API and KWin's fake input need a session the jobs
+don't set up yet. What each platform's step checks:
+[pointer-events.md](pointer-events.md#testing) (the wheel) and
+[keyboard.md](keyboard.md#testing) (the keys).
 ⁷ CI switches the system's appearance while `textinput` runs under the native
 theme, light to dark and back, and checks the app follows each switch (its
 log line, and its window's background in a screenshot). Linux, on X11: the

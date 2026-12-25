@@ -208,9 +208,39 @@ then repeats, then one release for the held key. Under sway, `wtype` does the
 same with F5, Ctrl+D and Tab, and holds a key past the repeat delay. The job
 checks the logical keys and modifiers (wtype's keycodes aren't positions, so
 the physical keys are unidentified there), that `repeat_info` arrived, and one
-press, then repeats, then one release for the held key. Windows, macOS, the
-web, iOS and Android are build-checked, with their pure mapping code
-unit-tested on Linux.
+press, then repeats, then one release for the held key.
+
+Windows, macOS and the web get keys with their modifiers held as a keyboard
+gives them, into `rawkeys` and into `clipboarddemo`'s field, whose every
+change the app prints: Shift+Left twice selects two characters, which
+typing replaces; Ctrl+A (Cmd+A on macOS) selects all; Ctrl+C then End,
+Ctrl+V (Cmd on macOS) double the field through the system clipboard.
+
+- **The web** (required): headless Chrome's `Input.dispatchKeyEvent` with
+  Ctrl, Shift, Alt and Meta. The raw-keys element gets the Control key
+  itself, Ctrl+D, Shift+A, Meta+K, Alt+X, Shift+Tab and Ctrl+Shift+T, while
+  Ctrl+T runs the menu's command; the field also takes Meta+A, and Ctrl+C
+  and Ctrl+V go through the browser's own copy and paste. What the app
+  shows is read from the ARIA overlay.
+  [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
+- **Windows** (on trial): `SendInput` keys with their scan codes: the left
+  Control, Ctrl+D, Shift+A with its text, Tab and Shift+Tab with the left
+  Shift's side, each with its physical key; Ctrl+T runs the menu's command;
+  Ctrl+C reaches `Get-Clipboard`.
+  [`wheel-keys-windows.ps1`](../.github/scripts/wheel-keys-windows.ps1).
+- **macOS** (on trial): posted `CGEvent`s, each modifier's `flagsChanged`
+  (with its left-hand device bit) around the key: Control, Ctrl+D, Cmd+K as
+  Meta, Shift+A, Tab, Shift+Tab; Cmd+T runs the menu's command; Cmd+C
+  reaches `pbpaste`.
+  [`wheel-keys-macos.sh`](../.github/scripts/wheel-keys-macos.sh).
+
+Under sway, a further step (on trial) has `wtype` hold Shift: Shift+Tab and
+Ctrl+Shift+T reach the raw-keys element while Ctrl+T stays the menu's, and
+Shift+Left, Shift+Home and Ctrl+A select in the field
+([`wheel-keys-wayland.sh`](../.github/scripts/wheel-keys-wayland.sh)). "On
+trial" steps run with `continue-on-error` until they've passed on a runner.
+iOS and Android are build-checked, with their pure mapping code unit-tested
+on Linux.
 
 ## Not yet
 

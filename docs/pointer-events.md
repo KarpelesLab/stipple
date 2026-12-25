@@ -334,4 +334,44 @@ whether it's hovered, and hides the cursor while you type. CI runs it on X11
 under Xvfb and checks, with `xdotool`, a middle click, a double click,
 Shift+right-click, the horizontal wheel (buttons 6 and 7), the hidden cursor
 while typing, and the pointer leaving the window (the `Leave`, and the hover
-look ending). The other backends are build-checked only.
+look ending). Other X11 jobs wheel `scrolldemo`'s list and `tabledemo`'s
+rows, and scroll the table sideways: the frame must change, and the frozen
+`#` column and its header must not.
+
+The other backends get the wheel as a mouse or a trackpad gives it, with
+those checks:
+
+- **The web** (required): headless Chrome's own wheel, through its DevTools
+  input domain (`Input.dispatchMouseEvent`), over `scrolldemo` and
+  `tabledemo`: the list scrolls, by the wheel's pixels (Chrome's wheel says
+  pixels: 37 px up move it 37 px), a mouse drag doesn't scroll it, a press
+  held on its track pages; the table scrolls sideways with its `#` column
+  frozen and its bar going from one end to the other. A wasm module has no
+  stdout for `pointerdemo` to print to, so the page's ARIA overlay is read
+  instead (the scroll bars' `aria-valuenow`).
+  [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
+- **Windows** (on trial): `SendInput`'s `MOUSEEVENTF_WHEEL` and
+  `MOUSEEVENTF_HWHEEL`: a notch is a line each way, sideways too, and a
+  precision touchpad's quarter notch a quarter line; Shift+right-click and
+  Ctrl+click carry their modifiers; `scrolldemo` and `tabledemo` as on X11,
+  and UI Automation's `HorizontalScrollPercent` goes from 0 to 100 as the
+  table scrolls sideways.
+  [`wheel-keys-windows.ps1`](../.github/scripts/wheel-keys-windows.ps1).
+- **macOS** (on trial): posted `CGEvent`s: a wheel's notches
+  (`kCGScrollEventUnitLine`) as lines, a trackpad's pixels
+  (`kCGScrollEventUnitPixel`) as the same pixels, and a gesture's began,
+  changed and ended as `Started`, `Moved` and `Ended`; Shift+right-click;
+  `scrolldemo` and `tabledemo` as on X11.
+  [`wheel-keys-macos.sh`](../.github/scripts/wheel-keys-macos.sh).
+- **Wayland, under sway** (on trial): a headless seat has no pointer, so a
+  virtual one (`zwlr_virtual_pointer_v1`,
+  [`wayland-pointer.py`](../.github/scripts/wayland-pointer.py)): notches
+  (`axis_discrete`) as lines, a finger's pixels (`axis_source`,
+  `axis_stop`) in phases, a mouse drag, `scrolldemo` and `tabledemo` as on
+  X11; then it is destroyed and another made, as a mouse unplugged and
+  plugged back in, and the wheel must reach the app again.
+  [`wheel-keys-wayland.sh`](../.github/scripts/wheel-keys-wayland.sh).
+  Weston, Mutter and KWin get no scripted pointer yet.
+
+"On trial" steps run with `continue-on-error` until they've passed on a
+runner; they say what failed (`::error::`) without failing the job.

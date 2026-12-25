@@ -185,5 +185,8 @@ runner.
 - The system clipboard (`NSPasteboard`) works with Cmd+C/X/V. The file
   dialogs' CI step is still on trial, and the folder picker isn't driven in
   CI (see [File dialogs](#file-dialogs)).
-- Scrolling, modifier keys and Command shortcuts are in place, but CI doesn't
-  drive them with scripted input yet.
+- Scrolling, modifier keys and Command shortcuts are driven in CI by posted
+  `CGEvent`s (a wheel's lines, a trackpad's pixels and gesture phases,
+  Command, Control and Shift held), but that step is on trial: it doesn't
+  fail the job until it has passed on a runner. See
+  [pointer-events.md](../pointer-events.md#testing).

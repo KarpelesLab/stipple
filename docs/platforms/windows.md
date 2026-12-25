@@ -181,3 +181,7 @@ on the runner.
   CI (see [File dialogs](#file-dialogs)).
 - Ctrl and Windows-key shortcuts are recognised on letters and digits only, so
   punctuation shortcuts such as Ctrl+= don't reach the app yet.
+- The wheel (both ways, sideways, a touchpad's partial notch) and keys with
+  Ctrl or Shift held are driven in CI through `SendInput`, but that step is
+  on trial: it doesn't fail the job until it has passed on a runner. See
+  [pointer-events.md](../pointer-events.md#testing).
