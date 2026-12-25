@@ -11,11 +11,20 @@
 //! Text with its ranges), each through the interface `GetPatternProvider`
 //! hands out. With `--relations`, the relation properties (`ControllerFor`,
 //! a tree item's `Level`) and an Invoke on an item scrolled out of view;
-//! with `--positions`, those and items' `PositionInSet` / `SizeOfSet`.
+//! with `--positions`, those and items' `PositionInSet` / `SizeOfSet`;
+//! with `--scroll-bars`, scroll bars' `Orientation` and RangeValue pattern
+//! (`SetValue` scrolling their container) beside the container's Scroll.
 
 fn main() {
     #[cfg(target_os = "windows")]
     {
+        if std::env::args().any(|a| a == "--scroll-bars") {
+            if let Err(e) = stipple::platform::uia::selftest_scroll_bars() {
+                eprintln!("UIA scroll bar selftest failed: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if std::env::args().any(|a| a == "--positions") {
             if let Err(e) = stipple::platform::uia::selftest_positions() {
                 eprintln!("UIA positions selftest failed: {e}");

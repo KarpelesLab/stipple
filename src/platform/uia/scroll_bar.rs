@@ -180,3 +180,249 @@ pub(super) static RANGE_VTBL: RangeVtbl = RangeVtbl {
     get_large_change,
     get_small_change,
 };
+
+// ---- Self-test --------------------------------------------------------------
+
+/// A double property of the provider behind interface `p` (`NaN` when it
+/// isn't one), read through its `…Simple` interface.
+unsafe fn r8_through(p: *mut c_void, property: i32) -> f64 {
+    unsafe {
+        let simple = query_through(p, &IID_IRawElementProviderSimple);
+        if simple.is_null() {
+            return f64::NAN;
+        }
+        let mut v = Variant::empty();
+        (super::patterns::vt::<ProviderVtbl>(simple).get_property_value)(simple, property, &mut v);
+        release_through(simple);
+        if v.vt == VT_R8 {
+            f64::from_bits(v.val)
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+/// Exercise the scroll bars of a provider tree through their COM
+/// interfaces, as a client does: a list's vertical bar and a strip's
+/// sideways one, their `Orientation` and RangeValue numbers (through the
+/// pattern's interface and as properties), `SetValue` to the end, the
+/// middle, where it is and past the end; the container's Scroll pattern
+/// beside them, and the RangeValue change a scroll plans. The scrolls (a
+/// tree outside a window has nowhere to send them) are recorded and
+/// checked: a wheel at the bar, by what reaches the value asked for.
+pub fn selftest_scroll_bars() -> Result<(), String> {
+    use super::patterns::{find_through, pattern_through, take_recorded, vt};
+    use crate::platform::event::{Event, ScrollDelta};
+    let at = |offset, max, horizontal| A11yScroll {
+        offset,
+        max,
+        viewport: 100.0,
+        horizontal,
+        rtl: false,
+    };
+    let node = |role, name: &str, bounds| A11yNode::new(role, name, bounds);
+    let list = A11yNode {
+        scroll: Some(at(40.0, 160.0, false)),
+        children: (0..9)
+            .map(|i| {
+                let y = 30.0 * f64::from(i) - 40.0;
+                node(A11yRole::Button, &format!("Row {i}"), (0.0, y, 188.0, 30.0))
+            })
+            .chain([A11yNode {
+                scroll_bar: Some(at(40.0, 160.0, false)),
+                ..node(A11yRole::ScrollBar, "", (188.0, 0.0, 12.0, 100.0))
+            }])
+            .collect(),
+        ..node(A11yRole::Group, "", (0.0, 0.0, 200.0, 100.0))
+    };
+    let strip = A11yNode {
+        scroll: Some(at(0.0, 300.0, true)),
+        children: (0..4)
+            .map(|i| {
+                let x = 100.0 * f64::from(i);
+                node(
+                    A11yRole::Button,
+                    &format!("Chip {i}"),
+                    (x, 120.0, 100.0, 30.0),
+                )
+            })
+            .chain([A11yNode {
+                scroll_bar: Some(at(0.0, 300.0, true)),
+                ..node(A11yRole::ScrollBar, "", (0.0, 150.0, 100.0, 12.0))
+            }])
+            .collect(),
+        ..node(A11yRole::Group, "Chips", (0.0, 120.0, 100.0, 42.0))
+    };
+    let root = A11yNode {
+        children: vec![list, strip],
+        ..node(A11yRole::Window, "Scroll bars", (0.0, 0.0, 400.0, 300.0))
+    };
+    let tree = UiaTree::build(&root);
+    let check = |ok: bool, what: &str| -> Result<(), String> {
+        if ok {
+            println!("UIA scroll bars: ok: {what}");
+            Ok(())
+        } else {
+            Err(format!("UIA scroll bars: {what}"))
+        }
+    };
+    take_recorded();
+    unsafe {
+        let frag = query_through(tree.root_provider(), &IID_IRawElementProviderFragment);
+        let found = |f: *mut c_void, what: &str| {
+            if f.is_null() {
+                Err(format!("UIA scroll bars: no {what}"))
+            } else {
+                Ok(f)
+            }
+        };
+
+        // The list's bar (the first ScrollBar, depth first).
+        let bar = found(
+            find_through(frag, UIA_ScrollBarControlTypeId, ""),
+            "ScrollBar element",
+        )?;
+        let orientation = int_through(bar, UIA_OrientationPropertyId);
+        let available = int_through(bar, UIA_IsRangeValuePatternAvailablePropertyId) != 0;
+        check(
+            orientation == ORIENTATION_VERTICAL && available,
+            &format!("the list's ScrollBar is vertical ({orientation}), with RangeValue"),
+        )?;
+        let scroll = pattern_through(bar, UIA_ScrollPatternId);
+        let item = pattern_through(bar, UIA_ScrollItemPatternId);
+        check(
+            scroll.is_null() && item.is_null(),
+            "the bar has neither the Scroll pattern (its container has) nor ScrollItem",
+        )?;
+        let rv = found(pattern_through(bar, UIA_RangeValuePatternId), "RangeValue")?;
+        let rvt = vt::<RangeVtbl>(rv);
+        let (mut value, mut min, mut max, mut small, mut large) = (-1.0, -1.0, -1.0, -1.0, -1.0);
+        let mut ro = 1;
+        (rvt.get_value)(rv, &mut value);
+        (rvt.get_minimum)(rv, &mut min);
+        (rvt.get_maximum)(rv, &mut max);
+        (rvt.get_small_change)(rv, &mut small);
+        (rvt.get_large_change)(rv, &mut large);
+        (rvt.get_is_read_only)(rv, &mut ro);
+        let line = crate::platform::event::SCROLL_LINE_PX;
+        check(
+            value == 40.0
+                && min == 0.0
+                && max == 160.0
+                && small == line
+                && large == 80.0
+                && ro == 0,
+            &format!(
+                "RangeValue {value} in {min}..{max}, a line {small}, a page {large}, read-only {ro}"
+            ),
+        )?;
+        let props = [
+            r8_through(bar, UIA_RangeValueValuePropertyId),
+            r8_through(bar, UIA_RangeValueMinimumPropertyId),
+            r8_through(bar, UIA_RangeValueMaximumPropertyId),
+            r8_through(bar, UIA_RangeValueSmallChangePropertyId),
+            r8_through(bar, UIA_RangeValueLargeChangePropertyId),
+        ];
+        check(
+            props == [value, min, max, small, large],
+            &format!("its properties read the same: {props:?}"),
+        )?;
+        let wheel = |dx: f64, dy: f64| Event::Scroll {
+            delta: ScrollDelta::pixels(dx, dy),
+        };
+        let mid = Event::PointerMoved {
+            position: crate::geometry::Point::new(194.0, 50.0),
+        };
+        let hr = (rvt.set_value)(rv, 160.0);
+        let got = take_recorded();
+        check(
+            hr == S_OK && got == [mid.clone(), wheel(0.0, 120.0)],
+            &format!("SetValue(160) wheels the list to its end, at the bar: {got:?}"),
+        )?;
+        let hr = (rvt.set_value)(rv, 80.0);
+        let got = take_recorded();
+        check(
+            hr == S_OK && got == [mid.clone(), wheel(0.0, 40.0)],
+            &format!("SetValue(80) wheels it to the middle: {got:?}"),
+        )?;
+        let hr = (rvt.set_value)(rv, 40.0);
+        check(
+            hr == S_OK && take_recorded().is_empty(),
+            "SetValue where it is already moves nothing",
+        )?;
+        let past = (rvt.set_value)(rv, 161.0);
+        let nan = (rvt.set_value)(rv, f64::NAN);
+        check(
+            past == E_INVALIDARG && nan == E_INVALIDARG && take_recorded().is_empty(),
+            "SetValue past the end (or NaN) is refused",
+        )?;
+        release_through(rv);
+        release_through(bar);
+
+        // The list itself: a Pane with the Scroll pattern, at a quarter.
+        let pane = found(
+            find_through(frag, UIA_PaneControlTypeId, ""),
+            "Pane (the list)",
+        )?;
+        let sc = found(pattern_through(pane, UIA_ScrollPatternId), "Scroll pattern")?;
+        let vp = r8_through(pane, logic::SCROLL_VERTICAL_PERCENT);
+        let range = pattern_through(pane, UIA_RangeValuePatternId);
+        check(
+            vp == 25.0 && range.is_null(),
+            &format!("the list is a Pane scrolled {vp}% (its bar's 40 of 160), no RangeValue"),
+        )?;
+        release_through(sc);
+        release_through(pane);
+
+        // The strip's bar: sideways, SetValue wheels sideways.
+        let chips = found(
+            find_through(frag, UIA_PaneControlTypeId, "Chips"),
+            "Pane \"Chips\"",
+        )?;
+        let hbar = found(
+            find_through(chips, UIA_ScrollBarControlTypeId, ""),
+            "ScrollBar in the strip",
+        )?;
+        let orientation = int_through(hbar, UIA_OrientationPropertyId);
+        let rv = found(pattern_through(hbar, UIA_RangeValuePatternId), "RangeValue")?;
+        let hr = (vt::<RangeVtbl>(rv).set_value)(rv, 300.0);
+        let got = take_recorded();
+        check(
+            orientation == ORIENTATION_HORIZONTAL
+                && hr == S_OK
+                && got.last() == Some(&wheel(300.0, 0.0)),
+            &format!(
+                "the strip's bar is horizontal ({orientation}); SetValue(300) wheels sideways: {got:?}"
+            ),
+        )?;
+        release_through(rv);
+        release_through(hbar);
+        release_through(chips);
+        release_through(frag);
+    }
+
+    // What a swap raises when the list scrolls to the end: its Scroll
+    // percent, and its bar's RangeValue.
+    let mut after = root.clone();
+    let end = at(160.0, 160.0, false);
+    after.children[0].scroll = Some(end);
+    if let Some(b) = after.children[0].children.last_mut() {
+        b.scroll_bar = Some(end);
+    }
+    let planned = logic::events(&root, &after);
+    let bar_event = planned.iter().any(|e| {
+        matches!(e, logic::UiaEvent::Property { path, property, new, .. }
+            if path == &[0, 9]
+                && *property == logic::RANGE_VALUE_VALUE
+                && *new == logic::Val::R8(160.0))
+    });
+    check(
+        planned.len() == 2 && bar_event,
+        &format!("a scroll to the end plans the Scroll percent and the bar's Value: {planned:?}"),
+    )?;
+    if tree.in_use() {
+        return Err("UIA scroll bars: a pattern kept a reference".into());
+    }
+    println!("UIA scroll bars: all checks passed");
+    Ok(())
+}
