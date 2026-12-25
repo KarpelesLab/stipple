@@ -198,7 +198,11 @@ Unit tests cover:
 - at App level, the order of precedence: raw keys before Tab, editing keys
   and Ctrl+C; menu shortcuts and open menus before raw keys; fall-through to
   `on_key`; `captures_tab`; the IME and Option-as-Meta following the focused
-  custom element.
+  custom element;
+- the host's conventions both ways (Command or Ctrl for menu shortcuts and
+  their labels, Option or Ctrl for words, Cmd+Left/Right), as macOS or a
+  Mac's browser and as anywhere else, and what the web page leaves to the
+  browser on each.
 
 In CI, on X11, `xdotool` types F-keys, Ctrl+letters, Tab, Shift+Tab, Escape
 and Page Up into `examples/rawkeys`, and holds a key. The job checks what
@@ -220,9 +224,15 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   Ctrl, Shift, Alt and Meta. The raw-keys element gets the Control key
   itself, Ctrl+D, Shift+A, Meta+K, Alt+X, Shift+Tab and Ctrl+Shift+T, while
   Ctrl+T runs the menu's command; the field also takes Meta+A, and Ctrl+C
-  and Ctrl+V go through the browser's own copy and paste. What the app
-  shows is read from the ARIA overlay.
-  [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
+  and Ctrl+V go through the browser's own copy and paste, and AltGr+Q (as
+  Ctrl+Alt with its text) types one `@`. Then the browser
+  says it runs on a Mac (its user agent, `navigator.platform` and client
+  hints), and the keys are a Mac's
+  ([web.md](platforms/web.md#shortcuts-on-a-mac)): Cmd+T is the menu's and
+  Ctrl+T reaches the element; Cmd+D runs `menudemo`'s Add Item and Ctrl+D
+  doesn't; Cmd+A, Cmd+C and Cmd+V edit the field, Option+Left moves back a
+  word and Cmd+Right to the end. What the app shows is read from the ARIA
+  overlay. [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
 - **Windows** (required): `SendInput` keys with their scan codes: the left
   Control, Ctrl+D, Shift+A with its text, Tab and Shift+Tab with the left
   Shift's side, each with its physical key; Ctrl+T runs the menu's command;

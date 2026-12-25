@@ -154,7 +154,7 @@ simulated clock (`--virtual-time-budget`), which gets through its 20 seconds
 at once when both apps are idle: each half of the picture must show its app.
 
 Events a page script makes are untrusted and skip the browser's own input
-handling, so CI also drives four examples on the built site with the
+handling, so CI also drives five examples on the built site with the
 browser's own wheel and keys:
 [`.github/scripts/web-wheel-keys.py`](../../.github/scripts/web-wheel-keys.py)
 starts headless Chrome with its DevTools port and sends
@@ -162,7 +162,12 @@ starts headless Chrome with its DevTools port and sends
 Ctrl, Shift, Alt and Meta into `scrolldemo`, `tabledemo`, `rawkeys` and
 `clipboarddemo`, with the X11 jobs' checks: what the canvas shows, and what
 the ARIA overlay says where those read the app's output (a wasm module has
-no stdout). See [pointer-events.md](../pointer-events.md#testing) and
+no stdout). It does so with the browser saying it runs on Linux, then again
+saying it runs on a Mac (`Emulation.setUserAgentOverride`: a Mac's user
+agent, `navigator.platform` and client hints), where Cmd+T is `rawkeys`'
+menu shortcut and Ctrl+T reaches its element, Cmd+D runs `menudemo`'s Add
+Item and Ctrl+D doesn't, and Cmd+A, C and V, Option+Left and Cmd+Right edit
+`clipboarddemo`'s field. See [pointer-events.md](../pointer-events.md#testing) and
 [keyboard.md](../keyboard.md#testing). Standard-library Python, like
 `check.py`; run it on a built site with
 `python3 .github/scripts/web-wheel-keys.py target/site`.
@@ -175,7 +180,7 @@ no stdout). See [pointer-events.md](../pointer-events.md#testing) and
 | High-DPI | `devicePixelRatio` is the scale factor; the canvas's backing store is its CSS size times the ratio. A `ResizeObserver` and a `resolution` media query follow size and ratio changes (`Event::Resized`, `Event::ScaleFactorChanged`) |
 | Pointer | pointer events, captured while a button is down; right-click opens context menus instead of the browser's |
 | Touch | touch events (each of `changedTouches`, by `identifier`) go through the app's gestures as on iOS and Android: touch scrolling and flings on both axes, a long press for the context menu, pinches; the first finger is also the pointer. The canvas has `touch-action: none` and no long-press callout, so the browser neither scrolls nor zooms the page under it. See [pointer-events.md](../pointer-events.md#touch-gestures) |
-| Keyboard | `keydown`'s `key` and modifiers: text, editing and navigation keys, F1–F12 and Ctrl/Cmd shortcuts. The browser keeps its own shortcuts (F5, Ctrl+R and so on). Menu shortcuts are Ctrl ones on every system (the build doesn't know the page runs on a Mac); select all, copy, cut and paste take Ctrl or Cmd (Meta). CI types into the site's examples with Chrome's own keys (above) |
+| Keyboard | `keydown`'s `key` and modifiers: text, editing and navigation keys, F1–F12 and Ctrl/Cmd shortcuts. The browser keeps its own shortcuts (F5, Ctrl+R and so on). The keyboard follows the host's conventions (below): in a browser on a Mac, iPhone or iPad, menu shortcuts are Command ones and read `⌘T`, as on macOS; elsewhere they're Ctrl ones. Select all, copy, cut and paste take Ctrl or Cmd (Meta) everywhere. CI types into the site's examples with Chrome's own keys (above), as on Linux and as on a Mac |
 | Input methods and dead keys | see below |
 | Accessibility | see below |
 | Dark mode and accent | see below |
@@ -194,6 +199,32 @@ no stdout). See [pointer-events.md](../pointer-events.md#testing) and
 | Permissions | `platform::permission`: the Permissions API for the camera, the microphone and the location (what it last said; it's asked once at start and followed), `Notification.permission`; asking opens a `getUserMedia` stream and stops it, or reads the position once. No settings page to open |
 | Camera | `stipple::camera`: `getUserMedia` into a hidden `<video>`, each new frame (`requestVideoFrameCallback`) drawn into a canvas and handed over as RGBA on the page's thread; torch, zoom and focus point through `applyConstraints` where the browser offers them. Needs HTTPS (or `localhost`). See [camera.md](../camera.md) |
 | Scheduled notifications | a `setTimeout` (then `setInterval`) in the page, so only while it's open; clicking one focuses the page and reports its id (`App::on_notification_tapped`). No service worker, so nothing shows once the tab is closed |
+
+### Shortcuts on a Mac
+
+A wasm module is the same on every system, so `cfg!(target_os = "macos")`
+can't tell a Mac's browser from another. `stipple.js` asks the browser
+instead, before the app starts (`stipple_apple_host`): an Apple host is one
+whose `navigator.userAgentData.platform` is `macOS` or, where the browser
+has no client hints (Safari, Firefox), whose `navigator.platform` starts
+with `Mac`, `iPhone`, `iPad` or `iPod` (an iPad asking for desktop sites
+says `MacIntel`). There the keyboard follows macOS's conventions, as a
+native macOS build does:
+
+- `Shortcut::cmd('t')` is Cmd+T and its menu label reads `⌘T`
+  (`Shortcut::matches` and `label` answer for the host); Ctrl+T is another
+  key, which reaches the app as itself;
+- Option+Left/Right move by word and Option+Backspace/Delete delete one,
+  Cmd+Left/Right go to the line's start and end, Cmd+Shift+Z redoes, and
+  Ctrl+Y isn't redo (the page leaves it, and Cmd+Y, Chrome's history, to the
+  browser);
+- the rich editor's Cmd+B, I and U format; Ctrl+B doesn't;
+- a paste (the browser's `paste` event) reaches the app as Cmd+V.
+
+`Modifiers::command()` is the host's command modifier for an app's own
+key handling (`Modifiers::COMMAND` is a constant, the build target's: `CTRL`
+on the web). Elsewhere, and with an older `stipple.js` that doesn't say,
+the conventions are Windows' and Linux's.
 
 ### Clipboard
 
@@ -449,6 +480,7 @@ The module exports:
 | `stipple_ime(kind, ptr, len)` | composition: 0 the preedit, 1 committed text |
 | `stipple_color_scheme(dark, accent)` | `prefers-color-scheme`, and the accent as `0xRRGGBB` (negative for none): before `stipple_start`, and on changes |
 | `stipple_reduced_motion(reduce)` | `prefers-reduced-motion: reduce`: before `stipple_start`, and on changes |
+| `stipple_apple_host(apple)` | whether the browser runs on a Mac, iPhone or iPad (see [Shortcuts on a Mac](#shortcuts-on-a-mac)), before `stipple_start` |
 | `stipple_focus(focused)` | focus entering and leaving the app |
 | `stipple_wake()` | the timer |
 | `stipple_frame()` | `requestAnimationFrame` |

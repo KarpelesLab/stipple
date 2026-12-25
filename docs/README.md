@@ -144,7 +144,8 @@ them (frames that change under the wheel, the table's frozen column holding
 still while it scrolls sideways, each key's modifiers, a selection typed over,
 the clipboard). Required: X11 (`xdotool`: the wheel and its sideways buttons,
 Ctrl and Shift), the web (headless Chrome's own wheel and keys through its
-DevTools input domain, Ctrl, Shift, Alt and Meta), sway (a virtual
+DevTools input domain, Ctrl, Shift, Alt and Meta, and Command, Option and
+Ctrl with the browser saying it runs on a Mac), sway (a virtual
 pointer, `zwlr_virtual_pointer_v1`: the wheel's lines, a finger's pixels and
 phases, a pointer coming back to the seat; `wtype`'s Ctrl and Shift), and
 Mutter and KWin (their remote-desktop input: Mutter's
