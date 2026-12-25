@@ -105,8 +105,9 @@ rate and the channels are the decoder's, from the first frame it decodes
 when the track opens, not the container's: HE-AAC comes out at twice its
 core's rate, and HE-AAC v2 in stereo from a mono core, which is all an
 implicitly signalled file says. AAC's priming (the encoder's first frame,
-which an MP4 edit list or Matroska puts before zero) is cut, so the sound
-starts with the picture. A track that can't be decoded doesn't stop the
+which an MP4 edit list puts before zero) is cut, so the sound starts with
+the picture; Matroska's `CodecDelay` isn't read, so there it is heard,
+a frame late (64 ms at 16 kHz). A track that can't be decoded doesn't stop the
 video: it plays silently, and `Video::sound()` says why
 (`VideoSound::Silent { reason }`; `Plays { codec }` when it plays, `None`
 without a track).

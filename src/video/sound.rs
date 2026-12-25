@@ -227,10 +227,10 @@ pub(super) struct TrackStream {
     first: Option<Packet>,
     /// The first samples, decoded at the open to learn the rate.
     ready: Option<Vec<f32>>,
-    /// A first packet before zero (an MP4 edit list's, a Matroska
-    /// block's) holds the encoder's priming, which is cut. Only AAC's: an
-    /// Opus decoder drops its header's pre-skip itself, and the others are
-    /// taken from zero as they were before.
+    /// A first packet before zero (as an MP4 edit list puts it) holds the
+    /// encoder's priming, which is cut. Only AAC's: an Opus decoder drops
+    /// its header's pre-skip itself, and the others are taken from zero as
+    /// they were before.
     cut_priming: bool,
     /// Frames to drop (the packet at the seek point starts before `at`).
     skip: u64,
