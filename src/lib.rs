@@ -2669,6 +2669,13 @@ impl<S: 'static> Pane<S> {
         let Some(id) = self.focused else {
             return self.enter_spatial(&input);
         };
+        // Ctrl+Home and its kin go to the ends of text that edits; any
+        // other element takes them as Home and End.
+        let input = if self.focus_edits() {
+            input
+        } else {
+            document_as_line(input)
+        };
         // Moving about or pressing with the keys shows where the focus is.
         if matches!(
             input,
@@ -2678,6 +2685,8 @@ impl<S: 'static> Pane<S> {
                 | KeyInput::Right
                 | KeyInput::Home
                 | KeyInput::End
+                | KeyInput::DocumentStart
+                | KeyInput::DocumentEnd
                 | KeyInput::Enter
         ) || crate::core::tab_focus::activates(&input)
         {
@@ -5395,28 +5404,58 @@ fn menu_key_of(code: KeyCode, rtl: bool) -> Option<crate::widgets::menus::MenuKe
 /// Translate a platform [`KeyCode`] (plus active `modifiers`) into a core
 /// [`KeyInput`] editing command. Character input arrives via [`Event::Text`], so
 /// only editing/navigation keys map here. Shift turns caret motions into
-/// selection-extending motions; Ctrl/Cmd+A selects all; Ctrl/Cmd+Z undoes and
-/// Ctrl+Y or Ctrl/Cmd+Shift+Z redoes. The word modifier (Ctrl, or Alt on macOS
-/// and in a browser on an Apple host) makes Left/Right move by word and
-/// Backspace/Delete delete a word; there, Cmd+Left/Right go to the line's
-/// start and end, as Home and End do.
+/// selection-extending motions; Ctrl/Cmd+Z undoes and Ctrl+Y or
+/// Ctrl/Cmd+Shift+Z redoes; Ctrl+Home and Ctrl+End go to the text's start
+/// and end. The rest follows the host (see [`map_key_for`]): on Windows and
+/// Linux, Ctrl+A selects all and Ctrl moves and deletes by word; on an Apple
+/// host (macOS, iOS, a browser on a Mac, iPhone or iPad), Cmd+A selects all,
+/// Option moves and deletes by word, Cmd+arrows go to the line's and the
+/// text's ends, and Control takes Cocoa's text bindings (Ctrl+A, E, F, B, N,
+/// P, D, H and K).
 fn map_key(code: KeyCode, modifiers: Modifiers) -> Option<KeyInput> {
     map_key_for(code, modifiers, crate::platform::apple_keys())
 }
 
-/// [`map_key`] with the platform convention explicit, so both can be tested:
-/// on macOS (`mac`) the word modifier is Alt (Option) and Cmd+Left/Right
-/// are Home and End; elsewhere the word modifier is Ctrl.
+/// [`map_key`] with the platform convention explicit, so both can be tested.
+/// On an Apple host (`mac`) the word modifier is Alt (Option);
+/// Cmd+Left/Right (and Ctrl+Left/Right) are Home and End, Cmd+Up/Down the
+/// text's start and end, Cmd+Backspace deletes to the line's start; Cmd+A
+/// selects all, while Control and a letter is Cocoa's binding for it
+/// ([`cocoa_control`]). Elsewhere the word modifier is Ctrl, and Ctrl+A (or
+/// the logo key and A) selects all.
 fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInput> {
     let shift = modifiers.shift;
     let command = modifiers.ctrl || modifiers.meta;
+    if mac
+        && modifiers.ctrl
+        && !(modifiers.meta || modifiers.alt)
+        && let KeyCode::Char(c) = code
+        && let Some(input) = cocoa_control(c.to_ascii_lowercase(), shift)
+    {
+        return Some(input);
+    }
     let word = if mac { modifiers.alt } else { modifiers.ctrl };
-    let line = mac && modifiers.meta;
+    // To the line's ends: Cmd+Left/Right, and Ctrl+Left/Right (Cocoa's
+    // moveToLeftEndOfLine:), on an Apple host.
+    let line = mac && (modifiers.meta || modifiers.ctrl);
+    // To the text's ends: Cmd+Up/Down on an Apple host.
+    let doc = mac && modifiers.meta;
+    // Ctrl+A goes to the line's start on an Apple host (above).
+    let select_all = if mac { modifiers.meta } else { command };
     Some(match code {
         KeyCode::ArrowLeft if line && shift => KeyInput::SelectHome,
         KeyCode::ArrowLeft if line => KeyInput::Home,
         KeyCode::ArrowRight if line && shift => KeyInput::SelectEnd,
         KeyCode::ArrowRight if line => KeyInput::End,
+        KeyCode::ArrowUp if doc && shift => KeyInput::SelectDocumentStart,
+        KeyCode::ArrowUp if doc => KeyInput::DocumentStart,
+        KeyCode::ArrowDown if doc && shift => KeyInput::SelectDocumentEnd,
+        KeyCode::ArrowDown if doc => KeyInput::DocumentEnd,
+        KeyCode::Home if modifiers.ctrl && shift => KeyInput::SelectDocumentStart,
+        KeyCode::Home if modifiers.ctrl => KeyInput::DocumentStart,
+        KeyCode::End if modifiers.ctrl && shift => KeyInput::SelectDocumentEnd,
+        KeyCode::End if modifiers.ctrl => KeyInput::DocumentEnd,
+        KeyCode::Backspace if mac && modifiers.meta => KeyInput::DeleteToLineStart,
         KeyCode::Backspace if word => KeyInput::DeleteWordBackward,
         KeyCode::Backspace => KeyInput::Backspace,
         KeyCode::Delete if word => KeyInput::DeleteWordForward,
@@ -5437,18 +5476,10 @@ fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInpu
         KeyCode::Home => KeyInput::Home,
         KeyCode::End if shift => KeyInput::SelectEnd,
         KeyCode::End => KeyInput::End,
-        KeyCode::Char('a') | KeyCode::Char('A') if modifiers.ctrl || modifiers.meta => {
-            KeyInput::SelectAll
-        }
-        KeyCode::Char('c') | KeyCode::Char('C') if modifiers.ctrl || modifiers.meta => {
-            KeyInput::Copy
-        }
-        KeyCode::Char('x') | KeyCode::Char('X') if modifiers.ctrl || modifiers.meta => {
-            KeyInput::Cut
-        }
-        KeyCode::Char('v') | KeyCode::Char('V') if modifiers.ctrl || modifiers.meta => {
-            KeyInput::Paste
-        }
+        KeyCode::Char('a') | KeyCode::Char('A') if select_all => KeyInput::SelectAll,
+        KeyCode::Char('c') | KeyCode::Char('C') if command => KeyInput::Copy,
+        KeyCode::Char('x') | KeyCode::Char('X') if command => KeyInput::Cut,
+        KeyCode::Char('v') | KeyCode::Char('V') if command => KeyInput::Paste,
         // With Shift held the backend may report the shifted keysym ('Z').
         KeyCode::Char('z') | KeyCode::Char('Z') if command && shift => KeyInput::Redo,
         KeyCode::Char('z') | KeyCode::Char('Z') if command => KeyInput::Undo,
@@ -5457,6 +5488,47 @@ fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInpu
         KeyCode::Escape => KeyInput::Escape,
         _ => return None,
     })
+}
+
+/// Cocoa's Control bindings for text, from AppKit's `StandardKeyBinding.dict`,
+/// for Control and the letter `c` (`shift`: with Shift, which selects) on an
+/// Apple host: Ctrl+A and E to the start and end of the line
+/// (`moveToBeginningOfParagraph:`, `moveToEndOfParagraph:`), F and B a
+/// character forward and back, N and P a line down and up, D deletes forward,
+/// H back, and K to the line's end (`deleteToEndOfParagraph:`). `None` for
+/// the others (Ctrl+C, V, Z, which stay the clipboard's and undo's).
+fn cocoa_control(c: char, shift: bool) -> Option<KeyInput> {
+    Some(match (c, shift) {
+        ('a', false) => KeyInput::Home,
+        ('a', true) => KeyInput::SelectHome,
+        ('e', false) => KeyInput::End,
+        ('e', true) => KeyInput::SelectEnd,
+        ('f', false) => KeyInput::Right,
+        ('f', true) => KeyInput::SelectRight,
+        ('b', false) => KeyInput::Left,
+        ('b', true) => KeyInput::SelectLeft,
+        ('n', false) => KeyInput::Down,
+        ('n', true) => KeyInput::SelectDown,
+        ('p', false) => KeyInput::Up,
+        ('p', true) => KeyInput::SelectUp,
+        ('d', false) => KeyInput::Delete,
+        ('h', false) => KeyInput::Backspace,
+        ('k', false) => KeyInput::DeleteToLineEnd,
+        _ => return None,
+    })
+}
+
+/// What an element that doesn't edit text gets for a key that moves to the
+/// text's start or end: Home or End (a list's first or last row, a log's
+/// top or end), with Shift its selecting kin.
+fn document_as_line(input: KeyInput) -> KeyInput {
+    match input {
+        KeyInput::DocumentStart => KeyInput::Home,
+        KeyInput::DocumentEnd => KeyInput::End,
+        KeyInput::SelectDocumentStart => KeyInput::SelectHome,
+        KeyInput::SelectDocumentEnd => KeyInput::SelectEnd,
+        other => other,
+    }
 }
 
 /// The common imports for building a Stipple app.
@@ -6431,11 +6503,13 @@ mod tests {
         use crate::platform::with_apple_keys;
         let ctrl = mods(false, true, false, false);
         let alt = mods(false, false, true, false);
-        // macOS, or a browser on a Mac or an iPad: Option moves by word,
-        // Cmd+Shift+Z redoes and Ctrl+Y isn't redo.
+        // macOS, iOS, or a browser on a Mac or an iPad: Option moves by
+        // word (Ctrl+Left goes to the line's start, as Cocoa's
+        // moveToLeftEndOfLine:), Cmd+Shift+Z redoes and Ctrl+Y isn't redo.
         with_apple_keys(true, || {
             assert_eq!(map_key(KeyCode::ArrowLeft, alt), Some(KeyInput::WordLeft));
-            assert_eq!(map_key(KeyCode::ArrowLeft, ctrl), Some(KeyInput::Left));
+            assert_eq!(map_key(KeyCode::ArrowLeft, ctrl), Some(KeyInput::Home));
+            assert_eq!(map_key(KeyCode::ArrowRight, ctrl), Some(KeyInput::End));
             assert_eq!(
                 map_key(KeyCode::Backspace, alt),
                 Some(KeyInput::DeleteWordBackward)
@@ -6481,6 +6555,118 @@ mod tests {
             let cmd_shift = Modifiers::command() | Modifiers::SHIFT;
             assert_eq!(map_key(KeyCode::Char('z'), cmd_shift), Some(KeyInput::Redo));
         });
+    }
+
+    /// On an Apple host Control and a letter is Cocoa's text binding for it
+    /// (AppKit's StandardKeyBinding.dict), and Cmd+A selects all; elsewhere
+    /// Ctrl+A selects all and the other letters edit nothing (Ctrl+F is a
+    /// find, Ctrl+N a new document).
+    #[test]
+    fn control_letters_follow_cocoa_on_apple_hosts_only() {
+        let ctrl = mods(false, true, false, false);
+        let ctrl_shift = mods(true, true, false, false);
+        let key = |c, m, mac| map_key_for(KeyCode::Char(c), m, mac);
+        for (c, plain, shifted) in [
+            ('a', KeyInput::Home, Some(KeyInput::SelectHome)),
+            ('e', KeyInput::End, Some(KeyInput::SelectEnd)),
+            ('f', KeyInput::Right, Some(KeyInput::SelectRight)),
+            ('b', KeyInput::Left, Some(KeyInput::SelectLeft)),
+            ('n', KeyInput::Down, Some(KeyInput::SelectDown)),
+            ('p', KeyInput::Up, Some(KeyInput::SelectUp)),
+            ('d', KeyInput::Delete, None),
+            ('h', KeyInput::Backspace, None),
+            ('k', KeyInput::DeleteToLineEnd, None),
+        ] {
+            assert_eq!(key(c, ctrl, true), Some(plain), "Ctrl+{c} on a Mac");
+            if let Some(shifted) = shifted {
+                let upper = c.to_ascii_uppercase();
+                assert_eq!(key(upper, ctrl_shift, true), Some(shifted.clone()));
+                assert_eq!(key(c, ctrl_shift, true), Some(shifted));
+            }
+            if c != 'a' {
+                assert_eq!(key(c, ctrl, false), None, "Ctrl+{c} elsewhere");
+            }
+        }
+        // Select all: Cmd+A there, Ctrl+A (or the logo key and A) elsewhere.
+        let cmd = Modifiers::META;
+        assert_eq!(key('a', cmd, true), Some(KeyInput::SelectAll));
+        assert_eq!(key('a', ctrl, false), Some(KeyInput::SelectAll));
+        assert_eq!(key('a', ctrl_shift, false), Some(KeyInput::SelectAll));
+        assert_eq!(key('a', cmd, false), Some(KeyInput::SelectAll));
+        // Cmd and those letters are the app's menus' on a Mac (Cmd+F finds,
+        // Cmd+B is bold in the rich editor), not editing keys.
+        for c in ['e', 'f', 'b', 'n', 'p', 'd', 'h', 'k'] {
+            assert_eq!(key(c, cmd, true), None, "Cmd+{c}");
+        }
+        // The clipboard and undo stay on Control as well as Command.
+        assert_eq!(key('c', ctrl, true), Some(KeyInput::Copy));
+        assert_eq!(key('v', ctrl, true), Some(KeyInput::Paste));
+        assert_eq!(key('z', ctrl, true), Some(KeyInput::Undo));
+        // Control and Option with a letter is no binding of Cocoa's.
+        assert_eq!(key('e', mods(false, true, true, false), true), None);
+        // Through the host's answer, as the App asks.
+        use crate::platform::with_apple_keys;
+        with_apple_keys(true, || {
+            assert_eq!(map_key(KeyCode::Char('a'), ctrl), Some(KeyInput::Home));
+            assert_eq!(map_key(KeyCode::Char('a'), cmd), Some(KeyInput::SelectAll));
+        });
+        with_apple_keys(false, || {
+            assert_eq!(map_key(KeyCode::Char('a'), ctrl), Some(KeyInput::SelectAll));
+            assert_eq!(map_key(KeyCode::Char('e'), ctrl), None);
+        });
+    }
+
+    /// The text's ends: Ctrl+Home and Ctrl+End everywhere, Cmd+Up and
+    /// Cmd+Down on an Apple host; Shift selects. Cmd+Backspace deletes to
+    /// the line's start there.
+    #[test]
+    fn the_texts_ends_and_the_lines_start() {
+        let ctrl = mods(false, true, false, false);
+        let ctrl_shift = mods(true, true, false, false);
+        let cmd = Modifiers::META;
+        let cmd_shift = mods(true, false, false, true);
+        for mac in [false, true] {
+            let m = |code, md| map_key_for(code, md, mac);
+            assert_eq!(m(KeyCode::Home, ctrl), Some(KeyInput::DocumentStart));
+            assert_eq!(m(KeyCode::End, ctrl), Some(KeyInput::DocumentEnd));
+            assert_eq!(
+                m(KeyCode::Home, ctrl_shift),
+                Some(KeyInput::SelectDocumentStart)
+            );
+            assert_eq!(
+                m(KeyCode::End, ctrl_shift),
+                Some(KeyInput::SelectDocumentEnd)
+            );
+            // Plain Home and End stay the line's.
+            assert_eq!(m(KeyCode::Home, Modifiers::NONE), Some(KeyInput::Home));
+            assert_eq!(m(KeyCode::End, Modifiers::SHIFT), Some(KeyInput::SelectEnd));
+        }
+        let mac = |code, md| map_key_for(code, md, true);
+        let pc = |code, md| map_key_for(code, md, false);
+        assert_eq!(mac(KeyCode::ArrowUp, cmd), Some(KeyInput::DocumentStart));
+        assert_eq!(mac(KeyCode::ArrowDown, cmd), Some(KeyInput::DocumentEnd));
+        assert_eq!(
+            mac(KeyCode::ArrowUp, cmd_shift),
+            Some(KeyInput::SelectDocumentStart)
+        );
+        assert_eq!(
+            mac(KeyCode::ArrowDown, cmd_shift),
+            Some(KeyInput::SelectDocumentEnd)
+        );
+        assert_eq!(
+            mac(KeyCode::Backspace, cmd),
+            Some(KeyInput::DeleteToLineStart)
+        );
+        // Elsewhere the logo key and an arrow is a plain motion, and with
+        // Backspace a Backspace.
+        assert_eq!(pc(KeyCode::ArrowUp, cmd), Some(KeyInput::Up));
+        assert_eq!(
+            pc(KeyCode::ArrowDown, cmd_shift),
+            Some(KeyInput::SelectDown)
+        );
+        assert_eq!(pc(KeyCode::Backspace, cmd), Some(KeyInput::Backspace));
+        // Ctrl+Up isn't the text's start on a Mac (Cocoa scrolls a page).
+        assert_eq!(mac(KeyCode::ArrowUp, ctrl), Some(KeyInput::Up));
     }
 
     /// A 200×200 window filled by a scroll container of 20 buttons, each 50

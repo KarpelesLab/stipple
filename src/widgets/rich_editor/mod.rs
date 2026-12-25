@@ -719,6 +719,25 @@ impl RichEditor {
                 let to = self.with_nav(|b| b.word_right_of(b.caret));
                 self.delete_to(to);
             }
+            // At the line's end, the line break, as Delete there; at its
+            // start, the one before, as Backspace there (a block's start
+            // turns it into a paragraph first).
+            KeyInput::DeleteToLineEnd => {
+                let (caret, end) = self.with_nav(|b| (b.caret, b.line_end(b.caret)));
+                if self.selection().is_none() && caret == end {
+                    self.delete_forward();
+                } else {
+                    self.delete_to(end);
+                }
+            }
+            KeyInput::DeleteToLineStart => {
+                let (caret, start) = self.with_nav(|b| (b.caret, b.line_start(b.caret)));
+                if self.selection().is_none() && caret == start {
+                    self.backspace();
+                } else {
+                    self.delete_to(start);
+                }
+            }
             KeyInput::Enter => self.enter(),
             KeyInput::Undo => {
                 self.undo();
@@ -748,6 +767,10 @@ impl RichEditor {
             | KeyInput::SelectDown
             | KeyInput::SelectHome
             | KeyInput::SelectEnd
+            | KeyInput::DocumentStart
+            | KeyInput::DocumentEnd
+            | KeyInput::SelectDocumentStart
+            | KeyInput::SelectDocumentEnd
             | KeyInput::SelectAll
             | KeyInput::WordLeft
             | KeyInput::WordRight

@@ -128,6 +128,8 @@ impl TextInput {
                 | KeyInput::Delete
                 | KeyInput::DeleteWordBackward
                 | KeyInput::DeleteWordForward
+                | KeyInput::DeleteToLineEnd
+                | KeyInput::DeleteToLineStart
                 | KeyInput::Undo
                 | KeyInput::Redo
                 | KeyInput::Paste
@@ -774,6 +776,189 @@ mod tests {
         let f = field(tree).unwrap();
         assert_eq!(f.bounds.size.width, 200.0, "keeps its width");
         assert!(f.clip, "and clips the hint");
+    }
+
+    #[derive(Default)]
+    struct Keys {
+        field: TextInput,
+        area: TextInput,
+        level: f64,
+    }
+
+    /// A field, a text area and a slider (which edits no text), Tab
+    /// focusing each in turn.
+    fn keys_app() -> App<Keys> {
+        App::new(Keys::default(), |s: &Keys, cx: &mut Cx<Keys>| {
+            crate::widgets::column(vec![
+                text_field(cx, &s.field, |s| &mut s.field),
+                text_area(cx, &s.area, |s| &mut s.area),
+                crate::widgets::slider(cx, s.level, |s, v| s.level = v),
+            ])
+        })
+        .no_font()
+        .logical_size(Size::new(300.0, 400.0))
+    }
+
+    /// In a field on an Apple host (macOS, iOS, a browser on a Mac or an
+    /// iPad), Control and a letter is Cocoa's binding, and Cmd+A selects
+    /// all; elsewhere Ctrl+A selects all and Ctrl+E, H, K edit nothing.
+    #[test]
+    fn a_fields_control_letters_follow_the_host() {
+        use crate::platform::{KeyCode, Modifiers};
+        let ctrl = Modifiers::CTRL;
+        let key = |app: &mut App<Keys>, c, m| app.press_key_code(KeyCode::Char(c), m);
+        crate::platform::with_apple_keys(true, || {
+            let mut app = keys_app();
+            app.render_once();
+            assert!(app.focus_next());
+            app.type_text("bc");
+            // Ctrl+A to the line's start, Ctrl+E to its end.
+            assert!(key(&mut app, 'a', ctrl));
+            app.type_text("a");
+            assert!(key(&mut app, 'e', ctrl));
+            app.type_text("d");
+            assert_eq!(app.state().field.text(), "abcd");
+            // Ctrl+B back over d, Ctrl+H deletes c, Ctrl+D deletes d.
+            key(&mut app, 'b', ctrl);
+            key(&mut app, 'h', ctrl);
+            assert_eq!(app.state().field.text(), "abd");
+            key(&mut app, 'd', ctrl);
+            assert_eq!(app.state().field.text(), "ab");
+            // Ctrl+B, Ctrl+K deletes to the end; Ctrl+F at the end stays.
+            key(&mut app, 'b', ctrl);
+            key(&mut app, 'k', ctrl);
+            assert_eq!(app.state().field.text(), "a");
+            key(&mut app, 'f', ctrl);
+            app.type_text("b");
+            assert_eq!(app.state().field.text(), "ab");
+            // Ctrl+Shift+A selects to the start, which typing replaces.
+            key(&mut app, 'A', ctrl | Modifiers::SHIFT);
+            app.type_text("x");
+            assert_eq!(app.state().field.text(), "x");
+            // Cmd+A selects all.
+            key(&mut app, 'a', Modifiers::META);
+            app.type_text("y");
+            assert_eq!(app.state().field.text(), "y");
+        });
+        crate::platform::with_apple_keys(false, || {
+            let mut app = keys_app();
+            app.render_once();
+            assert!(app.focus_next());
+            app.type_text("bc");
+            // Ctrl+A selects all, which typing replaces.
+            assert!(key(&mut app, 'a', ctrl));
+            app.type_text("a");
+            assert_eq!(app.state().field.text(), "a");
+            // Ctrl+E, H and K edit nothing here (they're often the app's).
+            for c in ['e', 'h', 'k', 'd', 'b'] {
+                assert!(!key(&mut app, c, ctrl), "Ctrl+{c}");
+            }
+            app.type_text("b");
+            assert_eq!(app.state().field.text(), "ab");
+        });
+    }
+
+    /// The text's start and end in a text area: Cmd+Up and Cmd+Down on an
+    /// Apple host, Ctrl+Home and Ctrl+End everywhere, with Shift selecting.
+    /// An element that edits no text (a slider) takes them as Home and End.
+    #[test]
+    fn the_texts_ends_in_a_text_area_and_home_and_end_elsewhere() {
+        use crate::platform::{KeyCode, Modifiers};
+        let (ctrl, cmd, shift) = (Modifiers::CTRL, Modifiers::META, Modifiers::SHIFT);
+        let arrows = [(KeyCode::ArrowUp, cmd), (KeyCode::ArrowDown, cmd)];
+        let home_end = [(KeyCode::Home, ctrl), (KeyCode::End, ctrl)];
+        for (apple, [start, end]) in [(true, arrows), (true, home_end), (false, home_end)] {
+            crate::platform::with_apple_keys(apple, || {
+                let mut app = keys_app();
+                app.render_once();
+                app.focus_next();
+                app.focus_next();
+                app.type_text("ab");
+                app.press_key(KeyInput::Enter);
+                app.type_text("cd");
+                let text = |app: &App<Keys>| app.state().area.text().to_string();
+                assert!(app.press_key_code(start.0, start.1));
+                app.type_text("X");
+                assert_eq!(text(&app), "Xab\ncd", "{start:?}");
+                assert!(app.press_key_code(end.0, end.1));
+                app.type_text("Y");
+                assert_eq!(text(&app), "Xab\ncdY", "{end:?}");
+                // With Shift: back to the start, selected; typing replaces.
+                app.press_key_code(KeyCode::ArrowLeft, Modifiers::NONE);
+                assert!(app.press_key_code(start.0, start.1 | shift));
+                app.type_text("Z");
+                assert_eq!(text(&app), "ZY");
+                // A slider: to its ends.
+                app.focus_next();
+                assert!(app.press_key_code(end.0, end.1));
+                assert_eq!(app.state().level, 1.0, "{end:?} on a slider");
+                assert!(app.press_key_code(start.0, start.1));
+                assert_eq!(app.state().level, 0.0, "{start:?} on a slider");
+            });
+        }
+    }
+
+    /// Ctrl+K and Cmd+Backspace on an Apple host, in a text area: to the
+    /// line's end or start, and at the line's end or start, the line break.
+    #[test]
+    fn deleting_to_a_lines_ends_joins_lines_at_them() {
+        use crate::platform::{KeyCode, Modifiers};
+        crate::platform::with_apple_keys(true, || {
+            let mut app = keys_app();
+            app.render_once();
+            app.focus_next();
+            app.focus_next();
+            app.type_text("ab");
+            app.press_key(KeyInput::Enter);
+            app.type_text("cd");
+            let text = |app: &App<Keys>| app.state().area.text().to_string();
+            let ctrl_k =
+                |app: &mut App<Keys>| app.press_key_code(KeyCode::Char('k'), Modifiers::CTRL);
+            // At "a|b": Ctrl+K deletes b, then joins "cd" to the line.
+            app.press_key_code(KeyCode::ArrowUp, Modifiers::META);
+            app.press_key_code(KeyCode::ArrowRight, Modifiers::NONE);
+            assert!(ctrl_k(&mut app));
+            assert_eq!(text(&app), "a\ncd");
+            assert!(ctrl_k(&mut app));
+            assert_eq!(text(&app), "acd");
+            // Cmd+Backspace at "ac|d" deletes "ac"; again at the start of
+            // the second line, the line break before it.
+            app.press_key_code(KeyCode::ArrowRight, Modifiers::NONE);
+            assert!(app.press_key_code(KeyCode::Backspace, Modifiers::META));
+            assert_eq!(text(&app), "d");
+            app.press_key_code(KeyCode::ArrowUp, Modifiers::META);
+            app.type_text("x");
+            app.press_key(KeyInput::Enter);
+            assert_eq!(text(&app), "x\nd");
+            assert!(app.press_key_code(KeyCode::Backspace, Modifiers::META));
+            assert_eq!(text(&app), "xd");
+            // One undo step each.
+            app.press_key_code(KeyCode::Char('z'), Modifiers::META);
+            assert_eq!(text(&app), "x\nd");
+        });
+        // Off Apple hosts Cmd+Backspace is a Backspace (the logo key).
+        crate::platform::with_apple_keys(false, || {
+            let mut app = keys_app();
+            app.render_once();
+            app.focus_next();
+            app.focus_next();
+            app.type_text("ab");
+            assert!(app.press_key_code(KeyCode::Backspace, Modifiers::META));
+            assert_eq!(app.state().area.text(), "a");
+        });
+    }
+
+    /// A read-only field moves to the text's ends but deletes nothing.
+    #[test]
+    fn a_read_only_field_deletes_nothing_to_a_lines_ends() {
+        let mut t = TextInput::from_text("ab\ncd");
+        t.set_read_only(true);
+        assert!(!t.apply(&KeyInput::DeleteToLineStart));
+        t.apply(&KeyInput::DocumentStart);
+        assert!(!t.apply(&KeyInput::DeleteToLineEnd));
+        assert_eq!((t.text(), t.buffer().caret()), ("ab\ncd", 0));
+        t.apply(&KeyInput::SelectDocumentEnd);
+        assert_eq!(t.buffer().selection(), Some((0, 5)));
     }
 
     #[test]

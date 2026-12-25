@@ -1186,6 +1186,60 @@ impl EditBuffer {
         self.seal();
     }
 
+    /// Move the caret to the start of the text, clearing the selection
+    /// (Ctrl+Home; Cmd+Up on macOS).
+    pub fn document_start(&mut self) {
+        self.caret = 0;
+        self.anchor = None;
+        self.seal();
+    }
+
+    /// Move the caret to the end of the text, clearing the selection
+    /// (Ctrl+End; Cmd+Down on macOS).
+    pub fn document_end(&mut self) {
+        self.caret = self.text.len();
+        self.anchor = None;
+        self.seal();
+    }
+
+    /// Extend the selection to the start of the text.
+    pub fn select_document_start(&mut self) {
+        self.extend(|b| b.caret = 0);
+    }
+
+    /// Extend the selection to the end of the text.
+    pub fn select_document_end(&mut self) {
+        self.extend(|b| b.caret = b.text.len());
+    }
+
+    /// Delete the selection, or from the caret to the end of its line; at
+    /// the line's end, the line break, joining the next line (Ctrl+K on
+    /// macOS, as Cocoa's `deleteToEndOfParagraph:`).
+    pub fn delete_to_line_end(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let end = match self.line_end(self.caret) {
+            end if end == self.caret => self.next_boundary(end).unwrap_or(end),
+            end => end,
+        };
+        self.replace(self.caret..end, "", EditKind::Other);
+    }
+
+    /// Delete the selection, or from the start of the caret's line to the
+    /// caret; at the line's start, the line break before it, joining the
+    /// line to the one above (Cmd+Backspace on macOS).
+    pub fn delete_to_line_start(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
+        let start = match self.line_start(self.caret) {
+            start if start == self.caret => self.prev_boundary(start).unwrap_or(start),
+            start => start,
+        };
+        self.replace(start..self.caret, "", EditKind::Other);
+    }
+
     /// Byte index of the start of the line containing `byte` (after the
     /// preceding `\n`, or 0).
     fn line_start(&self, byte: usize) -> usize {
@@ -1338,6 +1392,12 @@ impl EditBuffer {
             KeyInput::SelectWordRight => self.select_word_right(),
             KeyInput::DeleteWordBackward => self.delete_word_backward(),
             KeyInput::DeleteWordForward => self.delete_word_forward(),
+            KeyInput::DocumentStart => self.document_start(),
+            KeyInput::DocumentEnd => self.document_end(),
+            KeyInput::SelectDocumentStart => self.select_document_start(),
+            KeyInput::SelectDocumentEnd => self.select_document_end(),
+            KeyInput::DeleteToLineEnd => self.delete_to_line_end(),
+            KeyInput::DeleteToLineStart => self.delete_to_line_start(),
             KeyInput::SelectWord => self.select_word(),
             KeyInput::SelectLine => self.select_line(),
             KeyInput::Undo => {

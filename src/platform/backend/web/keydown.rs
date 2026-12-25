@@ -36,14 +36,22 @@ pub(crate) fn key_down(code: KeyCode, modifiers: Modifiers, apple: bool) -> Opti
         KeyCode::Space if !command => Some(" ".to_string()),
         _ => None,
     };
+    // Cocoa's Control bindings, which an Apple host's text editing follows
+    // (Ctrl+A and E to the line's ends, K deletes to its end…).
+    let cocoa = apple && modifiers.ctrl && !(modifiers.meta || modifiers.alt);
     let prevent = match shortcut {
         // Text the app types (AltGr's) mustn't type into the page's
         // textarea as well, whose `input` event would type it again.
         _ if text.is_some() => true,
         // Select all and undo (with Shift, redo) are Stipple's. Ctrl+Y is
         // redo off Apple hosts; on a Mac it isn't (Cmd+Y opens Chrome's
-        // history), so it stays the browser's.
-        Some(c) => matches!(c, 'a' | 'z') || (c == 'y' && !apple),
+        // history), so it stays the browser's. On a Mac, Control and a
+        // letter Cocoa binds edits the app's text, not the textarea's.
+        Some(c) => {
+            matches!(c, 'a' | 'z')
+                || (c == 'y' && !apple)
+                || (cocoa && matches!(c, 'b' | 'd' | 'e' | 'f' | 'h' | 'k' | 'n' | 'p'))
+        }
         None => !matches!(
             code,
             KeyCode::F1
@@ -109,6 +117,26 @@ mod tests {
         assert_eq!(down('y', ctrl, false), kept(None));
         assert_eq!(down('y', ctrl, true), left(None));
         assert_eq!(down('y', cmd, true), left(None));
+    }
+
+    #[test]
+    fn cocoas_control_keys_are_the_apps_on_apple_hosts_only() {
+        let ctrl = Modifiers::CTRL;
+        for c in ['a', 'b', 'd', 'e', 'f', 'h', 'k', 'n', 'p'] {
+            assert_eq!(down(c, ctrl, true), kept(None), "Ctrl+{c} on a Mac");
+            assert_eq!(
+                down(c.to_ascii_uppercase(), ctrl | Modifiers::SHIFT, true),
+                kept(None)
+            );
+        }
+        // Elsewhere the browser's (find, a new window, print, history…),
+        // as Cmd and those letters are on a Mac.
+        for c in ['b', 'd', 'e', 'f', 'h', 'k', 'n', 'p'] {
+            assert_eq!(down(c, ctrl, false), left(None), "Ctrl+{c} off a Mac");
+            assert_eq!(down(c, Modifiers::META, true), left(None), "Cmd+{c}");
+        }
+        // Control and a letter Cocoa doesn't bind stays the browser's.
+        assert_eq!(down('t', ctrl, true), left(None));
     }
 
     #[test]

@@ -1335,3 +1335,53 @@ fn the_format_keys_take_the_hosts_command_modifier() {
     });
     assert_eq!(key('b', Modifiers::META | Modifiers::ALT), None);
 }
+
+/// The text's ends (Ctrl+Home and Ctrl+End; Cmd+Up and Cmd+Down on an Apple
+/// host) and deleting to a line's ends (Ctrl+K, Cmd+Backspace there), which
+/// at a line's end or start take the line break, as Delete and Backspace
+/// would there.
+#[test]
+fn the_texts_ends_and_deleting_to_a_lines_ends() {
+    let mut ed = RichEditor::from_markdown("# Title\n\nbody text");
+    ed.apply(&KeyInput::DocumentStart);
+    assert_eq!(ed.caret(), 0);
+    ed.apply(&KeyInput::SelectDocumentEnd);
+    assert_eq!(ed.selection(), Some((0, ed.document().text.len())));
+    ed.apply(&KeyInput::DocumentEnd);
+    assert_eq!(
+        (ed.caret(), ed.selection()),
+        (ed.document().text.len(), None)
+    );
+    ed.apply(&KeyInput::SelectDocumentStart);
+    assert_eq!(ed.selection(), Some((0, ed.document().text.len())));
+    // Cmd+Backspace in "body| text" deletes "body".
+    ed.select(10, 10);
+    assert!(ed.apply(&KeyInput::DeleteToLineStart));
+    assert_eq!(ed.plain_text(), "Title\n text");
+    // At the paragraph's start, the line break: it joins the heading.
+    assert!(ed.apply(&KeyInput::DeleteToLineStart));
+    assert_eq!(ed.to_markdown(), "# Title text\n");
+    // Ctrl+K in "Ti|tle text" deletes the rest; at the end, nothing more.
+    ed.select(2, 2);
+    assert!(ed.apply(&KeyInput::DeleteToLineEnd));
+    assert_eq!(ed.to_markdown(), "# Ti\n");
+    assert!(!ed.apply(&KeyInput::DeleteToLineEnd));
+    // At a line's end with a line after it, Ctrl+K joins that line.
+    let mut ed = RichEditor::from_markdown("one\n\ntwo");
+    ed.select(3, 3);
+    assert!(ed.apply(&KeyInput::DeleteToLineEnd));
+    assert_eq!(ed.plain_text(), "onetwo");
+    // At a list item's start, Cmd+Backspace outdents it first, as
+    // Backspace does.
+    let mut ed = RichEditor::from_markdown("first\n\n- item");
+    ed.apply(&KeyInput::Home);
+    ed.apply(&KeyInput::DeleteToLineStart);
+    assert_eq!(ed.block_kind(), BlockKind::Paragraph);
+    assert_eq!(ed.plain_text(), "first\nitem");
+    // A selection goes whole, as one undo step.
+    ed.select(1, 8);
+    assert!(ed.apply(&KeyInput::DeleteToLineEnd));
+    assert_eq!(ed.plain_text(), "fem");
+    ed.apply(&KeyInput::Undo);
+    assert_eq!(ed.plain_text(), "first\nitem");
+}

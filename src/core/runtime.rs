@@ -434,6 +434,28 @@ pub enum KeyInput {
     /// Delete the selection, or forward to the next word end
     /// (Ctrl+Delete; Alt+Delete on macOS).
     DeleteWordForward,
+    /// Move the caret to the start of the text (Ctrl+Home; Cmd+Up on
+    /// macOS). An element that doesn't edit text gets
+    /// [`Home`](KeyInput::Home) for it.
+    DocumentStart,
+    /// Move the caret to the end of the text (Ctrl+End; Cmd+Down on macOS).
+    /// An element that doesn't edit text gets [`End`](KeyInput::End).
+    DocumentEnd,
+    /// Extend the selection to the start of the text (with Shift). An
+    /// element that doesn't edit text gets
+    /// [`SelectHome`](KeyInput::SelectHome).
+    SelectDocumentStart,
+    /// Extend the selection to the end of the text (with Shift). An element
+    /// that doesn't edit text gets [`SelectEnd`](KeyInput::SelectEnd).
+    SelectDocumentEnd,
+    /// Delete the selection, or from the caret to the end of its line; at
+    /// the line's end, the line break (Ctrl+K on macOS, Cocoa's
+    /// `deleteToEndOfParagraph:`).
+    DeleteToLineEnd,
+    /// Delete the selection, or from the start of the caret's line to the
+    /// caret; at the line's start, the line break before it (Cmd+Backspace
+    /// on macOS).
+    DeleteToLineStart,
     /// Select the word (or run of punctuation / spaces) at the caret, as a
     /// double-click does.
     SelectWord,
