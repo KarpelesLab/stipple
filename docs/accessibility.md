@@ -100,9 +100,9 @@ element reaches nothing.
 **Changes are paired by identity too.** UIA's property and structure
 events, NSAccessibility's notifications and AT-SPI's events compare each
 node with the node of its identity under the same parent: a row arriving
-above others changes its list's children (UIA's `ChildrenInvalidated`,
-AT-SPI's `children-changed:add` at its index), and nothing of the rows it
-moved down; focus that stays on a node that moved isn't announced as
+above others changes its list's children (UIA's `ChildrenInvalidated` on
+the list and a `ChildAdded` from the row, AT-SPI's `children-changed:add`
+at its index), and nothing of the rows it moved down; focus that stays on a node that moved isn't announced as
 moving, nor a scroll or a slider's value as another node's.
 
 `src/a11y_identity_tests.rs` checks it through an `App`: identities stay
@@ -665,9 +665,12 @@ the scroll math and the events a swap plans are worked out without COM in
 A tree swap raises, besides the focus change, property-changed events
 (Name, Value, ToggleState, ExpandCollapseState, SelectionItemIsSelected,
 the scroll percentages, RangeValue.Value), `TextChanged` and
-`TextSelectionChanged` on what has the Text pattern, a `ChildrenInvalidated`
-structure change where
-children came or went, `ElementSelected` for a newly selected item, and
+`TextSelectionChanged` on what has the Text pattern, structure changes
+where children came or went (`ChildrenInvalidated` on their container, a
+`ChildAdded` raised by each child that came in, and a `ChildRemoved` on the
+container naming each that went by its runtime id; more than three at once
+are one `ChildrenBulkAdded` or `ChildrenBulkRemoved` on the container),
+`ElementSelected` for a newly selected item, and
 `UiaRaiseNotificationEvent` for each toast that appeared (looked up at run
 time: Windows 10 1709 and later), which Narrator and NVDA read out. Pattern
 actions reach the window as events queued for it (`queue_a11y_events`),
@@ -711,7 +714,13 @@ its Text read (the document range, the selection); "Remember" is toggled
 the list's Pane goes to 100% with `SetScrollPercent` (logged) and ScrollItem
 brings "Row 0" back; the strip pages with `Scroll`; and invoking "Row 2"
 raises a toast, which must appear in the tree with a structure-changed
-event. .NET's client has no API for UIA's notification event, so that one
+event (the check logs which kinds came). The toast's layer comes in beside
+the window's content, which goes a level down under a new node; the
+window's live controls keep their ids, so no child window comes or goes,
+and the event is the provider's own: the `ChildAdded`s of the layer and of
+the content's new node, raised from inside the window (a structure change
+raised by the root alone, the window's own element, wasn't seen reaching
+the client). .NET's client has no API for UIA's notification event, so that one
 is left to NVDA. It passes on the runner and is required.
 
 **NVDA** (`screen-reader-windows`): `.github/scripts/nvda-windows.ps1`
@@ -763,8 +772,8 @@ patterns in-process).
 
 Not covered: alignment and the other paragraph attributes, glyph-accurate
 character boxes, `RangeFromChild`; no Window pattern; Grid and Table on
-tables only (not trees or lists); `CanSelectMultiple` is always false; the root's `ChildrenInvalidated`
-carries the tree's runtime id, not the window's. The patterns and events
+tables only (not trees or lists); `CanSelectMultiple` is always false; a
+reorder is a `ChildrenInvalidated`, not `ChildrenReordered`. The patterns and events
 are build- and clippy-checked for Windows and their logic unit-tested on
 every host, and run on the Windows runner in CI (required). Narrator and JAWS aren't tried.
 
