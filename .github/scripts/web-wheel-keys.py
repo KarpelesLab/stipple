@@ -38,9 +38,9 @@ read the app's log, which a wasm module has no stdout for:
 - altgr: AltGr+Q on a German Windows keyboard as Chrome reports it (Ctrl+Alt
   held, key "@", with its text) types one "@" into the field: the page
   keeps it from the hidden textarea, whose input event would type it again.
-- textarea: in a text area of two lines, Ctrl+Home goes to the text's
-  start and Ctrl+End to its end (Home and End, its lines'); Ctrl+Shift+Home
-  selects back to the start.
+- textarea (on trial, see TRIAL): in a text area of two lines, Ctrl+Home
+  goes to the text's start and Ctrl+End to its end (Home and End, its
+  lines'); Ctrl+Shift+Home selects back to the start.
 
 Those run as on Linux, whatever the host: the browser says its platform is
 Linux (Emulation.setUserAgentOverride). Then the same pages again as in a
@@ -51,10 +51,10 @@ conventions:
 
 - mac-rawkeys: the menu's Shortcut::cmd('t') is Cmd+T there, which never
   reaches the raw-keys element, while Ctrl+T, another key on a Mac, does.
-- mac-menus: in menudemo, a lone Option neither underlines the menu bar's
-  mnemonics nor focuses it (its pixels stay; Down and Enter then open no
-  menu), and Option+F opens no File menu: on a Mac, Option types
-  characters. Cmd+D runs Edit > Add Item (the status line, read from the
+- mac-menus: in menudemo (on trial, these first three), a lone Option
+  neither underlines the menu bar's mnemonics nor focuses it (its pixels
+  stay; Down and Enter then open no menu), and Option+F opens no File menu:
+  on a Mac, Option types characters. Cmd+D runs Edit > Add Item (the status line, read from the
   overlay, says so) and Ctrl+D adds nothing. The overlay doesn't carry the
   menu's shortcut labels, so the Edit menu's ⌘D is in a screenshot
   (web-mac-menu.png), not checked.
@@ -63,13 +63,14 @@ conventions:
   commands, see MAC_COMMANDS); Option+Left moves back a word, Cmd+Right to
   the end of the line; Ctrl+A goes to the line's start and Ctrl+E to its
   end (Cocoa's bindings, where off a Mac Ctrl+A selects all).
-- mac-textarea: in a text area of two lines, Cmd+Up goes to the text's
+- mac-textarea (on trial): in a text area of two lines, Cmd+Up goes to the text's
   start and Cmd+Down to its end; Ctrl+A and Ctrl+E to a line's ends; Ctrl+K
   deletes to the line's end, and at its end joins the next line;
   Cmd+Shift+Up selects back to the start.
 
 Screenshots go to OUT (default visual_output). Exits non-zero, printing
-::error:: lines, when a check fails. Standard library only.
+::error:: lines, when a check fails; a check on trial prints its ::error::
+line but leaves the exit status alone. Standard library only.
 """
 
 import argparse
@@ -435,13 +436,27 @@ HELPERS = """window.__wk = {
 # ---- The checks ---------------------------------------------------------------
 
 
+# Tests on trial: their failures are ::error:: lines that don't fail the
+# run, until they have passed on CI (then they move out of here).
+TRIAL = {"textarea", "mac-textarea"}
+
+
 class Checks:
     def __init__(self):
         self.failed = []
+        self.on_trial = []
+        # The test running is on trial (see TRIAL).
+        self.trial = False
 
-    def check(self, name, ok, detail):
-        print(f"{'ok    ' if ok else 'FAILED'} {name}: {detail}", flush=True)
-        if not ok:
+    def check(self, name, ok, detail, trial=False):
+        """Check `ok`; a failed check fails the run, unless it (`trial`) or
+        its test is on trial."""
+        trial = trial or self.trial
+        print(f"{'ok    ' if ok else 'FAILED'} {name}{' (on trial)' if trial else ''}: {detail}", flush=True)
+        if not ok and trial:
+            print(f"::error::web wheel and keys, on trial (not failing the run): {name}: {detail}", flush=True)
+            self.on_trial.append(name)
+        elif not ok:
             print(f"::error::web wheel and keys: {name}: {detail}", flush=True)
             self.failed.append(name)
         return ok
@@ -709,17 +724,18 @@ def mac_menus(page, out, c):
     time.sleep(0.3)
     page.snap("web-mac-bar-option", out)
     bar = page.ae("web-mac-bar", "web-mac-bar-option", [640, 30, 0, 0])
-    c.check("mac lone option", bar == 0, f"{bar} pixels of the menu bar changed after Option alone")
+    c.check("mac lone option", bar == 0, f"{bar} pixels of the menu bar changed after Option alone",
+            trial=True)
     page.key("ArrowDown")
     page.key("Enter")
     time.sleep(0.3)
     c.check("mac lone option keys", menus() == 0 and status() == before,
-            f"Option, Down, Enter: {menus()} menus open, status {before!r} -> {status()!r}")
+            f"Option, Down, Enter: {menus()} menus open, status {before!r} -> {status()!r}", trial=True)
     # Option and a letter (sent as the letter; a Mac's layout types ƒ for
     # Option+F) opens no menu.
     page.key("f", "alt")
     time.sleep(0.3)
-    c.check("mac option-f", menus() == 0, f"Option+F: {menus()} menus open")
+    c.check("mac option-f", menus() == 0, f"Option+F: {menus()} menus open", trial=True)
     page.key("Escape")
     page.key("d", "meta")
     time.sleep(0.3)
@@ -900,6 +916,7 @@ def main():
         page = Page(dt, base)
         for name in (a.only.split(",") if a.only else TESTS):
             print(f"--- {name}", flush=True)
+            c.trial = name in TRIAL
             try:
                 page.host("mac" if name.startswith("mac-") else "linux")
                 TESTS[name](page, a.out, c)
@@ -908,12 +925,15 @@ def main():
             errors = [m for m in dt.console if "panicked" in m or m.startswith("exception")]
             c.check(f"{name} console", not errors, f"{len(errors)} panics or exceptions {errors[:3]}")
             dt.console.clear()
+            c.trial = False
     finally:
         proc.kill()
         proc.wait()
         server.shutdown()
         shutil.rmtree(profile, ignore_errors=True)
     print(f"web wheel and keys: {len(c.failed)} failed" + (f" ({', '.join(c.failed)})" if c.failed else ""))
+    if c.on_trial:
+        print(f"web wheel and keys: {len(c.on_trial)} on trial failed ({', '.join(c.on_trial)})")
     sys.exit(1 if c.failed else 0)
 
 

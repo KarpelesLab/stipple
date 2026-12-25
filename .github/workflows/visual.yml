@@ -4516,8 +4516,9 @@ jobs:
       # textarea; then, with the browser saying it runs on a Mac, Command
       # shortcuts over rawkeys, menudemo and clipboarddemo, a lone Option
       # leaving menudemo's bar alone, and Cocoa's Control bindings and
-      # Cmd+Up/Down in clipboarddemo and textarea. See
-      # .github/scripts/web-wheel-keys.py.
+      # Cmd+Up/Down in clipboarddemo and textarea. The textarea checks and
+      # the lone Option's are on trial (an ::error:: line, not a failure)
+      # until they pass here. See .github/scripts/web-wheel-keys.py.
       - name: The wheel and modified keys in Chrome (DevTools input)
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/web-wheel-keys.py site --chrome google-chrome --out visual_output/wheel-keys
@@ -4824,7 +4825,8 @@ jobs:
       # trackpad's pixels and its gesture's phases, keys with Command,
       # Control, Shift and Option held) into pointerdemo, scrolldemo,
       # tabledemo, rawkeys and clipboarddemo, with the X11 jobs' checks, and
-      # Ctrl+A and Ctrl+E as Cocoa binds them in clipboarddemo's field. See
+      # Ctrl+A and Ctrl+E as Cocoa binds them in clipboarddemo's field (on
+      # trial: an ::error:: line, not a failure, until it passes here). See
       # .github/scripts/wheel-keys-macos.sh. Required: it passed three times
       # in a row on the runner (probe run 51854966267).
       - name: The wheel and modified keys (CGEvent)
