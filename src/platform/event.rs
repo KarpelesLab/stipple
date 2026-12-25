@@ -244,6 +244,21 @@ pub enum KeyCode {
     ScrollLock,
     PrintScreen,
     Pause,
+    /// The Play/Pause media key. With a
+    /// [`MediaSession`](crate::platform::MediaSession), the media keys go to
+    /// it instead, as [`MediaCommand`](crate::platform::MediaCommand)s, where
+    /// the system routes them (see `docs/media-session.md`).
+    MediaPlayPause,
+    /// The Play media key (a remote's or a Bluetooth headset's).
+    MediaPlay,
+    /// The Pause media key (a remote's or a Bluetooth headset's).
+    MediaPause,
+    /// The Stop media key.
+    MediaStop,
+    /// The Next Track media key.
+    MediaTrackNext,
+    /// The Previous Track media key.
+    MediaTrackPrevious,
     /// A printable character key, identified by its base character.
     Char(char),
     /// Anything not yet mapped, carrying the backend's raw scancode.

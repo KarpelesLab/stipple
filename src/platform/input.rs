@@ -111,6 +111,10 @@ pub(crate) fn win32_vk(vk: usize) -> Option<KeyCode> {
         0x79 => KeyCode::F10,
         0x7A => KeyCode::F11,
         0x7B => KeyCode::F12,
+        0xB0 => KeyCode::MediaTrackNext,     // VK_MEDIA_NEXT_TRACK
+        0xB1 => KeyCode::MediaTrackPrevious, // VK_MEDIA_PREV_TRACK
+        0xB2 => KeyCode::MediaStop,          // VK_MEDIA_STOP
+        0xB3 => KeyCode::MediaPlayPause,     // VK_MEDIA_PLAY_PAUSE
         _ => return None,
     })
 }
@@ -375,6 +379,12 @@ pub(crate) fn web_key(key: &str) -> Option<KeyCode> {
         "F10" => KeyCode::F10,
         "F11" => KeyCode::F11,
         "F12" => KeyCode::F12,
+        "MediaPlayPause" => KeyCode::MediaPlayPause,
+        "MediaPlay" => KeyCode::MediaPlay,
+        "MediaPause" => KeyCode::MediaPause,
+        "MediaStop" => KeyCode::MediaStop,
+        "MediaTrackNext" | "MediaNextTrack" => KeyCode::MediaTrackNext,
+        "MediaTrackPrevious" | "MediaPreviousTrack" => KeyCode::MediaTrackPrevious,
         _ => {
             let mut chars = key.chars();
             match (chars.next(), chars.next()) {
@@ -519,6 +529,12 @@ pub(crate) fn android_keycode(kc: i32) -> Option<KeyCode> {
         122 => KeyCode::Home,   // AKEYCODE_MOVE_HOME
         123 => KeyCode::End,
         124 => KeyCode::Insert,
+        85 => KeyCode::MediaPlayPause, // AKEYCODE_MEDIA_PLAY_PAUSE
+        86 => KeyCode::MediaStop,
+        87 => KeyCode::MediaTrackNext,
+        88 => KeyCode::MediaTrackPrevious,
+        126 => KeyCode::MediaPlay,
+        127 => KeyCode::MediaPause,
         // AKEYCODE_F1 … AKEYCODE_F12 are consecutive.
         131..=142 => ANDROID_FUNCTION_KEYS[(kc - 131) as usize],
         _ => return None,
@@ -769,6 +785,12 @@ pub(crate) fn hid_named(usage: u16) -> Option<KeyCode> {
         0xe1 | 0xe5 => KeyCode::Shift,
         0xe2 | 0xe6 => KeyCode::Alt,
         0xe3 | 0xe7 => KeyCode::Meta,
+        0x0cb0 => KeyCode::MediaPlay,
+        0x0cb1 => KeyCode::MediaPause,
+        0x0cb5 => KeyCode::MediaTrackNext,
+        0x0cb6 => KeyCode::MediaTrackPrevious,
+        0x0cb7 => KeyCode::MediaStop,
+        0x0ccd => KeyCode::MediaPlayPause,
         _ => return None,
     })
 }

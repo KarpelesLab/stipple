@@ -16,7 +16,8 @@ use std::cell::Cell;
 /// A key's position on the keyboard, independent of the layout: a USB HID
 /// usage (page 7, "Keyboard/Keypad"), as the W3C UI Events `code` values
 /// are defined. `KeyA` is the key right of Caps Lock on any layout; on AZERTY
-/// it types `q`.
+/// it types `q`. The media keys, on HID's Consumer page (0x0C), are 0x0C00
+/// plus their usage there: `MediaPlayPause` is `PhysicalKey(0x0CCD)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PhysicalKey(pub u16);
 
@@ -431,6 +432,12 @@ impl PhysicalKey {
             126 => 0xe7,
             127 => 0x65,
             138 => 0x75,
+            163 => 0x0cb5,       // KEY_NEXTSONG
+            164 => 0x0ccd,       // KEY_PLAYPAUSE
+            165 => 0x0cb6,       // KEY_PREVIOUSSONG
+            166 => 0x0cb7,       // KEY_STOPCD
+            200 | 207 => 0x0cb0, // KEY_PLAYCD, KEY_PLAY
+            201 => 0x0cb1,       // KEY_PAUSECD
             183..=194 => 0x68 + (code - 183) as u16,
             _ => 0,
         };
@@ -456,6 +463,10 @@ impl PhysicalKey {
             (0x7b, false) => 94,
             (0x7d, false) => 124,
             (0x7e, false) => 121,
+            (0x10, true) => 165, // Previous Track
+            (0x19, true) => 163, // Next Track
+            (0x22, true) => 164, // Play/Pause
+            (0x24, true) => 166, // Stop
             (0x1c, true) => 96,
             (0x1d, true) => 97,
             (0x20, true) => 113,
@@ -753,6 +764,13 @@ const HID_NAMES: &[(u16, &str)] = &[
     (0xe5, "ShiftRight"),
     (0xe6, "AltRight"),
     (0xe7, "MetaRight"),
+    // The Consumer page's media keys (0x0C00 + their usage).
+    (0x0cb0, "MediaPlay"),
+    (0x0cb1, "MediaPause"),
+    (0x0cb5, "MediaTrackNext"),
+    (0x0cb6, "MediaTrackPrevious"),
+    (0x0cb7, "MediaStop"),
+    (0x0ccd, "MediaPlayPause"),
 ];
 
 // ---- X11 / xkb keysyms -------------------------------------------------------
@@ -816,6 +834,12 @@ pub(crate) fn keysym_logical(ks: u32) -> KeyCode {
         0xffae => KeyCode::Char('.'),
         0xffaf => KeyCode::Char('/'),
         0xffbd => KeyCode::Char('='),
+        // XF86AudioPlay (the Play/Pause key's), Stop, Prev, Next, Pause.
+        0x1008_ff14 => KeyCode::MediaPlayPause,
+        0x1008_ff15 => KeyCode::MediaStop,
+        0x1008_ff16 => KeyCode::MediaTrackPrevious,
+        0x1008_ff17 => KeyCode::MediaTrackNext,
+        0x1008_ff31 => KeyCode::MediaPause,
         _ => match crate::platform::compose::keysym_to_char(ks) {
             Some(c) => KeyCode::Char(c),
             None => KeyCode::Unidentified(ks),
@@ -895,6 +919,11 @@ pub(crate) fn keysym_named(name: &str) -> Option<u32> {
         "KP_Decimal" => 0xffae,
         "KP_Divide" => 0xffaf,
         "KP_Equal" => 0xffbd,
+        "XF86AudioPlay" => 0x1008_ff14,
+        "XF86AudioStop" => 0x1008_ff15,
+        "XF86AudioPrev" => 0x1008_ff16,
+        "XF86AudioNext" => 0x1008_ff17,
+        "XF86AudioPause" => 0x1008_ff31,
         _ => return None,
     })
 }
@@ -1020,6 +1049,45 @@ mod tests {
         assert!(!handled, "the flag doesn't carry over");
         handle_back(); // outside a delivery: no effect on the next one
         assert!(!deliver_back(|_| ControlFlow::Wait).0);
+    }
+
+    #[test]
+    fn media_keys_are_named_on_every_platform() {
+        use crate::platform::input;
+        // Physical: the Consumer page's usages, from evdev (Linux, Android)
+        // and Windows scan codes.
+        let names = [
+            (164, (0x22, true), "MediaPlayPause"),
+            (163, (0x19, true), "MediaTrackNext"),
+            (165, (0x10, true), "MediaTrackPrevious"),
+            (166, (0x24, true), "MediaStop"),
+        ];
+        for (evdev, (scan, ext), name) in names {
+            let key = PhysicalKey::from_evdev(evdev);
+            assert_eq!(key.name(), Some(name));
+            assert_eq!(PhysicalKey::from_win32_scancode(scan, ext), key, "{name}");
+            assert_eq!(PhysicalKey::from_name(name), Some(key));
+            assert_eq!(key.location(), KeyLocation::Standard);
+        }
+        assert_eq!(
+            PhysicalKey::from_name("MediaPlayPause"),
+            Some(PhysicalKey(0x0ccd))
+        );
+        // Logical: X11 keysyms (and their names in an xkb keymap), Windows
+        // virtual keys, the DOM's `key`, Android key codes, the physical key.
+        let play_pause = KeyCode::MediaPlayPause;
+        assert_eq!(keysym_logical(0x1008_ff14), play_pause);
+        assert_eq!(keysym_named("XF86AudioNext"), Some(0x1008_ff17));
+        assert_eq!(keysym_logical(0x1008_ff17), KeyCode::MediaTrackNext);
+        assert_eq!(input::win32_vk(0xB3), Some(play_pause));
+        assert_eq!(input::win32_vk(0xB1), Some(KeyCode::MediaTrackPrevious));
+        assert_eq!(input::web_key("MediaPlayPause"), Some(play_pause));
+        assert_eq!(input::web_key("MediaStop"), Some(KeyCode::MediaStop));
+        assert_eq!(input::android_keycode(85), Some(play_pause));
+        assert_eq!(input::android_keycode(126), Some(KeyCode::MediaPlay));
+        assert_eq!(input::hid_named(0x0ccd), Some(play_pause));
+        // No text: the keys type nothing.
+        assert_eq!(keysym_text(0x1008_ff14), None);
     }
 
     #[test]

@@ -2552,6 +2552,12 @@ fn keysym_to_event(ks: u32, state: ButtonState, modifiers: Modifiers) -> Option<
         // XK_Alt_L / XK_Alt_R, and XK_Meta_L / XK_Meta_R that Shift+Alt gives.
         0xffe7..=0xffea => Some(KeyCode::Alt),
         0xff67 => Some(KeyCode::ContextMenu), // XK_Menu
+        // XF86AudioPlay, Stop, Prev, Next, Pause.
+        0x1008_ff14 => Some(KeyCode::MediaPlayPause),
+        0x1008_ff15 => Some(KeyCode::MediaStop),
+        0x1008_ff16 => Some(KeyCode::MediaTrackPrevious),
+        0x1008_ff17 => Some(KeyCode::MediaTrackNext),
+        0x1008_ff31 => Some(KeyCode::MediaPause),
         _ => None,
     };
     if let Some(code) = code {

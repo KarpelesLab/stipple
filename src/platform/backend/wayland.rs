@@ -342,6 +342,12 @@ fn evdev_to_event(code: u32, pressed: bool, modifiers: Modifiers) -> Option<Even
         88 => Some(KeyCode::F12),
         56 => Some(KeyCode::Alt), // KEY_LEFTALT (right Alt is often AltGr)
         127 => Some(KeyCode::ContextMenu), // KEY_COMPOSE, the Menu key
+        163 => Some(KeyCode::MediaTrackNext), // KEY_NEXTSONG
+        164 => Some(KeyCode::MediaPlayPause), // KEY_PLAYPAUSE
+        165 => Some(KeyCode::MediaTrackPrevious), // KEY_PREVIOUSSONG
+        166 => Some(KeyCode::MediaStop), // KEY_STOPCD
+        200 => Some(KeyCode::MediaPlay), // KEY_PLAYCD
+        201 => Some(KeyCode::MediaPause), // KEY_PAUSECD
         _ => None,
     };
     if let Some(code) = key {
@@ -672,6 +678,11 @@ fn keysym_name_to_key(name: &str) -> Option<KeyCode> {
         "F12" => KeyCode::F12,
         "Alt_L" | "Alt_R" | "Meta_L" | "Meta_R" => KeyCode::Alt,
         "Menu" => KeyCode::ContextMenu,
+        "XF86AudioPlay" => KeyCode::MediaPlayPause,
+        "XF86AudioPause" => KeyCode::MediaPause,
+        "XF86AudioStop" => KeyCode::MediaStop,
+        "XF86AudioNext" => KeyCode::MediaTrackNext,
+        "XF86AudioPrev" => KeyCode::MediaTrackPrevious,
         _ => return None,
     })
 }
