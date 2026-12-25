@@ -707,8 +707,11 @@ fn key_tap(code: KeyCode, modifiers: Modifiers, win: &IosWindow) {
 
 /// `pressesBegan:withEvent:` and friends, from a hardware keyboard while the
 /// view is first responder. Keys the text system doesn't type (arrows,
-/// Home/End, Escape, Tab, F-keys, shortcuts) become [`Event::Key`]; the rest go
-/// on to UIKit, which types them through `insertText:` / `deleteBackward`.
+/// Home/End, Escape, Tab, F-keys, Ctrl and Cmd shortcuts, Option+Backspace)
+/// become [`Event::Key`], which the App reads with Apple's conventions (Cmd+A
+/// selects all, Ctrl+A goes to the line's start, Option+arrows move by
+/// word); the rest go on to UIKit, which types them through `insertText:` /
+/// `deleteBackward`.
 unsafe fn presses(this: Id, cmd: Sel, presses: Id, event: Id, state: ButtonState) {
     let win = current_window();
     let mut to_uikit = false;

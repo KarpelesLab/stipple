@@ -714,9 +714,11 @@ pub(crate) fn ios_key(usage: isize, chars: &str, modifiers: Modifiers) -> Option
         _ => return None,
     };
     // What the text system types (Return, Space, Backspace) goes through it,
-    // unless a shortcut modifier is held.
+    // unless a shortcut modifier is held. Option+Backspace deletes a word,
+    // as on macOS: a key too.
     let typed = matches!(named, KeyCode::Enter | KeyCode::Space | KeyCode::Backspace);
-    (!typed || shortcut).then_some(named)
+    let word = named == KeyCode::Backspace && modifiers.alt;
+    (!typed || shortcut || word).then_some(named)
 }
 
 // ---- Raw key events (shared) --------------------------------------------------
@@ -1012,6 +1014,17 @@ mod tests {
         assert_eq!(ios_key(0x06, "c", cmd), Some(KeyCode::Char('c')));
         assert_eq!(ios_key(0x19, "V", cmd), Some(KeyCode::Char('v')));
         assert_eq!(ios_key(0x2A, "", cmd), Some(KeyCode::Backspace));
+        // Cocoa's Control bindings (Ctrl+A to the line's start, Ctrl+H a
+        // Backspace) and Option+Backspace (a word) are keys too.
+        let ctrl = ios_modifiers(1 << 18);
+        let option = ios_modifiers(1 << 19);
+        assert!(ctrl.ctrl && option.alt);
+        assert_eq!(ios_key(0x04, "a", ctrl), Some(KeyCode::Char('a')));
+        assert_eq!(ios_key(0x0B, "h", ctrl), Some(KeyCode::Char('h')));
+        assert_eq!(ios_key(0x2A, "", option), Some(KeyCode::Backspace));
+        assert_eq!(ios_key(0x52, "", cmd), Some(KeyCode::ArrowUp));
+        // Option and a letter types (`å`, or a dead key): UIKit's.
+        assert_eq!(ios_key(0x04, "a", option), None);
         // Modifier keys alone send nothing.
         assert_eq!(ios_key(0xE1, "", shift), None);
     }

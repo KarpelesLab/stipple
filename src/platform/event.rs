@@ -87,12 +87,13 @@ impl Modifiers {
     };
 
     /// The command modifier of the platform Stipple was built for:
-    /// [`META`](Modifiers::META) (Command) on macOS, [`CTRL`](Modifiers::CTRL)
-    /// elsewhere, as [`Shortcut::cmd`](crate::platform::Shortcut::cmd)
-    /// expects there. A constant can't know where a web build runs, so on
-    /// the web it is `CTRL` even in a browser on a Mac:
-    /// [`command`](Modifiers::command) answers at run time.
-    pub const COMMAND: Modifiers = if cfg!(target_os = "macos") {
+    /// [`META`](Modifiers::META) (Command) on macOS and iOS,
+    /// [`CTRL`](Modifiers::CTRL) elsewhere, as
+    /// [`Shortcut::cmd`](crate::platform::Shortcut::cmd) expects there. A
+    /// constant can't know where a web build runs, so on the web it is
+    /// `CTRL` even in a browser on a Mac: [`command`](Modifiers::command)
+    /// answers at run time.
+    pub const COMMAND: Modifiers = if APPLE_TARGET {
         Modifiers::META
     } else {
         Modifiers::CTRL
@@ -100,9 +101,10 @@ impl Modifiers {
 
     /// The command modifier where the app runs, as
     /// [`Shortcut::cmd`](crate::platform::Shortcut::cmd) matches it:
-    /// [`META`](Modifiers::META) (Command) on macOS and on the web in a
-    /// browser on a Mac, iPhone or iPad; [`CTRL`](Modifiers::CTRL)
-    /// elsewhere. Natively the same as [`COMMAND`](Modifiers::COMMAND).
+    /// [`META`](Modifiers::META) (Command) on macOS, on iOS (a hardware
+    /// keyboard's ⌘) and on the web in a browser on a Mac, iPhone or iPad;
+    /// [`CTRL`](Modifiers::CTRL) elsewhere. Natively the same as
+    /// [`COMMAND`](Modifiers::COMMAND).
     pub fn command() -> Modifiers {
         if apple_keys() {
             Modifiers::META
@@ -137,18 +139,24 @@ thread_local! {
     static APPLE_KEYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the build target is an Apple system (macOS, iOS), whose keyboard
+/// conventions [`apple_keys`] follows.
+const APPLE_TARGET: bool = cfg!(any(target_os = "macos", target_os = "ios"));
+
 /// Whether the keyboard follows Apple's conventions: Command (reported as
 /// [`meta`](Modifiers::meta)) is the command modifier, so
 /// [`Shortcut::cmd`](crate::platform::Shortcut::cmd) matches it and labels
-/// read ⌘; Option moves and deletes by word; Ctrl+Y isn't redo. On macOS
-/// always; on the web when the browser runs on a Mac, iPhone or iPad (as the
-/// page found); elsewhere never.
+/// read ⌘; Option moves and deletes by word; Control takes Cocoa's text
+/// bindings (Ctrl+A and E to a line's ends, Ctrl+K deletes to its end…);
+/// Ctrl+Y isn't redo; a lone Option doesn't reach for the menu bar. On
+/// macOS and iOS (a hardware keyboard) always; on the web when the browser
+/// runs on a Mac, iPhone or iPad (as the page found); elsewhere never.
 pub(crate) fn apple_keys() -> bool {
     #[cfg(any(target_arch = "wasm32", test))]
     if let Some(apple) = APPLE_KEYS.with(|a| a.get()) {
         return apple;
     }
-    cfg!(target_os = "macos")
+    APPLE_TARGET
 }
 
 /// Set what [`apple_keys`] answers on this thread (`None`: the build
@@ -849,8 +857,12 @@ mod modifier_tests {
         assert_eq!(with_apple_keys(false, Modifiers::command), Modifiers::CTRL);
         assert!(with_apple_keys(true, apple_keys));
         assert!(!with_apple_keys(false, apple_keys));
-        // Without an answer from the page, the build target's.
-        assert_eq!(apple_keys(), cfg!(target_os = "macos"));
+        // Without an answer from the page, the build target's: macOS and
+        // iOS are Apple hosts.
+        assert_eq!(
+            apple_keys(),
+            cfg!(any(target_os = "macos", target_os = "ios"))
+        );
         assert_eq!(Modifiers::command(), Modifiers::COMMAND);
     }
 }

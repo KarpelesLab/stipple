@@ -34,14 +34,14 @@ use crate::platform::event::{KeyCode, Modifiers, apple_keys};
 pub struct Shortcut {
     /// The key. Letters are stored lower-case and match either case.
     pub key: KeyCode,
-    /// The command modifier: Command (⌘) on macOS (and on the web on an
-    /// Apple host), Ctrl elsewhere.
+    /// The command modifier: Command (⌘) on macOS and iOS (and on the web
+    /// on an Apple host), Ctrl elsewhere.
     pub command: bool,
     pub shift: bool,
     /// Alt (Option ⌥ on macOS).
     pub alt: bool,
-    /// The Control key itself. On macOS (and on the web on an Apple host)
-    /// that's ⌃, distinct from ⌘; elsewhere it's the same key as
+    /// The Control key itself. On macOS and iOS (and on the web on an Apple
+    /// host) that's ⌃, distinct from ⌘; elsewhere it's the same key as
     /// [`command`](Shortcut::command).
     pub ctrl: bool,
 }
@@ -62,7 +62,8 @@ impl Shortcut {
         }
     }
 
-    /// The command modifier plus a character: Ctrl+`c`, or ⌘`c` on macOS.
+    /// The command modifier plus a character: Ctrl+`c`, or ⌘`c` on macOS
+    /// and iOS.
     pub fn cmd(c: char) -> Self {
         Self {
             command: true,
@@ -97,8 +98,8 @@ impl Shortcut {
     }
 
     /// Whether pressing `key` with `modifiers` triggers this shortcut, under
-    /// the conventions of the platform the app runs on: Apple's on macOS,
-    /// and on the web in a browser on a Mac, iPhone or iPad.
+    /// the conventions of the platform the app runs on: Apple's on macOS and
+    /// iOS, and on the web in a browser on a Mac, iPhone or iPad.
     pub fn matches(&self, key: KeyCode, modifiers: Modifiers) -> bool {
         self.matches_for(key, modifiers, apple_keys())
     }
@@ -135,8 +136,8 @@ impl Shortcut {
     }
 
     /// How the shortcut reads in a menu where the app runs: `Ctrl+Shift+S`,
-    /// or `⇧⌘S` on macOS and on the web in a browser on a Mac, iPhone or
-    /// iPad.
+    /// or `⇧⌘S` on macOS, iOS and on the web in a browser on a Mac, iPhone
+    /// or iPad.
     pub fn label(&self) -> String {
         self.label_for(apple_keys())
     }
