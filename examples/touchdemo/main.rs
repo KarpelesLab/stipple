@@ -75,7 +75,10 @@
 //!
 //! 0. it reads the bundle's packaged files (`Stipple.app/assets/`, copied
 //!    from `examples/touchdemo/assets` by CI) through `platform::assets`,
-//!    and loads one through `AppHandle::load_asset`;
+//!    and loads one through `AppHandle::load_asset`; on a thread of its
+//!    own, it checks the emoji sequences `fontdemo --emoji` checks on
+//!    desktops through Apple Color Emoji, a line each and `touchdemo: emoji
+//!    ok` or `touchdemo: emoji FAILED: ...`;
 //! 1. it taps the text field, types through the view's `UIKeyInput` methods
 //!    (`insertText:` and `deleteBackward`, sent through objc dispatch),
 //!    composes through its `UITextInput` methods (`setMarkedText:selectedRange:`,
@@ -697,6 +700,12 @@ fn main() {
     }
     app.run();
 }
+
+// The emoji sequences `fontdemo --emoji` checks on desktops, which the
+// self-test checks through Apple Color Emoji.
+#[cfg(target_os = "ios")]
+#[path = "../fontdemo/emoji_sequences.rs"]
+mod emoji_sequences;
 
 #[cfg(target_os = "ios")]
 mod selftest {
@@ -1502,6 +1511,35 @@ mod selftest {
         });
     }
 
+    /// The emoji sequences `fontdemo --emoji` checks on desktops
+    /// (`examples/fontdemo/emoji_sequences.rs`), through the default font
+    /// and so the system's Apple Color Emoji (`sbix` bitmaps, sequences in
+    /// `morx`): each one emoji wide, in color, inside its own box and one
+    /// caret step. Checked on a thread of its own; its lines (`touchdemo: emoji ...`, then
+    /// `touchdemo: emoji ok` or `touchdemo: emoji FAILED: ...`) are logged
+    /// on the UI thread, between the self-test's own.
+    fn log_emoji(handle: &AppHandle<State>) {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut lines = Vec::new();
+            let checked = match Font::system_default() {
+                Some(font) => {
+                    emoji_sequences::check(&font, &emoji_sequences::Rules::STRICT, |line| {
+                        lines.push(format!("touchdemo: emoji {line}"))
+                    })
+                }
+                None => Err("no system font".into()),
+            };
+            let ms = started.elapsed().as_millis();
+            lines.push(match checked {
+                Ok(()) => format!("touchdemo: emoji ok ({ms} ms)"),
+                Err(e) => format!("touchdemo: emoji FAILED: {e}"),
+            });
+            handle.update(move |_| lines.iter().for_each(|line| log(line)));
+        });
+    }
+
     pub fn schedule(handle: &AppHandle<State>) {
         let _ = std::fs::remove_file(std::env::temp_dir().join("touchdemo.log"));
         log("touchdemo: selftest starting");
@@ -1526,6 +1564,7 @@ mod selftest {
         }
         log_secure_store();
         log_assets(handle);
+        log_emoji(handle);
         let mut steps = Steps(VecDeque::new());
 
         // Tap the text field: it takes focus, and the view the keyboard.

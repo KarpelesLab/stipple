@@ -6396,6 +6396,24 @@ jobs:
           grep -E "touchdemo: edit menu" "$LOG" || true
           grep -q "touchdemo: edit menu passed" "$LOG"
 
+      # The emoji sequences fontdemo --emoji checks on desktops (a skin tone,
+      # flags, keycaps, ZWJ sequences, a tag flag: examples/fontdemo/
+      # emoji_sequences.rs), which touchdemo's self-test checks as it starts,
+      # on a thread of its own, through the simulator's Apple Color Emoji
+      # (sbix bitmaps in Apple's emjc, the sequences in morx): each one emoji
+      # wide, in color, inside its own box and one caret step.
+      - name: Color emoji sequences (touchdemo self-test, Apple Color Emoji)
+        if: ${{ !cancelled() }}
+        run: |
+          DATA=$(xcrun simctl get_app_container "$DEV" com.karpeleslab.stipple data)
+          LOG="$DATA/tmp/touchdemo.log"
+          for _ in $(seq 1 30); do
+            grep -qE "touchdemo: emoji (ok|FAILED)" "$LOG" 2>/dev/null && break
+            sleep 1
+          done
+          grep "touchdemo: emoji" "$LOG" || true
+          grep -q "touchdemo: emoji ok" "$LOG"
+
       # Mobile input (touchdemo, after part 1): a hardware keyboard's dead key
       # through UITextInput's marked text (the accent, then the composed
       # letter), a text and a file dropped through the view's UIDropInteraction
