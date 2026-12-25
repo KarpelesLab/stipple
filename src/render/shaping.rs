@@ -47,7 +47,10 @@
 //!   Balinese, Javanese, Cham, Brahmi, Kaithi, N'Ko, Mongolian …), cut
 //!   into syllables and reordered as it reorders them ([`universal`]): a
 //!   repha after its base, a vowel sign drawn before the base before it.
-//! - Myanmar, put in the order it is drawn ([`shape_myanmar`]).
+//! - Myanmar, cut into syllables and reordered as HarfBuzz's Myanmar
+//!   shaper reorders them ([`myanmar`]): the vowel sign E and the medial
+//!   RA before the consonant, a kinzi after it, a dotted circle under a
+//!   sign with no consonant.
 //!
 //! Which of those a run of these scripts goes through is the font's to
 //! decide, as HarfBuzz decides it, from the script tags its `GSUB` lists
@@ -99,6 +102,8 @@ mod joining;
 mod khmer;
 #[path = "marks.rs"]
 mod marks;
+#[path = "myanmar.rs"]
+mod myanmar;
 #[path = "normalize.rs"]
 mod normalize;
 #[path = "universal.rs"]
@@ -1776,7 +1781,7 @@ fn shapers(faces: &mut Faces<'_>, chars: &[char], script: Script) -> Vec<(usize,
 /// [constrained](vowels) where the shaper does it (the Indic shaper's
 /// and the Universal Shaping Engine's), then normalized for its fonts
 /// ([`normalize`]), then, but where faces shaped with `morx` draw it
-/// ([`shape_aat`]), each syllable put in order ([`shape_myanmar`],
+/// ([`shape_aat`]), each syllable put in order ([`myanmar::shape_run`],
 /// [`universal::shape`], [`shape_indic`]), or, for the default shaper,
 /// not ([`shape_default`]).
 fn shape_complex(
@@ -1797,7 +1802,7 @@ fn shape_complex(
         return run;
     }
     let run = match shaper {
-        Shaper::Myanmar => shape_myanmar(chain, &piece, size_px),
+        Shaper::Myanmar => myanmar::shape_run(chain, &piece, size_px),
         Shaper::Use => universal::shape(chain, &piece, script, size_px),
         Shaper::Indic | Shaper::Khmer => shape_indic(chain, &piece, script, size_px, before),
         _ => shape_default(chain, &piece, script, size_px),
@@ -1993,120 +1998,6 @@ fn split_sara_am(piece: &str, has_parts: impl Fn(char, [char; 2]) -> bool) -> Op
         out.push(aa);
     }
     Some(out.into_iter().collect())
-}
-
-/// A run of Myanmar, each syllable in the order it is drawn
-/// ([`myanmar_syllables`]), its characters mapped to glyphs here rather
-/// than by the chain (whose own reordering would move the vowel sign E
-/// again). `None` if a face can't be read.
-///
-/// The ligatures of the positional features are formed within a syllable,
-/// as HarfBuzz forms them: a kinzi's VIRAMA is not the stacking of the next
-/// syllable's consonant under it.
-fn shape_myanmar(chain: &FaceChain, piece: &str, size_px: f32) -> Option<Vec<PositionedGlyph>> {
-    let kind = RunKind::of(Script::Myanmar, piece);
-    let mut mapped = Vec::with_capacity(piece.len());
-    let mut syllables = Vec::with_capacity(piece.len());
-    for (n, syllable) in myanmar_syllables(piece).into_iter().enumerate() {
-        // The first face that has the syllable's first character, for each
-        // character it has: a mark stays with its consonant.
-        let face_of = |c: char| (0..chain.len() as u16).find(|&idx| has_glyph(chain.face(idx), c));
-        let main = face_of(syllable[0]);
-        for &c in &syllable {
-            let idx = main
-                .filter(|&idx| has_glyph(chain.face(idx), c))
-                .or_else(|| face_of(c));
-            let gid = match idx {
-                Some(idx) => chain.face(idx).with_font(|font| font.glyph_index(c)).ok()?,
-                None => Some(0),
-            };
-            mapped.push((idx.unwrap_or(0), gid.unwrap_or(0)));
-            let tag = if continues(c) { CONTINUES } else { 0 };
-            syllables.push(n as u32 | tag | ignorable_tag(c));
-        }
-    }
-    shape_mapped_tagged(chain, &mapped, &syllables, kind, size_px)
-}
-
-/// `piece` of Myanmar cut into its syllables, each in the order HarfBuzz
-/// and Uniscribe put it in before they look at the font: the vowel sign E
-/// (U+1031) and the medial RA (U+103C), written after their consonant,
-/// before it, in that order; a kinzi (NGA, or RA or MON NGA, with ASAT and
-/// VIRAMA), written before its consonant, after it, where the font forms it
-/// (`rphf`, or `abvs`). What is no syllable (a space, a digit) is one of
-/// its own.
-fn myanmar_syllables(piece: &str) -> Vec<Vec<char>> {
-    const E: char = '\u{1031}';
-    const MEDIAL_RA: char = '\u{103C}';
-    const ASAT: char = '\u{103A}';
-    const VIRAMA: char = '\u{1039}';
-    // Consonants, and the independent vowels that take signs too.
-    let base = |c: char| {
-        matches!(c,
-            '\u{1000}'..='\u{102A}'
-            | '\u{103F}'
-            | '\u{104E}'
-            | '\u{1050}'..='\u{1055}'
-            | '\u{105A}'..='\u{105D}'
-            | '\u{1061}'
-            | '\u{1065}'..='\u{1066}'
-            | '\u{106E}'..='\u{1070}'
-            | '\u{1075}'..='\u{1081}'
-            | '\u{108E}'
-            | '\u{25CC}')
-    };
-    // The signs, medials and marks that go with a consonant.
-    let dependent = |c: char| {
-        matches!(c,
-            '\u{102B}'..='\u{103E}'
-            | '\u{1056}'..='\u{1059}'
-            | '\u{105E}'..='\u{1060}'
-            | '\u{1062}'..='\u{1064}'
-            | '\u{1067}'..='\u{106D}'
-            | '\u{1071}'..='\u{1074}'
-            | '\u{1082}'..='\u{108D}'
-            | '\u{108F}'
-            | '\u{109A}'..='\u{109D}'
-            | '\u{FE00}'
-            | '\u{200C}'..='\u{200D}')
-    };
-    let chars: Vec<char> = piece.chars().collect();
-    let kinzi = |at: usize| {
-        chars.len() > at + 3
-            && matches!(chars[at], '\u{1004}' | '\u{101B}' | '\u{105A}')
-            && chars[at + 1] == ASAT
-            && chars[at + 2] == VIRAMA
-            && base(chars[at + 3])
-    };
-    let mut out: Vec<Vec<char>> = Vec::new();
-    let mut at = 0;
-    while at < chars.len() {
-        let lead = if kinzi(at) { 3 } else { 0 };
-        let first = at + lead;
-        if !base(chars[first]) {
-            out.push(vec![chars[at]]);
-            at += 1;
-            continue;
-        }
-        // What goes with the consonant: its signs, and a consonant stacked
-        // under it after a virama.
-        let mut end = first + 1;
-        while end < chars.len()
-            && (dependent(chars[end]) || (chars[end - 1] == VIRAMA && base(chars[end])))
-        {
-            end += 1;
-        }
-        let rest = &chars[first + 1..end];
-        let mut syllable: Vec<char> = Vec::with_capacity(end - at);
-        syllable.extend(rest.iter().filter(|&&c| c == E));
-        syllable.extend(rest.iter().filter(|&&c| c == MEDIAL_RA));
-        syllable.push(chars[first]);
-        syllable.extend(&chars[at..first]);
-        syllable.extend(rest.iter().filter(|&&c| c != E && c != MEDIAL_RA));
-        out.push(syllable);
-        at = end;
-    }
-    out
 }
 
 /// Whether the first face of `chain` that has `c` is shaped with its `morx`

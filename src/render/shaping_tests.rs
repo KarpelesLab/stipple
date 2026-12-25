@@ -423,30 +423,6 @@ fn a_default_features_lookups_apply_whatever_their_type() {
     }
 }
 
-/// Myanmar's syllables in the order they are drawn: the vowel sign E and the
-/// medial RA before their consonant, a kinzi after the consonant it is
-/// written before.
-#[test]
-fn myanmar_syllables_are_put_in_drawing_order() {
-    let syllables = |text: &str| -> Vec<String> {
-        myanmar_syllables(text)
-            .into_iter()
-            .map(|s| s.into_iter().collect())
-            .collect()
-    };
-    // မင်္ဂလာပါ: the kinzi (NGA ASAT VIRAMA) goes after GA.
-    assert_eq!(
-        syllables("မင်္ဂလာပါ"),
-        ["မ", "ဂ\u{1004}\u{103A}\u{1039}", "လာ", "ပါ"]
-    );
-    // နေ: E before its consonant; ပြော: E, then the medial RA, then PA.
-    assert_eq!(syllables("နေကော"), ["\u{1031}န", "\u{1031}ကာ"]);
-    assert_eq!(syllables("ပြော"), ["\u{1031}\u{103C}ပာ"]);
-    // A stacked consonant stays in its syllable; a space and digits are
-    // their own.
-    assert_eq!(syllables("ကမ္ဘာ ၁"), ["က", "မ\u{1039}ဘာ", " ", "၁"]);
-}
-
 /// An installed font file, or `None` (and a note) without it.
 fn system_file(path: &str) -> Option<Font> {
     let found = Font::from_file(path).ok();
