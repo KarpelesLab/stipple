@@ -363,7 +363,7 @@ those checks:
   changed and ended as `Started`, `Moved` and `Ended`; Shift+right-click;
   `scrolldemo` and `tabledemo` as on X11.
   [`wheel-keys-macos.sh`](../.github/scripts/wheel-keys-macos.sh).
-- **Wayland, under sway** (on trial): a headless seat has no pointer, so a
+- **Wayland, under sway** (required): a headless seat has no pointer, so a
   virtual one (`zwlr_virtual_pointer_v1`,
   [`wayland-pointer.py`](../.github/scripts/wayland-pointer.py)): notches
   (`axis_discrete`) as lines, a finger's pixels (`axis_source`,

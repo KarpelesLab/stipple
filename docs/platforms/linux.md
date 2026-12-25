@@ -219,7 +219,7 @@ GApplication.
 - Input methods (fcitx5, IBus) are wired up on Wayland through `text-input-v3`
   (not yet tried with a real IME in CI), but not yet on X11.
 - On Wayland, CI turns a wheel only under sway (a virtual pointer,
-  `zwlr_virtual_pointer_v1`, on trial until it has passed on a runner):
+  `zwlr_virtual_pointer_v1`, required):
   Weston has no way to inject a pointer outside its own tests, and Mutter's
   remote-desktop API and KWin's fake input need a session the jobs don't set
   up yet. X11 is driven with `xdotool` (required). See

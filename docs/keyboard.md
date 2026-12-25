@@ -234,7 +234,7 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   reaches `pbpaste`.
   [`wheel-keys-macos.sh`](../.github/scripts/wheel-keys-macos.sh).
 
-Under sway, a further step (on trial) has `wtype` hold Shift: Shift+Tab and
+Under sway, a further step (required) has `wtype` hold Shift: Shift+Tab and
 Ctrl+Shift+T reach the raw-keys element while Ctrl+T stays the menu's, and
 Shift+Left, Shift+Home and Ctrl+A select in the field
 ([`wheel-keys-wayland.sh`](../.github/scripts/wheel-keys-wayland.sh)). "On

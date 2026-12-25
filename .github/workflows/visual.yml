@@ -3015,11 +3015,11 @@ jobs:
       # pointerdemo, scrolldemo, tabledemo, rawkeys and clipboarddemo, with
       # the X11 jobs' checks, every window floated at the top-left with no
       # border as theirs sit at the root's. See
-      # .github/scripts/wheel-keys-wayland.sh. On trial until it has passed
-      # on the runner: it doesn't fail the job.
-      - name: The wheel and modified keys under sway (virtual pointer, wtype; on trial)
+      # .github/scripts/wheel-keys-wayland.sh. Required since it passed on
+      # the runner (probe run 51842582977), the pointer that comes back
+      # included.
+      - name: The wheel and modified keys under sway (virtual pointer, wtype)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         run: |
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdgrt-wheel"
           mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"

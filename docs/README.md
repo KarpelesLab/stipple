@@ -140,16 +140,16 @@ them (frames that change under the wheel, the table's frozen column holding
 still while it scrolls sideways, each key's modifiers, a selection typed over,
 the clipboard). Required: X11 (`xdotool`: the wheel and its sideways buttons,
 Ctrl and Shift), the web (headless Chrome's own wheel and keys through its
-DevTools input domain, Ctrl, Shift, Alt and Meta) and sway's Ctrl keys
-(`wtype`). On trial until they've passed on a runner (they don't fail the job
+DevTools input domain, Ctrl, Shift, Alt and Meta) and sway (a virtual
+pointer, `zwlr_virtual_pointer_v1`: the wheel's lines, a finger's pixels and
+phases, a pointer coming back to the seat; `wtype`'s Ctrl and Shift). On
+trial until they've passed on a runner (they don't fail the job
 yet): Windows (`SendInput`: wheel notches, sideways, a touchpad's quarter
-notch; Ctrl and Shift), macOS (posted `CGEvent`s: a wheel's lines, a
-trackpad's pixels and gesture phases; Command, Control and Shift) and sway's
-wheel and Shift (a virtual pointer, `zwlr_virtual_pointer_v1`, which also
-checks a pointer coming back to the seat). Weston, Mutter and KWin aren't
-driven: Weston has no way to inject a pointer outside its own test suite, and
-Mutter's remote-desktop API and KWin's fake input need a session the jobs
-don't set up yet. What each platform's step checks:
+notch; Ctrl and Shift) and macOS (posted `CGEvent`s: a wheel's lines, a
+trackpad's pixels and gesture phases; Command, Control and Shift). Weston,
+Mutter and KWin aren't driven: Weston has no way to inject a pointer outside
+its own test suite, and Mutter's remote-desktop API and KWin's fake input
+need a session the jobs don't set up yet. What each platform's step checks:
 [pointer-events.md](pointer-events.md#testing) (the wheel) and
 [keyboard.md](keyboard.md#testing) (the keys).
 ⁷ CI switches the system's appearance while `textinput` runs under the native
