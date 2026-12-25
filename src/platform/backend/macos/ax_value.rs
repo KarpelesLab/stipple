@@ -55,6 +55,11 @@ unsafe extern "C" {
     fn object_getClass(object: Id) -> Class;
 }
 
+/// Held while one of our element classes is made, so threads making one
+/// at once (tests do; the app makes them on the main thread) don't each
+/// make a class of the name, or fall back to the plain one.
+pub(super) static MAKING_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
     fn NSAccessibilityPostNotification(element: Id, notification: Id);
@@ -166,6 +171,7 @@ pub(super) fn subclass(
     name: &std::ffi::CStr,
     extra: &[(&str, *const c_void, &std::ffi::CStr)],
 ) -> Class {
+    let _making = MAKING_CLASS.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
         let existing = objc_getClass(name.as_ptr());
         if !existing.is_null() {

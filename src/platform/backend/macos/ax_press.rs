@@ -36,6 +36,9 @@ pub(super) fn pressable(role: A11yRole) -> bool {
 /// `StippleAXPressElement`, made on first use.
 pub(super) fn press_class() -> Class {
     let name = c"StippleAXPressElement";
+    let _making = super::ax_value::MAKING_CLASS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     unsafe {
         let existing = objc_getClass(name.as_ptr());
         if !existing.is_null() {
