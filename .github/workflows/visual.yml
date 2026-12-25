@@ -6490,14 +6490,17 @@ jobs:
             -derivedDataPath "$RUNNER_TEMP/stipple-ax" > visual_output/xcuitest-touch.log 2>&1 || status=$?
           xcrun simctl io "$DEV" screenshot visual_output/stipple-ios-real-touch.png || true
           # (pbpaste timed out here once, in the first run that got this far,
-          # and once printed nothing although the test had just seen the
-          # app's copy land: up to three tries, and an empty answer is tried
-          # again. Empty all three times still fails below.)
+          # and printed nothing although the test had just seen the app's
+          # copy land, once, then in each of the three tries of run
+          # 50692058192: up to three tries, until it answers the app's text,
+          # an answer that is late (empty, or the text from before) tried
+          # again. Never answering, or answering nothing, is simctl's: a
+          # warning below; another text than the app's fails.)
           pasted='(pbpaste failed)'
           for _ in 1 2 3; do
-            if out=$(limit 30 xcrun simctl pbpaste "$DEV"); then
+            if out=$(limit 30 xcrun simctl pbpaste "$DEV") && [ -n "$out" ]; then
               pasted=$out
-              [ -n "$out" ] && break
+              [ "$out" = "Copied by touchdemo" ] && break
             fi
             sleep 5
           done
@@ -6510,20 +6513,19 @@ jobs:
           echo "pasteboard after: $pasted"
           L=visual_output/xcuitest-touch.log
           failed=""
-          for part in "timers" "list swipe and drag" "row tap" "long press" "paste from simctl" "copy for simctl" "open URL"; do
+          # A real lift (UIDragInteraction) dropped on the app's own drop
+          # target ("lift and drop") is required too: it passed in every run
+          # since it was added where the test ran at all.
+          for part in "timers" "list swipe and drag" "row tap" "long press" "paste from simctl" "copy for simctl" "lift and drop" "open URL"; do
             grep -qF "stipple-touch: $part passed" $L || failed="$failed [$part]"
           done
           # The app's "Set clip" reached the simulator's pasteboard, when
           # simctl can read it (the test saw the change count move either way).
           if [ "$pasted" = '(pbpaste failed)' ]; then
-            echo "::warning::xcrun simctl pbpaste failed or timed out: the copy out of the app is unchecked"
+            echo "::warning::xcrun simctl pbpaste failed, timed out or read nothing: the copy out of the app is unchecked"
           elif [ "$pasted" != "Copied by touchdemo" ]; then
             failed="$failed [pbpaste: \"$pasted\"]"
           fi
-          # New: a real lift (UIDragInteraction) dropped on the app's own
-          # drop target; a warning of its own until it has passed here.
-          grep -qF "stipple-touch: lift and drop passed" $L \
-            || echo "::warning::the real lift (UIDragInteraction) didn't drop on the pinch box"
           if [ -n "$failed" ] || [ "$status" != 0 ]; then
             tail -60 $L
             echo "::warning::real-touch checks failed:$failed (xcodebuild status $status)"

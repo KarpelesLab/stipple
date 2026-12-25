@@ -794,9 +794,10 @@ through the app's accessibility tree:
 
 All of these passed on master in the iPhone simulator, including the
 pasteboard round trip. The system menu pasted "Pasted from simctl" and
-`simctl pbpaste` read "Copied by touchdemo". The step is required.
-The lift and drop check and a timeout after three `pbpaste` attempts
-report warnings.
+`simctl pbpaste` read "Copied by touchdemo". The step is required, the
+lift and drop check with it. `simctl` timing out, or reading nothing, in
+each of three `pbpaste` attempts (an attempt reading the text from before is
+tried again too) reports a warning; another text fails the step.
 
 By hand, with `touchdemo` installed as `com.karpeleslab.stipple`:
 
