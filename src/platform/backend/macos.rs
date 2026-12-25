@@ -804,23 +804,22 @@ unsafe fn build_ax_element(
     {
         unsafe { msg_void_id(el, sel("setAccessibilityPlaceholderValue:"), nsstring(hint)) };
     }
-    // A scroll container's scroll bar comes after its content, so the
+    // A scroll container's scroll bars come after its content, so the
     // content's children keep their indexes (their paths).
-    let bar = if el.is_null() {
-        None
+    let bars = if el.is_null() {
+        Vec::new()
     } else {
-        unsafe { ax_value::scroll_bar(kept, el, node, identity, frame) }
+        unsafe { ax_value::scroll_bars(kept, el, node, identity, frame) }
     };
-    if !node.children.is_empty() || bar.is_some() {
+    if !node.children.is_empty() || !bars.is_empty() {
         let arr = unsafe { msg_id(class("NSMutableArray"), sel("array")) };
         for (i, child) in node.children.iter().enumerate() {
-            // The scroll area's own bar (`ax_value::scroll_bar`, settable;
-            // a list's, when the list took its body's scroll) stands for
-            // the tree's bar along its axis: only the other way's is kept.
+            // The scroll area's own bars (`ax_value::scroll_bars`,
+            // settable; a list's or a table's, when it took its body's
+            // scrolling) stand for the tree's bars along their axes: only a
+            // bar along an axis it doesn't scroll on is kept.
             if let Some(bar) = child.scroll_bar
-                && node
-                    .scroll
-                    .is_none_or(|own| own.horizontal == bar.horizontal)
+                && (node.scroll.is_none() || node.scroll_along(bar.horizontal).is_some())
             {
                 continue;
             }
@@ -831,7 +830,7 @@ unsafe fn build_ax_element(
             }
             unsafe { msg_void_id(arr, sel("addObject:"), ce) };
         }
-        if let Some(bar) = bar {
+        if !bars.is_empty() {
             unsafe {
                 msg_void_id(
                     el,
@@ -839,7 +838,9 @@ unsafe fn build_ax_element(
                     msg_id(msg_id(arr, sel("copy")), sel("autorelease")),
                 )
             };
-            unsafe { msg_void_id(arr, sel("addObject:"), bar) };
+            for bar in bars {
+                unsafe { msg_void_id(arr, sel("addObject:"), bar) };
+            }
         }
         unsafe { msg_void_id(el, sel("setAccessibilityChildren:"), arr) };
         unsafe { ax_range::link_table(el, node) };

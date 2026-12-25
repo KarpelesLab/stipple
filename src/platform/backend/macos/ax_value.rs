@@ -26,9 +26,10 @@
 //!   seen in CI's axprobe);
 //! - as a scroll bar (an `AXScrollBar` child of a scroll area, a list, a
 //!   tree or a table that scrolls, appended after its content and named as
-//!   its `accessibilityVerticalScrollBar` or `…HorizontalScrollBar`), take an
-//!   `AXValue` of `0..=1` (scrolling there) and `AXIncrement` /
-//!   `AXDecrement` (a page on or back).
+//!   its `accessibilityVerticalScrollBar` or `…HorizontalScrollBar`; one
+//!   each way for a container scrolling both ways), take an `AXValue` of
+//!   `0..=1` (scrolling there) and `AXIncrement` / `AXDecrement` (a page on
+//!   or back).
 //!
 //! What a client asks is queued for the window as events (a wheel, a click,
 //! input-method edits; see `platform::access`) and delivered by the event
@@ -85,7 +86,23 @@ struct NsRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     Node,
+    /// A scroll container's bar along its own axis (its `scroll`'s).
     Bar,
+    /// The sideways bar of a container scrolling both ways (its
+    /// `scroll_x`'s).
+    SideBar,
+}
+
+impl Kind {
+    /// The scrolling of `node` (its container) a bar of this kind shows;
+    /// `None` for a node's own element.
+    fn axis(self, node: &A11yNode) -> Option<crate::platform::access::A11yScroll> {
+        match self {
+            Kind::Node => None,
+            Kind::Bar => node.scroll,
+            Kind::SideBar => node.scroll_along(true),
+        }
+    }
 }
 
 /// `NSAccessibilityElement`'s own implementation of `name`, to call on one
@@ -383,10 +400,15 @@ pub(super) unsafe fn new_element(cls: Class, role: Id, frame: CgRect, label: Id,
     }
 }
 
-/// What an element remembers, as `"n:{identity}"` (a node) or
-/// `"b:{identity}"` (its scroll bar), in hex.
+/// What an element remembers, as `"n:{identity}"` (a node),
+/// `"b:{identity}"` (its scroll bar) or `"x:{identity}"` (its sideways
+/// one, when it scrolls both ways), in hex.
 fn tag(kind: Kind, identity: u64) -> String {
-    let k = if kind == Kind::Bar { "b" } else { "n" };
+    let k = match kind {
+        Kind::Node => "n",
+        Kind::Bar => "b",
+        Kind::SideBar => "x",
+    };
     format!("{k}:{identity:x}")
 }
 
@@ -395,6 +417,7 @@ fn untag(s: &str) -> Option<(Kind, u64)> {
     let kind = match k {
         "n" => Kind::Node,
         "b" => Kind::Bar,
+        "x" => Kind::SideBar,
         _ => return None,
     };
     Some((kind, u64::from_str_radix(id, 16).ok()?))
@@ -527,12 +550,14 @@ extern "C" fn set_value(this: Id, cmd: Sel, value: Id) {
                 }
                 node.set_range_events(v)?
             }
-            Kind::Bar if !value.is_null() => {
+            Kind::Bar | Kind::SideBar if !value.is_null() => {
                 let fraction = unsafe { msg_f64(value, sel("doubleValue")) };
                 if debug() {
                     println!("Cocoa a11y: scroll bar set to {fraction:.2}");
                 }
-                node.scroll_to_fraction_events(fraction).unwrap_or_default()
+                let s = kind.axis(node)?;
+                node.scroll_along_to_fraction_events(s.horizontal, fraction)
+                    .unwrap_or_default()
             }
             _ => return None,
         };
@@ -584,7 +609,7 @@ extern "C" fn selector_allowed(this: Id, cmd: Sel, selector: Sel) -> bool {
                 return false;
             };
             match kind {
-                Kind::Bar => value,
+                Kind::Bar | Kind::SideBar => value,
                 Kind::Node if value => {
                     ax_plan::settable_text(node) || ax_plan::range_settable(node)
                 }
@@ -602,8 +627,10 @@ extern "C" fn selector_allowed(this: Id, cmd: Sel, selector: Sel) -> bool {
 
 /// A page on or back, from a scroll bar.
 fn bar_page(this: Id, forward: bool) -> bool {
-    with_node(this, |win, _, root, path| {
-        let events = root.at_path(path)?.scroll_page_events(forward)?;
+    with_node(this, |win, kind, root, path| {
+        let node = root.at_path(path)?;
+        let s = kind.axis(node)?;
+        let events = node.scroll_along_page_events(s.horizontal, forward)?;
         Some(queue(win.view, events))
     })
     .flatten()
@@ -657,21 +684,44 @@ pub(super) unsafe fn decorate(el: Id, node: &A11yNode, identity: u64, root: Opti
     }
 }
 
-/// The scroll bar of `el`, the element of scroll container `node` (of
-/// identity `identity`) whose frame is `frame` (screen coordinates): made,
-/// named as its vertical or horizontal scroll bar, and returned to be
-/// appended to its children. `None` when its content fits.
+/// The scroll bars of `el`, the element of scroll container `node` (of
+/// identity `identity`) whose frame is `frame` (screen coordinates): one
+/// each way its content overflows (its own axis', and sideways too for a
+/// container scrolling both ways), made, named as its vertical or
+/// horizontal scroll bar, and returned to be appended to its children.
+/// Empty when its content fits.
 ///
 /// # Safety
 /// `el` is one of our elements.
-pub(super) unsafe fn scroll_bar(
+pub(super) unsafe fn scroll_bars(
     kept: &mut Kept,
     el: Id,
     node: &A11yNode,
     identity: u64,
     frame: CgRect,
+) -> Vec<Id> {
+    [Kind::Bar, Kind::SideBar]
+        .into_iter()
+        .filter_map(|kind| {
+            let s = kind.axis(node).filter(|s| s.scrolls())?;
+            unsafe { scroll_bar(kept, el, kind, s, identity, frame) }
+        })
+        .collect()
+}
+
+/// The scroll bar of kind `kind` (showing `s`) of `el`, the element of
+/// scroll container of identity `identity` whose frame is `frame`.
+///
+/// # Safety
+/// `el` is one of our elements.
+unsafe fn scroll_bar(
+    kept: &mut Kept,
+    el: Id,
+    kind: Kind,
+    s: crate::platform::access::A11yScroll,
+    identity: u64,
+    frame: CgRect,
 ) -> Option<Id> {
-    let s = node.scroll.filter(|s| s.scrolls())?;
     let f = (
         frame.origin.x,
         frame.origin.y,
@@ -688,7 +738,7 @@ pub(super) unsafe fn scroll_bar(
     };
     unsafe {
         let bar = kept.element(
-            (Kind::Bar, identity),
+            (kind, identity),
             bar_class(),
             nsstring("AXScrollBar"),
             bar_frame,
@@ -698,7 +748,7 @@ pub(super) unsafe fn scroll_bar(
         if bar.is_null() {
             return None;
         }
-        remember(bar, Kind::Bar, identity);
+        remember(bar, kind, identity);
         let orientation = if s.horizontal {
             ORIENTATION_HORIZONTAL
         } else {
@@ -719,9 +769,8 @@ pub(super) unsafe fn scroll_bar(
 }
 
 /// A [`ScrollBar`](crate::platform::A11yRole::ScrollBar) node of the
-/// tree that no scroll area's own bar stands for (a container scrolling
-/// both ways has one bar of its own, its vertical one: this is its
-/// horizontal one): its orientation and its value, `0..=1`.
+/// tree that no scroll area's own bar stands for: its orientation and its
+/// value, `0..=1`.
 ///
 /// # Safety
 /// `el` is one of our elements.
@@ -776,9 +825,8 @@ pub(super) fn announce(view: Id, old: Option<&A11yNode>, new: &A11yNode) {
         let Some(mut el) = el else {
             continue;
         };
-        if post.bar {
-            let s = new.at_path(&post.path).and_then(|n| n.scroll);
-            let which = if s.is_some_and(|s| s.horizontal) {
+        if let Some(sideways) = post.bar {
+            let which = if sideways {
                 "accessibilityHorizontalScrollBar"
             } else {
                 "accessibilityVerticalScrollBar"

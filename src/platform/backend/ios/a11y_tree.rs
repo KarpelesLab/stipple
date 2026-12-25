@@ -283,7 +283,9 @@ pub(crate) fn column_headers(items: &[Item], table: usize, column: usize) -> Vec
 
 /// A scroll container an item sits in (or is), as VoiceOver's
 /// three-finger swipe scrolls it: the container's node without its
-/// children (its identity, bounds and [`scroll`](A11yNode::scroll)).
+/// children (its identity, bounds and [`scroll`](A11yNode::scroll)), one
+/// per way it scrolls (a container scrolling both ways is two: its
+/// vertical scrolling, then its sideways one as its `scroll`).
 pub(crate) type Scroller = A11yNode;
 
 /// For each item [`flatten`] gives, in the same order, the scroll containers
@@ -293,20 +295,23 @@ pub(crate) fn scrollers(root: &A11yNode) -> Vec<Vec<Scroller>> {
     fn walk(node: &A11yNode, id: u64, around: &mut Vec<Scroller>, out: &mut Vec<Vec<Scroller>>) {
         for (i, child) in node.children.iter().enumerate() {
             let child_id = of_child(id, i, child);
-            let own = child.scroll.filter(|s| s.scrolls()).map(|s| A11yNode {
-                identity: child_id,
-                scroll: Some(s),
-                ..A11yNode::new(child.role, "", child.bounds)
-            });
-            let pushed = own.is_some();
-            if let Some(own) = own {
-                around.push(own);
-            }
+            // Its ways, pushed sideways first: read innermost first, its
+            // vertical scrolling comes first (what "next page" scrolls).
+            let mut own: Vec<Scroller> = child
+                .scroll_axes()
+                .filter(|s| s.scrolls())
+                .map(|s| A11yNode {
+                    identity: child_id,
+                    scroll: Some(s),
+                    ..A11yNode::new(child.role, "", child.bounds)
+                })
+                .collect();
+            own.reverse();
+            let pushed = own.len();
+            around.extend(own);
             out.push(around.iter().rev().cloned().collect());
             walk(child, child_id, around, out);
-            if pushed {
-                around.pop();
-            }
+            around.truncate(around.len() - pushed);
         }
     }
     let mut out = Vec::new();
@@ -595,6 +600,27 @@ mod tests {
         let items = flatten(&tree);
         assert_eq!(n.identity, items[3].identity);
         assert_eq!(tree.path_of(n.identity), Some(vec![1, 1]));
+
+        // A table scrolling both ways: a swipe up scrolls its rows, a swipe
+        // left its columns, both the table's.
+        let table = A11yNode {
+            scroll: scroll(0.0, false, false),
+            scroll_x: scroll(0.0, true, false),
+            children: vec![node(A11yRole::Cell, "a")],
+            ..node(A11yRole::Table, "")
+        };
+        let tree = window(vec![table]);
+        let around = scrollers(&tree);
+        let cell = &around[1];
+        assert_eq!(cell.len(), 2);
+        let (rows, forward) = scroll_target(cell, SCROLL_UP).unwrap();
+        assert!(!rows.scroll.unwrap().horizontal && forward);
+        let (cols, forward) = scroll_target(cell, SCROLL_LEFT).unwrap();
+        assert!(cols.scroll.unwrap().horizontal && forward);
+        assert_eq!(rows.identity, cols.identity);
+        // The next page is the next rows'.
+        let (next, _) = scroll_target(cell, SCROLL_NEXT).unwrap();
+        assert!(!next.scroll.unwrap().horizontal);
     }
 
     #[test]

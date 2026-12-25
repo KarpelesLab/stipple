@@ -171,9 +171,10 @@ pub(crate) fn subrole(node: &A11yNode) -> Option<&'static str> {
     }
 }
 
-/// Whether the node is a scroll container whose content overflows.
+/// Whether the node is a scroll container whose content overflows (either
+/// way, for one scrolling both ways).
 pub(crate) fn scrolls(node: &A11yNode) -> bool {
-    node.scroll.is_some_and(|s| s.scrolls())
+    node.scroll_axes().any(|s| s.scrolls())
 }
 
 /// The role that replaces the role's own for this node: a plain group that
@@ -216,12 +217,13 @@ pub(crate) fn bar_frame(frame: (f64, f64, f64, f64), horizontal: bool, rtl: bool
 }
 
 /// One notification to post: `name` on the element of the node at `path`
-/// (the view for the root), or on its scroll bar when `bar`.
+/// (the view for the root), or on its scroll bar when `bar` says which:
+/// `Some(true)` its horizontal one, `Some(false)` its vertical one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Post {
     pub(crate) path: Vec<usize>,
     pub(crate) name: &'static str,
-    pub(crate) bar: bool,
+    pub(crate) bar: Option<bool>,
 }
 
 /// At most this many notifications for one swap; past them only the layout
@@ -241,25 +243,25 @@ pub(crate) fn plan(new: &A11yNode, changes: &[A11yChange]) -> Vec<Post> {
     let mut layout = false;
     for change in changes {
         match change {
-            A11yChange::Name(p) => out.push(post(p, "AXTitleChanged", false)),
+            A11yChange::Name(p) => out.push(post(p, "AXTitleChanged", None)),
             A11yChange::Value(p) | A11yChange::Checked(p) => {
-                out.push(post(p, "AXValueChanged", false));
+                out.push(post(p, "AXValueChanged", None));
             }
             // (A number input's value is its text: its Value change posts.)
             A11yChange::Range(p) => {
                 if new.at_path(p).is_some_and(|n| range_value(n).is_some()) {
-                    out.push(post(p, "AXValueChanged", false));
+                    out.push(post(p, "AXValueChanged", None));
                 }
             }
-            A11yChange::TextSelection(p) => out.push(post(p, "AXSelectedTextChanged", false)),
+            A11yChange::TextSelection(p) => out.push(post(p, "AXSelectedTextChanged", None)),
             A11yChange::Selected(p) => {
                 let parent = &p[..p.len().saturating_sub(1)];
-                out.push(post(parent, "AXSelectedChildrenChanged", false));
+                out.push(post(parent, "AXSelectedChildrenChanged", None));
                 let rows = new.at_path(parent).is_some_and(|n| {
                     matches!(n.role, A11yRole::List | A11yRole::Table | A11yRole::Tree)
                 });
                 if rows {
-                    out.push(post(parent, "AXSelectedRowsChanged", false));
+                    out.push(post(parent, "AXSelectedRowsChanged", None));
                 }
             }
             A11yChange::Expanded(p) => {
@@ -269,11 +271,15 @@ pub(crate) fn plan(new: &A11yNode, changes: &[A11yChange]) -> Vec<Post> {
                 } else {
                     "AXRowCollapsed"
                 };
-                out.push(post(p, name, false));
+                out.push(post(p, name, None));
             }
+            // On each bar it has (both, for a container scrolling both
+            // ways): the change may be either way's.
             A11yChange::Scrolled(p) => {
-                if new.at_path(p).is_some_and(scrolls) {
-                    out.push(post(p, "AXValueChanged", true));
+                if let Some(n) = new.at_path(p) {
+                    for s in n.scroll_axes().filter(|s| s.scrolls()) {
+                        out.push(post(p, "AXValueChanged", Some(s.horizontal)));
+                    }
                 }
                 layout = true;
             }
@@ -285,7 +291,7 @@ pub(crate) fn plan(new: &A11yNode, changes: &[A11yChange]) -> Vec<Post> {
         layout = true;
     }
     if layout {
-        out.push(post(&[], "AXLayoutChanged", false));
+        out.push(post(&[], "AXLayoutChanged", None));
     }
     out
 }
@@ -583,16 +589,53 @@ mod tests {
         assert_eq!(
             posts,
             [
-                (vec![0], "AXTitleChanged", false),
-                (vec![0], "AXValueChanged", false),
-                (vec![0], "AXSelectedTextChanged", false),
-                (vec![1], "AXValueChanged", false),
-                (vec![2], "AXValueChanged", true),
-                (vec![2], "AXSelectedChildrenChanged", false),
-                (vec![2], "AXSelectedRowsChanged", false),
-                (vec![], "AXLayoutChanged", false),
+                (vec![0], "AXTitleChanged", None),
+                (vec![0], "AXValueChanged", None),
+                (vec![0], "AXSelectedTextChanged", None),
+                (vec![1], "AXValueChanged", None),
+                (vec![2], "AXValueChanged", Some(false)),
+                (vec![2], "AXSelectedChildrenChanged", None),
+                (vec![2], "AXSelectedRowsChanged", None),
+                (vec![], "AXLayoutChanged", None),
             ]
         );
+        // A table scrolling both ways: a change on both of its bars, and
+        // it scrolls (sideways only, its rows fitting) as a scroll area.
+        let sideways = |x| A11yScroll {
+            offset: x,
+            horizontal: true,
+            ..scroll(0.0).unwrap()
+        };
+        let table = |x| A11yNode {
+            children: vec![A11yNode {
+                scroll: scroll(0.0),
+                scroll_x: Some(sideways(x)),
+                ..node(A11yRole::Table, "")
+            }],
+            ..node(A11yRole::Window, "")
+        };
+        let posts: Vec<_> = plan(&table(50.0), &changes(&table(0.0), &table(50.0)))
+            .into_iter()
+            .map(|p| (p.path, p.name, p.bar))
+            .collect();
+        assert_eq!(
+            posts,
+            [
+                (vec![0], "AXValueChanged", Some(false)),
+                (vec![0], "AXValueChanged", Some(true)),
+                (vec![], "AXLayoutChanged", None),
+            ]
+        );
+        let wide = A11yNode {
+            scroll: Some(A11yScroll {
+                max: 0.0,
+                ..scroll(0.0).unwrap()
+            }),
+            scroll_x: Some(sideways(0.0)),
+            ..node(A11yRole::Group, "")
+        };
+        assert!(scrolls(&wide));
+        assert_eq!(role_override(&wide), Some("AXScrollArea"));
     }
 
     #[test]
@@ -665,7 +708,7 @@ mod tests {
             [Post {
                 path: vec![0],
                 name: "AXValueChanged",
-                bar: false
+                bar: None
             }]
         );
     }

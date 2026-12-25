@@ -338,20 +338,23 @@ extern "C" fn scroll(this: Id, _cmd: Sel, direction: i64) -> bool {
         target.scroll_page_events(forward)?;
         Some((
             target.identity,
+            target.scroll?.horizontal,
             forward,
             a11y_tree::page_status(target, forward),
         ))
     });
-    let Some((container, forward, status)) = found else {
+    let Some((container, sideways, forward, status)) = found else {
         return false;
     };
-    // The container's page, from where it is when the scroll is delivered.
+    // The container's page along that axis (its columns', sideways, for a
+    // table scrolling both ways), from where it is when the scroll is
+    // delivered.
     super::later(move || {
         let events = STATE.with(|s| {
             let s = s.try_borrow().ok()?;
-            s.root
-                .as_ref()?
-                .act_on(container, |_, n| n.scroll_page_events(forward))
+            s.root.as_ref()?.act_on(container, |_, n| {
+                n.scroll_along_page_events(sideways, forward)
+            })
         });
         for event in events.unwrap_or_default() {
             super::call_handler(event, &super::current_window());
