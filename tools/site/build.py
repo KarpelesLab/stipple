@@ -135,6 +135,17 @@ def wasm_env(build):
     return {k: str(v) for k, v in build.get("env", {}).items()}
 
 
+def module_path(build, ex):
+    """Where the build command left `ex`'s module: [build] `out`, under the
+    repository, its `target/` in $CARGO_TARGET_DIR when that is set (as
+    cargo puts it there; `wasm` runs cargo in the repository)."""
+    out = Path(build["out"].format(artifact=ex.artifact, name=ex.name))
+    target = os.environ.get("CARGO_TARGET_DIR")
+    if target and not out.is_absolute() and out.parts[0] == "target":
+        out = Path(target, *out.parts[1:])
+    return out if out.is_absolute() else ROOT / out
+
+
 def find_wasm_opt():
     return os.environ.get("WASM_OPT") or shutil.which("wasm-opt")
 
@@ -492,9 +503,7 @@ class Site:
         if self.wasm_dir is not None:
             jobs = []
             for ex in self.web:
-                src = Path(self.build["out"].format(artifact=ex.artifact, name=ex.name))
-                if not src.is_absolute():
-                    src = ROOT / src
+                src = module_path(self.build, ex)
                 if src.exists():
                     jobs.append((src, self.out / f"wasm/{ex.name}.wasm"))
                 else:
