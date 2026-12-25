@@ -5350,6 +5350,23 @@ jobs:
           grep -qE 'role=AXSlider ' $L
           grep -q 'axprobe: AXPress "Play" -> AXError 0$' $L
 
+      # The system's appearance switched while textinput runs under the
+      # native theme: through System Events (`set dark mode`, what System
+      # Settings does) where TCC lets it, otherwise what the backend
+      # listens to by hand (the AppleInterfaceStyle user default written,
+      # then AppleInterfaceThemeChangedNotification posted). Dark, then
+      # light again, must each reach the running app: its log line and its
+      # window's luma (macos-appearance-*.png; the log says which way it
+      # switched; .github/scripts/appearance-macos.sh).
+      # On trial until it has passed on the runner: it fails loudly
+      # (::error::) when the app doesn't follow, but doesn't fail the job.
+      - name: Follow the system's appearance live (AppleInterfaceStyle)
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          cargo build --release --example textinput
+          bash .github/scripts/appearance-macos.sh ./target/release/examples/textinput visual_output
+
       # A real screen reader: VoiceOver, driven through its AppleScript
       # interface (enabled by hand: its defaults, the
       # .VoiceOverAppleScriptEnabled file and TCC rows for Apple Events),
