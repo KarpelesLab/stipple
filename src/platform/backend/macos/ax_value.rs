@@ -5,9 +5,12 @@
 //! Every element is an instance of a run-time subclass of
 //! `NSAccessibilityElement`: `StippleAXElement`, `StippleAXPressElement`
 //! (with `AXPress`, see [`ax_press`](super::ax_press)) or
-//! `StippleAXScrollBar`. Each remembers the path of its node in the tree (an
-//! associated object), and finds its window up its parents, as `AXPress`
-//! does. On top of the properties `NSAccessibilityElement` stores, they:
+//! `StippleAXScrollBar`. Each remembers its node's identity (an associated
+//! object; a scroll bar its container's), finds its window up its parents,
+//! and its node in the window's tree by that identity wherever the node is
+//! now (a row inserted above it leaves it its own), or not at all once the
+//! node is gone, when what a client asks of it fails. On top of the
+//! properties `NSAccessibilityElement` stores, they:
 //!
 //! - answer `accessibilityAttributedStringForRange:` with their text's
 //!   runs (see [`ax_attributed`](super::ax_attributed));
@@ -31,14 +34,15 @@
 //! input-method edits; see `platform::access`) and delivered by the event
 //! loop once AppKit returns.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 
 use super::ax_plan;
 use super::{
     CTX, CgPoint, CgRect, CgSize, Class, Id, MacWindow, Sel, class, class_addMethod, msg_f64,
-    msg_id, msg_void_id, nsstring, nsstring_to_string, objc_allocateClassPair, objc_getClass,
-    objc_msgSend, objc_registerClassPair, post_wake_event, sel, window_for_view,
+    msg_id, msg_void, msg_void_id, nsstring, nsstring_to_string, objc_allocateClassPair,
+    objc_getClass, objc_msgSend, objc_registerClassPair, post_wake_event, sel, window_for_view,
 };
 use crate::platform::access::{A11yChange, A11yNode};
 use crate::platform::event::Event;
@@ -48,6 +52,7 @@ unsafe extern "C" {
     fn objc_setAssociatedObject(object: Id, key: *const c_void, value: Id, policy: usize);
     fn objc_getAssociatedObject(object: Id, key: *const c_void) -> Id;
     fn class_getMethodImplementation(cls: Class, name: Sel) -> *const c_void;
+    fn object_getClass(object: Id) -> Class;
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -55,7 +60,7 @@ unsafe extern "C" {
     fn NSAccessibilityPostNotification(element: Id, notification: Id);
 }
 
-/// The key of the associated object holding an element's path.
+/// The key of the associated object holding an element's identity.
 static PATH_KEY: u8 = 0;
 /// `OBJC_ASSOCIATION_RETAIN_NONATOMIC`.
 const RETAIN_NONATOMIC: usize = 1;
@@ -72,8 +77,8 @@ struct NsRange {
 }
 
 /// What an element stands for.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Kind {
     Node,
     Bar,
 }
@@ -203,6 +208,159 @@ fn bar_class() -> Class {
     )
 }
 
+/// The elements made for a window's tree, by what they stand for (a node's
+/// identity; a scroll area's bar its container's): kept (retained) from one
+/// tree to the next, so a node's element is the same object while the node
+/// lives, wherever it moves in the tree (a client's reference to it stays
+/// good, and VoiceOver's cursor on it), with what it says set again from
+/// the node each time.
+#[derive(Default)]
+pub(super) struct Kept {
+    /// The elements of the tree built last.
+    now: HashMap<(Kind, u64), Id>,
+    /// Those of the one before, while a tree is built: what is left of them
+    /// once it is, is gone.
+    before: HashMap<(Kind, u64), Id>,
+}
+
+impl Kept {
+    /// Start building the elements of a new tree.
+    pub(super) fn start(&mut self) {
+        let now = std::mem::take(&mut self.now);
+        for (_, el) in std::mem::replace(&mut self.before, now) {
+            unsafe { msg_void(el, sel("release")) };
+        }
+    }
+
+    /// The tree is built: release the elements of nodes that went.
+    pub(super) fn finish(&mut self) {
+        for (_, el) in self.before.drain() {
+            unsafe { msg_void(el, sel("release")) };
+        }
+    }
+
+    /// Release them all (the window closed).
+    pub(super) fn clear(&mut self) {
+        self.start();
+        self.finish();
+    }
+
+    /// The element of class `cls` standing for `what`, with the role,
+    /// frame, label and parent given: the one made for it before (its other
+    /// properties cleared), or a new one.
+    ///
+    /// # Safety
+    /// `role` and `label` are `NSString`s, `parent` an accessibility element.
+    pub(super) unsafe fn element(
+        &mut self,
+        what: (Kind, u64),
+        cls: Class,
+        role: Id,
+        frame: CgRect,
+        label: Id,
+        parent: Id,
+    ) -> Id {
+        let kept = self
+            .before
+            .remove(&what)
+            .filter(|&el| unsafe { object_getClass(el) } == cls);
+        let el = match kept {
+            Some(el) => unsafe {
+                reset(el);
+                set_basics(el, role, frame, label, parent);
+                el
+            },
+            None => unsafe {
+                let el = new_element(cls, role, frame, label, parent);
+                if el.is_null() {
+                    return el;
+                }
+                msg_id(el, sel("retain"))
+            },
+        };
+        if let Some(old) = self.now.insert(what, el) {
+            unsafe { msg_void(old, sel("release")) };
+        }
+        el
+    }
+
+    /// How many elements are kept.
+    pub(super) fn len(&self) -> usize {
+        self.now.len()
+    }
+}
+
+/// Clear what a kept element said of its node before (everything an element
+/// is given beyond its role, frame, label and parent), so it says only what
+/// its node now does.
+///
+/// # Safety
+/// `el` is one of our elements.
+unsafe fn reset(el: Id) {
+    let null = std::ptr::null_mut();
+    unsafe {
+        for setter in [
+            "setAccessibilityValue:",
+            "setAccessibilitySubrole:",
+            "setAccessibilityPlaceholderValue:",
+            "setAccessibilityChildren:",
+            "setAccessibilityContents:",
+            "setAccessibilityHorizontalScrollBar:",
+            "setAccessibilityVerticalScrollBar:",
+            "setAccessibilityMinValue:",
+            "setAccessibilityMaxValue:",
+            "setAccessibilityValueDescription:",
+            "setAccessibilitySelectedText:",
+            "setAccessibilityRows:",
+            "setAccessibilityColumnHeaderUIElements:",
+            "setAccessibilityTitleUIElement:",
+            "setAccessibilityServesAsTitleForUIElements:",
+            "setAccessibilityLinkedUIElements:",
+            "setAccessibilityDisclosedByRow:",
+            "setAccessibilityDisclosedRows:",
+        ] {
+            store_id(el, setter, null);
+        }
+        for setter in [
+            "setAccessibilityNumberOfCharacters:",
+            "setAccessibilityInsertionPointLineNumber:",
+            "setAccessibilityOrientation:",
+            "setAccessibilityRowCount:",
+            "setAccessibilityColumnCount:",
+            "setAccessibilityIndex:",
+            "setAccessibilityDisclosureLevel:",
+        ] {
+            store_i64(el, setter, 0);
+        }
+        for setter in [
+            "setAccessibilitySelectedTextRange:",
+            "setAccessibilityVisibleCharacterRange:",
+            "setAccessibilityRowIndexRange:",
+            "setAccessibilityColumnIndexRange:",
+        ] {
+            store_range(el, setter, (0, 0));
+        }
+        let f: unsafe extern "C" fn(Id, Sel, bool) =
+            std::mem::transmute(base("setAccessibilityFocused:"));
+        f(el, sel("setAccessibilityFocused:"), false);
+    }
+}
+
+/// Set an element's role, frame, label and parent.
+///
+/// # Safety
+/// As [`new_element`].
+unsafe fn set_basics(el: Id, role: Id, frame: CgRect, label: Id, parent: Id) {
+    unsafe {
+        let set_rect: unsafe extern "C" fn(Id, Sel, CgRect) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        msg_void_id(el, sel("setAccessibilityRole:"), role);
+        set_rect(el, sel("setAccessibilityFrame:"), frame);
+        msg_void_id(el, sel("setAccessibilityLabel:"), label);
+        msg_void_id(el, sel("setAccessibilityParent:"), parent);
+    }
+}
+
 /// A new (autoreleased) element of class `cls`, as
 /// `+accessibilityElementWithRole:frame:label:parent:` makes one.
 ///
@@ -214,65 +372,54 @@ pub(super) unsafe fn new_element(cls: Class, role: Id, frame: CgRect, label: Id,
         if el.is_null() {
             return el;
         }
-        let set_rect: unsafe extern "C" fn(Id, Sel, CgRect) =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        msg_void_id(el, sel("setAccessibilityRole:"), role);
-        set_rect(el, sel("setAccessibilityFrame:"), frame);
-        msg_void_id(el, sel("setAccessibilityLabel:"), label);
-        msg_void_id(el, sel("setAccessibilityParent:"), parent);
+        set_basics(el, role, frame, label, parent);
         msg_id(el, sel("autorelease"))
     }
 }
 
-/// The path an element remembers, as `"n:0/2"` (a node) or `"b:0/2"` (its
-/// scroll bar).
-fn tag(kind: Kind, path: &[usize]) -> String {
-    let p: Vec<String> = path.iter().map(usize::to_string).collect();
-    format!(
-        "{}:{}",
-        if kind == Kind::Bar { "b" } else { "n" },
-        p.join("/")
-    )
+/// What an element remembers, as `"n:{identity}"` (a node) or
+/// `"b:{identity}"` (its scroll bar), in hex.
+fn tag(kind: Kind, identity: u64) -> String {
+    let k = if kind == Kind::Bar { "b" } else { "n" };
+    format!("{k}:{identity:x}")
 }
 
-fn untag(s: &str) -> Option<(Kind, Vec<usize>)> {
-    let (k, p) = s.split_once(':')?;
+fn untag(s: &str) -> Option<(Kind, u64)> {
+    let (k, id) = s.split_once(':')?;
     let kind = match k {
         "n" => Kind::Node,
         "b" => Kind::Bar,
         _ => return None,
     };
-    let path = if p.is_empty() {
-        Vec::new()
-    } else {
-        p.split('/')
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?
-    };
-    Some((kind, path))
+    Some((kind, u64::from_str_radix(id, 16).ok()?))
 }
 
-unsafe fn remember(el: Id, kind: Kind, path: &[usize]) {
+unsafe fn remember(el: Id, kind: Kind, identity: u64) {
     unsafe {
         objc_setAssociatedObject(
             el,
             (&raw const PATH_KEY).cast(),
-            nsstring(&tag(kind, path)),
+            nsstring(&tag(kind, identity)),
             RETAIN_NONATOMIC,
         );
     }
 }
 
+/// What an element stands for (its kind, and its node's identity), as
+/// [`remember`]ed.
+pub(super) fn remembered(el: Id) -> Option<(Kind, u64)> {
+    let s = unsafe { objc_getAssociatedObject(el, (&raw const PATH_KEY).cast()) };
+    if s.is_null() {
+        return None;
+    }
+    untag(&nsstring_to_string(s))
+}
+
 /// The window an element is in (up its parents to the view), what it stands
-/// for, and its node's path.
-fn owner(el: Id) -> Option<(Rc<MacWindow>, Kind, Vec<usize>)> {
+/// for, and its node's identity.
+fn owner(el: Id) -> Option<(Rc<MacWindow>, Kind, u64)> {
+    let (kind, identity) = remembered(el)?;
     unsafe {
-        let s = objc_getAssociatedObject(el, (&raw const PATH_KEY).cast());
-        if s.is_null() {
-            return None;
-        }
-        let (kind, path) = untag(&nsstring_to_string(s))?;
         let mut at = el;
         for _ in 0..256 {
             at = msg_id(at, sel("accessibilityParent"));
@@ -280,7 +427,7 @@ fn owner(el: Id) -> Option<(Rc<MacWindow>, Kind, Vec<usize>)> {
                 return None;
             }
             if let Some(w) = window_for_view(at) {
-                return Some((w, kind, path));
+                return Some((w, kind, identity));
             }
         }
         None
@@ -288,11 +435,13 @@ fn owner(el: Id) -> Option<(Rc<MacWindow>, Kind, Vec<usize>)> {
 }
 
 /// Run `f` with the element's window, kind and node (its window's tree and
-/// the node's path in it); `None` when it isn't in a window's tree any more.
+/// the node's path in it now, found by its identity); `None` when it isn't
+/// in a window's tree any more, or its node is gone.
 fn with_node<R>(el: Id, f: impl FnOnce(&MacWindow, Kind, &A11yNode, &[usize]) -> R) -> Option<R> {
-    let (win, kind, path) = owner(el)?;
+    let (win, kind, identity) = owner(el)?;
     let tree = win.a11y_tree.try_borrow().ok()?;
     let root = tree.as_ref()?;
+    let path = root.path_of(identity)?;
     Some(f(&win, kind, root, &path))
 }
 
@@ -463,18 +612,18 @@ extern "C" fn bar_decrement(this: Id, _cmd: Sel) -> bool {
     bar_page(this, false)
 }
 
-/// Give a freshly made element `el` for `node` (at `path` under `root`) what
-/// it says beyond its role and label: its path, subrole, value, text
-/// ranges, and a scroll area's role.
+/// Give a freshly made element `el` for `node` (of identity `identity`,
+/// under `root`) what it says beyond its role and label: its identity,
+/// subrole, value, text ranges, and a scroll area's role.
 ///
 /// # Safety
 /// `el` is one of our elements (or null).
-pub(super) unsafe fn decorate(el: Id, node: &A11yNode, path: &[usize], root: Option<&A11yNode>) {
+pub(super) unsafe fn decorate(el: Id, node: &A11yNode, identity: u64, root: Option<&A11yNode>) {
     if el.is_null() {
         return;
     }
     unsafe {
-        remember(el, Kind::Node, path);
+        remember(el, Kind::Node, identity);
         if let Some(role) = ax_plan::role_override(node) {
             msg_void_id(el, sel("setAccessibilityRole:"), nsstring(role));
         }
@@ -502,17 +651,18 @@ pub(super) unsafe fn decorate(el: Id, node: &A11yNode, path: &[usize], root: Opt
     }
 }
 
-/// The scroll bar of `el`, the element of scroll container `node` (at
-/// `path`) whose frame is `frame` (screen coordinates): made, named as its
-/// vertical or horizontal scroll bar, and returned to be appended to its
-/// children. `None` when its content fits.
+/// The scroll bar of `el`, the element of scroll container `node` (of
+/// identity `identity`) whose frame is `frame` (screen coordinates): made,
+/// named as its vertical or horizontal scroll bar, and returned to be
+/// appended to its children. `None` when its content fits.
 ///
 /// # Safety
 /// `el` is one of our elements.
 pub(super) unsafe fn scroll_bar(
+    kept: &mut Kept,
     el: Id,
     node: &A11yNode,
-    path: &[usize],
+    identity: u64,
     frame: CgRect,
 ) -> Option<Id> {
     let s = node.scroll.filter(|s| s.scrolls())?;
@@ -531,7 +681,8 @@ pub(super) unsafe fn scroll_bar(
         },
     };
     unsafe {
-        let bar = new_element(
+        let bar = kept.element(
+            (Kind::Bar, identity),
             bar_class(),
             nsstring("AXScrollBar"),
             bar_frame,
@@ -541,7 +692,7 @@ pub(super) unsafe fn scroll_bar(
         if bar.is_null() {
             return None;
         }
-        remember(bar, Kind::Bar, path);
+        remember(bar, Kind::Bar, identity);
         let orientation = if s.horizontal {
             ORIENTATION_HORIZONTAL
         } else {

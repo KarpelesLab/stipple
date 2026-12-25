@@ -7,6 +7,7 @@
 //   axprobe <pid> --depth
 //   axprobe <pid> --links
 //   axprobe <pid> --ranges
+//   axprobe <pid> --identity
 //
 // It prints "axprobe: trusted=<bool>" (AXIsProcessTrusted: whether TCC lets
 // this process use the AX API), then every element under the app's windows
@@ -26,7 +27,12 @@
 // and the "Items" table (AXRowCount, AXColumnCount, AXRows, a cell's
 // AXRowIndexRange), and the "Rich bold link bonjour" text's
 // AXAttributedStringForRange (its runs' fonts, link and language), printing
-// "axprobe: ranges ..." lines.
+// "axprobe: ranges ..." lines. With --identity (touchdemo) it keeps the
+// element of "Row 3" while the tree changes under it (AXPress on "Row 2"
+// raises a toast, an overlay, which puts the window's content one level
+// further down), then reads that same element again and presses it: the
+// app keeps a node's element while the node lives, and a press reaches it
+// wherever it moved, printing "axprobe: identity ..." lines.
 import ApplicationServices
 import Foundation
 
@@ -39,8 +45,9 @@ guard CommandLine.arguments.count >= 2, let pid = pid_t(CommandLine.arguments[1]
 let depthMode = CommandLine.arguments.count >= 3 && CommandLine.arguments[2] == "--depth"
 let linksMode = CommandLine.arguments.count >= 3 && CommandLine.arguments[2] == "--links"
 let rangesMode = CommandLine.arguments.count >= 3 && CommandLine.arguments[2] == "--ranges"
+let identityMode = CommandLine.arguments.count >= 3 && CommandLine.arguments[2] == "--identity"
 let press = CommandLine.arguments.count >= 3 && !depthMode && !linksMode && !rangesMode
-    ? CommandLine.arguments[2] : nil
+    && !identityMode ? CommandLine.arguments[2] : nil
 
 print("axprobe: trusted=\(AXIsProcessTrusted())")
 
@@ -140,6 +147,11 @@ if linksMode {
 }
 if rangesMode {
     runRanges()
+    print("axprobe: done")
+    exit(0)
+}
+if identityMode {
+    runIdentity()
     print("axprobe: done")
     exit(0)
 }
@@ -496,4 +508,30 @@ func runAttributed() {
     }
     read(0, name.utf16.count)
     read(5, 4)
+}
+
+// ---- --identity -----------------------------------------------------------
+
+// The element of "Row 3", kept while the tree changes under it: still that
+// row's (the same element, as CFEqual and its description say), and a press
+// on it reaches it (the app logs "row 3 tapped").
+func runIdentity() {
+    guard let row = find("AXButton", "Row 3"), let two = find("AXButton", "Row 2") else {
+        print("axprobe: identity no buttons 'Row 2' and 'Row 3'")
+        return
+    }
+    let count = allElements().count
+    let err = AXUIElementPerformAction(two, kAXPressAction as CFString)
+    print("axprobe: identity AXPress \"Row 2\" -> AXError \(err.rawValue)")
+    settle()
+    settle()
+    let toast = allElements().contains { $0.1.contains("Row 2 tapped") }
+    print("axprobe: identity elements before=\(count) after=\(allElements().count) toast=\(toast)")
+    let (derr, desc) = copy(row, kAXDescriptionAttribute)
+    print("axprobe: identity kept element desc=\"\((desc as? String) ?? "")\" AXError \(derr.rawValue)")
+    let same = find("AXButton", "Row 3").map { CFEqual($0, row) } ?? false
+    print("axprobe: identity kept element is the tree's=\(same)")
+    let perr = AXUIElementPerformAction(row, kAXPressAction as CFString)
+    print("axprobe: identity AXPress kept \"Row 3\" -> AXError \(perr.rawValue)")
+    settle()
 }

@@ -741,14 +741,15 @@ fn ax_role(role: crate::platform::access::A11yRole) -> &'static str {
 /// assistive client reads back as `AXPosition`/`AXSize`): the node's bounds
 /// in the (flipped) `view`, converted through its window.
 ///
-/// `path` is the node's place under `root` (child indices), which the
+/// `identity` is the node's identity (see `access::identity`), which the
 /// element remembers (see [`ax_value`]).
 unsafe fn build_ax_element(
+    kept: &mut ax_value::Kept,
     node: &crate::platform::access::A11yNode,
     parent: Id,
     view: Id,
     root: Option<&crate::platform::access::A11yNode>,
-    path: &mut Vec<usize>,
+    identity: u64,
 ) -> Id {
     // A live OS control speaks for itself.
     if let Some(control) = node
@@ -790,9 +791,11 @@ unsafe fn build_ax_element(
     } else {
         ax_value::element_class()
     };
-    let el = unsafe { ax_value::new_element(cls, role, frame, label, parent) };
+    // The element made for the node before, if any (see `ax_value::Kept`).
+    let what = (ax_value::Kind::Node, identity);
+    let el = unsafe { kept.element(what, cls, role, frame, label, parent) };
     unsafe { ax_focus::mark(el, node) };
-    unsafe { ax_value::decorate(el, node, path, root) };
+    unsafe { ax_value::decorate(el, node, identity, root) };
     unsafe { ax_range::decorate(el, node) };
     // A field's placeholder is its `AXPlaceholderValue`, which VoiceOver
     // reads after an empty field's role, as it does an `NSTextField`'s.
@@ -806,7 +809,7 @@ unsafe fn build_ax_element(
     let bar = if el.is_null() {
         None
     } else {
-        unsafe { ax_value::scroll_bar(el, node, path, frame) }
+        unsafe { ax_value::scroll_bar(kept, el, node, identity, frame) }
     };
     if !node.children.is_empty() || bar.is_some() {
         let arr = unsafe { msg_id(class("NSMutableArray"), sel("array")) };
@@ -821,9 +824,8 @@ unsafe fn build_ax_element(
             {
                 continue;
             }
-            path.push(i);
-            let ce = unsafe { build_ax_element(child, el, view, root, path) };
-            path.pop();
+            let id = crate::platform::access::identity::of_child(identity, i, child);
+            let ce = unsafe { build_ax_element(kept, child, el, view, root, id) };
             if child.scroll_bar.is_some() && !ce.is_null() {
                 unsafe { ax_value::scroll_bar_node(ce, child) };
             }
@@ -880,7 +882,10 @@ unsafe fn dump_ax(el: Id, depth: usize) {
 /// another process gets tokens for them and asks each one its role, label and
 /// frame in later requests; AppKit doesn't keep them alive for it, so
 /// elements made afresh per call (autoreleased) were gone by then and read as
-/// nothing from outside, though fine in-process.
+/// nothing from outside, though fine in-process. Built again for a new tree,
+/// each node's element is the one made for it before (by its identity, see
+/// [`ax_value::Kept`]), so a token a client holds stays good, and names the
+/// same node, while the node lives, wherever it moved.
 extern "C" fn acc_children(this: Id, _cmd: Sel) -> Id {
     let Some(win) = window_for_view(this) else {
         return std::ptr::null_mut();
@@ -901,10 +906,20 @@ extern "C" fn acc_children(this: Id, _cmd: Sel) -> Id {
             return arr;
         }
         let arr = msg_id(class("NSMutableArray"), sel("array"));
+        let top = root.root_identity();
+        // Each node's element is the one made for it before, if it was.
+        let mut kept = win.a11y_kept.borrow_mut();
+        kept.start();
         for (i, child) in root.children.iter().enumerate() {
-            let el = build_ax_element(child, this, this, Some(root), &mut vec![i]);
+            let id = crate::platform::access::identity::of_child(top, i, child);
+            let el = build_ax_element(&mut kept, child, this, this, Some(root), id);
             msg_void_id(arr, sel("addObject:"), el);
         }
+        kept.finish();
+        if std::env::var_os("STIPPLE_COCOA_A11Y").is_some() {
+            println!("Cocoa a11y: {} elements kept", kept.len());
+        }
+        drop(kept);
         ax_links::link(arr, root);
         msg_id(arr, sel("retain"));
         if let Some((old, _)) = cache.replace((arr, at)) {
@@ -1511,6 +1526,9 @@ struct MacWindow {
     /// The native elements vended for `a11y_tree` (a retained `NSArray`) and
     /// the window frame they were placed for; see [`acc_children`].
     a11y_elements: RefCell<Option<(Id, [f64; 4])>>,
+    /// Every element made for the tree, by what it stands for, kept for the
+    /// next tree (see [`ax_value::Kept`]).
+    a11y_kept: RefCell<ax_value::Kept>,
     /// The cursor the app asked for, set again on each mouse move over the
     /// view (AppKit resets it at the window's edges and title bar).
     cursor: Cell<CursorIcon>,
@@ -2059,6 +2077,7 @@ unsafe fn create_window(attrs: &WindowAttributes) -> Result<Rc<MacWindow>, Platf
             a11y_label: RefCell::new(attrs.title.clone()),
             a11y_tree: RefCell::new(None),
             a11y_elements: RefCell::new(None),
+            a11y_kept: RefCell::new(Default::default()),
             cursor: Cell::new(CursorIcon::Default),
             pointer_locked: Cell::new(false),
             ime: RefCell::new(None),
@@ -2122,6 +2141,7 @@ unsafe fn close_windows() {
     });
     for w in closed {
         clear_ax_elements(&w);
+        w.a11y_kept.borrow_mut().clear();
         crate::platform::native::os_views::forget(w.view);
         if let Some(layer) = w.metal.borrow_mut().take() {
             unsafe { layer.detach() };
@@ -2570,8 +2590,11 @@ mod tests {
         crate::platform::native::objc::with_pool(|| unsafe {
             let read = |node: &A11yNode| {
                 let null = std::ptr::null_mut();
-                let el = build_ax_element(node, null, null, None, &mut vec![0]);
-                nsstring_to_string(msg_id(el, sel("accessibilityPlaceholderValue")))
+                let mut kept = ax_value::Kept::default();
+                let el = build_ax_element(&mut kept, node, null, null, None, 1);
+                let hint = nsstring_to_string(msg_id(el, sel("accessibilityPlaceholderValue")));
+                kept.clear();
+                hint
             };
             let field = A11yNode {
                 placeholder: Some("Your name".into()),
@@ -2602,7 +2625,8 @@ mod tests {
                 text_selection: Some((1, 2)),
                 ..A11yNode::new(A11yRole::TextField, "abc", (0.0, 0.0, 100.0, 20.0))
             };
-            let el = build_ax_element(&field, null, null, None, &mut vec![0]);
+            let mut kept = ax_value::Kept::default();
+            let el = build_ax_element(&mut kept, &field, null, null, None, 1);
             assert_eq!(value(el), "abc");
             assert_eq!(
                 nsstring_to_string(msg_id(el, sel("accessibilityLabel"))),
@@ -2618,12 +2642,75 @@ mod tests {
                 checked: Some(true),
                 ..A11yNode::new(A11yRole::CheckBox, "Bold", (0.0, 0.0, 20.0, 20.0))
             };
-            let el = build_ax_element(&check, null, null, None, &mut vec![1]);
+            let el = build_ax_element(&mut kept, &check, null, null, None, 2);
             assert_eq!(value(el), "1");
             assert_eq!(
                 nsstring_to_string(msg_id(el, sel("accessibilityRole"))),
                 "AXCheckBox"
             );
+            kept.clear();
+        });
+    }
+
+    /// A node's element is the same object from one tree to the next while
+    /// the node lives, wherever it moved (a row came in above it), saying
+    /// what the node says now and nothing it said before; a node's that went
+    /// is let go.
+    #[test]
+    fn a_nodes_element_is_kept_while_the_node_lives() {
+        crate::platform::native::objc::with_pool(|| unsafe {
+            let null = std::ptr::null_mut();
+            let row = |identity, name: &str| A11yNode {
+                identity,
+                ..A11yNode::new(A11yRole::Button, name, (0.0, 0.0, 100.0, 20.0))
+            };
+            let list = |rows| A11yNode {
+                identity: 5,
+                children: rows,
+                ..A11yNode::new(A11yRole::List, "", (0.0, 0.0, 100.0, 200.0))
+            };
+            let label = |el: Id| nsstring_to_string(msg_id(el, sel("accessibilityLabel")));
+            let children = |el: Id| {
+                let arr = msg_id(el, sel("accessibilityChildren"));
+                (0..msg_u64(arr, sel("count")))
+                    .map(|i| msg_id_u64(arr, sel("objectAtIndex:"), i))
+                    .collect::<Vec<Id>>()
+            };
+            let mut kept = ax_value::Kept::default();
+            let build = |kept: &mut ax_value::Kept, tree: &A11yNode| {
+                kept.start();
+                let el = build_ax_element(kept, tree, null, null, None, 5);
+                kept.finish();
+                el
+            };
+            let first = build(&mut kept, &list(vec![row(10, "Hello"), row(11, "Bye")]));
+            let was = children(first);
+            let field = A11yNode {
+                identity: 11,
+                caret: Some(0),
+                placeholder: Some("Reply".into()),
+                ..A11yNode::new(A11yRole::TextField, "", (0.0, 0.0, 100.0, 20.0))
+            };
+            // A message arrives at the top; "Bye" became a field.
+            let tree = list(vec![row(12, "New"), row(10, "Hello"), field]);
+            let second = build(&mut kept, &tree);
+            assert_eq!(second, first, "the list's element is kept");
+            let now = children(second);
+            assert_eq!(now.len(), 3);
+            assert_eq!(now[1], was[0], "Hello's element, one row down");
+            assert_eq!(label(now[1]), "Hello");
+            assert!(!was.contains(&now[0]), "a new row, a new element");
+            assert_ne!(now[2], was[1], "another class, another element");
+            // A kept element says only what its node says now.
+            let back = build(&mut kept, &list(vec![row(10, "Hello"), row(11, "Bye")]));
+            let again = children(back);
+            assert_eq!(again[0], now[1]);
+            assert_eq!(label(again[1]), "Bye");
+            let hint = msg_id(again[1], sel("accessibilityPlaceholderValue"));
+            assert!(hint.is_null(), "no field's placeholder left on the button");
+            assert_eq!(kept.len(), 3, "the list and its two rows");
+            kept.clear();
+            assert_eq!(kept.len(), 0);
         });
     }
 }

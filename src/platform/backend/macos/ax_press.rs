@@ -5,9 +5,11 @@
 //! checkboxes, switches, selects, tabs, column headers) are instances of
 //! `StippleAXPressElement`, an `NSAccessibilityElement` subclass made at run
 //! time whose `accessibilityPerformPress` clicks the middle of the element's
-//! frame: a pointer move, press and release at that point of the view,
-//! queued for the window and delivered by the event loop once AppKit returns
-//! (as iOS's `accessibilityActivate` taps its node). AppKit lists `AXPress`
+//! node, wherever its identity is in the tree of the frame on screen: a
+//! pointer move, press and release at that point of the view, queued for
+//! the window and delivered by the event loop once AppKit returns (as iOS's
+//! `accessibilityActivate` taps its node). An element whose node is gone
+//! fails the press. AppKit lists `AXPress`
 //! among an element's actions when it implements the method, so the other
 //! elements, which have nothing to press, don't get the class (they are
 //! `StippleAXElement`s; both have the methods of
@@ -16,12 +18,11 @@
 use std::ffi::c_void;
 
 use super::{
-    CTX, CgPoint, Class, Id, Sel, class, class_addMethod, msg_id, msg_rect, objc_allocateClassPair,
-    objc_getClass, objc_msgSend, objc_registerClassPair, post_wake_event, sel, window_for_view,
+    Class, Id, Sel, class, class_addMethod, msg_id, objc_allocateClassPair, objc_getClass,
+    objc_registerClassPair, sel,
 };
-use crate::geometry::Point;
 use crate::platform::access::A11yRole;
-use crate::platform::event::{ButtonState, Event, PointerButton};
+use crate::platform::event::Event;
 
 /// Whether a click activates a node of `role`, so its element has `AXPress`.
 pub(super) fn pressable(role: A11yRole) -> bool {
@@ -58,81 +59,37 @@ pub(super) fn press_class() -> Class {
     }
 }
 
-/// `accessibilityPerformPress`: click the middle of the element, in the
-/// window whose view it is under. `NO` when it isn't under one any more.
+/// `accessibilityPerformPress`: click the middle of the element's node, in
+/// the window whose view it is under, where the node is in the tree of the
+/// frame on screen (found by its identity: a row inserted above it since
+/// VoiceOver read it leaves it its own), brought into view first when a
+/// scroll container hides it (see `access::reveal`). `NO` when it isn't
+/// under a window any more or its node is gone, rather than pressing
+/// what is now where it was.
 extern "C" fn perform_press(this: Id, _cmd: Sel) -> bool {
-    // Scrolled out of view: the scroll that brings it back first, then the
-    // click where it lands (see `access::reveal`).
-    let revealed = super::ax_value::act_on_node(this, |root, path| {
-        root.scroll_into_view_events(path)?;
-        println!("Cocoa a11y: AXPress on a node out of view: scrolled to it first");
-        root.activate_events(path)
+    let label = super::nsstring_to_string(unsafe { msg_id(this, sel("accessibilityLabel")) });
+    let pressed = super::ax_value::act_on_node(this, |root, path| {
+        if root.scroll_into_view_events(path).is_some() {
+            println!("Cocoa a11y: AXPress on a node out of view: scrolled to it first");
+        }
+        let events = root.activate_events(path)?;
+        if let Some(Event::PointerButton { position, .. }) = events.last() {
+            println!(
+                "Cocoa a11y: AXPress {label:?} at {:.0},{:.0}",
+                position.x, position.y
+            );
+        }
+        Some(events)
     });
-    if let Some(queued) = revealed {
-        return queued;
-    }
-    unsafe {
-        // The view: up the parents (each element's parent is set when it's
-        // made; the top one's is the view).
-        let mut at = this;
-        let mut win = None;
-        for _ in 0..256 {
-            at = msg_id(at, sel("accessibilityParent"));
-            if at.is_null() {
-                break;
-            }
-            if let Some(w) = window_for_view(at) {
-                win = Some(w);
-                break;
-            }
-        }
-        let Some(win) = win else {
-            println!("Cocoa a11y: AXPress on an element outside any window");
-            return false;
-        };
-        let frame = msg_rect(this, sel("accessibilityFrame"));
-        let mid = CgPoint {
-            x: frame.origin.x + frame.size.width / 2.0,
-            y: frame.origin.y + frame.size.height / 2.0,
-        };
-        // Screen to window coordinates (bottom-left origin), then to the
-        // view's (top-left), as a click's `locationInWindow` is read.
-        let from_screen: unsafe extern "C" fn(Id, Sel, CgPoint) -> CgPoint =
-            std::mem::transmute(objc_msgSend as *const c_void);
-        let p = from_screen(win.window, sel("convertPointFromScreen:"), mid);
-        let view_h = msg_rect(win.view, sel("bounds")).size.height;
-        let position = Point::new(p.x, view_h - p.y);
-        let label = super::nsstring_to_string(msg_id(this, sel("accessibilityLabel")));
-        println!(
-            "Cocoa a11y: AXPress {label:?} at {:.0},{:.0}",
-            position.x, position.y
-        );
-        let view = win.view;
-        let queued = CTX.with(|c| {
-            // (AppKit may ask from inside other work; never panic here.)
-            let Ok(mut c) = c.try_borrow_mut() else {
-                return false;
-            };
-            c.window_pending
-                .push((view, Event::PointerMoved { position }));
-            for state in [ButtonState::Pressed, ButtonState::Released] {
-                c.window_pending.push((
-                    view,
-                    Event::PointerButton {
-                        button: PointerButton::Left,
-                        state,
-                        position,
-                    },
-                ));
-            }
-            true
-        });
-        if !queued {
+    match pressed {
+        Some(true) => true,
+        Some(false) => {
             println!("Cocoa a11y: AXPress {label:?} came while the event state was in use");
-            return false;
+            false
         }
-        // The loop may be waiting for an event: wake it to deliver these.
-        post_wake_event();
-        true
+        None => {
+            println!("Cocoa a11y: AXPress {label:?} on an element whose node is gone");
+            false
+        }
     }
 }
