@@ -138,7 +138,8 @@ python3 -m http.server --directory target/site
 
 `check.py` opens every example and fails if one doesn't start, draw or
 panics; it also saves each one's first frames as the gallery's thumbnail. CI
-runs it on every push. The demo's own pages keep their URLs: `webdemo.html`
+runs it on every push, and the `Pages` workflow doesn't publish a site where
+one fails. The demo's own pages keep their URLs: `webdemo.html`
 (this page's `index.html`), `multi.html`, `webgpu.html` and `game.html`.
 
 [`examples/webdemo`](../../examples/webdemo) has a click counter, a spinner

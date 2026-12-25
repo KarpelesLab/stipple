@@ -70,10 +70,10 @@ jobs:
         run: python3 tools/site/build.py site --out site --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf --strict
 
       # Thumbnails for the gallery, and a check that each example starts and
-      # draws. An example that fails here gets no thumbnail (its card shows a
-      # placeholder) but doesn't hold up the deployment.
+      # draws: one that fails (check.py runs it again in a fresh browser
+      # first) stops the deployment, so the site never shows it broken.
       - name: Run the examples in headless Chrome
-        run: python3 tools/site/check.py site --chrome google-chrome || echo "::warning::some examples failed in headless Chrome (see the log)"
+        run: python3 tools/site/check.py site --chrome google-chrome
 
       - name: Check the links
         run: python3 tools/site/check.py site --links
