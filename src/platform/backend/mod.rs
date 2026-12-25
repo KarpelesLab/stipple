@@ -61,6 +61,10 @@ pub mod ios;
 #[cfg(all(test, not(target_os = "ios")))]
 #[path = "ios/a11y_tree.rs"]
 mod ios_a11y_tree;
+// The Android backend's virtual view ids, likewise.
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "android/a11y/ids.rs"]
+mod android_a11y_ids;
 #[cfg(all(test, not(target_os = "ios")))]
 #[path = "ios/doc.rs"]
 mod ios_doc;

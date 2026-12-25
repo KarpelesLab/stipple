@@ -416,10 +416,11 @@ enum Command {
     /// An event for the app from the main thread (a key an accessibility
     /// action types, a key the input method's action key stands for).
     Deliver(Event),
-    /// An accessibility action on the node at this path, from the main
+    /// An accessibility action on the node of this identity, from the main
     /// thread: its events are worked out as the UI thread takes it, from
-    /// the tree of the frame shown then (see [`a11y::resolve`]).
-    A11y(Vec<usize>, a11y::Act),
+    /// the tree of the frame shown then, wherever the node is in it (see
+    /// [`a11y::resolve`]).
+    A11y(u64, a11y::Act),
     /// An edit from the input method's connection (see [`ime`]).
     Ime(crate::platform::event::Ime),
     /// Back, from predictive back's callback (see [`back`]).
@@ -1977,8 +1978,8 @@ impl Loop<'_> {
                 self.deliver(Event::Lifecycle(Lifecycle::LowMemory));
             }
             Command::Deliver(event) => self.deliver(event),
-            Command::A11y(path, act) => {
-                for event in a11y::resolve(&path, act) {
+            Command::A11y(identity, act) => {
+                for event in a11y::resolve(identity, act) {
                     self.deliver(event);
                 }
             }

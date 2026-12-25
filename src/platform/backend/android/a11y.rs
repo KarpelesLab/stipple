@@ -19,19 +19,23 @@
 //! Hover events from touch exploration (TalkBack's explore by touch) reach
 //! the host view, which says which node is under the finger.
 //!
-//! The UI thread flattens each new tree into [`TREE`] (virtual view ids are
-//! the nodes' indices in tree order; the root, the window, is the host view
-//! itself) and asks the main thread to announce the change. The provider's
-//! methods run on the main thread and read it from there. An action is only
-//! decided there (whether it applies): the node's path goes to the UI
-//! thread, which works out the events (where to press) as it takes it, from
-//! the tree of the frame it drew last ([`resolve`]). The UI thread may draw
-//! frames in between, and a gliding list moves on by a row or more in one.
+//! The UI thread flattens each new tree into [`TREE`] (a node's virtual view
+//! id is its own while it lives, by its identity, see [`ids`]: a row
+//! inserted above it leaves it the id TalkBack's focus is on; the root, the
+//! window, is the host view itself) and asks the main thread to announce
+//! the change. The provider's methods run on the main thread and read it
+//! from there. An action is only decided there (whether it applies): the
+//! node's identity goes to the UI thread, which works out the events (where
+//! to press) as it takes it, from the tree of the frame it drew last,
+//! wherever the node is in it ([`resolve`]); nothing when the node is gone,
+//! rather than the node now in its place. The UI thread may draw frames in
+//! between, and a gliding list moves on by a row or more in one.
 //! An alert (a toast) appearing is announced too: a `TYPE_ANNOUNCEMENT`
 //! event from its node, with its message, which TalkBack speaks.
 
 use std::sync::Mutex;
 
+mod ids;
 mod spans;
 
 use super::classes;
@@ -82,6 +86,9 @@ const ACTION_HOVER_EXIT: i32 = 10;
 /// One node, flattened.
 #[derive(Clone, Debug, PartialEq)]
 struct Node {
+    /// Its virtual view id (`HOST_VIEW_ID` for the root), and who it is.
+    id: i32,
+    identity: u64,
     role: A11yRole,
     name: String,
     /// Bounds in window pixels.
@@ -90,7 +97,7 @@ struct Node {
     center: Point,
     /// Logical height, how far one scroll step goes.
     height: f64,
-    /// The parent's index; `HOST_VIEW_ID` for the root's children.
+    /// The parent's virtual view id; `HOST_VIEW_ID` for the root's children.
     parent: i32,
     children: Vec<i32>,
     focused: bool,
@@ -120,7 +127,8 @@ struct Node {
     /// 0) among them.
     items: Option<usize>,
     place: Option<usize>,
-    /// The node that labels this one (its caption), or `HOST_VIEW_ID`.
+    /// The node that labels this one (its caption), by virtual view id, or
+    /// `HOST_VIEW_ID`.
     label: i32,
     /// How its text is drawn, and its runs drawn differently (built when
     /// TalkBack asks for the node: `spans`).
@@ -157,7 +165,12 @@ impl Node {
 /// The tree the provider serves. `nodes[0]` is the root (the host view).
 #[derive(Debug)]
 struct Tree {
+    /// In tree order, the root first.
     nodes: Vec<Node>,
+    /// Where each node is in `nodes`, by virtual view id.
+    index: Option<std::collections::HashMap<i32, usize>>,
+    /// The nodes' virtual view ids, by identity.
+    ids: Option<ids::VirtualIds>,
     /// The node TalkBack has its focus on, and the one under a hovering finger.
     a11y_focus: i32,
     hover: i32,
@@ -166,8 +179,18 @@ struct Tree {
     source: Option<A11yNode>,
 }
 
+impl Tree {
+    /// The node of virtual view id `id` (not the root's, the host view).
+    fn node(&self, id: i32) -> Option<&Node> {
+        let i = *self.index.as_ref()?.get(&id)?;
+        self.nodes.get(i).filter(|_| id != HOST_VIEW_ID)
+    }
+}
+
 static TREE: Mutex<Tree> = Mutex::new(Tree {
     nodes: Vec::new(),
+    index: None,
+    ids: None,
     a11y_focus: HOST_VIEW_ID,
     hover: HOST_VIEW_ID,
     source: None,
@@ -202,7 +225,7 @@ impl Changes {
     }
 }
 
-/// The last alert (a toast) in `new` that isn't in `old` (by name), as a
+/// The last alert (a toast) in `new` that isn't in `old` (by name), by
 /// virtual view id; none for the first tree.
 fn new_alert(old: &[Node], new: &[Node]) -> Option<i32> {
     if old.is_empty() {
@@ -215,12 +238,12 @@ fn new_alert(old: &[Node], new: &[Node]) -> Option<i32> {
         .map(|n| n.name.as_str())
         .collect();
     let mut found = None;
-    for (i, n) in new.iter().enumerate().filter(|(_, n)| is_alert(n)) {
+    for n in new.iter().filter(is_alert) {
         match before.iter().position(|b| *b == n.name) {
             Some(j) => {
                 before.swap_remove(j);
             }
-            None => found = Some(i as i32),
+            None => found = Some(n.id),
         }
     }
     found
@@ -236,7 +259,9 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
         path: &'a mut Vec<usize>,
         in_scroller: bool,
     }
-    fn walk(n: &A11yNode, parent: i32, at: &mut At<'_>, out: &mut Vec<Node>) -> i32 {
+    // Ids here are places in `out` (the parent's, the children's), made
+    // virtual view ids once the identities have theirs.
+    fn walk(n: &A11yNode, identity: u64, parent: i32, at: &mut At<'_>, out: &mut Vec<Node>) -> i32 {
         let (content, scale) = (at.content, at.scale);
         let id = out.len() as i32;
         let (x, y, w, h) = n.bounds;
@@ -254,6 +279,8 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
             && rect.bottom > content.top
             && rect.top < content.bottom;
         out.push(Node {
+            id,
+            identity,
             role: n.role,
             name: n.name.clone(),
             rect,
@@ -285,7 +312,8 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
         let mut children = Vec::with_capacity(n.children.len());
         for (i, c) in n.children.iter().enumerate() {
             at.path.push(i);
-            children.push(walk(c, id, at, out));
+            let child = crate::platform::access::identity::of_child(identity, i, c);
+            children.push(walk(c, child, id, at, out));
             at.path.pop();
         }
         at.in_scroller = was;
@@ -299,7 +327,7 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
         path: &mut Vec::new(),
         in_scroller: false,
     };
-    walk(root, 0, &mut at, &mut nodes);
+    walk(root, root.root_identity(), 0, &mut at, &mut nodes);
     // Each control's caption (labelled-by, from the shared relations), by
     // its virtual view id.
     for i in 1..nodes.len() {
@@ -337,25 +365,48 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
         }
     }
     let mut t = tree();
+    // Each node's virtual view id, the one it had while it was there (the
+    // root is the host view), and the places made ids.
+    let identities: Vec<u64> = nodes.iter().skip(1).map(|n| n.identity).collect();
+    let given = t
+        .ids
+        .get_or_insert_with(Default::default)
+        .assign(&identities);
+    let virtual_id: Vec<i32> = std::iter::once(HOST_VIEW_ID).chain(given).collect();
+    let to_id = |place: i32| {
+        usize::try_from(place)
+            .ok()
+            .filter(|&p| p > 0)
+            .and_then(|p| virtual_id.get(p).copied())
+            .unwrap_or(HOST_VIEW_ID)
+    };
+    for n in &mut nodes {
+        n.id = to_id(n.id);
+        n.parent = to_id(n.parent);
+        n.label = to_id(n.label);
+        for c in &mut n.children {
+            *c = to_id(*c);
+        }
+    }
     if t.nodes == nodes {
         return Changes::default();
     }
     t.source = Some(root.clone());
-    let focus_of = |nodes: &[Node]| {
-        nodes
-            .iter()
-            .skip(1)
-            .position(|n| n.focused)
-            .map(|i| i as i32 + 1)
-    };
+    let focus_of = |nodes: &[Node]| nodes.iter().skip(1).find(|n| n.focused).map(|n| n.id);
     let was = focus_of(&t.nodes);
     let now = focus_of(&nodes);
     let alert = new_alert(&t.nodes, &nodes);
     let scrolled = scrolled(&t.nodes, &nodes);
     let moved = moved(&t.nodes, &nodes);
+    t.index = Some(nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect());
     t.nodes = nodes;
-    if t.a11y_focus as usize >= t.nodes.len() {
+    // TalkBack's focus and the hovered node stay on their nodes while they
+    // live (they keep their ids), and leave with them.
+    if t.node(t.a11y_focus).is_none() {
         t.a11y_focus = HOST_VIEW_ID;
+    }
+    if t.node(t.hover).is_none() {
+        t.hover = HOST_VIEW_ID;
     }
     Changes {
         content: true,
@@ -366,28 +417,37 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
     }
 }
 
+/// Each node of `new` with the node of `old` of the same identity and role
+/// (the same node, wherever it moved), if `old` has one.
+fn same<'a>(old: &'a [Node], new: &'a [Node]) -> impl Iterator<Item = (&'a Node, &'a Node)> {
+    let before: std::collections::HashMap<u64, &Node> =
+        old.iter().skip(1).map(|n| (n.identity, n)).collect();
+    new.iter().skip(1).filter_map(move |n| {
+        let o = before.get(&n.identity)?;
+        (o.role == n.role).then_some((n, *o))
+    })
+}
+
 /// The first node in `new` whose range value moved since `old` (the same
-/// node: the same place in tree order and role).
+/// node), by virtual view id.
 fn moved(old: &[Node], new: &[Node]) -> Option<i32> {
-    new.iter()
-        .zip(old)
-        .position(|(n, o)| match (n.range, o.range) {
-            (Some(a), Some(b)) => n.role == o.role && a.value != b.value,
+    same(old, new)
+        .find(|(n, o)| match (n.range, o.range) {
+            (Some(a), Some(b)) => a.value != b.value,
             _ => false,
         })
-        .map(|i| i as i32)
+        .map(|(n, _)| n.id)
 }
 
 /// The first scroll container in `new` whose offset moved since `old` (the
-/// same node: the same place in tree order, still scrolling).
+/// same node, still scrolling), by virtual view id.
 fn scrolled(old: &[Node], new: &[Node]) -> Option<i32> {
-    new.iter()
-        .zip(old)
-        .position(|(n, o)| match (n.scroll, o.scroll) {
-            (Some(a), Some(b)) => n.role == o.role && (a.offset - b.offset).abs() > 0.5,
+    same(old, new)
+        .find(|(n, o)| match (n.scroll, o.scroll) {
+            (Some(a), Some(b)) => (a.offset - b.offset).abs() > 0.5,
             _ => false,
         })
-        .map(|i| i as i32)
+        .map(|(n, _)| n.id)
 }
 
 /// Announce `changes` to accessibility services. On the main thread.
@@ -416,13 +476,10 @@ pub(super) fn announce(jni: &Jni, changes: Changes) {
         send_event(jni, id, TYPE_VIEW_SELECTED);
     }
     // (Still an alert: the tree may have changed again since.)
-    if let Some(id) = changes.alert.filter(|&id| {
-        let t = tree();
-        usize::try_from(id)
-            .ok()
-            .and_then(|i| t.nodes.get(i))
-            .is_some_and(|n| n.role == A11yRole::Alert)
-    }) {
+    if let Some(id) = changes
+        .alert
+        .filter(|&id| tree().node(id).is_some_and(|n| n.role == A11yRole::Alert))
+    {
         send_event(jni, id, TYPE_ANNOUNCEMENT);
     }
 }
@@ -589,11 +646,7 @@ fn node_info(jni: &Jni, id: i32) -> Option<JObject> {
         return Some(info);
     }
     let t = tree();
-    let node = t
-        .nodes
-        .get(usize::try_from(id).ok()?)
-        .filter(|_| id > 0)?
-        .clone();
+    let node = t.node(id)?.clone();
     let a11y_focused = t.a11y_focus == id;
     drop(t);
     let info = jni.call_static_object(
@@ -925,7 +978,7 @@ fn send_event(jni: &Jni, id: i32, kind: i32) -> Option<()> {
     }
     let (name, class) = {
         let t = tree();
-        let node = t.nodes.get(usize::try_from(id).ok()?)?;
+        let node = t.node(id)?;
         (node.name.clone(), class_name(node.role))
     };
     let event = jni.call_static_object(
@@ -995,24 +1048,30 @@ pub(super) enum Act {
     Show,
 }
 
-/// Have the UI thread do `act` on node `path` (see [`resolve`]).
-fn post(path: &[usize], act: Act) {
-    post_command(Command::A11y(path.to_vec(), act));
+/// Have the UI thread do `act` on `node` (see [`resolve`]).
+fn post(node: &Node, act: Act) {
+    post_command(Command::A11y(node.identity, act));
 }
 
-/// The events of `act` on node `path`, on the UI thread as it takes the
-/// action: worked out from the tree of the frame shown then, not from the
-/// one the main thread had when the action came in. A list gliding from a
-/// fling moves on with every frame, a row or more at a fling's speed, and
-/// the UI thread may draw one before it takes the action: a press worked
-/// out on the main thread would land where the node was, on the next row.
-/// Nothing when the tree has no node there any more.
-pub(super) fn resolve(path: &[usize], act: Act) -> Vec<Event> {
+/// The events of `act` on the node of identity `identity`, on the UI thread
+/// as it takes the action: worked out from the tree of the frame shown then,
+/// not from the one the main thread had when the action came in, wherever
+/// the node is in it. A list gliding from a fling moves on with every
+/// frame, a row or more at a fling's speed, and the UI thread may draw one
+/// before it takes the action: a press worked out on the main thread would
+/// land where the node was, on the next row; rows may have come in above
+/// it too. Nothing when the tree has no such node any more (not the node
+/// now in its place).
+pub(super) fn resolve(identity: u64, act: Act) -> Vec<Event> {
     let t = tree();
     let Some(root) = t.source.as_ref() else {
         return Vec::new();
     };
-    let node = || t.nodes.iter().skip(1).find(|n| n.path == path);
+    let Some(found) = t.nodes.iter().skip(1).find(|n| n.identity == identity) else {
+        return Vec::new();
+    };
+    let path = found.path.as_slice();
+    let node = || Some(found);
     let events = match act {
         Act::Press => root.activate_events(path).map(|mut events| {
             events.push(Event::PointerLeft);
@@ -1036,12 +1095,7 @@ pub(super) fn resolve(path: &[usize], act: Act) -> Vec<Event> {
 
 /// Act on node `id`. Returns whether the action applies.
 fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
-    let Some(node) = tree()
-        .nodes
-        .get(id.max(0) as usize)
-        .filter(|_| id > 0)
-        .cloned()
-    else {
+    let Some(node) = tree().node(id).cloned() else {
         return false;
     };
     match action {
@@ -1065,7 +1119,7 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
             true
         }
         ACTION_CLICK | ACTION_FOCUS | ACTION_SELECT => {
-            post(&node.path, Act::Press);
+            post(&node, Act::Press);
             if action == ACTION_CLICK {
                 send_event(jni, id, TYPE_VIEW_CLICKED);
             }
@@ -1079,7 +1133,7 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
             if node.a11y().step_range_events(forward).is_none() {
                 return false;
             }
-            post(&node.path, Act::Step(forward));
+            post(&node, Act::Step(forward));
             true
         }
         ACTION_SET_PROGRESS if node.adjustable() => {
@@ -1088,7 +1142,7 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
             else {
                 return false;
             };
-            post(&node.path, Act::Progress(v));
+            post(&node, Act::Progress(v));
             true
         }
         ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD if scrollable(&node) => {
@@ -1097,12 +1151,12 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
             if !(if forward { ahead } else { back }) {
                 return false;
             }
-            post(&node.path, Act::Page(forward));
+            post(&node, Act::Page(forward));
             true
         }
         _ if Some(action) == show_on_screen(jni) && node.in_scroller => {
             // Scrolled until it shows (nothing when it does already).
-            post(&node.path, Act::Show);
+            post(&node, Act::Show);
             true
         }
         ACTION_SET_TEXT if editable(node.role) => {
@@ -1119,7 +1173,7 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
                 })
                 .flatten()
                 .unwrap_or_default();
-            post(&node.path, Act::Press);
+            post(&node, Act::Press);
             let ctrl = Modifiers {
                 ctrl: true,
                 ..Modifiers::default()
@@ -1184,12 +1238,7 @@ pub(super) unsafe extern "C" fn find_focus(env: Env, _this: JObject, kind: i32) 
     let id = {
         let t = tree();
         match kind {
-            FOCUS_INPUT => t
-                .nodes
-                .iter()
-                .skip(1)
-                .position(|n| n.focused)
-                .map(|i| i as i32 + 1),
+            FOCUS_INPUT => t.nodes.iter().skip(1).find(|n| n.focused).map(|n| n.id),
             FOCUS_ACCESSIBILITY => (t.a11y_focus != HOST_VIEW_ID).then_some(t.a11y_focus),
             _ => None,
         }
@@ -1220,15 +1269,14 @@ pub(super) unsafe extern "C" fn dispatch_hover_event(
                 let t = tree();
                 t.nodes
                     .iter()
-                    .enumerate()
                     .skip(1)
                     .rev()
-                    .find(|(_, n)| {
+                    .find(|n| {
                         n.visible
                             && (n.rect.left..n.rect.right).contains(&x)
                             && (n.rect.top..n.rect.bottom).contains(&y)
                     })
-                    .map_or(HOST_VIEW_ID, |(i, _)| i as i32)
+                    .map_or(HOST_VIEW_ID, |n| n.id)
             };
             let old = std::mem::replace(&mut tree().hover, hit);
             if old != hit {
