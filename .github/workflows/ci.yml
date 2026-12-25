@@ -83,6 +83,16 @@ jobs:
         run: "cargo test --features audio audio::"
       - name: audiodemo selftest (no sound card, the null output)
         run: STIPPLE_AUDIO=null cargo run --example audiodemo -- --selftest --expect-backend null
+      # A stream the app writes (Audio::play_stream): held, then its clock
+      # against real time with the writer on a thread, a flush, a pause,
+      # the end to the last frame, a stop. On trial: non-blocking
+      # (continue-on-error) until it has passed on the runner; then it joins
+      # the step above.
+      - name: audiostream selftest (a stream the app writes, the null output)
+        continue-on-error: true
+        run: |
+          STIPPLE_AUDIO=null cargo run --example audiostream -- --selftest --expect-backend null \
+            || { echo "::error::audiostream selftest failed on the null output (on trial)"; exit 1; }
       # stipple::video: MPEG-2 decoded in software (oxideav), and H.264
       # saying Unsupported where there's no VA-API device (the runner has
       # none); the player shown off screen.
@@ -99,17 +109,21 @@ jobs:
       # PipeWire (a null sink, driven in real time) as ALSA's `default`
       # through its ALSA plugin, as in the static-linux job. The runners'
       # Azure and AWS kernels have had no snd-dummy, nor a
-      # linux-modules-extra package for it.
+      # linux-modules-extra package for it. audiostream's selftest (a stream
+      # the app writes, its clock less ALSA's latency) runs after audiodemo's
+      # on trial: its failure is an error annotation, not the step's.
       - name: audiodemo selftest (ALSA through libasound)
         run: |
           bash .github/scripts/apt-update.sh -qq
           sudo apt-get install -y -qq libasound2t64 || sudo apt-get install -y -qq libasound2
-          cargo build --example audiodemo
+          cargo build --example audiodemo --example audiostream
           B="$PWD/target/debug/examples"
           if sudo modprobe snd-dummy 2>/dev/null; then
             sudo chmod a+rw /dev/snd/* || true
             cat /proc/asound/cards
             $B/audiodemo --selftest --expect-backend alsa
+            $B/audiostream --selftest --expect-backend alsa \
+              || echo "::error::audiostream selftest failed on ALSA (on trial)"
           else
             sudo apt-get install -y -qq pipewire pipewire-alsa wireplumber dbus
             export XDG_RUNTIME_DIR="$RUNNER_TEMP/pwrt"
@@ -123,6 +137,8 @@ jobs:
               sleep 2
               wpctl status | head -40 || true
               "$0"/audiodemo --selftest --expect-backend alsa
+              "$0"/audiostream --selftest --expect-backend alsa \
+                || echo "::error::audiostream selftest failed on ALSA (on trial)"
             ' "$B"
           fi
 
