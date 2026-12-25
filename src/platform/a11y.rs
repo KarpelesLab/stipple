@@ -226,7 +226,7 @@ impl DBus {
             let m = self.read_message()?;
             match m.mtype {
                 2 if m.reply_serial == serial => return Ok(m.body),
-                3 if m.reply_serial == serial => return Err("D-Bus error reply".into()),
+                3 if m.reply_serial == serial => return Err(ERROR_REPLY.into()),
                 _ => continue,
             }
         }
@@ -235,6 +235,10 @@ impl DBus {
     /// Read a value from the XDG portal's `Settings` interface as its marshalled
     /// variant, or `None` if there's no portal or no such setting. A portal that
     /// isn't answering must not hold up window creation, so the read times out.
+    ///
+    /// `ReadOne` first. xdg-desktop-portal has it from 1.18 on (Settings
+    /// version 2); before, the call is an error and `Read` answers, with the
+    /// value in a variant of its own, which [`setting_value`] looks through.
     fn portal_setting(&mut self, namespace: &str, key: &str) -> Option<Vec<u8>> {
         let _ = self
             .stream
@@ -242,14 +246,20 @@ impl DBus {
         let mut body = Vec::new();
         put_string(&mut body, namespace);
         put_string(&mut body, key);
-        let reply = self.call_with_body(
-            "org.freedesktop.portal.Desktop",
-            "/org/freedesktop/portal/desktop",
-            "org.freedesktop.portal.Settings",
-            "ReadOne",
-            "ss",
-            &body,
-        );
+        let mut read = |member| {
+            self.call_with_body(
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+                member,
+                "ss",
+                &body,
+            )
+        };
+        let reply = match read("ReadOne") {
+            Err(e) if e == ERROR_REPLY => read("Read"),
+            other => other,
+        };
         let _ = self.stream.set_read_timeout(None);
         reply.ok()
     }
@@ -257,7 +267,7 @@ impl DBus {
     /// Read a `u32` portal setting.
     pub fn portal_setting_u32(&mut self, namespace: &str, key: &str) -> Option<u32> {
         let reply = self.portal_setting(namespace, key)?;
-        let (sig, off) = variant_header(&reply)?;
+        let (sig, off) = setting_value(&reply)?;
         let mut off = off;
         (sig == "u")
             .then(|| read_u32(&reply, &mut off).ok())
@@ -268,7 +278,7 @@ impl DBus {
     /// `enable-animations`).
     pub fn portal_setting_bool(&mut self, namespace: &str, key: &str) -> Option<bool> {
         let reply = self.portal_setting(namespace, key)?;
-        let (sig, mut off) = variant_header(&reply)?;
+        let (sig, mut off) = setting_value(&reply)?;
         (sig == "b")
             .then(|| read_u32(&reply, &mut off).ok().map(|v| v != 0))
             .flatten()
@@ -278,7 +288,7 @@ impl DBus {
     /// `clock-format`).
     pub fn portal_setting_string(&mut self, namespace: &str, key: &str) -> Option<String> {
         let reply = self.portal_setting(namespace, key)?;
-        let (sig, mut off) = variant_header(&reply)?;
+        let (sig, mut off) = setting_value(&reply)?;
         (sig == "s")
             .then(|| read_string(&reply, &mut off).ok())
             .flatten()
@@ -287,7 +297,7 @@ impl DBus {
     /// Read a double portal setting (KDE's `AnimationDurationFactor`).
     pub fn portal_setting_f64(&mut self, namespace: &str, key: &str) -> Option<f64> {
         let reply = self.portal_setting(namespace, key)?;
-        let (sig, off) = variant_header(&reply)?;
+        let (sig, off) = setting_value(&reply)?;
         if sig != "d" {
             return None;
         }
@@ -299,7 +309,7 @@ impl DBus {
     /// Read an RGB portal setting: three doubles, the `(ddd)` the spec defines.
     pub fn portal_setting_rgb(&mut self, namespace: &str, key: &str) -> Option<[f64; 3]> {
         let reply = self.portal_setting(namespace, key)?;
-        let (sig, off) = variant_header(&reply)?;
+        let (sig, off) = setting_value(&reply)?;
         if sig != "(ddd)" {
             return None;
         }
@@ -600,7 +610,7 @@ impl DBus {
             let msg = self.read_message()?;
             match msg.mtype {
                 2 if msg.reply_serial == serial => return Ok(msg.body), // METHOD_RETURN
-                3 if msg.reply_serial == serial => return Err("D-Bus error reply".into()), // ERROR
+                3 if msg.reply_serial == serial => return Err(ERROR_REPLY.into()), // ERROR
                 _ => continue,
             }
         }
@@ -1235,11 +1245,29 @@ fn setting_changed_key(body: &[u8]) -> Option<(String, String)> {
     Some((namespace, key))
 }
 
-/// Split a marshalled VARIANT into its signature and the value's offset.
-fn variant_header(buf: &[u8]) -> Option<(String, usize)> {
-    let len = *buf.first()? as usize;
-    let sig = std::str::from_utf8(buf.get(1..1 + len)?).ok()?.to_string();
-    Some((sig, 1 + len + 1))
+/// What [`DBus::call_with_body`] says when the call's answer is an error
+/// reply (rather than the connection failing).
+const ERROR_REPLY: &str = "D-Bus error reply";
+
+/// Split the marshalled VARIANT at `start` in `buf` into its signature and
+/// the value's offset. The offset stays one into `buf`, whose start the
+/// value's alignment counts from.
+fn variant_header(buf: &[u8], start: usize) -> Option<(String, usize)> {
+    let len = *buf.get(start)? as usize;
+    let sig = std::str::from_utf8(buf.get(start + 1..start + 1 + len)?).ok()?;
+    Some((sig.to_string(), start + 1 + len + 1))
+}
+
+/// The signature and offset of a portal setting's value in the body of a
+/// `ReadOne` reply (a VARIANT), or of a `Read` one, which wraps it in a
+/// second VARIANT. (A VARIANT holding a VARIANT puts no padding between
+/// them.)
+fn setting_value(body: &[u8]) -> Option<(String, usize)> {
+    let (mut sig, mut off) = variant_header(body, 0)?;
+    while sig == "v" {
+        (sig, off) = variant_header(body, off)?;
+    }
+    Some((sig, off))
 }
 
 /// Read a D-Bus STRING at `*off` in `buf` (u32 length + bytes + NUL), advancing.
@@ -1345,6 +1373,30 @@ mod tests {
             Some(("org.freedesktop.appearance".into(), "color-scheme".into()))
         );
         assert_eq!(setting_changed_key(&body[..6]), None);
+    }
+
+    #[test]
+    fn reads_a_setting_from_read_one_and_from_read() {
+        // ReadOne's body: v holding u 1.
+        let one = [1, b'u', 0, 0, 1, 0, 0, 0];
+        let (sig, mut off) = setting_value(&one).unwrap();
+        assert_eq!((sig.as_str(), read_u32(&one, &mut off)), ("u", Ok(1)));
+        // Read's, before xdg-desktop-portal 1.18: v holding v holding u 1.
+        let read = [1, b'v', 0, 1, b'u', 0, 0, 0, 1, 0, 0, 0];
+        let (sig, mut off) = setting_value(&read).unwrap();
+        assert_eq!((sig.as_str(), read_u32(&read, &mut off)), ("u", Ok(1)));
+        // An accent color under two variants: its doubles are 8-aligned
+        // from the body's start, not from the inner variant's.
+        let mut rgb = vec![1, b'v', 0, 5];
+        rgb.extend_from_slice(b"(ddd)\0");
+        align(&mut rgb, 8);
+        for c in [0.25_f64, 0.5, 1.0] {
+            rgb.extend_from_slice(&c.to_le_bytes());
+        }
+        let (sig, off) = setting_value(&rgb).unwrap();
+        assert_eq!((sig.as_str(), off.next_multiple_of(8)), ("(ddd)", 16));
+        // Cut short after the outer variant's signature.
+        assert_eq!(setting_value(&read[..3]), None);
     }
 
     #[test]
