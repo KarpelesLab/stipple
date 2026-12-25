@@ -6629,11 +6629,24 @@ jobs:
           before=$(last_session)
           xcrun simctl io "$IPAD" screenshot visual_output/stipple-ipad.png || true
           backgrounds=$(grep -c "touchdemo: lifecycle Background" "$LOG" || true)
-          xcrun simctl launch "$IPAD" com.apple.Preferences || true
-          for _ in $(seq 1 30); do
-            [ "$(grep -c "touchdemo: lifecycle Background" "$LOG")" -gt "$backgrounds" ] && break
-            sleep 1
+          # Settings in front sends touchdemo to the background, which saves
+          # the text. On a slow, freshly booted iPad that took more than 30 s
+          # once (run 51757712609): Settings is launched again (a second app
+          # in front, Safari, the third time), and the app has to have gone
+          # before it is ended, or there would be nothing to restore.
+          went=""
+          for app in com.apple.Preferences com.apple.Preferences com.apple.mobilesafari; do
+            xcrun simctl launch "$IPAD" "$app" || true
+            for _ in $(seq 1 30); do
+              if [ "$(grep -c "touchdemo: lifecycle Background" "$LOG")" -gt "$backgrounds" ]; then
+                went=1
+                break 2
+              fi
+              sleep 1
+            done
+            echo "touchdemo didn't go to the background with $app in front"
           done
+          [ -n "$went" ] || { echo "::error::touchdemo never went to the background on the iPad"; exit 1; }
           sleep 2
           ls -la "$DATA/Library/Caches" || true
           xcrun simctl terminate "$IPAD" com.karpeleslab.stipple
