@@ -108,7 +108,9 @@ system_is() {
 }
 
 # Wi-Fi the default network, and a cellular network up behind it, both
-# validated (and not suspended).
+# validated (and not suspended). (Cellular stays up behind Wi-Fi with
+# "Mobile data always active", on in the emulator's images; with it off,
+# only Wi-Fi is waited for.)
 ready() {
   local id def cell=0 line
   read_system
@@ -116,6 +118,7 @@ ready() {
   [ -n "$id" ] || return 1
   def="$(agent "$id")"
   [ "$(transport_of "$def")" = wifi ] && usable "$def" || return 1
+  [ "$(adb shell settings get global mobile_data_always_on 2>/dev/null | tr -d '\r')" = 0 ] && return 0
   while IFS= read -r line; do
     [ "$(transport_of "$line")" = cellular ] && usable "$line" && cell=1
   done < <(grep -E '^ *NetworkAgentInfo\{' <<<"$dump")
