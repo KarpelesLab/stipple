@@ -61,8 +61,8 @@ fn needed(s: &A11yScroll, view: Bounds, target: Bounds) -> f64 {
 /// their bounds moved by `shift`: where a wheel meant for `n` mustn't go.
 fn same_way(n: &A11yNode, s: &A11yScroll, shift: (f64, f64), out: &mut Vec<Bounds>) {
     for c in &n.children {
-        match c.scroll {
-            Some(cs) if cs.horizontal == s.horizontal && cs.scrolls() => {
+        match c.scroll_along(s.horizontal) {
+            Some(cs) if cs.scrolls() => {
                 out.push(shifted(c.bounds, shift));
             }
             _ => same_way(c, s, shift, out),
@@ -97,22 +97,11 @@ pub(crate) struct Reveal {
     pub(crate) at: Point,
 }
 
-/// The ways container `n` scrolls: its own scroll, and sideways too when
-/// it scrolls both ways (read from its horizontal bar, as a table's body,
-/// whose vertical scroll its table took, still has it).
+/// The ways container `n` scrolls (where its content overflows): its own
+/// scroll, and sideways too when it scrolls both ways (a table, which took
+/// both of its body's).
 fn ways(n: &A11yNode) -> Vec<A11yScroll> {
-    let mut out: Vec<A11yScroll> = n.scroll.filter(A11yScroll::scrolls).into_iter().collect();
-    if !n.scroll.is_some_and(|s| s.horizontal) {
-        out.extend(
-            n.children
-                .iter()
-                .filter(|c| c.role == A11yRole::ScrollBar)
-                .filter_map(|c| c.scroll_bar)
-                .filter(|b| b.horizontal && b.scrolls())
-                .take(1),
-        );
-    }
-    out
+    n.scroll_axes().filter(A11yScroll::scrolls).collect()
 }
 
 /// Where the frozen columns of the table on the way to the cell at `path`

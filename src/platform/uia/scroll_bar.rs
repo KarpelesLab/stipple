@@ -185,7 +185,7 @@ pub(super) static RANGE_VTBL: RangeVtbl = RangeVtbl {
 
 /// A double property of the provider behind interface `p` (`NaN` when it
 /// isn't one), read through its `…Simple` interface.
-unsafe fn r8_through(p: *mut c_void, property: i32) -> f64 {
+pub(super) unsafe fn r8_through(p: *mut c_void, property: i32) -> f64 {
     unsafe {
         let simple = query_through(p, &IID_IRawElementProviderSimple);
         if simple.is_null() {

@@ -5614,6 +5614,7 @@ pub(crate) fn to_platform_a11y(node: &crate::core::AccessNode) -> crate::platfor
             }),
         placeholder: node.placeholder.clone(),
         scroll: node.scroll.map(scroll),
+        scroll_x: node.scroll_x.map(scroll),
         scroll_bar: node.scroll_bar.map(scroll),
         range: node.range.map(|r| crate::platform::access::A11yRange {
             value: r.value,

@@ -9,7 +9,7 @@
 // Used by the bridges that report changes this way (UIA, macOS), and tests.
 #![cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
 
-use super::{A11yNode, A11yRole};
+use super::{A11yNode, A11yRole, A11yScroll};
 
 /// One change, at the node `path` names (child indices from the root).
 #[derive(Clone, Debug, PartialEq)]
@@ -26,7 +26,8 @@ pub(crate) enum A11yChange {
     Selected(Vec<usize>),
     /// A field's caret or text selection moved.
     TextSelection(Vec<usize>),
-    /// It scrolled, or its content's length changed.
+    /// It scrolled, or its content's length changed (either way, for a
+    /// container that scrolls both ways).
     Scrolled(Vec<usize>),
     /// Its range value moved (a slider, a progress bar, a spin button), or
     /// a scroll bar's (its container scrolled).
@@ -104,11 +105,11 @@ fn walk(old: &A11yNode, new: &A11yNode, id: u64, path: &mut Vec<usize>, out: &mu
     if (old.caret, old.text_selection) != (new.caret, new.text_selection) && has_value(new) {
         out.push(A11yChange::TextSelection(here()));
     }
-    let moved = match (old.scroll, new.scroll) {
+    let moved = |a: Option<A11yScroll>, b: Option<A11yScroll>| match (a, b) {
         (Some(a), Some(b)) => (a.offset - b.offset).abs() > 0.5 || (a.max - b.max).abs() > 0.5,
         (a, b) => a.is_some() != b.is_some(),
     };
-    if moved {
+    if moved(old.scroll, new.scroll) || moved(old.scroll_x, new.scroll_x) {
         out.push(A11yChange::Scrolled(here()));
     }
     let bar_moved = match (old.scroll_bar, new.scroll_bar) {
@@ -137,7 +138,6 @@ fn walk(old: &A11yNode, new: &A11yNode, id: u64, path: &mut Vec<usize>, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::access::A11yScroll;
 
     fn leaf(role: A11yRole, name: &str) -> A11yNode {
         A11yNode::new(role, name, (0.0, 0.0, 10.0, 10.0))
@@ -220,6 +220,20 @@ mod tests {
         );
         // Less than half a pixel is no move.
         assert!(changes(&pane(0.0), &pane(0.25)).is_empty());
+        // A container that scrolls both ways scrolled sideways.
+        let both = |x| {
+            let mut w = pane(0.0);
+            w.children[0].scroll_x = Some(A11yScroll {
+                horizontal: true,
+                ..at(x)
+            });
+            w
+        };
+        assert_eq!(
+            changes(&both(0.0), &both(40.0)),
+            vec![A11yChange::Scrolled(vec![0])]
+        );
+        assert!(changes(&both(10.0), &both(10.0)).is_empty());
     }
 
     #[test]

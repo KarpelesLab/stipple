@@ -467,6 +467,14 @@ pub struct AccessNode {
     /// For a scroll container (an [`Element::scrollable`](crate::core::Element::scrollable)
     /// group, or the list, tree or table around one), where it is scrolled.
     pub scroll: Option<AccessScroll>,
+    /// For a scroll container that scrolls both ways (a
+    /// [`scroll_both`](crate::widgets::scroll_both) viewport, a
+    /// [`table`](crate::widgets::table) wider than its view, a text view's
+    /// long lines), where it is scrolled sideways
+    /// ([`horizontal`](AccessScroll::horizontal) set); its
+    /// [`scroll`](Self::scroll) is then the vertical one. `None` for a
+    /// container that scrolls one way only.
+    pub scroll_x: Option<AccessScroll>,
     /// For a [`Role::ScrollBar`], the scrolling it shows: its orientation
     /// ([`horizontal`](AccessScroll::horizontal)) and value (the
     /// [`offset`](AccessScroll::offset), from 0 to
@@ -564,19 +572,45 @@ fn scroll_of(node: &LayoutNode, offsets: &HashMap<ScrollId, f64>) -> Option<Acce
     })
 }
 
+/// Scroll container `node`'s sideways [`AccessScroll`], when it scrolls
+/// both ways (see [`AccessNode::scroll_x`]): read as its sideways bar reads
+/// it, its viewport its width.
+fn scroll_x_of(node: &LayoutNode, offsets: &HashMap<ScrollId, f64>) -> Option<AccessScroll> {
+    node.scroll?;
+    let id = node.scroll_x?;
+    let offset = offsets.get(&id).copied().unwrap_or(0.0).max(0.0);
+    let max = crate::core::render::scroll_range_x(node, offset).max(0.0);
+    Some(AccessScroll {
+        offset: offset.min(max),
+        max,
+        viewport: node.bounds.width(),
+        horizontal: true,
+        rtl: node.rtl,
+    })
+}
+
 /// A list, tree or table scrolls through the scroll container inside it (its
 /// body): the first unnamed group with a scroll under `node`, reached through
-/// unnamed groups only, gives its scroll to `node` (and is left a plain
-/// group, so the one container isn't reported twice).
+/// unnamed groups only, gives its scroll (both of them, when it scrolls both
+/// ways) to `node` (and is left a plain group, so the one container isn't
+/// reported twice).
 fn hoist_scroll(node: &mut AccessNode) {
-    fn take(children: &mut [AccessNode]) -> Option<AccessScroll> {
+    type Both = (AccessScroll, Option<AccessScroll>);
+    fn take(children: &mut [AccessNode]) -> Option<Both> {
         children
             .iter_mut()
             .filter(|c| c.role == Role::Group && c.name.is_empty())
-            .find_map(|c| c.scroll.take().or_else(|| take(&mut c.children)))
+            .find_map(|c| match c.scroll.take() {
+                Some(s) => Some((s, c.scroll_x.take())),
+                None => take(&mut c.children),
+            })
     }
-    if node.scroll.is_none() && matches!(node.role, Role::List | Role::Tree | Role::Table) {
-        node.scroll = take(&mut node.children);
+    if node.scroll.is_none()
+        && matches!(node.role, Role::List | Role::Tree | Role::Table)
+        && let Some((s, x)) = take(&mut node.children)
+    {
+        node.scroll = Some(s);
+        node.scroll_x = x;
     }
 }
 
@@ -661,6 +695,7 @@ fn build(node: &LayoutNode, cx: &Ctx<'_>, at: Option<(ElementKey, usize)>) -> Ac
         position: sem.and_then(|s| s.position),
         placeholder: sem.and_then(|s| s.placeholder.clone()),
         scroll: scroll_of(node, cx.offsets),
+        scroll_x: scroll_x_of(node, cx.offsets),
         scroll_bar: None,
         range: sem
             .and_then(|s| s.range)
@@ -708,6 +743,7 @@ fn flatten_plain(nodes: Vec<AccessNode>) -> Vec<AccessNode> {
         let plain = n.role == Role::Group
             && n.name.is_empty()
             && n.scroll.is_none()
+            && n.scroll_x.is_none()
             && n.id.is_none()
             && n.labelled_by.is_none()
             && n.controls.is_none()
@@ -763,6 +799,7 @@ fn scroll_bars_of(
                 position: None,
                 placeholder: None,
                 scroll: None,
+                scroll_x: None,
                 range: None,
                 table: None,
                 cell: None,

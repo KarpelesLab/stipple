@@ -349,3 +349,94 @@ fn a_table_its_columns_fit_keeps_their_width() {
             .all(|n| n.scroll_bar.is_none_or(|b| !b.horizontal))
     );
 }
+
+/// The table node of `a`.
+fn table_node(a: &AccessNode) -> &AccessNode {
+    a.descendants()
+        .into_iter()
+        .find(|n| n.role == Role::Table)
+        .expect("a table")
+}
+
+#[test]
+fn the_table_reports_its_sideways_scrolling_and_takes_it_from_a_screen_reader() {
+    use crate::platform::uia_logic::{NO_SCROLL, scroll_percent, scroll_target, scrollable};
+    let mut app = app(1, false);
+    let a = tree(&app);
+    // The table took both of its body's scrolls: its rows' up and down,
+    // its columns' sideways (over what its sideways bar ranges over).
+    let t = table_node(&a);
+    let rows = t.scroll.expect("its rows scroll");
+    assert!(!rows.horizontal && rows.max > 0.0);
+    let cols = t.scroll_x.expect("its columns scroll sideways");
+    assert!(cols.horizontal && !cols.rtl);
+    assert_eq!((cols.offset, cols.max), (0.0, 800.0 - 386.0));
+    assert!(
+        a.descendants()
+            .iter()
+            .filter(|n| n.role != Role::Table)
+            .all(|n| n.scroll.is_none() && n.scroll_x.is_none()),
+        "reported once"
+    );
+    // UI Automation's Scroll pattern on the table (a DataGrid): both axes.
+    let platform = crate::to_platform_a11y(&a);
+    let at = path_to(&platform, &|n| n.role == crate::platform::A11yRole::Table).unwrap();
+    let pt = platform.at_path(&at).unwrap();
+    assert_eq!(scroll_percent(pt), (0.0, 0.0));
+    assert_eq!(scrollable(pt), (true, true));
+    // SetScrollPercent(100, NoScroll): sideways to the end, rows left.
+    let events: Vec<Event> = scroll_target(pt, 100.0, NO_SCROLL)
+        .into_iter()
+        .filter_map(|(sideways, f)| pt.scroll_along_to_fraction_events(sideways, f))
+        .flatten()
+        .collect();
+    assert!(!events.is_empty());
+    for e in events {
+        app.pointer_event(e);
+    }
+    app.render_once();
+    let a = tree(&app);
+    assert_eq!(sideways(&a), 800.0 - 386.0);
+    assert_eq!(table_node(&a).scroll_x.unwrap().offset, 800.0 - 386.0);
+    assert_eq!(table_node(&a).scroll.unwrap().offset, 0.0);
+    assert!(header(&a, 7).is_some(), "the last column shows");
+    let platform = crate::to_platform_a11y(&a);
+    assert_eq!(scroll_percent(platform.at_path(&at).unwrap()), (100.0, 0.0));
+    // Back halfway sideways and to the middle of the rows at once.
+    let pt = platform.at_path(&at).unwrap();
+    let events: Vec<Event> = scroll_target(pt, 50.0, 50.0)
+        .into_iter()
+        .filter_map(|(sideways, f)| pt.scroll_along_to_fraction_events(sideways, f))
+        .flatten()
+        .collect();
+    for e in events {
+        app.pointer_event(e);
+    }
+    app.render_once();
+    let platform = crate::to_platform_a11y(&tree(&app));
+    let (h, v) = scroll_percent(platform.at_path(&at).unwrap());
+    assert!((h - 50.0).abs() < 0.5 && (v - 50.0).abs() < 0.5, "{h} {v}");
+}
+
+#[test]
+fn a_right_to_left_table_scrolls_sideways_from_the_right() {
+    let mut app = app(0, true);
+    let a = tree(&app);
+    let cols = table_node(&a).scroll_x.expect("sideways");
+    assert!(cols.horizontal && cols.rtl && cols.offset == 0.0);
+    let platform = crate::to_platform_a11y(&a);
+    let at = path_to(&platform, &|n| n.role == crate::platform::A11yRole::Table).unwrap();
+    let events = platform
+        .at_path(&at)
+        .unwrap()
+        .scroll_along_to_fraction_events(true, 1.0)
+        .unwrap();
+    for e in events {
+        app.pointer_event(e);
+    }
+    app.render_once();
+    let a = tree(&app);
+    let cols = table_node(&a).scroll_x.unwrap();
+    assert_eq!(cols.offset, cols.max);
+    assert_eq!(sideways(&a), cols.max);
+}

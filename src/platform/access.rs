@@ -198,6 +198,10 @@ pub struct A11yNode {
     pub placeholder: Option<String>,
     /// For a scroll container, where it is scrolled.
     pub scroll: Option<A11yScroll>,
+    /// For a scroll container that scrolls both ways, where it is scrolled
+    /// sideways ([`scroll`](Self::scroll) being the vertical one); see
+    /// [`scroll_along`](Self::scroll_along).
+    pub scroll_x: Option<A11yScroll>,
     /// For a [`A11yRole::ScrollBar`], the scrolling it shows: its
     /// orientation, and its value (the offset, from 0 to the largest).
     pub scroll_bar: Option<A11yScroll>,
@@ -244,6 +248,7 @@ impl A11yNode {
             position: None,
             placeholder: None,
             scroll: None,
+            scroll_x: None,
             scroll_bar: None,
             range: None,
             table: None,

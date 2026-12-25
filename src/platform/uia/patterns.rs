@@ -194,20 +194,19 @@ pub(super) unsafe fn property(p: *const Provider, id: i32, v: &mut Variant) -> b
         | UIA_ScrollVerticalViewSizePropertyId
         | UIA_ScrollHorizontallyScrollablePropertyId
         | UIA_ScrollVerticallyScrollablePropertyId => {
-            let Some(s) = n.scroll else {
+            if n.scroll.is_none() {
                 return false;
-            };
-            let (hp, vp) = logic::scroll_percent(&s);
-            let (hv, vv) = logic::view_size(&s);
+            }
+            let (hp, vp) = logic::scroll_percent(n);
+            let (hv, vv) = logic::view_size(n);
+            let (hs, vs) = logic::scrollable(n);
             match id {
                 UIA_ScrollHorizontalScrollPercentPropertyId => r8_var(v, hp),
                 UIA_ScrollVerticalScrollPercentPropertyId => r8_var(v, vp),
                 UIA_ScrollHorizontalViewSizePropertyId => r8_var(v, hv),
                 UIA_ScrollVerticalViewSizePropertyId => r8_var(v, vv),
-                UIA_ScrollHorizontallyScrollablePropertyId => {
-                    bool_var(v, s.horizontal && s.scrolls())
-                }
-                _ => bool_var(v, !s.horizontal && s.scrolls()),
+                UIA_ScrollHorizontallyScrollablePropertyId => bool_var(v, hs),
+                _ => bool_var(v, vs),
             }
         }
         _ => return false,
@@ -686,41 +685,40 @@ iface!(
     scroll_release
 );
 
-/// Run `f` on `p`'s scroll state and node.
-unsafe fn with_scroll(
-    p: *mut Provider,
-    f: impl FnOnce(&A11yNode, &crate::platform::access::A11yScroll) -> Hresult,
-) -> Hresult {
+/// Run `f` on `p`'s node, a scroll container (it fails otherwise).
+unsafe fn with_scroll(p: *mut Provider, f: impl FnOnce(&A11yNode) -> Hresult) -> Hresult {
     unsafe {
-        with_node(p, |n| match &n.scroll {
-            Some(s) => f(n, s),
+        with_node(p, |n| match n.scroll {
+            Some(_) => f(n),
             None => E_FAIL,
         })
     }
 }
 
-/// Run `f` on `p`'s node and its scroll state as they are in the window's
+/// Run `f` on `p`'s node, a scroll container, as it is in the window's
 /// current tree (see [`with_live`]).
-unsafe fn with_live_scroll(
-    p: *mut Provider,
-    f: impl FnOnce(&A11yNode, &crate::platform::access::A11yScroll) -> Hresult,
-) -> Hresult {
+unsafe fn with_live_scroll(p: *mut Provider, f: impl FnOnce(&A11yNode) -> Hresult) -> Hresult {
     unsafe {
-        with_live(p, |_, _, n| match &n.scroll {
-            Some(s) => f(n, s),
+        with_live(p, |_, _, n| match n.scroll {
+            Some(_) => f(n),
             None => E_FAIL,
         })
     }
 }
 
-/// `Scroll(horizontal, vertical)`: a page or a line along the container's
-/// axis, as a wheel moves it.
+/// `Scroll(horizontal, vertical)`: a page or a line along each axis the
+/// container scrolls on (both, for one scrolling both ways), as a wheel
+/// moves it.
 unsafe extern "system" fn scroll(this: *mut c_void, horizontal: i32, vertical: i32) -> Hresult {
     unsafe {
         let p = scroll_owner(this);
-        with_live_scroll(p, |n, s| {
-            if let Some(events) = n.scroll_by_events(logic::scroll_request(s, horizontal, vertical))
-            {
+        with_live_scroll(p, |n| {
+            let events: Vec<_> = logic::scroll_request(n, horizontal, vertical)
+                .into_iter()
+                .filter_map(|(sideways, by)| n.scroll_along_by_events(sideways, by))
+                .flatten()
+                .collect();
+            if !events.is_empty() {
                 deliver(p, events);
             }
             S_OK
@@ -728,7 +726,8 @@ unsafe extern "system" fn scroll(this: *mut c_void, horizontal: i32, vertical: i
     }
 }
 
-/// `SetScrollPercent`: scroll to that share of the range on its axis.
+/// `SetScrollPercent`: scroll to that share of the range on each axis it
+/// gives (not `NoScroll`) and the container scrolls on.
 unsafe extern "system" fn set_scroll_percent(
     this: *mut c_void,
     horizontal: f64,
@@ -736,10 +735,13 @@ unsafe extern "system" fn set_scroll_percent(
 ) -> Hresult {
     unsafe {
         let p = scroll_owner(this);
-        with_live_scroll(p, |n, s| {
-            if let Some(events) = logic::scroll_target(s, horizontal, vertical)
-                .and_then(|f| n.scroll_to_fraction_events(f))
-            {
+        with_live_scroll(p, |n| {
+            let events: Vec<_> = logic::scroll_target(n, horizontal, vertical)
+                .into_iter()
+                .filter_map(|(sideways, f)| n.scroll_along_to_fraction_events(sideways, f))
+                .flatten()
+                .collect();
+            if !events.is_empty() {
                 deliver(p, events);
             }
             S_OK
@@ -748,47 +750,35 @@ unsafe extern "system" fn set_scroll_percent(
 }
 
 /// One of the scroll pattern's `double` properties.
-unsafe fn scroll_double(
-    this: *mut c_void,
-    ret: *mut f64,
-    pick: fn(&crate::platform::access::A11yScroll) -> f64,
-) -> Hresult {
+unsafe fn scroll_double(this: *mut c_void, ret: *mut f64, pick: fn(&A11yNode) -> f64) -> Hresult {
     unsafe {
         if ret.is_null() {
             return E_POINTER;
         }
-        with_scroll(scroll_owner(this), |_, s| {
-            *ret = pick(s);
+        with_scroll(scroll_owner(this), |n| {
+            *ret = pick(n);
             S_OK
         })
     }
 }
 
 unsafe extern "system" fn get_horizontal_scroll_percent(this: *mut c_void, r: *mut f64) -> Hresult {
-    unsafe { scroll_double(this, r, |s| logic::scroll_percent(s).0) }
+    unsafe { scroll_double(this, r, |n| logic::scroll_percent(n).0) }
 }
 unsafe extern "system" fn get_vertical_scroll_percent(this: *mut c_void, r: *mut f64) -> Hresult {
-    unsafe { scroll_double(this, r, |s| logic::scroll_percent(s).1) }
+    unsafe { scroll_double(this, r, |n| logic::scroll_percent(n).1) }
 }
 unsafe extern "system" fn get_horizontal_view_size(this: *mut c_void, r: *mut f64) -> Hresult {
-    unsafe { scroll_double(this, r, |s| logic::view_size(s).0) }
+    unsafe { scroll_double(this, r, |n| logic::view_size(n).0) }
 }
 unsafe extern "system" fn get_vertical_view_size(this: *mut c_void, r: *mut f64) -> Hresult {
-    unsafe { scroll_double(this, r, |s| logic::view_size(s).1) }
+    unsafe { scroll_double(this, r, |n| logic::view_size(n).1) }
 }
 unsafe extern "system" fn get_horizontally_scrollable(this: *mut c_void, r: *mut i32) -> Hresult {
-    unsafe {
-        with_scroll(scroll_owner(this), |_, s| {
-            put_bool(r, s.horizontal && s.scrolls())
-        })
-    }
+    unsafe { with_scroll(scroll_owner(this), |n| put_bool(r, logic::scrollable(n).0)) }
 }
 unsafe extern "system" fn get_vertically_scrollable(this: *mut c_void, r: *mut i32) -> Hresult {
-    unsafe {
-        with_scroll(scroll_owner(this), |_, s| {
-            put_bool(r, !s.horizontal && s.scrolls())
-        })
-    }
+    unsafe { with_scroll(scroll_owner(this), |n| put_bool(r, logic::scrollable(n).1)) }
 }
 
 pub(super) static SCROLL_VTBL: ScrollVtbl = ScrollVtbl {
@@ -960,6 +950,25 @@ pub fn selftest_patterns() -> Result<(), String> {
         ]
         .into_iter()
         .chain(super::grid::selftest_nodes())
+        // A viewport scrolling both ways (a picture, a sheet of cells):
+        // 50 of 200 down, 150 of 300 sideways.
+        .chain([A11yNode {
+            scroll: Some(A11yScroll {
+                offset: 50.0,
+                max: 200.0,
+                viewport: 100.0,
+                horizontal: false,
+                rtl: false,
+            }),
+            scroll_x: Some(A11yScroll {
+                offset: 150.0,
+                max: 300.0,
+                viewport: 100.0,
+                horizontal: true,
+                rtl: false,
+            }),
+            ..node(A11yRole::Group, "Canvas", (300.0, 200.0, 100.0, 100.0))
+        }])
         .collect(),
         ..node(A11yRole::Window, "Patterns", (0.0, 0.0, 400.0, 300.0))
     };
@@ -1172,6 +1181,73 @@ pub fn selftest_patterns() -> Result<(), String> {
         )?;
         release_through(ex);
         release_through(ti);
+
+        // A viewport scrolling both ways: both axes' percents, view sizes
+        // and scrollable flags; SetScrollPercent and Scroll move each.
+        let canvas = find(UIA_PaneControlTypeId, "Canvas")?;
+        let sc = pattern_through(canvas, UIA_ScrollPatternId);
+        check(!sc.is_null(), "the canvas has the Scroll pattern")?;
+        let scvt = vt::<ScrollVtbl>(sc);
+        let (mut hp, mut vp, mut hv, mut vv) = (0.0, 0.0, 0.0, 0.0);
+        let (mut hs, mut vs) = (0, 0);
+        (scvt.get_horizontal_scroll_percent)(sc, &mut hp);
+        (scvt.get_vertical_scroll_percent)(sc, &mut vp);
+        (scvt.get_horizontal_view_size)(sc, &mut hv);
+        (scvt.get_vertical_view_size)(sc, &mut vv);
+        (scvt.get_horizontally_scrollable)(sc, &mut hs);
+        (scvt.get_vertically_scrollable)(sc, &mut vs);
+        let props = [
+            super::scroll_bar::r8_through(canvas, logic::SCROLL_HORIZONTAL_PERCENT),
+            super::scroll_bar::r8_through(canvas, logic::SCROLL_VERTICAL_PERCENT),
+        ];
+        check(
+            hp == 50.0
+                && vp == 25.0
+                && hv == 25.0
+                && (vv - 100.0 / 3.0).abs() < 1e-9
+                && hs == 1
+                && vs == 1
+                && props == [hp, vp],
+            &format!(
+                "the canvas scrolls both ways: h={hp} v={vp} (properties {props:?}), \
+                 view {hv:.1}% x {vv:.1}%, scrollable {hs} {vs}"
+            ),
+        )?;
+        (scvt.set_scroll_percent)(sc, 100.0, logic::NO_SCROLL);
+        let got = take_recorded();
+        check(
+            got.last()
+                == Some(&Event::Scroll {
+                    delta: ScrollDelta::pixels(150.0, 0.0),
+                })
+                && got.len() == 2,
+            &format!("SetScrollPercent(100, -1) wheels it sideways to its end: {got:?}"),
+        )?;
+        (scvt.set_scroll_percent)(sc, 0.0, 100.0);
+        let got = take_recorded();
+        let wheels: Vec<_> = got
+            .iter()
+            .filter_map(|e| match e {
+                Event::Scroll { delta } => Some((delta.dx, delta.dy)),
+                _ => None,
+            })
+            .collect();
+        check(
+            wheels == [(-150.0, 0.0), (0.0, 150.0)],
+            &format!("SetScrollPercent(0, 100) wheels it to its left and its bottom: {got:?}"),
+        )?;
+        (scvt.scroll)(sc, 3, 2);
+        let got = take_recorded();
+        check(
+            got.last()
+                == Some(&Event::Scroll {
+                    delta: ScrollDelta::pixels(80.0, 0.0),
+                }),
+            &format!("Scroll(LargeIncrement, NoAmount) pages it right: {got:?}"),
+        )?;
+        release_through(sc);
+        release_through(canvas);
+
         super::grid::selftest_grid(frag)?;
         release_through(frag);
     }

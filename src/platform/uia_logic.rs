@@ -335,27 +335,37 @@ pub(crate) fn expand_state(n: &A11yNode) -> i32 {
     }
 }
 
-/// The Scroll pattern's percents `(horizontal, vertical)`: 0 to 100 on the
-/// axis it scrolls on, [`NO_SCROLL`] on the other (and on both when its
-/// content fits).
-pub(crate) fn scroll_percent(s: &A11yScroll) -> (f64, f64) {
-    let p = if s.scrolls() {
-        s.fraction() * 100.0
-    } else {
-        NO_SCROLL
-    };
-    if s.horizontal {
-        (p, NO_SCROLL)
-    } else {
-        (NO_SCROLL, p)
-    }
+/// How far scrolling `s` is along its axis, in percent: 0 to 100, or
+/// [`NO_SCROLL`] when there is none that way or its content fits.
+fn axis_percent(s: Option<A11yScroll>) -> f64 {
+    s.filter(A11yScroll::scrolls)
+        .map_or(NO_SCROLL, |s| s.fraction() * 100.0)
 }
 
-/// The view sizes `(horizontal, vertical)`, in percent: the share in view on
-/// its axis, all of it on the other.
-pub(crate) fn view_size(s: &A11yScroll) -> (f64, f64) {
-    let v = s.view_fraction() * 100.0;
-    if s.horizontal { (v, 100.0) } else { (100.0, v) }
+/// The Scroll pattern's percents `(horizontal, vertical)` of scroll
+/// container `n`: 0 to 100 on each axis it scrolls on (both, for one that
+/// scrolls both ways: a table wider than its view), [`NO_SCROLL`] on an
+/// axis it doesn't scroll on or whose content fits.
+pub(crate) fn scroll_percent(n: &A11yNode) -> (f64, f64) {
+    (
+        axis_percent(n.scroll_along(true)),
+        axis_percent(n.scroll_along(false)),
+    )
+}
+
+/// The view sizes `(horizontal, vertical)` of scroll container `n`, in
+/// percent: the share of its content in view on each axis it scrolls on,
+/// all of it on another.
+pub(crate) fn view_size(n: &A11yNode) -> (f64, f64) {
+    let size = |s: Option<A11yScroll>| s.map_or(100.0, |s| s.view_fraction() * 100.0);
+    (size(n.scroll_along(true)), size(n.scroll_along(false)))
+}
+
+/// `(HorizontallyScrollable, VerticallyScrollable)` of scroll container
+/// `n`: whether its content overflows each way.
+pub(crate) fn scrollable(n: &A11yNode) -> (bool, bool) {
+    let on = |s: Option<A11yScroll>| s.is_some_and(|s| s.scrolls());
+    (on(n.scroll_along(true)), on(n.scroll_along(false)))
 }
 
 /// What `ScrollAmount` `amount` (LargeDecrement 0, SmallDecrement 1,
@@ -371,17 +381,29 @@ pub(crate) fn scroll_amount(s: &A11yScroll, amount: i32) -> f64 {
     }
 }
 
-/// How far `Scroll(horizontal, vertical)` moves a container along its axis
-/// (the other axis' amount is ignored: it doesn't scroll).
-pub(crate) fn scroll_request(s: &A11yScroll, horizontal: i32, vertical: i32) -> f64 {
-    scroll_amount(s, if s.horizontal { horizontal } else { vertical })
+/// How far `Scroll(horizontal, vertical)` moves scroll container `n` on
+/// each axis it scrolls on: `(sideways, by)`, sideways first. An axis it
+/// doesn't scroll on, or a `NoAmount`, is left.
+pub(crate) fn scroll_request(n: &A11yNode, horizontal: i32, vertical: i32) -> Vec<(bool, f64)> {
+    [(true, horizontal), (false, vertical)]
+        .into_iter()
+        .filter_map(|(sideways, amount)| {
+            let by = scroll_amount(&n.scroll_along(sideways)?, amount);
+            (by != 0.0).then_some((sideways, by))
+        })
+        .collect()
 }
 
-/// The fraction `SetScrollPercent(horizontal, vertical)` asks for on the
-/// container's axis; `None` for `NO_SCROLL` (leave it).
-pub(crate) fn scroll_target(s: &A11yScroll, horizontal: f64, vertical: f64) -> Option<f64> {
-    let p = if s.horizontal { horizontal } else { vertical };
-    (p >= 0.0).then(|| (p / 100.0).clamp(0.0, 1.0))
+/// The fractions `SetScrollPercent(horizontal, vertical)` asks for on each
+/// axis scroll container `n` scrolls on: `(sideways, fraction)`, sideways
+/// first. [`NO_SCROLL`] (any negative percent) leaves an axis, as does an
+/// axis it doesn't scroll on.
+pub(crate) fn scroll_target(n: &A11yNode, horizontal: f64, vertical: f64) -> Vec<(bool, f64)> {
+    [(true, horizontal), (false, vertical)]
+        .into_iter()
+        .filter(|&(sideways, p)| p >= 0.0 && n.scroll_along(sideways).is_some())
+        .map(|(sideways, p)| (sideways, (p / 100.0).clamp(0.0, 1.0)))
+        .collect()
 }
 
 /// A scroll bar's RangeValue numbers, in [`range_numbers`]' order: `(value,
@@ -827,24 +849,38 @@ pub(crate) fn events(old: &A11yNode, new: &A11yNode) -> Vec<UiaEvent> {
                     out.push(UiaEvent::ElementSelected { path: p.clone() });
                 }
             }
+            // Its percent on each axis that moved (both, for a container
+            // scrolling both ways that did); its own axis' when none did
+            // (its content's length changed with it at an end).
             A11yChange::Scrolled(p) => {
-                let percent = |n: &A11yNode, horizontal: bool| {
-                    let (h, v) = n
-                        .scroll
-                        .as_ref()
-                        .map_or((NO_SCROLL, NO_SCROLL), scroll_percent);
-                    Val::R8(if horizontal { h } else { v })
+                let percent = |n: &A11yNode, sideways: bool| {
+                    let (h, v) = scroll_percent(n);
+                    Val::R8(if sideways { h } else { v })
                 };
-                let horizontal = new
-                    .at_path(p)
-                    .and_then(|n| n.scroll)
-                    .is_some_and(|s| s.horizontal);
-                let property = if horizontal {
-                    SCROLL_HORIZONTAL_PERCENT
-                } else {
-                    SCROLL_VERTICAL_PERCENT
+                let property = |sideways| {
+                    if sideways {
+                        SCROLL_HORIZONTAL_PERCENT
+                    } else {
+                        SCROLL_VERTICAL_PERCENT
+                    }
                 };
-                out.extend(prop(p, property, &move |_, n| percent(n, horizontal)));
+                let mut moved: Vec<UiaEvent> = [true, false]
+                    .into_iter()
+                    .filter_map(|sideways| {
+                        prop(p, property(sideways), &move |_, n| percent(n, sideways))
+                    })
+                    .filter(|e| matches!(e, UiaEvent::Property { old, new, .. } if old != new))
+                    .collect();
+                if moved.is_empty() {
+                    let sideways = new
+                        .at_path(p)
+                        .and_then(|n| n.scroll)
+                        .is_some_and(|s| s.horizontal);
+                    moved.extend(prop(p, property(sideways), &move |_, n| {
+                        percent(n, sideways)
+                    }));
+                }
+                out.extend(moved);
             }
             A11yChange::Children(p) => {
                 out.push(UiaEvent::ChildrenInvalidated { path: p.clone() });
@@ -1054,23 +1090,95 @@ mod tests {
         assert_eq!(selection_of(&leaf(A11yRole::TextField, "x")), None);
     }
 
+    fn pane(scroll: A11yScroll) -> A11yNode {
+        A11yNode {
+            scroll: Some(scroll),
+            ..leaf(A11yRole::Group, "")
+        }
+    }
+
     #[test]
     fn scroll_percents_and_amounts() {
-        let v = scroll(50.0, false);
+        let v = pane(scroll(50.0, false));
         assert_eq!(scroll_percent(&v), (NO_SCROLL, 25.0));
         let (vh, vv) = view_size(&v);
         assert_eq!(vh, 100.0);
         assert!((vv - 100.0 / 3.0).abs() < 1e-9);
-        let h = scroll(200.0, true);
+        assert_eq!(scrollable(&v), (false, true));
+        let h = pane(scroll(200.0, true));
         assert_eq!(scroll_percent(&h), (100.0, NO_SCROLL));
-        let fits = A11yScroll { max: 0.0, ..v };
+        assert_eq!(scrollable(&h), (true, false));
+        let fits = pane(A11yScroll {
+            max: 0.0,
+            ..scroll(0.0, false)
+        });
         assert_eq!(scroll_percent(&fits), (NO_SCROLL, NO_SCROLL));
-        assert_eq!(scroll_request(&v, 2, 3), 80.0);
-        assert_eq!(scroll_request(&v, 3, 1), -40.0);
-        assert_eq!(scroll_request(&h, 0, 2), -80.0);
-        assert_eq!(scroll_target(&v, NO_SCROLL, 50.0), Some(0.5));
-        assert_eq!(scroll_target(&v, 30.0, NO_SCROLL), None);
-        assert_eq!(scroll_target(&h, 150.0, NO_SCROLL), Some(1.0));
+        assert_eq!(scrollable(&fits), (false, false));
+        assert_eq!(scroll_request(&v, 2, 3), vec![(false, 80.0)]);
+        assert_eq!(scroll_request(&v, 3, 1), vec![(false, -40.0)]);
+        assert_eq!(scroll_request(&h, 0, 2), vec![(true, -80.0)]);
+        assert_eq!(scroll_target(&v, NO_SCROLL, 50.0), vec![(false, 0.5)]);
+        assert!(scroll_target(&v, 30.0, NO_SCROLL).is_empty());
+        assert_eq!(scroll_target(&h, 150.0, NO_SCROLL), vec![(true, 1.0)]);
+    }
+
+    #[test]
+    fn a_container_scrolling_both_ways_has_both_axes() {
+        // A table wider than its view: rows scrolled 50 of 200 down, columns
+        // 150 of 300 sideways in a 100 wide view.
+        let table = A11yNode {
+            scroll_x: Some(A11yScroll {
+                max: 300.0,
+                ..scroll(150.0, true)
+            }),
+            ..pane(scroll(50.0, false))
+        };
+        assert!(patterns(&table).scroll);
+        assert_eq!(scroll_percent(&table), (50.0, 25.0));
+        let (hv, vv) = view_size(&table);
+        assert_eq!(hv, 25.0);
+        assert!((vv - 100.0 / 3.0).abs() < 1e-9);
+        assert_eq!(scrollable(&table), (true, true));
+        assert_eq!(
+            scroll_request(&table, 3, 1),
+            vec![(true, 80.0), (false, -40.0)]
+        );
+        assert_eq!(scroll_request(&table, 2, 4), vec![(false, 40.0)]);
+        assert_eq!(scroll_target(&table, 100.0, NO_SCROLL), vec![(true, 1.0)]);
+        assert_eq!(
+            scroll_target(&table, 0.0, 50.0),
+            vec![(true, 0.0), (false, 0.5)]
+        );
+        // Columns that fit: no sideways scrolling, though it has the axis.
+        let narrow = A11yNode {
+            scroll_x: Some(A11yScroll {
+                max: 0.0,
+                ..scroll(0.0, true)
+            }),
+            ..table.clone()
+        };
+        assert_eq!(scroll_percent(&narrow), (NO_SCROLL, 25.0));
+        assert_eq!(scrollable(&narrow), (false, true));
+        // A sideways scroll raises the sideways percent, and only it.
+        let at = |x: f64| A11yNode {
+            children: vec![A11yNode {
+                scroll_x: Some(A11yScroll {
+                    max: 300.0,
+                    ..scroll(x, true)
+                }),
+                ..table.clone()
+            }],
+            ..leaf(A11yRole::Window, "")
+        };
+        assert_eq!(
+            events(&at(0.0), &at(300.0)),
+            vec![UiaEvent::Property {
+                path: vec![0],
+                property: SCROLL_HORIZONTAL_PERCENT,
+                old: Val::R8(0.0),
+                new: Val::R8(100.0),
+            }]
+        );
     }
 
     #[test]
@@ -1080,8 +1188,8 @@ mod tests {
         // Value, minimum, maximum, small change (a line), large (a page).
         assert_eq!(bar_numbers(&v), (50.0, 0.0, 200.0, line, 80.0));
         // A page is what the container's Scroll pattern moves by too.
-        assert_eq!(bar_numbers(&v).4, scroll_request(&v, -1, 3));
-        assert_eq!(bar_numbers(&v).3, scroll_request(&v, -1, 4));
+        assert_eq!(bar_numbers(&v).4, scroll_amount(&v, 3));
+        assert_eq!(bar_numbers(&v).3, scroll_amount(&v, 4));
         assert_eq!(bar_target(&v, 200.0), Some(200.0));
         assert_eq!(bar_target(&v, 100.0), Some(100.0));
         assert_eq!(bar_target(&v, 0.0), Some(0.0));

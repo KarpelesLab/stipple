@@ -258,12 +258,25 @@ impl A11yNode {
         out
     }
 
-    /// Scroll this scroll container (or the container of this scroll bar)
-    /// by `by` logical pixels along its axis (positive: towards the end): a
-    /// wheel at its middle. `None` when it isn't a scroll container or bar,
-    /// or `by` goes nowhere.
-    pub(crate) fn scroll_by_events(&self, by: f64) -> Option<Vec<Event>> {
-        let s = self.scroll.or(self.scroll_bar)?;
+    /// The ways this scroll container scrolls: its [`scroll`](Self::scroll),
+    /// then its sideways [`scroll_x`](Self::scroll_x) when it scrolls both
+    /// ways.
+    pub(crate) fn scroll_axes(&self) -> impl Iterator<Item = A11yScroll> {
+        self.scroll.into_iter().chain(self.scroll_x)
+    }
+
+    /// How this scroll container scrolls along one axis (sideways, or up and
+    /// down): its [`scroll`](Self::scroll) or, for a container scrolling both
+    /// ways, its sideways [`scroll_x`](Self::scroll_x). `None` when it
+    /// doesn't scroll that way.
+    pub(crate) fn scroll_along(&self, horizontal: bool) -> Option<A11yScroll> {
+        self.scroll_axes().find(|s| s.horizontal == horizontal)
+    }
+
+    /// The wheel at the node's middle that moves scrolling `s` by `by`
+    /// logical pixels (positive: towards the end), clamped to its range;
+    /// `None` when that goes nowhere.
+    fn wheel_events(&self, s: A11yScroll, by: f64) -> Option<Vec<Event>> {
         // Clamp to the range, so a request past an end does what it can.
         let by = s.to(s.offset + by);
         if by.abs() < 0.5 {
@@ -280,16 +293,56 @@ impl A11yNode {
         ])
     }
 
+    /// Scroll this scroll container (or the container of this scroll bar)
+    /// by `by` logical pixels along its axis (positive: towards the end): a
+    /// wheel at its middle. `None` when it isn't a scroll container or bar,
+    /// or `by` goes nowhere. A container that scrolls both ways scrolls up
+    /// and down (see [`scroll_along_by_events`](Self::scroll_along_by_events)).
+    pub(crate) fn scroll_by_events(&self, by: f64) -> Option<Vec<Event>> {
+        self.wheel_events(self.scroll.or(self.scroll_bar)?, by)
+    }
+
+    /// Scroll this scroll container by `by` logical pixels sideways
+    /// (`horizontal`) or up and down, as [`scroll_by_events`](Self::scroll_by_events)
+    /// does along its axis. `None` when it doesn't scroll that way, or `by`
+    /// goes nowhere.
+    pub(crate) fn scroll_along_by_events(&self, horizontal: bool, by: f64) -> Option<Vec<Event>> {
+        self.wheel_events(self.scroll_along(horizontal)?, by)
+    }
+
     /// Scroll this container a page forward (towards its end) or back.
     pub(crate) fn scroll_page_events(&self, forward: bool) -> Option<Vec<Event>> {
         let page = self.scroll.or(self.scroll_bar)?.page();
         self.scroll_by_events(if forward { page } else { -page })
     }
 
+    /// Scroll this container a page forward or back sideways
+    /// (`horizontal`) or up and down.
+    pub(crate) fn scroll_along_page_events(
+        &self,
+        horizontal: bool,
+        forward: bool,
+    ) -> Option<Vec<Event>> {
+        let s = self.scroll_along(horizontal)?;
+        let page = if forward { s.page() } else { -s.page() };
+        self.wheel_events(s, page)
+    }
+
     /// Scroll this container to `fraction` (`0..=1`) of its range.
     pub(crate) fn scroll_to_fraction_events(&self, fraction: f64) -> Option<Vec<Event>> {
         let s = self.scroll.or(self.scroll_bar)?;
         self.scroll_by_events(s.to(fraction.clamp(0.0, 1.0) * s.max))
+    }
+
+    /// Scroll this container to `fraction` (`0..=1`) of its range sideways
+    /// (`horizontal`) or up and down.
+    pub(crate) fn scroll_along_to_fraction_events(
+        &self,
+        horizontal: bool,
+        fraction: f64,
+    ) -> Option<Vec<Event>> {
+        let s = self.scroll_along(horizontal)?;
+        self.wheel_events(s, s.to(fraction.clamp(0.0, 1.0) * s.max))
     }
 
     /// The scroll that brings the node at `path` (under this one) into view
@@ -365,6 +418,50 @@ mod tests {
         );
         assert_eq!(rtl.scroll.unwrap().fraction(), 0.25);
         assert!((rtl.scroll.unwrap().view_fraction() - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_container_scrolling_both_ways_scrolls_each_way() {
+        let both = A11yNode {
+            scroll_x: Some(A11yScroll {
+                offset: 0.0,
+                max: 300.0,
+                viewport: 100.0,
+                horizontal: true,
+                rtl: false,
+            }),
+            ..scroller(20.0, 200.0, false, false)
+        };
+        assert_eq!(both.scroll_axes().count(), 2);
+        assert_eq!(both.scroll_along(true).unwrap().max, 300.0);
+        assert_eq!(both.scroll_along(false).unwrap().max, 200.0);
+        // Its own scroll is the vertical one.
+        assert_eq!(wheel(&both.scroll_page_events(true).unwrap()), (0.0, 80.0));
+        assert_eq!(
+            wheel(&both.scroll_along_page_events(true, true).unwrap()),
+            (80.0, 0.0)
+        );
+        assert!(both.scroll_along_page_events(true, false).is_none());
+        assert_eq!(
+            wheel(&both.scroll_along_to_fraction_events(true, 1.0).unwrap()),
+            (300.0, 0.0)
+        );
+        assert_eq!(
+            wheel(&both.scroll_along_to_fraction_events(false, 0.0).unwrap()),
+            (0.0, -20.0)
+        );
+        assert_eq!(
+            wheel(&both.scroll_along_by_events(true, 1_000.0).unwrap()),
+            (300.0, 0.0),
+            "clamped to its end"
+        );
+        // One that scrolls one way only doesn't the other.
+        let down = scroller(0.0, 200.0, false, false);
+        assert!(down.scroll_along(true).is_none());
+        assert!(down.scroll_along_by_events(true, 50.0).is_none());
+        let across = scroller(0.0, 200.0, true, false);
+        assert_eq!(across.scroll_along(true), across.scroll);
+        assert!(across.scroll_along(false).is_none());
     }
 
     #[test]
