@@ -150,9 +150,16 @@ menus open on a tap; an app that doesn't want a menu bar on a phone leaves
 text input has focus it becomes first responder, which brings up the on-screen
 keyboard, and it resigns when focus leaves. `insertText:` types (a newline is
 Enter) and `deleteBackward` is Backspace. A hardware keyboard types the same
-way; its arrows, Home/End, Page Up/Down, Escape, Tab, Delete, F-keys and
-Ctrl/Cmd shortcuts arrive as key events through `pressesBegan:withEvent:`, with
-their modifiers. The view's `UITextInputTraits` (keyboard type,
+way; its arrows, Home/End, Page Up/Down, Escape, Tab, Delete, F-keys,
+Ctrl/Cmd shortcuts and Option+Backspace arrive as key events through
+`pressesBegan:withEvent:`, with their modifiers, and follow Apple's
+conventions as on macOS: `Shortcut::cmd` is Command (menus label it ⌘),
+Cmd+A selects all, Option+arrows move by word, Cmd+arrows go to the line's
+and the text's ends, and Control and a letter is Cocoa's text binding
+(Ctrl+A and E to the line's ends, K deletes to its end…; see
+[text-editing.md](../text-editing.md#keyboard-shortcuts)). A key Stipple
+takes doesn't go on to UIKit, so UIKit's own bindings don't run as well.
+The view's `UITextInputTraits` (keyboard type,
 capitalization, corrections, the Return key's label, secure entry, content
 type for autofill) follow the focused field's
 [keyboard hints](../text-editing.md#keyboard-hints).

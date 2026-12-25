@@ -130,20 +130,35 @@ with `Element::on_key`, and `Element::on_raw_key` sees physical keys (see
 
 ## Keyboard shortcuts
 
-Word movement uses Ctrl on Windows and Linux and Option (Alt) on macOS,
-following each platform.
+The keys follow the platform. The Apple column is macOS's, iOS's with a
+hardware keyboard, and a browser's on a Mac, iPhone or iPad (see
+[web.md](platforms/web.md#shortcuts-on-a-mac)); it follows Cocoa's key
+bindings (AppKit's `StandardKeyBinding.dict`).
 
-| Action | Windows and Linux | macOS |
+| Action | Windows and Linux | macOS, iOS, a browser on an Apple host |
 |---|---|---|
-| Move by character (a grapheme cluster: an emoji sequence or an accented letter is one) / line | Arrow keys | Arrow keys |
-| Start / end of line | Home / End | Home / End |
+| Move by character (a grapheme cluster: an emoji sequence or an accented letter is one) / line | Arrow keys | Arrow keys, or Ctrl+F / Ctrl+B and Ctrl+N / Ctrl+P |
+| Start / end of line | Home / End | Home / End, Cmd+Left / Cmd+Right, or Ctrl+A / Ctrl+E |
+| Start / end of the text | Ctrl+Home / Ctrl+End | Cmd+Up / Cmd+Down, or Ctrl+Home / Ctrl+End |
 | Move by word | Ctrl+Left / Ctrl+Right | Option+Left / Option+Right |
 | Extend the selection | Shift + any of the above | Shift + any of the above |
+| Delete the character before / after the caret | Backspace / Delete | Backspace / Delete, or Ctrl+H / Ctrl+D |
 | Delete the word before / after the caret | Ctrl+Backspace / Ctrl+Delete | Option+Backspace / Option+Delete |
+| Delete to the line's start / end (at its start or end, the line break) | — | Cmd+Backspace / Ctrl+K |
 | Select all | Ctrl+A | Cmd+A |
 | Copy / cut / paste | Ctrl+C / Ctrl+X / Ctrl+V | Cmd+C / Cmd+X / Cmd+V |
 | Undo | Ctrl+Z | Cmd+Z |
 | Redo | Ctrl+Y or Ctrl+Shift+Z | Cmd+Shift+Z |
+
+On Windows and Linux, Ctrl and the other letters are left to the app (a
+find, a new document). An element that edits no text (a list, a slider, a
+log) takes the text's start and end as Home and End. Ctrl+F and Ctrl+B
+move left and right on screen, as the arrows do, rather than Cocoa's
+backward and forward through the text, which differ in right-to-left
+text. An element's own `on_key` handler gets the new ones as
+`KeyInput::DocumentStart` and `DocumentEnd` (with Shift,
+`SelectDocumentStart` and `SelectDocumentEnd`), `DeleteToLineStart` and
+`DeleteToLineEnd`.
 
 Left and Right move the caret visually, so in right-to-left text Left moves
 forward through the text; word movement, Home and End follow the text's logical

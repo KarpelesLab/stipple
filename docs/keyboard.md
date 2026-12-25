@@ -207,9 +207,13 @@ Unit tests cover:
   `on_key`; `captures_tab`; the IME and Option-as-Meta following the focused
   custom element;
 - the host's conventions both ways (Command or Ctrl for menu shortcuts and
-  their labels, Option or Ctrl for words, Cmd+Left/Right), as macOS or a
-  Mac's browser and as anywhere else, and what the web page leaves to the
-  browser on each.
+  their labels, Option or Ctrl for words, Cmd+Left/Right, Cmd+Up/Down and
+  Ctrl+Home/End to the text's ends, Cocoa's Control bindings such as
+  Ctrl+A to the line's start against Ctrl+A selecting all, a lone Option
+  leaving the drawn menu bar alone against Alt focusing it), as an Apple
+  host (macOS, iOS, a Mac's browser) and as anywhere else, through the App
+  in a field, a text area, the rich editor and a slider, and what the web
+  page leaves to the browser on each.
 
 In CI, on X11, `xdotool` types F-keys, Ctrl+letters, Tab, Shift+Tab, Escape
 and Page Up into `examples/rawkeys`, and holds a key. The job checks what
@@ -232,14 +236,20 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   itself, Ctrl+D, Shift+A, Meta+K, Alt+X, Shift+Tab and Ctrl+Shift+T, while
   Ctrl+T runs the menu's command; the field also takes Meta+A, and Ctrl+C
   and Ctrl+V go through the browser's own copy and paste, and AltGr+Q (as
-  Ctrl+Alt with its text) types one `@`. Then the browser
+  Ctrl+Alt with its text) types one `@`; in `textarea`, Ctrl+Home and
+  Ctrl+End go to the text's ends (on trial). Then the browser
   says it runs on a Mac (its user agent, `navigator.platform` and client
   hints), and the keys are a Mac's
   ([web.md](platforms/web.md#shortcuts-on-a-mac)): Cmd+T is the menu's and
   Ctrl+T reaches the element; Cmd+D runs `menudemo`'s Add Item and Ctrl+D
-  doesn't; Cmd+A, Cmd+C and Cmd+V edit the field, Option+Left moves back a
-  word and Cmd+Right to the end. What the app shows is read from the ARIA
-  overlay. [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
+  doesn't, and a lone Option or Option+F leaves its menu bar alone (on
+  trial); Cmd+A, Cmd+C and Cmd+V edit the field, Option+Left moves back a
+  word, Cmd+Right to the end, and Ctrl+A and Ctrl+E to the line's ends; in
+  `textarea` (on trial), Cmd+Up and Cmd+Down go to the text's ends and
+  Ctrl+K deletes to the line's end, joining the next line there. What the
+  app shows is read from the ARIA overlay. A check on trial prints its
+  `::error::` line without failing the job, until it has passed there.
+  [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
 - **Windows** (required): `SendInput` keys with their scan codes: the left
   Control, Ctrl+D, Shift+A with its text, Tab and Shift+Tab with the left
   Shift's side, each with its physical key; Ctrl+T runs the menu's command;
@@ -250,7 +260,8 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   Meta, Shift+A with its text (which the element takes, so no text follows),
   Tab and Shift+Tab with the left Shift's side, each with its physical key;
   Cmd+T runs the menu's command; Cmd+C reaches `pbpaste`; Option+E, then E,
-  types é in the field through the layout's dead key.
+  types é in the field through the layout's dead key; Ctrl+A and Ctrl+E go
+  to the line's start and end, as Cocoa binds them (on trial).
   [`wheel-keys-macos.sh`](../.github/scripts/wheel-keys-macos.sh).
 
 Under sway, a further step (required) has `wtype` hold Shift: Shift+Tab and
