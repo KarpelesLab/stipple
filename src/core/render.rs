@@ -919,6 +919,7 @@ fn layout_element(
         opacity: el.opacity,
         key: el.reactive.as_ref().and_then(|r| r.id),
         identity: el.identity,
+        keyed: el.reactive.as_ref().is_some_and(|r| r.key.is_some()),
         ghost: false,
         offstage: el.offstage,
         hit_through: el.hit_through,

@@ -569,6 +569,9 @@ struct Pane<S> {
     // The element showing input-method composition text, so it can be told to
     // drop it when focus moves away mid-composition.
     preedit_owner: Option<FocusId>,
+    // The focus last seen, and a number that changes when the focus goes to
+    // another element (see `focus_serial`).
+    focus_seen: (Option<FocusId>, u64),
     // Which Option keys the window was last told act as Meta.
     option_sent: crate::platform::OptionAsMeta,
     // The menus Stipple draws for this window: which is open and highlighted.
@@ -697,6 +700,7 @@ impl<S: 'static> Pane<S> {
             modal_layers: None,
             focus_state: Default::default(),
             preedit_owner: None,
+            focus_seen: (None, 0),
             option_sent: Default::default(),
             memo_cache: Default::default(),
             scroll_offsets: std::collections::HashMap::new(),
@@ -1783,7 +1787,7 @@ impl<S: 'static> Pane<S> {
         // goes to the same elements' handles in this frame, found by their
         // identities: not to whatever got the same numbers.
         self.note_focus_inside();
-        let lost_focus = self.follow_handles(&tree);
+        let followed = self.follow_handles(&tree);
         // Focus goes into a drawn message box while it's up, and back after.
         match alert_focus {
             Some(target) => {
@@ -1836,7 +1840,7 @@ impl<S: 'static> Pane<S> {
             self.focused = None;
         }
         // Focus the view asked for, and autofocus elements that appeared.
-        let refocused = self.apply_focus(&tree, focus_requests) | lost_focus;
+        let refocused = self.apply_focus(&tree, focus_requests) | followed.lost_focus;
         if refocused {
             // Moved by the app: its ring shows if the keyboard was in use.
             self.focus_visible = self.keyboard_led;

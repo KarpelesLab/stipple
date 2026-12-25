@@ -2,13 +2,21 @@
 //! out, follows its element's identity from one build to the next rather
 //! than the order handlers were registered in: rows inserted above the
 //! focused one, or reordered around it, leave the focus on it when they are
-//! keyed; an unkeyed element is its place below its nearest keyed ancestor,
-//! so what changes outside that ancestor leaves it focused and what changes
-//! before it among its unkeyed siblings moves focus with the place; a
-//! focused element that goes takes the focus with it instead of passing it
-//! to a neighbour; a field keeps its input-method composition through rows
-//! inserted above it; and a press or an open context menu stays with its
-//! element.
+//! keyed; a focused keyed element that goes takes the focus with it instead
+//! of passing it to a neighbour; a field keeps its input-method composition
+//! through rows inserted above it; and a press or an open context menu
+//! stays with its element.
+//!
+//! An unkeyed element is its place below its nearest keyed ancestor: what
+//! changes outside that ancestor leaves it focused, and rows inserted before
+//! it among its unkeyed siblings move the focus with the place. Where its
+//! identity has no key at all and the place finds no field, or something
+//! before it moved the place (an error label appearing above an unkeyed
+//! form, its fields in a column of their own or right under the label), the
+//! focus and the composition stay in the field by its number, as they did
+//! before identities; a field coming into a toolbar beside the form, which
+//! takes the form's numbers and leaves its places, has the focus follow the
+//! place.
 
 use std::collections::HashMap;
 
@@ -17,7 +25,7 @@ use crate::core::{Cx, Element, KeyInput, Menu, MenuItem, Role};
 use crate::geometry::{PhysicalSize, Point, ScaleFactor, Size};
 use crate::platform::{ButtonState, Event, ImeState, PointerButton, Window, WindowId};
 use crate::render::Surface;
-use crate::widgets::{TextInput, button, column, label, text_field};
+use crate::widgets::{TextInput, button, column, label, row, text_field};
 
 #[derive(Default)]
 struct Feed {
@@ -375,4 +383,127 @@ fn an_open_context_menu_stays_its_rows_when_rows_come_in_above_it() {
     assert_eq!(menu_items(&mut app), ["Delete 1"]);
     change(&mut app, |s| s.rows.retain(|&r| r != 1));
     assert!(menu_items(&mut app).is_empty());
+}
+
+/// A sign-up form: a toolbar (a Find field coming into it when `search`),
+/// an error label appearing under it when `error`, then the Name and Mail
+/// fields, in a column of their own when `nested` or right in the page's.
+/// Nothing is keyed.
+#[derive(Default)]
+struct Signup {
+    search: bool,
+    error: bool,
+    nested: bool,
+    find: TextInput,
+    name: TextInput,
+    mail: TextInput,
+}
+
+fn signup(s: &Signup, cx: &mut Cx<Signup>) -> Element {
+    let mut tools = vec![button(cx, "Bold").on_tap(cx, |_: &mut Signup| {})];
+    if s.search {
+        tools.push(text_field(cx, &s.find, |s: &mut Signup| &mut s.find).placeholder("Find"));
+    }
+    let name = text_field(cx, &s.name, |s: &mut Signup| &mut s.name).placeholder("Name");
+    let mail = text_field(cx, &s.mail, |s: &mut Signup| &mut s.mail).placeholder("Mail");
+    let mut page = vec![row(tools)];
+    if s.error {
+        page.push(label(cx, "Name is required"));
+    }
+    if s.nested {
+        page.push(column(vec![name, mail]));
+    } else {
+        page.extend([name, mail]);
+    }
+    column(page)
+}
+
+fn signup_app(nested: bool) -> App<Signup> {
+    let state = Signup {
+        nested,
+        ..Signup::default()
+    };
+    let mut app = App::new(state, signup)
+        .no_font()
+        .logical_size(Size::new(300.0, 400.0));
+    app.render_once();
+    app
+}
+
+fn signup_focused(app: &mut App<Signup>) -> Option<String> {
+    let tree = app.accessibility_tree()?;
+    tree.descendants()
+        .into_iter()
+        .find(|n| n.focused)
+        .map(|n| n.placeholder.clone().unwrap_or_else(|| n.name.clone()))
+}
+
+fn signup_change(app: &mut App<Signup>, f: impl FnOnce(&mut Signup)) {
+    f(&mut app.state);
+    app.panes[0].dirty = true;
+    app.render_once();
+}
+
+#[test]
+fn an_error_label_above_an_unkeyed_form_leaves_the_focus_and_the_composition_in_its_field() {
+    for nested in [true, false] {
+        let mut app = signup_app(nested);
+        for _ in 0..3 {
+            app.focus_next();
+        }
+        assert_eq!(
+            signup_focused(&mut app).as_deref(),
+            Some("Mail"),
+            "nested {nested}"
+        );
+        assert!(app.type_text("ab"));
+        assert!(app.press_key(KeyInput::Preedit {
+            text: "か".into(),
+            cursor: Some((3, 3)),
+        }));
+        app.panes[0].preedit_owner = app.panes[0].focused;
+        // Validation shows an error above the form: the fields' places
+        // changed (none has Mail's now, or Name has it), their numbers
+        // didn't.
+        signup_change(&mut app, |s| s.error = true);
+        assert_eq!(
+            signup_focused(&mut app).as_deref(),
+            Some("Mail"),
+            "nested {nested}"
+        );
+        assert_eq!(app.panes[0].preedit_owner, app.panes[0].focused);
+        let App { state, panes, .. } = &mut app;
+        panes[0].drop_stale_preedit(state);
+        assert_eq!(app.state().mail.buffer().preedit(), Some("か"));
+        assert!(app.press_key(KeyInput::Text("漢".into())));
+        assert_eq!(app.state().mail.text(), "ab漢");
+        assert_eq!(app.state().name.text(), "");
+        // And when it goes again.
+        signup_change(&mut app, |s| s.error = false);
+        assert!(app.type_text("x"));
+        assert_eq!(app.state().mail.text(), "ab漢x");
+    }
+}
+
+#[test]
+fn a_field_coming_into_a_toolbar_beside_an_unkeyed_form_leaves_the_focus_on_its_field() {
+    for nested in [true, false] {
+        let mut app = signup_app(nested);
+        for _ in 0..3 {
+            app.focus_next();
+        }
+        assert!(app.type_text("ab"));
+        // The Find field registers before the form: Mail's number is
+        // Name's now; its place is its own still.
+        signup_change(&mut app, |s| s.search = true);
+        assert_eq!(
+            signup_focused(&mut app).as_deref(),
+            Some("Mail"),
+            "nested {nested}"
+        );
+        assert!(app.type_text("c"));
+        assert_eq!(app.state().mail.text(), "abc");
+        assert_eq!(app.state().name.text(), "");
+        assert_eq!(app.state().find.text(), "");
+    }
 }

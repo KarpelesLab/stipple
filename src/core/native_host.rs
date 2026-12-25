@@ -37,19 +37,25 @@
 //! platform's bridge exposes the OS control there instead of a node of its
 //! own.
 //!
-//! A control is known across frames by its element's identity (its
+//! A control is known across frames by its element (see
+//! `core::runtime::follow`, the rule a live control is followed by): the
+//! control of the frame before whose element's identity (its
 //! [key](crate::core::Element::key), else its path below its nearest keyed
-//! element), together with its kind, so a row inserted above it leaves it
-//! the same OS control (a text field keeps its first responder and the
-//! input method's composition); a node laid out without one (a test's)
-//! goes by its key, else its tap, drag or focus handle, else its place in
-//! the tree. Events from the OS come back by that id and reach the
-//! element's handler through the [`Route`] kept for it.
+//! element) and kind a control has keeps its id, so a row inserted above it
+//! leaves it the same OS control (a text field keeps its first responder
+//! and the input method's composition). An unkeyed control whose place
+//! finds no control of its kind now, or whose place something before it
+//! moved (a label appearing above an unkeyed form), is the control of its
+//! kind with its tap, drag or focus handle now, if there is one; a keyed
+//! one that went takes its id with it. A new control's id comes from its
+//! identity (on a node laid out without one, a test's, its key, else its
+//! handles, else its place). Events from the OS come back by that id and
+//! reach the element's handler through the [`Route`] kept for it.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::core::runtime::{ActionId, DragId, FocusId, LayoutNode, NodeContent};
+use crate::core::runtime::{ActionId, DragId, FocusId, LayoutNode, Mark, NodeContent};
 use crate::geometry::{Affine, Rect};
 use crate::platform::native::{NativeClip, NativeControl, NativeMenu, NativeView};
 
@@ -100,6 +106,90 @@ pub(crate) struct NativeHost {
     /// The last edit of each text control the app took in
     /// ([`NativeText::seen`](crate::platform::native::NativeText::seen)).
     seen: HashMap<u64, u64>,
+    /// Who each live control was, for the next frame to know it by.
+    known: Vec<Known>,
+}
+
+/// A live control of the frame before, as the next frame finds it again.
+#[derive(Clone, Debug)]
+struct Known {
+    id: u64,
+    kind: std::mem::Discriminant<NativeControl>,
+    /// Its tap, drag and focus handles (with its owner's), if it has any.
+    handles: Option<(Option<ActionId>, Option<DragId>, Option<FocusId>)>,
+    mark: Option<Mark>,
+}
+
+impl Known {
+    /// What `c`, a control of this frame, is known by.
+    fn of(tree: &LayoutNode, c: &Cand) -> Self {
+        let r = &c.route;
+        Known {
+            id: c.view.id,
+            kind: std::mem::discriminant(&c.view.control),
+            handles: (r.action.is_some() || r.drag.is_some() || r.focus.is_some())
+                .then_some((r.action, r.drag, r.focus)),
+            mark: Mark::at(tree, &c.node_path),
+        }
+    }
+}
+
+/// Give the controls `cands` of this frame (all live) their ids: the id of
+/// the control of the frame before (`known`) each is, by the rule of
+/// `Follow::kept` (identity first, then the handles for an unkeyed control
+/// whose place found none or moved), else one from its own identity,
+/// distinct from the others'.
+fn carry_ids(tree: &LayoutNode, known: &[Known], cands: &mut [Cand]) {
+    let now: Vec<Known> = cands.iter().map(|c| Known::of(tree, c)).collect();
+    let mut taken: Vec<Option<u64>> = vec![None; cands.len()];
+    let mut numbered = Vec::new();
+    for k in known {
+        let Some(mark) = &k.mark else {
+            continue;
+        };
+        let by_place = now.iter().position(|n| {
+            n.kind == k.kind && n.mark.as_ref().is_some_and(|m| m.who().same(mark.who()))
+        });
+        let by_number = (!mark.who().keyed())
+            .then(|| {
+                now.iter()
+                    .position(|n| n.kind == k.kind && n.handles.is_some() && n.handles == k.handles)
+            })
+            .flatten();
+        match (by_place, by_number) {
+            (Some(p), Some(n)) if p != n && !mark.held(tree) => numbered.push((n, k.id)),
+            (Some(p), _) => {
+                if taken[p].is_none() {
+                    taken[p] = Some(k.id);
+                }
+            }
+            (None, Some(n)) => numbered.push((n, k.id)),
+            (None, None) => {}
+        }
+    }
+    // Found by their elements first; then by their numbers, where no one
+    // else's is.
+    for (n, id) in numbered {
+        if taken[n].is_none() && !taken.contains(&Some(id)) {
+            taken[n] = Some(id);
+        }
+    }
+    let mut used: std::collections::HashSet<u64> = taken.iter().flatten().copied().collect();
+    for (c, id) in cands.iter_mut().zip(taken) {
+        c.view.id = match id {
+            Some(id) => id,
+            None => {
+                let mut id = c.view.id;
+                while used.contains(&id) {
+                    let mut h = DefaultHasher::new();
+                    (id, "again").hash(&mut h);
+                    id = h.finish();
+                }
+                id
+            }
+        };
+        used.insert(c.view.id);
+    }
 }
 
 impl NativeHost {
@@ -123,13 +213,18 @@ impl NativeHost {
                 Owner::default(),
             );
 
-            let live: HashMap<Vec<u32>, (u64, Vec<u32>)> = walk
+            let mut cands: Vec<Cand> = walk
                 .cands
-                .iter()
+                .into_iter()
                 .filter(|c| c.ok && !c.covered)
+                .collect();
+            carry_ids(tree, &self.known, &mut cands);
+            self.known = cands.iter().map(|c| Known::of(tree, c)).collect();
+            let live: HashMap<Vec<u32>, (u64, Vec<u32>)> = cands
+                .iter()
                 .map(|c| (c.path.clone(), (c.view.id, c.owner_path.clone())))
                 .collect();
-            for mut c in walk.cands.into_iter().filter(|c| c.ok && !c.covered) {
+            for mut c in cands {
                 routes.insert(c.view.id, c.route);
                 if let Some(t) = &mut c.view.text {
                     t.seen = self.seen.get(&c.view.id).copied().unwrap_or(0);
@@ -137,6 +232,9 @@ impl NativeHost {
                 views.push(c.view);
             }
             mark(tree, &live);
+        }
+        if views.is_empty() {
+            self.known.clear();
         }
         if views != self.views {
             self.changed = true;
@@ -243,6 +341,9 @@ struct Cand {
     view: NativeView,
     route: Route,
     path: Vec<u32>,
+    /// The control's own node's path (`path` is its owner's when it spans
+    /// it).
+    node_path: Vec<u32>,
     owner_path: Vec<u32>,
     /// It can be live, as far as it goes (no transform, clip or focus in
     /// the way).
@@ -597,9 +698,11 @@ impl Walk {
         };
         // Spanning its row, it is the row's node (the painter leaves out
         // the label with it).
+        let node_path = path.clone();
         let path = if span { owner_path.clone() } else { path };
         Cand {
             span,
+            node_path,
             view: NativeView {
                 id,
                 control: deco.control,
@@ -805,6 +908,69 @@ mod tests {
             action,
             "its handle moved"
         );
+    }
+
+    #[test]
+    fn an_unkeyed_control_keeps_its_id_when_a_label_comes_in_above_it() {
+        // "Save" right in the column, unkeyed: a label above it moves its
+        // place (which has no control now), not its tap handle.
+        let theme = Theme::light();
+        let frame = |label: bool| {
+            let mut cx = Cx::<u32>::new(&theme);
+            let mut items = Vec::new();
+            if label {
+                items.push(Element::text("Offline", 14.0, Color::BLACK).height(20.0));
+            }
+            items.push(button(&mut cx, "Save"));
+            let mut el = Element::stack(Axis::Vertical, items);
+            crate::core::runtime::lower(&mut el);
+            lay(el)
+        };
+        let mut host = NativeHost::default();
+        let mut tree = frame(false);
+        host.plan(&mut tree, on());
+        let save = host.views()[0].id;
+        let mut tree = frame(true);
+        host.plan(&mut tree, on());
+        assert_eq!(host.views()[0].id, save);
+        // And back.
+        let mut tree = frame(false);
+        host.plan(&mut tree, on());
+        assert_eq!(host.views()[0].id, save);
+    }
+
+    #[test]
+    fn a_keyed_control_that_went_takes_its_id_with_it() {
+        // "Open", keyed, goes; "New", keyed, comes in its place with its
+        // tap handle: a new control, not the old one's OS view.
+        let theme = Theme::light();
+        let frame = |first: (&str, &str)| {
+            let mut cx = Cx::<u32>::new(&theme);
+            let mut el = Element::stack(
+                Axis::Vertical,
+                vec![
+                    button(&mut cx, first.0).key(first.1),
+                    button(&mut cx, "Save").key("save"),
+                ],
+            );
+            crate::core::runtime::lower(&mut el);
+            lay(el)
+        };
+        let mut host = NativeHost::default();
+        let mut tree = frame(("Open", "open"));
+        host.plan(&mut tree, on());
+        let ids: Vec<u64> = host.views().iter().map(|v| v.id).collect();
+        let open = host.route(ids[0]).unwrap().action;
+        let mut tree = frame(("New", "new"));
+        host.plan(&mut tree, on());
+        let now: Vec<u64> = host.views().iter().map(|v| v.id).collect();
+        assert_eq!(
+            host.route(now[0]).unwrap().action,
+            open,
+            "New has Open's handle"
+        );
+        assert_ne!(now[0], ids[0], "a new control");
+        assert_eq!(now[1], ids[1], "Save is Save");
     }
 
     #[test]

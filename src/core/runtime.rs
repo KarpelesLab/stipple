@@ -30,7 +30,7 @@ pub use back::BackHandler;
 pub(crate) use focus::{DefaultAction, FocusRequest};
 #[cfg(test)]
 pub(crate) use follow::lower;
-pub(crate) use follow::{Follow, Who, element_with};
+pub(crate) use follow::{Follow, Mark, Who, element_with};
 pub(crate) use memo::MemoCache;
 pub(crate) use memo::MemoMark;
 
@@ -1818,6 +1818,10 @@ pub struct LayoutNode {
     /// node is known by. `None` for a node laid out from an element the app
     /// didn't lower (a modal's scrim), whose node takes one from its place.
     pub(crate) identity: Option<crate::core::ElementKey>,
+    /// Whether the element has a [key](crate::core::Element::key) of its
+    /// own: its identity is the key, not its place (an unkeyed element
+    /// below a keyed one is known by its place below it).
+    pub(crate) keyed: bool,
     /// A copy of an element that has left, drawn while its
     /// [exit](crate::core::Element::exit) effect runs: stripped of handlers,
     /// identity and semantics, and skipped by hover and accessibility.
@@ -1885,6 +1889,7 @@ impl LayoutNode {
             opacity: 1.0,
             key: None,
             identity: None,
+            keyed: false,
             ghost: false,
             offstage: false,
             hit_through: false,
@@ -2497,6 +2502,7 @@ mod tests {
             opacity: 1.0,
             key: None,
             identity: None,
+            keyed: false,
             ghost: false,
             offstage: false,
             hit_through: false,
@@ -2571,6 +2577,7 @@ mod tests {
             opacity: 1.0,
             key: None,
             identity: None,
+            keyed: false,
             ghost: false,
             offstage: false,
             hit_through: false,

@@ -1,62 +1,81 @@
 //! What a window keeps from one build to the next by the handles a build
 //! hands out, given to the same elements' handles in the next (see
-//! `core::runtime::follow`): the keyboard focus and what hangs on it (the
-//! caret last scrolled into view, the field composing input-method text,
-//! the focus a drawn message box gives back, the field whose touch handles
-//! show), the control pressed and the one hovered with their fading
-//! highlights, the slider dragged, the text being selected, the drag and
-//! drop, the pointer's capture and the element a touch pinches; and the
-//! context menu open, which the frame declares before it is laid out.
+//! `core::runtime::follow`). Each is followed by one of two rules, by what
+//! losing it, or handing it to the wrong element, would cost:
+//!
+//! - **Kept** ([`Follow::kept`]): losing it would drop the user's work or a
+//!   live control, so an unkeyed element whose place moved (a label above
+//!   an unkeyed form) is taken to be the element now holding its number, as
+//!   before identities. The keyboard focus and what hangs on it (the caret
+//!   last scrolled into view, the field composing input-method text, the
+//!   focus a drawn message box gives back, the field whose touch handles
+//!   show and the handle being dragged), a paste whose text comes later
+//!   (it goes where the focus went), and the live OS controls (see
+//!   `core::native_host`).
+//! - **By identity only** ([`Follow::id`]): handed to another element it
+//!   would act on that one, and losing it costs a gesture at most. The
+//!   control pressed (released, it would click another) and the one
+//!   hovered with their fading highlights, the slider dragged, the text
+//!   being selected with the pointer, the drag and drop (its source and the
+//!   target under it), the pointer's capture and hover, the element a pinch
+//!   goes to, and the open context menu (another row's would delete that
+//!   row). The OS controls' fades between pictures go by identity too:
+//!   losing one only snaps a picture.
 
 use crate::Pane;
 use crate::core::runtime::Who;
-use crate::core::{ContextId, Element, ElementKey, FocusId, Follow, LayoutNode, OverlaySpec};
+use crate::core::{ContextId, Element, ElementKey, Follow, LayoutNode, OverlaySpec};
 use crate::widgets::menus::MenuRoot;
 
-/// The element focused in a window, to be told again in a later frame (a
-/// paste whose text comes later goes to it if it still has the focus): by
-/// who it is, or by its handle where it has no identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FocusMark {
-    Who(Who),
-    Id(Option<FocusId>),
+/// What following the handles into a new frame did that the frame must
+/// answer.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Carried {
+    /// The focus was lost: its element went (or takes no focus now).
+    pub(crate) lost_focus: bool,
 }
 
 impl<S> Pane<S> {
-    /// The element focused now, as [`FocusMark`] tells it.
-    pub(crate) fn focus_mark(&self) -> FocusMark {
-        let who = self
-            .focused
-            .zip(self.tree.as_ref())
-            .and_then(|(f, tree)| Who::of(tree, &|n| n.focus == Some(f)));
-        match who {
-            Some(who) => FocusMark::Who(who),
-            None => FocusMark::Id(self.focused),
+    /// A number that changes whenever the focus goes to another element,
+    /// and not when it follows its element into a new frame: what a paste
+    /// answered later checks it still has the focus by.
+    pub(crate) fn focus_serial(&mut self) -> u64 {
+        if self.focused != self.focus_seen.0 {
+            self.focus_seen = (self.focused, self.focus_seen.1 + 1);
         }
+        self.focus_seen.1
     }
 
     /// After a build's layout, before anything works from its handles:
     /// move what the window keeps by handle from the tree before
-    /// (`self.tree`) to the elements' handles in `new`. What was on an
-    /// element that went is dropped, not handed to the element now in its
-    /// place. Returns whether that lost the focus (its element went, or
-    /// takes no focus now).
-    pub(crate) fn follow_handles(&mut self, new: &LayoutNode) -> bool {
+    /// (`self.tree`) to the elements'
+    /// handles in `new`, by each one's rule (see the [module docs](self)).
+    pub(crate) fn follow_handles(&mut self, new: &LayoutNode) -> Carried {
+        // A focus moved since the last frame counts as moved.
+        self.focus_serial();
+        let mut carried = Carried::default();
         let Some(old) = self.tree.as_ref() else {
-            return false;
+            return carried;
         };
         let f = Follow { old, new };
         let focus = |n: &LayoutNode| n.focus;
         let action = |n: &LayoutNode| n.action;
+        // Kept: the focus and what hangs on it.
         let had = self.focused.is_some();
-        self.focused = f.opt(self.focused, focus);
+        self.focused = f.opt_kept(self.focused, focus);
+        if self.focused.is_some() {
+            // The same element: the focus didn't move.
+            self.focus_seen.0 = self.focused;
+        }
         self.revealed = self
             .revealed
-            .and_then(|(id, at, inset)| Some((f.id(id, focus)?, at, inset)));
-        self.preedit_owner = f.opt(self.preedit_owner, focus);
+            .and_then(|(id, at, inset)| Some((f.kept(id, focus)?, at, inset)));
+        self.preedit_owner = f.opt_kept(self.preedit_owner, focus);
         if let Some(back) = &mut self.alert_return {
-            *back = f.opt(*back, focus);
+            *back = f.opt_kept(*back, focus);
         }
+        self.text_touch.follow(&f);
+        // By identity only: what would act on another element.
         self.pressed = f.opt(self.pressed, action);
         self.hovered = f.opt(self.hovered, action);
         self.highlights.follow(|id| f.id(id, action));
@@ -67,19 +86,20 @@ impl<S> Pane<S> {
             self.drag_held = false;
         }
         self.text_selecting = f.opt(self.text_selecting, |n| n.text_pos);
-        self.text_touch.follow(&f);
         self.dnd.follow(&f);
         self.pointer.follow(&f);
         self.touch.follow(|id| f.id(id, |n| n.pointer));
-        had && self.focused.is_none()
+        carried.lost_focus = had && self.focused.is_none();
+        carried
     }
 
     /// While the frame is declared, before its open context menu is: give
     /// the menu to its element's context menu in this frame, found by the
     /// identity the element had in the frame before among the view's tree
     /// (`element`) and the overlays declared so far, or close it when the
-    /// element went. The selection's menu (`was_select` in the frame before)
-    /// is the selection's.
+    /// element went (by identity only: another row's menu could delete that
+    /// row). The selection's menu (`was_select` in the frame before) is the
+    /// selection's.
     pub(crate) fn follow_context_menu(
         &self,
         element: &Element,
@@ -95,7 +115,7 @@ impl<S> Pane<S> {
             let Some(who) = self
                 .tree
                 .as_ref()
-                .and_then(|old| crate::core::runtime::Who::of(old, &|n| n.context == Some(id)))
+                .and_then(|old| Who::of(old, &|n| n.context == Some(id)))
             else {
                 // Not one of the frame's elements: kept as it is.
                 return;

@@ -182,15 +182,15 @@ pub(crate) struct TextTouch {
 
 impl TextTouch {
     /// Hand the field whose handles show, and the handle being dragged, to
-    /// their field's handles in the frame just built (see
-    /// `core::runtime::follow`); a field that went takes them with it.
+    /// their field's handles in the frame just built, as the focus is (see
+    /// `app_follow`); a field that went takes them with it.
     pub(crate) fn follow(&mut self, f: &crate::core::Follow<'_>) {
         self.shown = self.shown.take().and_then(|mut shown| {
-            shown.focus = f.id(shown.focus, |n| n.focus)?;
+            shown.focus = f.kept(shown.focus, |n| n.focus)?;
             Some(shown)
         });
         self.drag = self.drag.take().and_then(|mut drag| {
-            drag.id = f.id(drag.id, |n| n.text_pos)?;
+            drag.id = f.kept(drag.id, |n| n.text_pos)?;
             Some(drag)
         });
     }

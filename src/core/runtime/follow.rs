@@ -13,23 +13,43 @@
 //! was handed out in gives its element's identity (its
 //! [key](crate::core::Element::key), else its path below its nearest keyed
 //! element: see `docs/animation.md`, *Element identity*), and the node with
-//! that identity in the new tree gives the handle it carries now. An
-//! element that is gone, or no longer takes that kind of handle (a button
-//! disabled), gives none: what was on it is dropped, as the platforms drop
-//! the focus of a control that goes away, rather than handed to the element
-//! now in its place.
+//! that identity in the new tree gives the handle it carries now.
+//!
+//! When that finds nothing (the element is gone, or no longer takes that
+//! kind of handle), what happens depends on what is held, and on whether
+//! the identity has a key in it:
+//!
+//! - [`Follow::id`]: the handle is dropped, rather than handed to the
+//!   element now in its place. For what a wrong element would do harm with
+//!   and losing costs little: a press (it would click another control), a
+//!   drag, a hover, an open context menu.
+//! - [`Follow::kept`]: for what losing would drop the user's work or a live
+//!   control (the focus, a composition). An identity with
+//!   no key in it (on the element or above it) is its place alone, which
+//!   something appearing before it among its unkeyed siblings or ancestors
+//!   changes (an error label above an unkeyed form): where that place finds
+//!   nothing that takes the handle, or where a node along its path gained
+//!   or lost children (the place may be another element's now), the element
+//!   now holding the same number takes it, as before identities, when there
+//!   is one. A keyed element that is gone takes it with it.
+
+use std::collections::HashMap;
 
 use super::LayoutNode;
 use crate::core::ElementKey;
 use crate::core::element::{Element, ElementKind};
 
-/// A node told apart across builds: its element's identity, and which of the
+/// A node told apart across builds: its element's identity, which of the
 /// nodes with that identity it is in tree order (two elements given one key
-/// share one).
+/// share one), and whether the identity has a key in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Who {
     identity: ElementKey,
     nth: usize,
+    /// The element, or one around it, is keyed: its identity doesn't change
+    /// with what appears before it outside that keyed element. Else it is
+    /// its place in the tree alone.
+    keyed: bool,
 }
 
 impl Who {
@@ -38,16 +58,38 @@ impl Who {
     /// the node has no identity (one laid out from an element the app didn't
     /// build, as a modal's scrim).
     pub(crate) fn of(tree: &LayoutNode, pred: &dyn Fn(&LayoutNode) -> bool) -> Option<Who> {
-        let node = first(tree, pred)?;
+        let (node, keyed) = first(tree, pred, false)?;
+        Self::at(tree, node, keyed)
+    }
+
+    /// Who `node`, a node of `tree` under keyed elements or not (`keyed`),
+    /// is.
+    fn at(tree: &LayoutNode, node: &LayoutNode, keyed: bool) -> Option<Who> {
         let identity = node.identity?;
         let mut nth = 0;
         count_before(tree, node, identity, &mut nth);
-        Some(Who { identity, nth })
+        Some(Who {
+            identity,
+            nth,
+            keyed,
+        })
     }
 
     /// Its element's identity.
     pub(crate) fn identity(self) -> ElementKey {
         self.identity
+    }
+
+    /// Whether its identity has a key in it (its element's, or one's
+    /// around it): else it is its place alone.
+    pub(crate) fn keyed(self) -> bool {
+        self.keyed
+    }
+
+    /// Whether `other` is the same node (the same identity, the same one of
+    /// the nodes with it).
+    pub(crate) fn same(self, other: Who) -> bool {
+        (self.identity, self.nth) == (other.identity, other.nth)
     }
 
     /// The node in `tree` that is this one, if it is there.
@@ -57,15 +99,22 @@ impl Who {
     }
 }
 
-/// The first node `pred` accepts, in tree order, ghosts left out.
-fn first<'a>(node: &'a LayoutNode, pred: &dyn Fn(&LayoutNode) -> bool) -> Option<&'a LayoutNode> {
+/// The first node `pred` accepts, in tree order, ghosts left out, and
+/// whether it or a node around it is keyed (`keyed` for those above
+/// `node`).
+fn first<'a>(
+    node: &'a LayoutNode,
+    pred: &dyn Fn(&LayoutNode) -> bool,
+    keyed: bool,
+) -> Option<(&'a LayoutNode, bool)> {
     if node.ghost {
         return None;
     }
+    let keyed = keyed || node.keyed;
     if pred(node) {
-        return Some(node);
+        return Some((node, keyed));
     }
-    node.children.iter().find_map(|c| first(c, pred))
+    node.children.iter().find_map(|c| first(c, pred, keyed))
 }
 
 /// Count into `n` the nodes with `identity` before `target` in tree order.
@@ -102,11 +151,189 @@ fn nth_with<'a>(node: &'a LayoutNode, id: ElementKey, left: &mut usize) -> Optio
 pub(crate) enum Followed<T> {
     /// Its element is in the new tree, with this handle (maybe the same).
     Moved(T),
+    /// Its element wasn't found by an identity that is its place alone,
+    /// and an element of the new tree has the same handle: the one it is
+    /// taken to be (see [`Follow::kept`]).
+    Numbered(T),
     /// Its element is gone, or takes no handle of that kind now.
     Gone,
     /// It can't be told: no node of the old tree carries it, or that node
     /// has no identity. It is kept as it was.
     Unknown,
+}
+
+impl<T> Followed<T> {
+    /// The handle it has now: `None` once gone, `id` for one that can't be
+    /// told.
+    fn or(self, id: T) -> Option<T> {
+        match self {
+            Followed::Moved(now) | Followed::Numbered(now) => Some(now),
+            Followed::Gone => None,
+            Followed::Unknown => Some(id),
+        }
+    }
+}
+
+/// The path from `node` to the first node `pred` accepts, in tree order,
+/// ghosts left out: `node` first, the node found last.
+fn chain_to<'a>(
+    node: &'a LayoutNode,
+    pred: &dyn Fn(&LayoutNode) -> bool,
+    chain: &mut Vec<&'a LayoutNode>,
+) -> bool {
+    if node.ghost {
+        return false;
+    }
+    chain.push(node);
+    if pred(node) || node.children.iter().any(|c| chain_to(c, pred, chain)) {
+        return true;
+    }
+    chain.pop();
+    false
+}
+
+/// For each node of `chain` (a path from `tree`'s root), how many nodes
+/// with its identity come before it in tree order.
+fn nths(tree: &LayoutNode, chain: &[&LayoutNode]) -> Vec<usize> {
+    fn walk(
+        n: &LayoutNode,
+        chain: &[&LayoutNode],
+        counts: &mut HashMap<ElementKey, usize>,
+        out: &mut [usize],
+    ) -> bool {
+        if n.ghost {
+            return false;
+        }
+        if let Some(i) = chain.iter().position(|c| std::ptr::eq(*c, n)) {
+            out[i] = n
+                .identity
+                .map_or(0, |id| counts.get(&id).copied().unwrap_or(0));
+            if i + 1 == chain.len() {
+                return true;
+            }
+        }
+        if let Some(id) = n.identity
+            && let Some(c) = counts.get_mut(&id)
+        {
+            *c += 1;
+        }
+        n.children.iter().any(|c| walk(c, chain, counts, out))
+    }
+    let mut counts: HashMap<ElementKey, usize> = chain
+        .iter()
+        .filter_map(|n| Some((n.identity?, 0)))
+        .collect();
+    let mut out = vec![0; chain.len()];
+    walk(tree, chain, &mut counts, &mut out);
+    out
+}
+
+/// How many children `node` has as laid out (an element leaving isn't one;
+/// a page off stage is).
+fn kids(node: &LayoutNode) -> usize {
+    node.children
+        .iter()
+        .filter(|c| !c.ghost || c.offstage)
+        .count()
+}
+
+/// Where a node was in a tree, to be found again in a later one: who it is
+/// and, for an identity that is its place alone, each node along its path
+/// (up to the root) with how many children it had. A change before the
+/// node shows there: a node along the path with more or fewer children
+/// may have moved the node's place onto another element.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Mark {
+    who: Who,
+    path: Vec<(Who, usize)>,
+}
+
+impl Mark {
+    /// Where the last node of `chain` (the path to it from `tree`'s root)
+    /// is.
+    fn of(tree: &LayoutNode, chain: &[&LayoutNode]) -> Option<Mark> {
+        let (&node, above) = chain.split_last()?;
+        let keyed = chain.iter().any(|n| n.keyed);
+        if keyed {
+            let who = Who::at(tree, node, true)?;
+            return Some(Mark {
+                who,
+                path: Vec::new(),
+            });
+        }
+        // Which of the nodes with its identity each node of the chain is,
+        // in one walk up to the last.
+        let nths = nths(tree, chain);
+        let who = |n: &LayoutNode, i: usize| {
+            Some(Who {
+                identity: n.identity?,
+                nth: nths[i],
+                keyed: false,
+            })
+        };
+        let path = above
+            .iter()
+            .enumerate()
+            .rev()
+            .map_while(|(i, a)| Some((who(a, i)?, kids(a))))
+            .collect();
+        Some(Mark {
+            who: who(node, above.len())?,
+            path,
+        })
+    }
+
+    /// The mark of the node at `path` (child indices from the root) of
+    /// `tree`.
+    pub(crate) fn at(tree: &LayoutNode, path: &[u32]) -> Option<Mark> {
+        let mut chain = vec![tree];
+        for &i in path {
+            chain.push(chain.last()?.children.get(i as usize)?);
+        }
+        if chain.iter().any(|n| n.ghost) {
+            return None;
+        }
+        Mark::of(tree, &chain)
+    }
+
+    /// Whether every node along its path is in `new` with as many children
+    /// as before: its place names the element it did.
+    pub(crate) fn held(&self, new: &LayoutNode) -> bool {
+        self.path
+            .iter()
+            .all(|(who, n)| who.find(new).is_some_and(|a| kids(a) == *n))
+    }
+
+    /// Who it is.
+    pub(crate) fn who(&self) -> Who {
+        self.who
+    }
+
+    /// What became, in `new`, of handle `id` this node had, which `get`
+    /// reads off a node (see [`Follow::follow`]).
+    fn follow<T: Copy + PartialEq>(
+        &self,
+        new: &LayoutNode,
+        id: T,
+        get: &dyn Fn(&LayoutNode) -> Option<T>,
+        numbered: bool,
+    ) -> Followed<T> {
+        let found = self.who.find(new).and_then(get);
+        if !numbered || self.who.keyed {
+            return found.map_or(Followed::Gone, Followed::Moved);
+        }
+        // Its place alone: the place, and the number, may each name it.
+        let numbered = || first(new, &|n| get(n) == Some(id), false).is_some();
+        match found {
+            Some(now) if now == id => Followed::Moved(now),
+            // They disagree: the place unless something before it moved it
+            // (a label above an unkeyed form), then the number.
+            Some(now) if !numbered() || self.held(new) => Followed::Moved(now),
+            Some(_) => Followed::Numbered(id),
+            None if numbered() => Followed::Numbered(id),
+            None => Followed::Gone,
+        }
+    }
 }
 
 /// Where the handles of the tree before (`old`) went in the tree just built
@@ -118,18 +345,24 @@ pub(crate) struct Follow<'a> {
 }
 
 impl Follow<'_> {
-    /// What became of handle `id`, which `get` reads off a node.
+    /// What became of handle `id`, which `get` reads off a node: its
+    /// element's handle in the new tree found by its identity; with
+    /// `numbered`, for an identity that is its place alone, the element now
+    /// numbered so where that place finds nothing that takes it, or where
+    /// something before it moved it (see [`Follow::kept`]).
     pub(crate) fn follow<T: Copy + PartialEq>(
         &self,
         id: T,
         get: impl Fn(&LayoutNode) -> Option<T>,
+        numbered: bool,
     ) -> Followed<T> {
-        let Some(who) = Who::of(self.old, &|n| get(n) == Some(id)) else {
+        let mut chain = Vec::new();
+        if !chain_to(self.old, &|n| get(n) == Some(id), &mut chain) {
             return Followed::Unknown;
-        };
-        match who.find(self.new).and_then(get) {
-            Some(now) => Followed::Moved(now),
-            None => Followed::Gone,
+        }
+        match Mark::of(self.old, &chain) {
+            Some(mark) => mark.follow(self.new, id, &get, numbered),
+            None => Followed::Unknown,
         }
     }
 
@@ -140,11 +373,22 @@ impl Follow<'_> {
         id: T,
         get: impl Fn(&LayoutNode) -> Option<T>,
     ) -> Option<T> {
-        match self.follow(id, get) {
-            Followed::Moved(now) => Some(now),
-            Followed::Gone => None,
-            Followed::Unknown => Some(id),
-        }
+        self.follow(id, get, false).or(id)
+    }
+
+    /// [`id`](Self::id) for a handle whose loss would drop the user's work
+    /// or a live control (see the [module docs](self)). For an element
+    /// whose identity is its place alone (no key on it or above it), the
+    /// element now holding the same number takes it where that place finds
+    /// nothing that takes it, or where a node along the path gained or lost
+    /// children (so the place may be another element's now: a label
+    /// inserted above a column of unkeyed fields).
+    pub(crate) fn kept<T: Copy + PartialEq>(
+        &self,
+        id: T,
+        get: impl Fn(&LayoutNode) -> Option<T>,
+    ) -> Option<T> {
+        self.follow(id, get, true).or(id)
     }
 
     /// [`id`](Self::id) for a handle that may be unset.
@@ -154,6 +398,15 @@ impl Follow<'_> {
         get: impl Fn(&LayoutNode) -> Option<T>,
     ) -> Option<T> {
         id.and_then(|id| self.id(id, get))
+    }
+
+    /// [`kept`](Self::kept) for a handle that may be unset.
+    pub(crate) fn opt_kept<T: Copy + PartialEq>(
+        &self,
+        id: Option<T>,
+        get: impl Fn(&LayoutNode) -> Option<T>,
+    ) -> Option<T> {
+        id.and_then(|id| self.kept(id, get))
     }
 }
 
@@ -250,7 +503,10 @@ mod tests {
         };
         // "c" had the second focus and has the third now; by number the
         // second is "b"'s.
-        assert_eq!(follow.follow(was[1], |n| n.focus), Followed::Moved(is[2]));
+        assert_eq!(
+            follow.follow(was[1], |n| n.focus, false),
+            Followed::Moved(is[2])
+        );
         assert_eq!(was[1], is[1]);
     }
 
@@ -274,11 +530,14 @@ mod tests {
             old: &old,
             new: &new,
         };
-        assert_eq!(follow.follow(was[1], |n| n.focus), Followed::Gone);
+        assert_eq!(follow.follow(was[1], |n| n.focus, false), Followed::Gone);
         assert_eq!(follow.id(was[1], |n| n.focus), None);
         // A handle no node had is kept.
         assert_eq!(follow.id(FocusId(99), |n| n.focus), Some(FocusId(99)));
-        assert_eq!(follow.follow(FocusId(99), |n| n.focus), Followed::Unknown);
+        assert_eq!(
+            follow.follow(FocusId(99), |n| n.focus, false),
+            Followed::Unknown
+        );
         // "b" is still there, but takes no focus now.
         let plain = lowered(Element::stack(
             Axis::Vertical,
@@ -288,7 +547,7 @@ mod tests {
             old: &old,
             new: &plain,
         };
-        assert_eq!(follow.follow(was[1], |n| n.focus), Followed::Gone);
+        assert_eq!(follow.follow(was[1], |n| n.focus, false), Followed::Gone);
     }
 
     #[test]
@@ -316,6 +575,150 @@ mod tests {
         };
         assert_eq!(follow.id(was[1], |n| n.focus), Some(is[2]));
         assert_eq!(follow.id(was[0], |n| n.focus), Some(is[1]));
+    }
+
+    /// `banner` (a label, unkeyed) above a column of fields `names`, the
+    /// column keyed `list` when given, and the focus each field got.
+    fn form(banner: bool, list: Option<&str>, names: &[&str]) -> (LayoutNode, Vec<FocusId>) {
+        let theme = Theme::light();
+        let mut cx: Cx<()> = Cx::new(&theme);
+        let rows = names
+            .iter()
+            .map(|&name| text(name).on_key(&mut cx, |_, _| {}))
+            .collect();
+        let rows = Element::stack(Axis::Vertical, rows);
+        let rows = match list {
+            Some(key) => rows.key(key),
+            None => rows,
+        };
+        let mut top = Vec::new();
+        if banner {
+            top.push(text("Name is required"));
+        }
+        top.push(rows);
+        let tree = lowered(Element::stack(Axis::Vertical, top));
+        let mut ids = Vec::new();
+        collect(&tree, &mut ids);
+        (tree, ids)
+    }
+
+    #[test]
+    fn a_handle_kept_by_its_number_where_its_place_alone_was_its_identity() {
+        // An error label appears above an unkeyed form: the form's place
+        // changed, so its fields' identities did, and none of the new tree
+        // has the second field's. Its number is the field's still.
+        let (old, was) = form(false, None, &["name", "mail"]);
+        let (new, is) = form(true, None, &["name", "mail"]);
+        let follow = Follow {
+            old: &old,
+            new: &new,
+        };
+        assert_eq!(follow.follow(was[1], |n| n.focus, false), Followed::Gone);
+        assert_eq!(
+            follow.follow(was[1], |n| n.focus, true),
+            Followed::Numbered(is[1])
+        );
+        assert_eq!(follow.kept(was[1], |n| n.focus), Some(is[1]));
+        assert_eq!(follow.id(was[1], |n| n.focus), None, "a press would go");
+        // Gone, with nothing of its number: nothing.
+        let (fewer, _) = form(true, None, &["name"]);
+        let follow = Follow {
+            old: &old,
+            new: &fewer,
+        };
+        assert_eq!(follow.kept(was[1], |n| n.focus), None);
+    }
+
+    #[test]
+    fn a_place_moved_by_a_label_above_is_told_from_one_a_toolbar_change_left() {
+        let theme = Theme::light();
+        // Unkeyed fields right in the column, the label above them: the
+        // second field's place is the first's now; its number is its own.
+        let column = |label: bool| {
+            let mut cx: Cx<()> = Cx::new(&theme);
+            let mut rows = Vec::new();
+            if label {
+                rows.push(text("Name is required"));
+            }
+            for name in ["name", "mail"] {
+                rows.push(text(name).on_key(&mut cx, |_, _| {}));
+            }
+            let tree = lowered(Element::stack(Axis::Vertical, rows));
+            let mut ids = Vec::new();
+            collect(&tree, &mut ids);
+            (tree, ids)
+        };
+        let (old, was) = column(false);
+        let (new, is) = column(true);
+        let follow = Follow {
+            old: &old,
+            new: &new,
+        };
+        assert_eq!(follow.id(was[1], |n| n.focus), Some(is[0]), "its place");
+        assert_eq!(follow.kept(was[1], |n| n.focus), Some(is[1]), "its number");
+        // A field coming into a toolbar beside the form takes the form's
+        // numbers; the form's places are as they were, and decide.
+        let page = |search: bool| {
+            let mut cx: Cx<()> = Cx::new(&theme);
+            let mut tools = vec![text("Tools")];
+            if search {
+                tools.push(text("search").on_key(&mut cx, |_, _| {}));
+            }
+            let fields = ["name", "mail"]
+                .map(|name| text(name).on_key(&mut cx, |_, _| {}))
+                .to_vec();
+            let tree = lowered(Element::stack(
+                Axis::Vertical,
+                vec![
+                    Element::stack(Axis::Horizontal, tools),
+                    Element::stack(Axis::Vertical, fields),
+                ],
+            ));
+            let mut ids = Vec::new();
+            collect(&tree, &mut ids);
+            (tree, ids)
+        };
+        let (old, was) = page(false);
+        let (new, is) = page(true);
+        let follow = Follow {
+            old: &old,
+            new: &new,
+        };
+        assert_eq!(was[1], is[1], "the number is the first field's now");
+        assert_eq!(follow.kept(was[1], |n| n.focus), Some(is[2]));
+    }
+
+    #[test]
+    fn a_keyed_element_that_went_takes_a_kept_handle_with_it() {
+        // Keyed fields: the second one goes, and the third now has its
+        // number.
+        let (old, was) = fields(&["a", "b", "c"], true);
+        let (new, is) = fields(&["a", "c"], true);
+        let follow = Follow {
+            old: &old,
+            new: &new,
+        };
+        assert_eq!(was[1], is[1], "the third took its number");
+        assert_eq!(follow.kept(was[1], |n| n.focus), None);
+        // So does an unkeyed one under a keyed list (its identity has the
+        // list's key in it).
+        let (old, was) = form(false, Some("list"), &["a", "b", "c"]);
+        let (new, _) = form(false, Some("list"), &["a", "b"]);
+        let follow = Follow {
+            old: &old,
+            new: &new,
+        };
+        assert_eq!(follow.kept(was[2], |n| n.focus), None);
+        // And under a keyed list a banner above it changes nothing.
+        let (new, is) = form(true, Some("list"), &["a", "b", "c"]);
+        let follow = Follow {
+            old: &old,
+            new: &new,
+        };
+        assert_eq!(
+            follow.follow(was[2], |n| n.focus, true),
+            Followed::Moved(is[2])
+        );
     }
 
     #[test]

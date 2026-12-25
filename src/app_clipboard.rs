@@ -7,7 +7,6 @@
 
 use std::collections::VecDeque;
 
-use crate::app_follow::FocusMark;
 use crate::core::{ClipboardRequest, FocusId, KeyInput, LayoutNode};
 use crate::geometry::Point;
 use crate::platform::Window;
@@ -24,10 +23,11 @@ pub type ClipboardFn<S> = Box<dyn FnMut(&mut S, ClipboardKind, Option<ClipboardC
 enum Target {
     /// The function set with [`App::on_clipboard`].
     Hook,
-    /// A paste into the text field that had focus in window `pane`, known
-    /// again in a later frame by its identity (rows inserted above it in
-    /// the meantime leave it the field the paste goes to).
-    Field { pane: usize, focus: FocusMark },
+    /// A paste into the text field that had focus in window `pane`: the
+    /// window's [`focus_serial`](Pane::focus_serial) then, which stays as it
+    /// is while the focus stays on that field (rows inserted above it in
+    /// the meantime included).
+    Field { pane: usize, focus: u64 },
 }
 
 /// The app's clipboard state.
@@ -130,7 +130,7 @@ impl<S: 'static> App<S> {
         let pane: &mut Pane<S> = &mut self.panes[idx];
         pane.end_text_select();
         pane.clicks.reset();
-        let focus = pane.focus_mark();
+        let focus = pane.focus_serial();
         match read(window, ClipboardKind::Primary, ClipboardFormats::TEXT) {
             ClipboardRead::Ready(content) => {
                 self.paste_into(idx, focus, ClipboardKind::Primary, content);
@@ -166,7 +166,7 @@ impl<S: 'static> App<S> {
                 true
             }
             ClipboardRead::Pending => {
-                let focus = self.panes[idx].focus_mark();
+                let focus = self.panes[idx].focus_serial();
                 self.clipboard
                     .pending
                     .push_back((ClipboardKind::Clipboard, Target::Field { pane: idx, focus }));
@@ -187,17 +187,17 @@ impl<S: 'static> App<S> {
     }
 
     /// Paste `content` into window `idx`'s focused field, if focus is still
-    /// on the element `focus` marks: its text, or for a field that takes them its HTML or
+    /// on the element it was on when its window's focus serial was `focus`: its text, or for a field that takes them its HTML or
     /// image too.
     fn paste_into(
         &mut self,
         idx: usize,
-        focus: FocusMark,
+        focus: u64,
         kind: ClipboardKind,
         content: Option<ClipboardContent>,
     ) -> bool {
         let Some(content) = content else { return false };
-        if idx >= self.panes.len() || self.panes[idx].focus_mark() != focus {
+        if idx >= self.panes.len() || self.panes[idx].focus_serial() != focus {
             return false;
         }
         let text = content.text.clone().filter(|t| !t.is_empty());
