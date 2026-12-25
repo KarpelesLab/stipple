@@ -174,58 +174,79 @@ impl<T> Followed<T> {
     }
 }
 
-/// The path from `node` to the first node `pred` accepts, in tree order,
-/// ghosts left out: `node` first, the node found last.
-fn chain_to<'a>(
-    node: &'a LayoutNode,
-    pred: &dyn Fn(&LayoutNode) -> bool,
-    chain: &mut Vec<&'a LayoutNode>,
-) -> bool {
-    if node.ghost {
-        return false;
-    }
-    chain.push(node);
-    if pred(node) || node.children.iter().any(|c| chain_to(c, pred, chain)) {
-        return true;
-    }
-    chain.pop();
-    false
+/// A walk's way to a node, which is what telling where the node is takes:
+/// the identity of each node the walk passed before it, in tree order
+/// (ghosts left out), and the path to it from the root, each node with how
+/// many the walk had passed before it. One walk over the tree gives it, and
+/// the rest is counting along it: the scroll containers are marked every
+/// frame, the focus and the pointer's controls followed.
+#[derive(Default)]
+struct Trail<'a> {
+    ids: Vec<Option<ElementKey>>,
+    chain: Vec<(&'a LayoutNode, usize)>,
 }
 
-/// For each node of `chain` (a path from `tree`'s root), how many nodes
-/// with its identity come before it in tree order.
-fn nths(tree: &LayoutNode, chain: &[&LayoutNode]) -> Vec<usize> {
-    fn walk(
-        n: &LayoutNode,
-        chain: &[&LayoutNode],
-        counts: &mut HashMap<ElementKey, usize>,
-        out: &mut [usize],
-    ) -> bool {
-        if n.ghost {
-            return false;
-        }
-        if let Some(i) = chain.iter().position(|c| std::ptr::eq(*c, n)) {
-            out[i] = n
-                .identity
-                .map_or(0, |id| counts.get(&id).copied().unwrap_or(0));
-            if i + 1 == chain.len() {
+impl<'a> Trail<'a> {
+    /// The trail from `node` to the first node `pred` accepts, in tree
+    /// order, ghosts left out.
+    fn to(node: &'a LayoutNode, pred: &impl Fn(&LayoutNode) -> bool) -> Option<Self> {
+        fn walk<'a>(
+            node: &'a LayoutNode,
+            pred: &impl Fn(&LayoutNode) -> bool,
+            trail: &mut Trail<'a>,
+        ) -> bool {
+            if node.ghost {
+                return false;
+            }
+            trail.chain.push((node, trail.ids.len()));
+            if pred(node) {
                 return true;
             }
+            trail.ids.push(node.identity);
+            if node.children.iter().any(|c| walk(c, pred, trail)) {
+                return true;
+            }
+            trail.chain.pop();
+            false
         }
-        if let Some(id) = n.identity
-            && let Some(c) = counts.get_mut(&id)
-        {
-            *c += 1;
-        }
-        n.children.iter().any(|c| walk(c, chain, counts, out))
+        let mut trail = Trail::default();
+        walk(node, pred, &mut trail).then_some(trail)
     }
-    let mut counts: HashMap<ElementKey, usize> = chain
-        .iter()
-        .filter_map(|n| Some((n.identity?, 0)))
-        .collect();
-    let mut out = vec![0; chain.len()];
-    walk(tree, chain, &mut counts, &mut out);
-    out
+
+    /// For each node of the chain, how many nodes with its identity the
+    /// walk passed before it.
+    fn nths(&self) -> Vec<usize> {
+        // The chain's identities, each once, with how many passed so far;
+        // a bit of each, which most nodes' identities miss.
+        fn bit(id: ElementKey) -> u64 {
+            1 << (id.get() >> 58)
+        }
+        let mut counts: Vec<(ElementKey, usize)> = Vec::with_capacity(self.chain.len());
+        let mut bits = 0;
+        for id in self.chain.iter().filter_map(|(n, _)| n.identity) {
+            if !counts.iter().any(|&(k, _)| k == id) {
+                counts.push((id, 0));
+                bits |= bit(id);
+            }
+        }
+        let mut from = 0;
+        self.chain
+            .iter()
+            .map(|&(node, at)| {
+                for &id in self.ids[from..at].iter().flatten() {
+                    if bits & bit(id) != 0
+                        && let Some(c) = counts.iter_mut().find(|(k, _)| *k == id)
+                    {
+                        c.1 += 1;
+                    }
+                }
+                from = at;
+                node.identity
+                    .and_then(|id| counts.iter().find(|(k, _)| *k == id))
+                    .map_or(0, |&(_, n)| n)
+            })
+            .collect()
+    }
 }
 
 /// How many children `node` has as laid out (an element leaving isn't one;
@@ -249,21 +270,28 @@ pub(crate) struct Mark {
 }
 
 impl Mark {
-    /// Where the last node of `chain` (the path to it from `tree`'s root)
-    /// is.
-    fn of(tree: &LayoutNode, chain: &[&LayoutNode]) -> Option<Mark> {
-        let (&node, above) = chain.split_last()?;
-        let keyed = chain.iter().any(|n| n.keyed);
+    /// Where the node `trail` leads to is.
+    fn of(trail: &Trail<'_>) -> Option<Mark> {
+        let (&(node, at), above) = trail.chain.split_last()?;
+        let keyed = trail.chain.iter().any(|(n, _)| n.keyed);
         if keyed {
-            let who = Who::at(tree, node, true)?;
+            let identity = node.identity?;
+            let nth = trail.ids[..at]
+                .iter()
+                .filter(|&&id| id == Some(identity))
+                .count();
             return Some(Mark {
-                who,
+                who: Who {
+                    identity,
+                    nth,
+                    keyed,
+                },
                 path: Vec::new(),
             });
         }
         // Which of the nodes with its identity each node of the chain is,
-        // in one walk up to the last.
-        let nths = nths(tree, chain);
+        // in one count along the trail.
+        let nths = trail.nths();
         let who = |n: &LayoutNode, i: usize| {
             Some(Who {
                 identity: n.identity?,
@@ -275,7 +303,7 @@ impl Mark {
             .iter()
             .enumerate()
             .rev()
-            .map_while(|(i, a)| Some((who(a, i)?, kids(a))))
+            .map_while(|(i, &(a, _))| Some((who(a, i)?, kids(a))))
             .collect();
         Some(Mark {
             who: who(node, above.len())?,
@@ -286,14 +314,17 @@ impl Mark {
     /// The mark of the node at `path` (child indices from the root) of
     /// `tree`.
     pub(crate) fn at(tree: &LayoutNode, path: &[u32]) -> Option<Mark> {
-        let mut chain = vec![tree];
+        let mut node = tree;
         for &i in path {
-            chain.push(chain.last()?.children.get(i as usize)?);
+            if node.ghost {
+                return None;
+            }
+            node = node.children.get(i as usize)?;
         }
-        if chain.iter().any(|n| n.ghost) {
+        if node.ghost {
             return None;
         }
-        Mark::of(tree, &chain)
+        Mark::of(&Trail::to(tree, &|n| std::ptr::eq(n, node))?)
     }
 
     /// Whether every node along its path is in `new` with as many children
@@ -356,11 +387,7 @@ impl Follow<'_> {
         get: impl Fn(&LayoutNode) -> Option<T>,
         numbered: bool,
     ) -> Followed<T> {
-        let mut chain = Vec::new();
-        if !chain_to(self.old, &|n| get(n) == Some(id), &mut chain) {
-            return Followed::Unknown;
-        }
-        match Mark::of(self.old, &chain) {
+        match Trail::to(self.old, &|n| get(n) == Some(id)).and_then(|t| Mark::of(&t)) {
             Some(mark) => mark.follow(self.new, id, &get, numbered),
             None => Followed::Unknown,
         }
@@ -410,33 +437,46 @@ impl Follow<'_> {
     }
 }
 
-/// The marks of the nodes of `tree` that `pick` picks, each with what it
-/// gives for it, in tree order.
-pub(crate) fn marks<T>(tree: &LayoutNode, pick: &dyn Fn(&LayoutNode) -> Vec<T>) -> Vec<(T, Mark)> {
+/// The marks of the nodes of `tree` that `pick` picks (it puts what it
+/// gives for a node in the buffer it is handed), each with what it gives
+/// for it, in tree order. The scroll containers' are taken every frame, by
+/// a walk over every node: one that gives nothing costs a call of `pick`.
+pub(crate) fn marks<T>(
+    tree: &LayoutNode,
+    pick: impl Fn(&LayoutNode, &mut Vec<T>),
+) -> Vec<(T, Mark)> {
     fn walk<'a, T>(
-        tree: &LayoutNode,
         n: &'a LayoutNode,
-        chain: &mut Vec<&'a LayoutNode>,
-        pick: &dyn Fn(&LayoutNode) -> Vec<T>,
+        trail: &mut Trail<'a>,
+        pick: &impl Fn(&LayoutNode, &mut Vec<T>),
+        picked: &mut Vec<T>,
         out: &mut Vec<(T, Mark)>,
     ) {
         if n.ghost {
             return;
         }
-        chain.push(n);
-        let picked = pick(n);
-        if !picked.is_empty()
-            && let Some(mark) = Mark::of(tree, chain)
-        {
-            out.extend(picked.into_iter().map(|t| (t, mark.clone())));
+        trail.chain.push((n, trail.ids.len()));
+        pick(n, picked);
+        if !picked.is_empty() {
+            match Mark::of(trail) {
+                Some(mark) => out.extend(picked.drain(..).map(|t| (t, mark.clone()))),
+                None => picked.clear(),
+            }
         }
+        trail.ids.push(n.identity);
         for c in &n.children {
-            walk(tree, c, chain, pick, out);
+            walk(c, trail, pick, picked, out);
         }
-        chain.pop();
+        trail.chain.pop();
     }
     let mut out = Vec::new();
-    walk(tree, tree, &mut Vec::new(), pick, &mut out);
+    walk(
+        tree,
+        &mut Trail::default(),
+        &pick,
+        &mut Vec::new(),
+        &mut out,
+    );
     out
 }
 
@@ -453,12 +493,12 @@ pub(crate) struct ScrollMarks(Vec<((ScrollId, usize), Mark)>);
 impl ScrollMarks {
     /// The scroll containers of `tree`.
     pub(crate) fn of(tree: &LayoutNode) -> Self {
-        ScrollMarks(marks(tree, &|n| {
-            SCROLL_SLOTS
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, get)| Some((get(n)?, slot)))
-                .collect()
+        ScrollMarks(marks(tree, |n, out| {
+            for (slot, get) in SCROLL_SLOTS.iter().enumerate() {
+                if let Some(id) = get(n) {
+                    out.push((id, slot));
+                }
+            }
         }))
     }
 }
