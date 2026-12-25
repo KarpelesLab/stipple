@@ -24,6 +24,11 @@
       // `#restore`: click, reload the tab, and check the count came back
       // (App::save_state, kept in sessionStorage).
       const restore = location.hash === "#restore";
+      // `#emoji`: the emoji sequences `fontdemo --emoji` checks on desktops,
+      // through the app's font with an emoji font as its fallback (CI serves
+      // Noto Color Emoji as emoji.ttf): the web has no system fonts, and the
+      // wasm can't read the browser's.
+      const emoji = location.hash === "#emoji";
       // CI reads the report from the server's request log: a GET of
       // `selftest-report?<report>` (a 404, but logged).
       const send = (text) => fetch(`selftest-report?${encodeURIComponent(text)}`).catch(() => {});
@@ -43,7 +48,7 @@
       const BUTTONS = { notes: 120, notesY: 58, counter: 85, open: 205, save: 287, y: 109 };
       const saved = [];
       const app = await start(document.getElementById("app"), "webdemo.wasm", {
-        font: "font.ttf",
+        font: emoji ? ["font.ttf", "emoji.ttf"] : "font.ttf",
         // The selftest stands in for the file picker and the download.
         ...(selftest && {
           pickFile: async () => new File(["hello from a file\nsecond line\n"], "hello.txt"),
@@ -52,6 +57,36 @@
       });
       if (selftest) runSelftest(app).catch((err) => fail(err?.stack || err));
       if (restore) runRestore(app).catch((err) => fail(err?.stack || err));
+      if (emoji) runEmoji(app);
+
+      // The check runs in the wasm (webdemo_emoji_check), and reports a line
+      // a sequence. Then the same in a second app handed the app's font
+      // alone, which is reported, not checked: what a page without an emoji
+      // font shows. CI reads the report as a GET of `emoji-report?<report>`.
+      async function runEmoji(app) {
+        const run = ({ exports: e }) => {
+          const ok = e.webdemo_emoji_check() === 1;
+          const bytes = new Uint8Array(e.memory.buffer, e.webdemo_emoji_report(), e.webdemo_emoji_report_len());
+          return [ok, new TextDecoder().decode(bytes)];
+        };
+        let report;
+        try {
+          const [ok, lines] = run(app);
+          const canvas = document.createElement("canvas");
+          canvas.style.cssText = "position:fixed;right:0;bottom:0;width:320px;height:200px";
+          document.body.append(canvas);
+          const bare = await start(canvas, "webdemo.wasm", { font: "font.ttf", title: false });
+          const [, without] = run(bare);
+          report = `EMOJI: ${ok ? "ok" : "FAILED"}\n${lines}\n`
+            + without.split("\n").map((l) => `without an emoji font: ${l}`).join("\n");
+        } catch (err) {
+          report = `EMOJI: FAILED (${err?.stack || err})`;
+        }
+        console.log(report);
+        document.getElementById("report").textContent = report;
+        fetch(`emoji-report?${encodeURIComponent(report)}`).catch(() => {});
+        document.title = report.split("\n")[0];
+      }
 
       // The state across a reload: the first load clicks the counter three
       // times and reloads (the page's `pagehide` saves the app's state into

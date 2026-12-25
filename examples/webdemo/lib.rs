@@ -21,16 +21,23 @@
 //!
 //! `index.html#selftest` drives it with scripted DOM events and reports what
 //! it saw (see the page); `index.html#restore` clicks, reloads and checks the
-//! count came back. CI runs that in headless Chrome. The page reads the
-//! state through [`webdemo_probe`].
+//! count came back; `index.html#emoji` hands the app an emoji font as its
+//! font's fallback and checks the emoji sequences `fontdemo --emoji` checks
+//! on desktops through them ([`webdemo_emoji_check`]). CI runs these in
+//! headless Chrome. The page reads the state through [`webdemo_probe`].
 
 // The crate's false positive on Android (see `src/lib.rs`).
 #![cfg_attr(target_os = "android", allow(clippy::missing_const_for_thread_local))]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use stipple::platform::dialog::{self, FileDialog};
 use stipple::prelude::*;
+
+// The emoji sequences `fontdemo --emoji` checks on desktops, which
+// `index.html#emoji` checks through the page's fonts.
+#[path = "../fontdemo/emoji_sequences.rs"]
+mod emoji_sequences;
 
 #[derive(Debug, Default)]
 pub struct State {
@@ -48,6 +55,8 @@ thread_local! {
     static FRAMES_IDLE: Cell<u32> = const { Cell::new(0) };
     /// The state, mirrored for [`webdemo_probe`].
     static PROBE: Cell<[u32; 8]> = const { Cell::new([0; 8]) };
+    /// The emoji check's report, for [`webdemo_emoji_report`].
+    static EMOJI_REPORT: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 fn view(state: &State, cx: &mut Cx<State>) -> Element {
@@ -195,6 +204,42 @@ pub extern "C" fn webdemo_probe(what: u32) -> u32 {
         7..=9 => PROBE.with(|p| p.get()[what as usize - 2]),
         i => PROBE.with(|p| p.get().get(i as usize).copied().unwrap_or(0)),
     }
+}
+
+/// Check the emoji sequences `fontdemo --emoji` checks on desktops
+/// (`examples/fontdemo/emoji_sequences.rs`) through the page's fonts, the
+/// app's and its fallbacks (`index.html#emoji` hands it an emoji font as
+/// one): 1 when each is one emoji wide, in color and one caret step, else
+/// 0. The report, a line each, is then at [`webdemo_emoji_report`],
+/// [`webdemo_emoji_report_len`] bytes long.
+#[unsafe(no_mangle)]
+pub extern "C" fn webdemo_emoji_check() -> u32 {
+    let mut report = String::new();
+    let checked = match Font::system_default() {
+        Some(font) => emoji_sequences::check(&font, &emoji_sequences::Rules::STRICT, |line| {
+            report.push_str(line);
+            report.push('\n');
+        }),
+        None => Err("the page handed the app no font".into()),
+    };
+    report.push_str(&match &checked {
+        Ok(()) => "emoji ok".to_string(),
+        Err(e) => format!("emoji FAILED: {e}"),
+    });
+    EMOJI_REPORT.with(|r| *r.borrow_mut() = report);
+    u32::from(checked.is_ok())
+}
+
+/// Where the last [`webdemo_emoji_check`]'s report is, in the module's memory.
+#[unsafe(no_mangle)]
+pub extern "C" fn webdemo_emoji_report() -> *const u8 {
+    EMOJI_REPORT.with(|r| r.borrow().as_ptr())
+}
+
+/// The last [`webdemo_emoji_check`]'s report's length in bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn webdemo_emoji_report_len() -> u32 {
+    EMOJI_REPORT.with(|r| r.borrow().len() as u32)
 }
 
 #[cfg(test)]
