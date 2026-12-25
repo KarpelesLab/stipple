@@ -48,7 +48,21 @@ pkg=org.stipple.servicedemo
 mkdir -p "$out"
 fail=0
 
-log() { adb logcat -d -s androidservice:I stipple:I 2>/dev/null || true; }
+# The device's clock (seconds.milliseconds, logcat -T's form).
+device_now() {
+  local t
+  t="$(adb shell date +%s.%N 2>/dev/null | tr -d '\r')"
+  if [[ "$t" =~ ^([0-9]+)\.([0-9]{3}) ]]; then
+    echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+  else
+    echo "$(adb shell date +%s | tr -d '\r').000"
+  fi
+}
+# This run's lines: those since $start. (`logcat -c` doesn't always clear
+# the buffer: on an API 30 emulator a run's lines can still be there for
+# the next one.)
+start=0
+log() { adb logcat -d -T "$start" -s androidservice:I stipple:I 2>/dev/null | grep -v '^-' || true; }
 
 wait_for() {
   local pattern="$1" timeout="${2:-30}" i
@@ -78,6 +92,7 @@ check() {
 adb install -r -t "$apk" >/dev/null || { echo "install failed" >&2; exit 1; }
 adb shell am force-stop "$pkg"
 adb logcat -c
+start="$(device_now)"
 
 # 1. The merged manifest, as the device parsed it.
 adb shell dumpsys package "$pkg" > "$out/androidservice-package.txt"
@@ -126,7 +141,8 @@ check "the secure store works without the activity" \
   wait_for 'androidservice: secure store "boot" context=true \(activity started: false\)' 30
 check "run_on_ui_thread works without the activity" \
   wait_for 'androidservice: ran on the main thread: true \(activity started: false\)' 30
-check "no activity was created" bash -c "! adb logcat -d -s androidservice:I | grep -q ANativeActivity_onCreate"
+no_activity() { ! log | grep -q "androidservice: ANativeActivity_onCreate"; }
+check "no activity was created" no_activity
 
 # 3. The receiver (an explicit broadcast; -f 0x20, FLAG_INCLUDE_STOPPED_PACKAGES,
 # in case the app is in its stopped state).
