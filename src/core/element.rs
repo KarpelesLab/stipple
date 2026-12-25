@@ -485,9 +485,11 @@ pub struct Element {
 pub(crate) struct Measured(std::cell::Cell<Option<MeasuredIn>>);
 
 /// A pass's number, the space measured in, and the size that came out.
+/// Passes are numbered from 1, so an `Option` of one is no bigger than one
+/// (every element has one).
 #[derive(Clone, Copy)]
 struct MeasuredIn {
-    pass: u64,
+    pass: std::num::NonZeroU64,
     avail: crate::geometry::Size,
     size: crate::geometry::Size,
 }
@@ -502,7 +504,7 @@ impl Measured {
         avail: crate::geometry::Size,
     ) -> Option<crate::geometry::Size> {
         let m = self.0.get()?;
-        let same = m.pass == pass
+        let same = m.pass.get() == pass
             && m.avail.width.to_bits() == avail.width.to_bits()
             && m.avail.height.to_bits() == avail.height.to_bits();
         same.then_some(m.size)
@@ -511,7 +513,10 @@ impl Measured {
     /// Keep `size` as measured in `avail` during pass `pass`.
     #[inline]
     pub(crate) fn set(&self, pass: u64, avail: crate::geometry::Size, size: crate::geometry::Size) {
-        self.0.set(Some(MeasuredIn { pass, avail, size }));
+        // No pass is numbered 0 (nothing measured in one would be kept).
+        if let Some(pass) = std::num::NonZeroU64::new(pass) {
+            self.0.set(Some(MeasuredIn { pass, avail, size }));
+        }
     }
 }
 

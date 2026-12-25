@@ -488,7 +488,7 @@ mod tests {
         now: Duration,
     ) -> Element {
         tr.begin(Some(now));
-        tr.animate(ElementKey(1), &mut el, specs);
+        tr.animate(ElementKey::new(1), &mut el, specs);
         tr.end();
         el
     }
@@ -665,9 +665,9 @@ mod tests {
         let mut tr = Transitions::default();
         let mut el = boxed(Color::rgb(0, 0, 0), 0.0);
         tr.begin(None);
-        tr.animate(ElementKey(1), &mut el, &LINEAR);
+        tr.animate(ElementKey::new(1), &mut el, &LINEAR);
         let mut el = boxed(Color::rgb(0, 0, 0), 30.0);
-        tr.animate(ElementKey(1), &mut el, &LINEAR);
+        tr.animate(ElementKey::new(1), &mut el, &LINEAR);
         assert_eq!(el.layout.padding.top, 30.0);
         assert!(!tr.animating());
     }

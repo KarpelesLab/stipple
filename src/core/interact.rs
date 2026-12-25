@@ -185,10 +185,22 @@ impl std::fmt::Debug for Interaction {
 
 /// An element's identity across builds: from its
 /// [`key`](crate::core::Element::key), or its place in the tree.
+// Never zero (a hash that comes out zero is taken as `u64::MAX`), so an
+// `Option` of one is as small as one: every element and laid-out node
+// carries one, and the platforms' accessibility bridges take zero for "no
+// identity".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ElementKey(pub(crate) u64);
+pub struct ElementKey(pub(crate) std::num::NonZeroU64);
 
 impl ElementKey {
+    /// The key a hash `h` gives.
+    const fn of(h: u64) -> Self {
+        match std::num::NonZeroU64::new(h) {
+            Some(h) => Self(h),
+            None => Self(std::num::NonZeroU64::MAX),
+        }
+    }
+
     /// The identity of an element keyed with `key`. Equal keys are the same
     /// element wherever they are in the window, so give each keyed element its
     /// own (a string, a number, an item id, or a tuple of them).
@@ -196,26 +208,26 @@ impl ElementKey {
         let mut h = std::hash::DefaultHasher::new();
         0x6b65_795fu32.hash(&mut h);
         key.hash(&mut h);
-        Self(h.finish())
+        Self::of(h.finish())
     }
 
     /// The `index`th child of `parent`, for elements without a key.
     pub(crate) fn child(parent: ElementKey, index: usize) -> Self {
         let mut h = std::hash::DefaultHasher::new();
-        parent.0.hash(&mut h);
+        parent.0.get().hash(&mut h);
         index.hash(&mut h);
-        Self(h.finish())
+        Self::of(h.finish())
     }
 
     /// The root of layer `layer` (the main tree is 0, overlays count up).
     pub(crate) fn root(layer: usize) -> Self {
-        Self::child(Self(0x726f_6f74), layer)
+        Self::child(Self::of(0x726f_6f74), layer)
     }
 
     /// The window's accessibility node: the tree's root, whatever its
     /// first element is (the main tree, or the node holding the layers
     /// while there are overlays).
-    pub(crate) const WINDOW: ElementKey = ElementKey(crate::platform::access::ROOT_IDENTITY);
+    pub(crate) const WINDOW: ElementKey = ElementKey::of(crate::platform::access::ROOT_IDENTITY);
 
     /// Part `part` of the element `owner`, for an accessibility node that
     /// isn't an element of its own (a scroll container's scroll bar), or a
@@ -223,20 +235,20 @@ impl ElementKey {
     pub(crate) fn part(owner: ElementKey, part: u64) -> Self {
         let mut h = std::hash::DefaultHasher::new();
         0x7061_7274u32.hash(&mut h);
-        owner.0.hash(&mut h);
+        owner.0.get().hash(&mut h);
         part.hash(&mut h);
-        Self(h.finish())
+        Self::of(h.finish())
     }
 
     /// The value, for the platform layer (which can't name this type).
     pub(crate) const fn get(self) -> u64 {
-        self.0
+        self.0.get()
     }
 
     /// The node that holds the window's layers (the main tree, then each
     /// overlay) while there are overlays, or overlays leaving: what an
     /// overlay's ghost is drawn under.
-    pub(crate) const LAYERS: ElementKey = ElementKey(0x6c61_7965_7273);
+    pub(crate) const LAYERS: ElementKey = ElementKey::of(0x6c61_7965_7273);
 
     /// The identity of each overlay in `overlays`, declared in that order
     /// (unless its content has a [`key`](crate::core::Element::key)): the
