@@ -3814,6 +3814,31 @@ jobs:
           cargo build --release --example textinput
           timeout 120 bash .github/scripts/tsf-windows.sh target/release/examples/textinput.exe
 
+      # The wheel and modified keys as a mouse and a keyboard give them
+      # (SendInput: MOUSEEVENTF_WHEEL and MOUSEEVENTF_HWHEEL at the pointer,
+      # keys with their scan codes, Ctrl or Shift held) into pointerdemo,
+      # scrolldemo, tabledemo, rawkeys and clipboarddemo, with the X11 jobs'
+      # checks: wheel notches as lines (a touchpad's quarter notch too),
+      # frames that change under the wheel, the table's sideways wheel with
+      # its frozen column, raw keys with their modifiers, Shift-select,
+      # Ctrl+A, Ctrl+C and Ctrl+V. See .github/scripts/wheel-keys-windows.ps1.
+      # On trial until it has passed on the runner: it doesn't fail the job.
+      - name: The wheel and modified keys (SendInput, on trial)
+        continue-on-error: true
+        shell: powershell
+        run: |
+          cargo build --release --example pointerdemo --example scrolldemo --example tabledemo --example rawkeys --example clipboarddemo
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .github\scripts\wheel-keys-windows.ps1 -Out visual_output\wheel-keys
+
+      - name: Upload the wheel and keys logs and screenshots
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stipple-windows-wheel-keys
+          path: visual_output/wheel-keys/*
+          if-no-files-found: warn
+
       - name: Drive the native menu bar and context menu
         shell: powershell
         run: |
