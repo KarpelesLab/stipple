@@ -384,6 +384,11 @@ path = "examples/netstatus/web.rs"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "mediasession_web"
+path = "examples/mediasession/web.rs"
+crate-type = ["cdylib"]
+
+[[example]]
 name = "canvasdemo_web"
 path = "examples/canvasdemo/web.rs"
 crate-type = ["cdylib"]

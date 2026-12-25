@@ -361,6 +361,12 @@ title = "Network status"
 group = "Input"
 size = [520, 420]
 
+[web.mediasession]
+description = "A pretend player in the system's media controls: a title, artist, album, artwork and a moving position (in the browser, navigator.mediaSession), and each command the media keys, a headset or the controls send."
+title = "Media session"
+group = "Apps"
+size = [460, 640]
+
 [web.storedemo]
 description = "An in-app store screen: consumable gems, a no-ads unlock, a subscription waiting for a parent's approval, and Restore purchases, on the mock store (StoreKit or Google Play on a phone)."
 title = "In-app purchases"

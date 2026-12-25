@@ -4523,6 +4523,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/web-wheel-keys.py site --chrome google-chrome --out visual_output/wheel-keys
 
+      # platform::MediaSession on the web: mediasession in headless Chrome,
+      # navigator.mediaSession's metadata (the artwork a Blob URL of a PNG),
+      # playbackState, position state and action handlers read over the
+      # DevTools protocol; the handlers run as the browser's controls would
+      # (stipple.js's mediaAction), and the app's answers read back
+      # (.github/scripts/media-session-web.py). On trial: non-blocking
+      # (continue-on-error), its failures as ::error:: lines, until it has
+      # passed on the runner.
+      - name: Media session in Chrome (navigator.mediaSession)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: python3 .github/scripts/media-session-web.py site --chrome google-chrome --out visual_output/media-session
+
       - name: Upload the wheel and keys screenshots
         uses: actions/upload-artifact@v4
         if: always()
@@ -5950,6 +5963,24 @@ jobs:
           cargo build --release --example securestore
           bash .github/scripts/secure-store-linux.sh target/release/examples/securestore
 
+      # platform::MediaSession over MPRIS: mediasession's player on a private
+      # session bus, its properties read and its methods called with gdbus
+      # and playerctl, the commands back in the app's log, its signals seen
+      # by dbus-monitor, and the player gone from the bus once the app drops
+      # the session (.github/scripts/media-session-linux.sh). On trial:
+      # non-blocking (continue-on-error), its failures as ::error:: lines,
+      # until it has passed on the runner.
+      - name: Media session over MPRIS (gdbus, playerctl)
+        continue-on-error: true
+        env:
+          DISPLAY: ":99"
+          OUT_DIR: visual_output
+        run: |
+          command -v gdbus || sudo apt-get install -y libglib2.0-bin
+          command -v playerctl || sudo apt-get install -y playerctl
+          cargo build --release --example mediasession
+          dbus-run-session -- bash .github/scripts/media-session-linux.sh target/release/examples/mediasession
+
       - name: Upload logs
         uses: actions/upload-artifact@v4
         if: always()
@@ -6125,6 +6156,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::filedialog didn't build"; exit 1 }
           .github\scripts\filedialog-windows.ps1 -Exe .\target\release\examples\filedialog.exe -Out visual_output -Cases open,save,cancel,folder,folder-cancel
 
+      # platform::MediaSession through the System Media Transport Controls:
+      # mediasession's session as WinRT's
+      # GlobalSystemMediaTransportControlsSessionManager (the volume flyout's
+      # source) sees it, its title, artist, album, status and timeline, and
+      # TryTogglePlayPauseAsync, TrySkipNextAsync and
+      # TryChangePlaybackPositionAsync back in the app's log
+      # (.github/scripts/media-session-windows.ps1). On trial: non-blocking
+      # (continue-on-error), its failures as ::error:: lines, until it has
+      # passed on the runner.
+      - name: Media session in the System Media Transport Controls
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: powershell
+        run: |
+          cargo build --release --example mediasession
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::mediasession didn't build"; exit 1 }
+          .github\scripts\media-session-windows.ps1 -Exe .\target\release\examples\mediasession.exe -Out visual_output
+
       - name: Upload the alert screenshot and logs
         uses: actions/upload-artifact@v4
         if: always()
@@ -6260,6 +6309,22 @@ jobs:
         env:
           OUT_DIR: visual_output
         run: bash .github/scripts/filedialog-macos.sh target/release/examples/filedialog folder folder-cancel
+
+      # platform::MediaSession in Now Playing (MPNowPlayingInfoCenter,
+      # MPRemoteCommandCenter): mediasession's info and commands through the
+      # private MediaRemote framework, as Control Center sees them
+      # (.github/scripts/media-session-macos.sh). Since macOS 15.4 MediaRemote
+      # answers only entitled processes, so a runner may see nothing at all.
+      # On trial: non-blocking (continue-on-error), its failures as ::error::
+      # lines.
+      - name: Media session in Now Playing (MediaRemote)
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          OUT_DIR: visual_output
+        run: |
+          cargo build --release --example mediasession
+          bash .github/scripts/media-session-macos.sh target/release/examples/mediasession
 
       - name: Upload the alert screenshot and log
         uses: actions/upload-artifact@v4
