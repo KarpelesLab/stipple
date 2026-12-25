@@ -76,15 +76,30 @@ start_pointer() {
   cat "$plog"
   return 1
 }
+# Destroys the pointer (the seat loses it) and ends its client: `quit`, as
+# the end of the FIFO comes only once every process holding its write end
+# closed it (the apps are started without fd 7, but a client that doesn't
+# end in 5 s is killed rather than waited for).
 stop_pointer() {
+  [ -n "$ptr_pid" ] || return 0
+  (echo quit >&7) 2>/dev/null
   exec 7>&-
-  [ -n "$ptr_pid" ] && wait "$ptr_pid" 2>/dev/null
+  for _ in $(seq 50); do
+    kill -0 "$ptr_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$ptr_pid" 2>/dev/null; then
+    miss "the virtual pointer's client didn't end on quit (see $plog)"
+    kill "$ptr_pid" 2>/dev/null
+  fi
+  wait "$ptr_pid" 2>/dev/null
   ptr_pid=""
 }
 ptr() { # a command (see wayland-pointer.py), once the compositor took it
   local n
   n=$(grep -c '^ok ' "$plog")
-  echo "$*" >&7
+  # In a subshell: a client gone would SIGPIPE the script itself.
+  (echo "$*" >&7) 2>/dev/null
   for _ in $(seq 50); do
     [ "$(grep -c '^ok ' "$plog")" -gt "$n" ] && return 0
     kill -0 "$ptr_pid" 2>/dev/null || break
@@ -115,7 +130,8 @@ run_app() { # name, its content's width and height, arguments...
   local name=$1 want="$2 $3" geom=""
   shift 3
   log="$out/wk-$name.log"
-  STIPPLE_WAYLAND_DEBUG=1 "$bin/$name" "$@" > "$log" 2> "$out/wk-$name.err.log" &
+  # Without fd 7: an app holding the FIFO's write end would keep it open.
+  STIPPLE_WAYLAND_DEBUG=1 "$bin/$name" "$@" > "$log" 2> "$out/wk-$name.err.log" 7>&- &
   pid=$!
   for _ in $(seq 40); do
     geom=$(geometry "$pid" 2>/dev/null) && break

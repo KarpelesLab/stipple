@@ -6,7 +6,7 @@
 It connects to $WAYLAND_DISPLAY, binds zwlr_virtual_pointer_manager_v1 and
 makes a pointer on the seat: the seat then has a pointer, which a headless
 compositor (no input devices) otherwise lacks, so clients get a wl_pointer.
-The pointer lives as long as stdin stays open; each line is a command:
+The pointer lives until `quit` or the end of stdin; each line is a command:
 
     move X Y           the pointer to (X, Y) of the WIDTH x HEIGHT layout
     wheel v|h N        N wheel notches (axis_discrete, 15 px each; positive
@@ -16,9 +16,12 @@ The pointer lives as long as stdin stays open; each line is a command:
     press | release    the left button
     sleep MS           wait
     sync               a roundtrip: the compositor has handled all so far
+    quit               destroy the pointer (the seat loses it) and exit
 
 each followed by a frame. "ok <command>" is printed once it was sent, and
-any protocol error ends the script with it. Standard library only (the
+any protocol error ends the script with it. `quit` doesn't wait for the end
+of stdin, which a FIFO only gives once every process holding its write end
+closed it. Standard library only (the
 Wayland wire protocol by hand: no fds are needed for a pointer).
 """
 
@@ -153,6 +156,8 @@ def main():
             wl.roundtrip()
             print("ok sync", flush=True)
             continue
+        elif cmd == "quit":
+            break
         else:
             print(f"unknown command: {line.strip()}", flush=True)
             sys.exit(2)
@@ -161,6 +166,7 @@ def main():
         print(f"ok {line.strip()}", flush=True)
     wl.send(pointer, 8)  # destroy
     wl.roundtrip()
+    print("ok quit", flush=True)
 
 
 if __name__ == "__main__":
