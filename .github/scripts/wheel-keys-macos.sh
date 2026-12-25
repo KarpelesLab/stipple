@@ -15,14 +15,15 @@
 # - tabledemo: the wheel over the body scrolls the rows; a sideways wheel
 #   scrolls the columns and their headers, the frozen "#" column and its
 #   header staying put.
-# - rawkeys: the Control key, Ctrl+D, Cmd+K (Meta), Shift+A (with its text),
-#   Tab and Shift+Tab (the left Shift's side) reach the element with their
-#   physical keys and modifiers; the menu's Cmd+T runs its command and never
-#   reaches it.
+# - rawkeys: the Control key, Ctrl+D, Cmd+K (Meta), Shift+A (with its text,
+#   which the element takes: no text follows), Tab and Shift+Tab (the left
+#   Shift's side) reach the element with their physical keys and modifiers;
+#   the menu's Cmd+T runs its command and never reaches it.
 # - clipboarddemo: Shift+Left twice selects two characters, which typing
 #   replaces; Cmd+A selects all, which typing replaces; Cmd+A, Cmd+C puts the
-#   field on the pasteboard (pbpaste reads it), End, Cmd+V doubles it. The app
-#   prints each change as "field: <text>".
+#   field on the pasteboard (pbpaste reads it), End, Cmd+V doubles it; the
+#   layout's dead key (Option+E, then E) types é. The app prints each change
+#   as "field: <text>".
 #
 #   bash .github/scripts/wheel-keys-macos.sh [examples directory]
 #
@@ -214,6 +215,12 @@ if run_app rawkeys 800 440; then
   else
     pass "Cmd+T never reached the element"
   fi
+  # The element's raw handler took Shift+A: its text doesn't follow.
+  if grep -q '^rawkeys: on_key Text("A")' "$log"; then
+    miss "Shift+A's text followed the press the element took"
+  else
+    pass "the element took Shift+A, and no text followed"
+  fi
   echo "=== rawkeys ==="; cat "$log"
   stop_app
 fi
@@ -235,6 +242,10 @@ if run_app clipboarddemo 640 240; then
   check "$clip" = "Copy" -- "Cmd+C put the field on the pasteboard: '$clip'"
   "$helper" keys end cmd+v
   expect '^field: CopyCopy$' "End, Cmd+V doubled the field"
+  # The layout's dead key goes through the input method: Option+E marks ´,
+  # E commits é.
+  "$helper" keys alt+e e
+  expect '^field: CopyCopyé$' "Option+E, E typed é through the dead key"
   sleep 0.5
   shot mac-clip-after
   n=$(ae mac-clip-before mac-clip-after)
