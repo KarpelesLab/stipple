@@ -14,10 +14,8 @@
 # SetValue to the maximum and to the middle, Value read back each time),
 # the list really moving (the app's offset, a row's BoundingRectangle and
 # the list's ScrollPattern percent) and the bar's RangeValue.Value
-# property-changed event. ON TRIAL: CI runs it in a step of its own
-# that may fail ("UI Automation scroll bars' range actions (on trial)" in
-# .github/workflows/visual.yml) until it has passed on the runner; the
-# maintainer then makes that step required.
+# property-changed event. CI runs it in a step of its own ("UI Automation
+# scroll bars' range actions" in .github/workflows/visual.yml), required.
 param(
   [string]$Exe = ".\target\release\examples\touchdemo.exe",
   [string]$Out = "visual_output",
@@ -351,6 +349,6 @@ finally {
   Write-Host "=== touchdemo log ==="
   Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 30
 }
-$what = if ($ScrollBars) { "UIA scroll bar checks (on trial)" } else { "UIA pattern checks" }
+$what = if ($ScrollBars) { "UIA scroll bar checks" } else { "UIA pattern checks" }
 if ($failures.Count -gt 0) { throw "$what failed: $($failures -join '; ')" }
 Write-Host "$what passed"

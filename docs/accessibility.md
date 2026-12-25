@@ -307,9 +307,7 @@ and the swaps raise the bar's Value and the list's Scroll percent
 - X11: the probe set the bar to its maximum and saw the list reach the end.
 - macOS: `axprobe` set the vertical bar's `AXValue` to 0.5 and read it back.
 - Windows: the UIA walk finds both `ScrollBar` controls in `touchdemo`
-  (required). The range actions are **on trial**, in a step allowed to fail
-  until it has passed on the runner (the maintainer then makes it
-  required): `uiademo --scroll-bars` drives the bars' RangeValue through
+  (required). The range actions are required too: `uiademo --scroll-bars` drives the bars' RangeValue through
   their COM interfaces in-process, and `uia-patterns.ps1 -ScrollBars` sets
   `touchdemo`'s vertical bar to its maximum and to the middle through the
   .NET client; each time the app must scroll the list there, `Value` read
@@ -721,8 +719,8 @@ path Narrator, NVDA and JAWS use):
 with `--patterns` drives every pattern through the interface
 `GetPatternProvider` hands out (RangeValue on a slider and a progress bar,
 Grid, Table, GridItem and TableItem on a table, `LabeledBy`, and the text
-attributes too); `--scroll-bars` does the same for scroll bars (on trial,
-see [Scroll bars](#scroll-bars)).
+attributes too); `--scroll-bars` does the same for scroll bars (see
+[Scroll bars](#scroll-bars)).
 
 `.github/scripts/uia-roles.ps1` also found the panes and scroll bars in
 `touchdemo` and checked the media browser's folder tree, "Music" item,
@@ -745,7 +743,7 @@ raised by the root alone, the window's own element, wasn't seen reaching
 the client). .NET's client has no API for UIA's notification event, so that one
 is left to NVDA. It passes on the runner and is required. A step of its own
 runs the script again with `-ScrollBars` for the scroll bars' range actions
-(on trial, see [Scroll bars](#scroll-bars)).
+(required, see [Scroll bars](#scroll-bars)).
 
 **NVDA** (`screen-reader-windows`): `.github/scripts/nvda-windows.ps1`
 downloads a pinned NVDA release from nvaccess.org (checked against its

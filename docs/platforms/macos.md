@@ -176,15 +176,13 @@ Return, types the name into the save panel's name field, and presses Open,
 Save or Cancel with `AXPress`. The app must print the path, write the file
 for Save (the script reads it back) and print `NONE` for Cancel. The helper
 logs each stage, dumps the panel's tree and takes a screenshot when one
-fails. The step is on trial: non-blocking until it has passed on the
-runner.
+fails. The step passes on the runner and is required.
 
 ## Known gaps
 
 - Without `App::menu`, the menu bar shows the executable's name and no menus.
-- The system clipboard (`NSPasteboard`) works with Cmd+C/X/V. The file
-  dialogs' CI step is still on trial, and the folder picker isn't driven in
-  CI (see [File dialogs](#file-dialogs)).
+- The system clipboard (`NSPasteboard`) works with Cmd+C/X/V. The folder
+  picker isn't driven in CI (see [File dialogs](#file-dialogs)).
 - Scrolling, modifier keys and Command shortcuts are driven in CI by posted
   `CGEvent`s (a wheel's lines, a trackpad's pixels and gesture phases,
   Command, Control and Shift held), but that step is on trial: it doesn't

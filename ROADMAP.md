@@ -1854,7 +1854,8 @@ Most input only works on X11 today.
   macOS (`NSOpenPanel` / `NSSavePanel`). CI drives the open and save dialogs
   from another process (UI Automation on Windows; the AX API and the Go To
   sheet on macOS): the app must get the path, write the file for Save and
-  get none for Cancel. Both steps are on trial until they pass on the runner.
+  get none for Cancel. The macOS step passes on the runner and is required;
+  the Windows one is on trial until it does.
 - ✅ File dialogs on the web, through new contents-based calls that work
   everywhere: `dialog::open_file_contents` (an `<input type=file>`; the callback
   runs later, from the event loop, and updates the state through the

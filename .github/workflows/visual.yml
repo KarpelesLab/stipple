@@ -380,10 +380,8 @@ jobs:
       # prefer-dark`, then prefer-light, must each reach the running app
       # through the portal's SettingChanged signal: its log line and its
       # window's luma (x11-appearance-*.png; .github/scripts/appearance-linux.sh).
-      # On trial until it has passed on the runner: it fails loudly
-      # (::error::) when the app doesn't follow, but doesn't fail the job.
+      # Required: it passed on the runner.
       - name: Follow the desktop's color scheme live (xdg-desktop-portal)
-        continue-on-error: true
         env:
           DISPLAY: ":99"
         run: |
@@ -3609,9 +3607,8 @@ jobs:
           .github\scripts\uia-roles.ps1 -Exe target\release\examples\touchdemo.exe `
             -Title "Stipple Touch" -Out visual_output -Expect "ScrollBar|*","Pane|*"
 
-      # ON TRIAL (allowed to fail until it has passed on the runner; the
-      # maintainer then drops continue-on-error to make it required): the
-      # scroll bars' range actions. In-process (uiademo --scroll-bars), a
+      # The scroll bars' range actions (required: passed on the runner).
+      # In-process (uiademo --scroll-bars), a
       # bar's Orientation and RangeValue numbers through the pattern's
       # interface, SetValue to the end, the middle and past the end (refused),
       # the container's Scroll pattern and the RangeValue change a scroll
@@ -3620,8 +3617,7 @@ jobs:
       # to the middle; each time the app logs the offset, Value reads it
       # back, the list's VerticalScrollPercent follows, "Row 29" moves on
       # screen by as much and a RangeValue.Value property change comes.
-      - name: UI Automation scroll bars' range actions (on trial)
-        continue-on-error: true
+      - name: UI Automation scroll bars' range actions
         shell: powershell
         run: |
           $failed = @()
@@ -3639,8 +3635,8 @@ jobs:
             $failed += "uia-patterns.ps1 -ScrollBars"
           }
           if ($failed.Count -gt 0) {
-            Write-Host "::error title=UIA scroll bars (on trial)::$($failed -join ', ') failed"
-            throw "UIA scroll bar checks (on trial) failed: $($failed -join ', ')"
+            Write-Host "::error title=UIA scroll bars::$($failed -join ', ') failed"
+            throw "UIA scroll bar checks failed: $($failed -join ', ')"
           }
 
       # Relations in-process (uiademo --relations): a combo box's ControllerFor
@@ -4165,11 +4161,9 @@ jobs:
       # the top-level windows as Settings broadcasts it. Dark, then light
       # again, must each reach the running app: its log line and its
       # window's luma (windows-appearance-*.png;
-      # .github/scripts/appearance-windows.ps1).
-      # On trial until it has passed on the runner: it fails loudly
-      # (::error::) when the app doesn't follow, but doesn't fail the job.
+      # .github/scripts/appearance-windows.ps1). Required: it passed on the
+      # runner.
       - name: Follow the system's app mode live (AppsUseLightTheme, ImmersiveColorSet)
-        continue-on-error: true
         shell: powershell
         run: |
           cargo build --release --example textinput
@@ -6211,10 +6205,8 @@ jobs:
       # sheet (Cmd+Shift+G, the path typed as key events), names the file
       # for Save, and presses Open, Save or Cancel (AXPress). The app must
       # print the path, write the file for Save, and print NONE when
-      # cancelled. On trial: non-blocking (continue-on-error) until it has
-      # passed on the runner; then it's made required.
+      # cancelled. Required: it passed on the runner.
       - name: File dialogs (NSOpenPanel / NSSavePanel) through the AX API
-        continue-on-error: true
         timeout-minutes: 10
         env:
           OUT_DIR: visual_output

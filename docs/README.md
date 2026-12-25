@@ -131,9 +131,9 @@ event loop, and the app must print the path it got, write the file for
 Save, and report none for Cancel. On Windows a UI Automation client sets the
 "File name" box and invokes Open, Save or Cancel; on macOS a Swift helper
 goes to the path through the Go To sheet (Cmd+Shift+G, the path typed as
-keys), types the name and presses the button through the AX API. Both steps
-are on trial (non-blocking) until they have passed on the runner. The folder
-picker isn't driven. See [windows.md](platforms/windows.md#file-dialogs) and
+keys), types the name and presses the button through the AX API. The macOS
+step passes on the runner and is required; the Windows one is on trial
+(non-blocking) until it has. The folder picker isn't driven. See [windows.md](platforms/windows.md#file-dialogs) and
 [macos.md](platforms/macos.md#file-dialogs).
 ⁶ CI drives these with real input events and checks what the apps did with
 them (frames that change under the wheel, the table's frozen column holding
@@ -162,8 +162,9 @@ portal's `SettingChanged`; without a portal the theme stays light. Windows:
 `AppsUseLightTheme` written and `WM_SETTINGCHANGE` "ImmersiveColorSet"
 broadcast, as Settings does. macOS: System Events' `set dark mode` where TCC
 allows it, otherwise the `AppleInterfaceStyle` default and
-`AppleInterfaceThemeChangedNotification` by hand. The three checks are on
-trial (they don't fail their jobs yet) until they've passed on the runners.
+`AppleInterfaceThemeChangedNotification` by hand. The Linux and Windows
+checks pass on the runners and are required; the macOS one is on trial (it
+doesn't fail its job yet) until it has passed on the runner.
 ⁸ Text, HTML and PNG images both ways, plus the primary selection (select,
 middle-click). CI checks each against `xclip` on X11 (including `INCR`
 transfers both ways and a middle-click paste) and `wl-copy`/`wl-paste` under

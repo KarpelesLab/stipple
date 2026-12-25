@@ -57,8 +57,8 @@ stored by dconf. While `textinput` runs under `Theme::native()`, `gsettings
 set org.gnome.desktop.interface color-scheme prefer-dark`, then
 `prefer-light`, must each show in the app's log and in a screenshot of its
 window, and the portal must have sent `SettingChanged` for
-`org.freedesktop.appearance`. The check is on trial: it reports a failure
-but doesn't fail the job until it has passed on the runner.
+`org.freedesktop.appearance`. The check passes on the runner and is
+required.
 
 Controls stay self-drawn: Linux has no platform UI framework to draw them.
 

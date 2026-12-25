@@ -31,8 +31,7 @@ CI checks the live switch (`.github/scripts/appearance-windows.ps1`): while
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` and
 broadcasts `WM_SETTINGCHANGE` with "ImmersiveColorSet", as Settings does.
 Dark, then light again, must each show in the app's log and in a screenshot
-of its window. The check is on trial: it reports a failure but doesn't fail
-the job until it has passed on the runner.
+of its window. The check passes on the runner and is required.
 
 ## OS-drawn controls
 
