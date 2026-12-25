@@ -36,6 +36,10 @@
 //! | `fetch_asset(id, ptr, len)` | `fetch` of the packaged file at that path under the page's assets URL; the bytes (or the failure) come back through `stipple_asset` |
 //! | `keep_awake(on)` | a Screen Wake Lock (`navigator.wakeLock.request("screen")`), asked again whenever the page shows, or released |
 //!
+//! Before starting the app the page says whether the browser runs on an
+//! Apple host (`stipple_apple_host`), whose keyboard follows macOS's
+//! conventions: ⌘ shortcuts, Option word moves.
+//!
 //! The page also reports the canvas's safe area, the part of it under a
 //! phone's notch, status bar or home indicator (`env(safe-area-inset-*)`,
 //! nonzero only on a page with `viewport-fit=cover`), through
@@ -89,6 +93,7 @@ use crate::platform::{ControlFlow, frame, wake};
 use crate::render::{Font, Pixmap, Surface};
 
 mod aria_runs;
+mod keydown;
 
 mod js {
     #[link(wasm_import_module = "stipple")]
@@ -724,53 +729,26 @@ pub fn wheel(dx: f64, dy: f64, mode: u32) {
 /// 2 Ctrl, 4 Alt, 8 Meta. Returns whether the page should `preventDefault`:
 /// keys Stipple handles, but not the browser's own shortcuts, and not
 /// Ctrl/Cmd+C, X or V, whose `copy`, `cut` and `paste` events carry the
-/// clipboard.
+/// clipboard (see [`keydown::key_down`]). On an Apple host ([`apple_host`])
+/// Ctrl+Y stays the browser's too.
 #[doc(hidden)]
 pub fn key(key: &str, mods: u32) -> bool {
     let modifiers = web_modifiers(mods);
     let Some(code) = web_key(key) else {
         return false;
     };
-    let command = modifiers.ctrl || modifiers.meta;
-    let shortcut = match code {
-        KeyCode::Char(c) if command => Some(c.to_ascii_lowercase()),
-        _ => None,
-    };
-    if shortcut == Some('v') {
+    let Some(down) = keydown::key_down(code, modifiers, crate::platform::apple_keys()) else {
         return false; // the paste event delivers it, with the text
-    }
-    // AltGr arrives as Ctrl+Alt on Windows, and types text.
-    let text = match code {
-        KeyCode::Char(c) if !command || (modifiers.ctrl && modifiers.alt) => Some(c.to_string()),
-        KeyCode::Space if !command => Some(" ".to_string()),
-        _ => None,
     };
     deliver(Event::Key {
         code,
         state: ButtonState::Pressed,
         modifiers,
     });
-    if let Some(text) = text {
+    if let Some(text) = down.text {
         deliver(Event::Text(text));
     }
-    match shortcut {
-        Some(c) => matches!(c, 'a' | 'z' | 'y'),
-        None => !matches!(
-            code,
-            KeyCode::F1
-                | KeyCode::F2
-                | KeyCode::F3
-                | KeyCode::F4
-                | KeyCode::F5
-                | KeyCode::F6
-                | KeyCode::F7
-                | KeyCode::F8
-                | KeyCode::F9
-                | KeyCode::F10
-                | KeyCode::F11
-                | KeyCode::F12
-        ),
-    }
+    down.prevent
 }
 
 /// The HTML a `paste` event carries (empty: none), passed just before
@@ -780,18 +758,16 @@ pub fn paste_html(html: String) {
     HOST.with(|h| *h.pasted_html.borrow_mut() = Some(html).filter(|h| !h.is_empty()));
 }
 
-/// A `paste` event carrying `text`: delivered as Ctrl+V, with the text as the
-/// clipboard's.
+/// A `paste` event carrying `text`: delivered as the host's command key and
+/// V (Cmd+V on an Apple host, Ctrl+V elsewhere, so a menu's
+/// `Shortcut::cmd('v')` matches it), with the text as the clipboard's.
 #[doc(hidden)]
 pub fn paste(text: String) {
     HOST.with(|h| *h.pasted.borrow_mut() = Some(text));
     deliver(Event::Key {
         code: KeyCode::Char('v'),
         state: ButtonState::Pressed,
-        modifiers: crate::platform::Modifiers {
-            ctrl: true,
-            ..Default::default()
-        },
+        modifiers: crate::platform::Modifiers::command(),
     });
 }
 
@@ -877,6 +853,17 @@ pub fn ime(kind: u32, text: String) {
         Ime::Commit(text)
     };
     deliver(Event::Ime(event));
+}
+
+/// Whether the browser runs on an Apple host: a Mac, iPhone or iPad
+/// (`web/stipple.js` reads `navigator.userAgentData.platform`, else
+/// `navigator.platform`). There, as on macOS, Command is the command key
+/// (`Shortcut::cmd` matches it and menus label it ⌘), Option moves and
+/// deletes by word, and Ctrl+Y isn't redo. Called before [`start`]; without
+/// the call (an older page script) shortcuts are Ctrl ones everywhere.
+#[doc(hidden)]
+pub fn apple_host(apple: bool) {
+    crate::platform::event::set_apple_keys(Some(apple));
 }
 
 /// The page's `prefers-color-scheme` (`dark`) and accent color (`0xRRGGBB`,

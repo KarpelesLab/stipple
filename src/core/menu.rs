@@ -259,7 +259,8 @@ pub struct Menu<S> {
     pub(crate) role: Option<MenuRole>,
 }
 
-/// Whether `menu` has no place on this platform: a Services menu off macOS.
+/// Whether `menu` has no place on this platform: a Services menu off macOS
+/// (the system fills it, so a browser on a Mac has none either).
 fn left_out<S>(menu: &Menu<S>) -> bool {
     menu.role == Some(MenuRole::Services) && !cfg!(target_os = "macos")
 }
@@ -837,12 +838,7 @@ mod tests {
     fn shortcuts_find_enabled_commands() {
         let b = bar();
         let mut log = Vec::new();
-        let ctrl = Modifiers {
-            ctrl: !cfg!(target_os = "macos"),
-            meta: cfg!(target_os = "macos"),
-            ..Modifiers::default()
-        };
-        b.find_shortcut(KeyCode::Char('n'), ctrl)
+        b.find_shortcut(KeyCode::Char('n'), Modifiers::command())
             .unwrap()
             .activate(&mut log);
         b.find_shortcut(KeyCode::F5, Modifiers::default())
@@ -853,5 +849,21 @@ mod tests {
                 .is_none()
         );
         assert_eq!(log, vec!["new", "wrap"]);
+    }
+
+    #[test]
+    fn shortcuts_follow_the_hosts_command_key() {
+        use crate::platform::with_apple_keys;
+        let b = bar();
+        let n = KeyCode::Char('n');
+        // macOS, or a browser on a Mac or an iPad: ⌘N, not Ctrl+N.
+        with_apple_keys(true, || {
+            assert!(b.find_shortcut(n, Modifiers::META).is_some());
+            assert!(b.find_shortcut(n, Modifiers::CTRL).is_none());
+        });
+        with_apple_keys(false, || {
+            assert!(b.find_shortcut(n, Modifiers::CTRL).is_some());
+            assert!(b.find_shortcut(n, Modifiers::META).is_none());
+        });
     }
 }

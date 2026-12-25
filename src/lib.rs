@@ -5396,10 +5396,11 @@ fn menu_key_of(code: KeyCode, rtl: bool) -> Option<crate::widgets::menus::MenuKe
 /// [`KeyInput`] editing command. Character input arrives via [`Event::Text`], so
 /// only editing/navigation keys map here. Shift turns caret motions into
 /// selection-extending motions; Ctrl/Cmd+A selects all; Ctrl/Cmd+Z undoes and
-/// Ctrl+Y or Ctrl/Cmd+Shift+Z redoes. The word modifier (Ctrl, or Alt on macOS)
-/// makes Left/Right move by word and Backspace/Delete delete a word.
+/// Ctrl+Y or Ctrl/Cmd+Shift+Z redoes. The word modifier (Ctrl, or Alt on macOS
+/// and in a browser on an Apple host) makes Left/Right move by word and
+/// Backspace/Delete delete a word.
 fn map_key(code: KeyCode, modifiers: Modifiers) -> Option<KeyInput> {
-    map_key_for(code, modifiers, cfg!(target_os = "macos"))
+    map_key_for(code, modifiers, crate::platform::apple_keys())
 }
 
 /// [`map_key`] with the platform convention explicit, so both can be tested:
@@ -6416,6 +6417,43 @@ mod tests {
             map_key_for(KeyCode::Backspace, ctrl, true),
             Some(KeyInput::Backspace)
         );
+    }
+
+    #[test]
+    fn editing_keys_follow_the_host() {
+        use crate::platform::with_apple_keys;
+        let ctrl = mods(false, true, false, false);
+        let alt = mods(false, false, true, false);
+        // macOS, or a browser on a Mac or an iPad: Option moves by word,
+        // Cmd+Shift+Z redoes and Ctrl+Y isn't redo.
+        with_apple_keys(true, || {
+            assert_eq!(map_key(KeyCode::ArrowLeft, alt), Some(KeyInput::WordLeft));
+            assert_eq!(map_key(KeyCode::ArrowLeft, ctrl), Some(KeyInput::Left));
+            assert_eq!(
+                map_key(KeyCode::Backspace, alt),
+                Some(KeyInput::DeleteWordBackward)
+            );
+            assert_eq!(map_key(KeyCode::Char('y'), ctrl), None);
+            let cmd_shift = Modifiers::command() | Modifiers::SHIFT;
+            assert_eq!(map_key(KeyCode::Char('z'), cmd_shift), Some(KeyInput::Redo));
+            for (c, input) in [
+                ('a', KeyInput::SelectAll),
+                ('c', KeyInput::Copy),
+                ('x', KeyInput::Cut),
+                ('v', KeyInput::Paste),
+                ('z', KeyInput::Undo),
+            ] {
+                assert_eq!(map_key(KeyCode::Char(c), Modifiers::META), Some(input));
+            }
+        });
+        // Elsewhere: Ctrl moves by word and Ctrl+Y redoes.
+        with_apple_keys(false, || {
+            assert_eq!(map_key(KeyCode::ArrowLeft, ctrl), Some(KeyInput::WordLeft));
+            assert_eq!(map_key(KeyCode::ArrowLeft, alt), Some(KeyInput::Left));
+            assert_eq!(map_key(KeyCode::Char('y'), ctrl), Some(KeyInput::Redo));
+            let cmd_shift = Modifiers::command() | Modifiers::SHIFT;
+            assert_eq!(map_key(KeyCode::Char('z'), cmd_shift), Some(KeyInput::Redo));
+        });
     }
 
     /// A 200×200 window filled by a scroll container of 20 buttons, each 50

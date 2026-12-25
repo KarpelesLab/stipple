@@ -1537,13 +1537,13 @@ fn float_image(
 }
 
 /// Whether `ev` is the platform's command modifier with `c` (Ctrl+B on
-/// Windows and Linux, Cmd+B on macOS).
+/// Windows and Linux, Cmd+B on macOS and in a browser on an Apple host).
 fn command_key(ev: &KeyEvent) -> Option<char> {
     if ev.state != ButtonState::Pressed {
         return None;
     }
     let m = ev.modifiers;
-    let cmd = if cfg!(target_os = "macos") {
+    let cmd = if crate::platform::apple_keys() {
         m.meta && !m.ctrl
     } else {
         m.ctrl && !m.meta

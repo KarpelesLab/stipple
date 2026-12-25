@@ -9,13 +9,14 @@
 //! user picks an item, the backend reports its id as
 //! [`Event::MenuCommand`](crate::platform::Event::MenuCommand).
 
-use crate::platform::event::{KeyCode, Modifiers};
+use crate::platform::event::{KeyCode, Modifiers, apple_keys};
 
 /// A keyboard shortcut (an accelerator), such as Ctrl+S on Windows and Linux
 /// and ⌘S on macOS.
 ///
 /// [`command`](Shortcut::command) is the platform's command modifier: Command
-/// on macOS, Ctrl elsewhere, so one declaration fits every platform.
+/// on macOS, Ctrl elsewhere, so one declaration fits every platform. On the
+/// web it's the browser's host that counts: Command on a Mac, iPhone or iPad.
 ///
 /// ```
 /// use stipple::core::Shortcut;
@@ -33,13 +34,15 @@ use crate::platform::event::{KeyCode, Modifiers};
 pub struct Shortcut {
     /// The key. Letters are stored lower-case and match either case.
     pub key: KeyCode,
-    /// The command modifier: Command (⌘) on macOS, Ctrl elsewhere.
+    /// The command modifier: Command (⌘) on macOS (and on the web on an
+    /// Apple host), Ctrl elsewhere.
     pub command: bool,
     pub shift: bool,
     /// Alt (Option ⌥ on macOS).
     pub alt: bool,
-    /// The Control key itself. On macOS that's ⌃, distinct from ⌘; elsewhere
-    /// it's the same key as [`command`](Shortcut::command).
+    /// The Control key itself. On macOS (and on the web on an Apple host)
+    /// that's ⌃, distinct from ⌘; elsewhere it's the same key as
+    /// [`command`](Shortcut::command).
     pub ctrl: bool,
 }
 
@@ -94,9 +97,10 @@ impl Shortcut {
     }
 
     /// Whether pressing `key` with `modifiers` triggers this shortcut, under
-    /// the conventions of the platform Stipple was built for.
+    /// the conventions of the platform the app runs on: Apple's on macOS,
+    /// and on the web in a browser on a Mac, iPhone or iPad.
     pub fn matches(&self, key: KeyCode, modifiers: Modifiers) -> bool {
-        self.matches_for(key, modifiers, cfg!(target_os = "macos"))
+        self.matches_for(key, modifiers, apple_keys())
     }
 
     /// [`matches`](Shortcut::matches) with the platform explicit: on macOS
@@ -130,10 +134,11 @@ impl Shortcut {
             && modifiers.alt == self.alt
     }
 
-    /// How the shortcut reads in a menu on this platform: `Ctrl+Shift+S`, or
-    /// `⇧⌘S` on macOS.
+    /// How the shortcut reads in a menu where the app runs: `Ctrl+Shift+S`,
+    /// or `⇧⌘S` on macOS and on the web in a browser on a Mac, iPhone or
+    /// iPad.
     pub fn label(&self) -> String {
-        self.label_for(cfg!(target_os = "macos"))
+        self.label_for(apple_keys())
     }
 
     /// [`label`](Shortcut::label) with the platform explicit.
@@ -410,6 +415,34 @@ mod tests {
         let f5 = Shortcut::key(KeyCode::F5);
         assert!(f5.matches_for(KeyCode::F5, Modifiers::default(), false));
         assert!(!f5.matches_for(KeyCode::F5, mods(false, true, false, false), false));
+    }
+
+    #[test]
+    fn matches_and_labels_follow_the_host() {
+        use crate::platform::event::with_apple_keys;
+        let t = Shortcut::cmd('t');
+        let c = KeyCode::Char('t');
+        let (ctrl, cmd) = (Modifiers::CTRL, Modifiers::META);
+        // A Mac's (or an iPad's) browser, or macOS: ⌘T, and Ctrl+T is
+        // another key.
+        with_apple_keys(true, || {
+            assert!(t.matches(c, cmd));
+            assert!(!t.matches(c, ctrl));
+            assert!(t.matches(c, Modifiers::command()));
+            assert_eq!(t.label(), "\u{2318}T");
+            assert_eq!(Shortcut::cmd('z').shift().label(), "\u{21E7}\u{2318}Z");
+            let control = Shortcut::key(c).ctrl();
+            assert!(control.matches(c, ctrl));
+            assert!(!control.matches(c, cmd));
+        });
+        // Anywhere else: Ctrl+T, and the logo key is another.
+        with_apple_keys(false, || {
+            assert!(t.matches(c, ctrl));
+            assert!(!t.matches(c, cmd));
+            assert!(t.matches(c, Modifiers::command()));
+            assert_eq!(t.label(), "Ctrl+T");
+            assert_eq!(Shortcut::cmd('z').shift().label(), "Ctrl+Shift+Z");
+        });
     }
 
     #[test]

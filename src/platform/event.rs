@@ -86,14 +86,30 @@ impl Modifiers {
         ..Modifiers::NONE
     };
 
-    /// The platform's command modifier: [`META`](Modifiers::META) (Command)
-    /// on macOS, [`CTRL`](Modifiers::CTRL) elsewhere, as
-    /// [`Shortcut::cmd`](crate::platform::Shortcut::cmd) expects.
+    /// The command modifier of the platform Stipple was built for:
+    /// [`META`](Modifiers::META) (Command) on macOS, [`CTRL`](Modifiers::CTRL)
+    /// elsewhere, as [`Shortcut::cmd`](crate::platform::Shortcut::cmd)
+    /// expects there. A constant can't know where a web build runs, so on
+    /// the web it is `CTRL` even in a browser on a Mac:
+    /// [`command`](Modifiers::command) answers at run time.
     pub const COMMAND: Modifiers = if cfg!(target_os = "macos") {
         Modifiers::META
     } else {
         Modifiers::CTRL
     };
+
+    /// The command modifier where the app runs, as
+    /// [`Shortcut::cmd`](crate::platform::Shortcut::cmd) matches it:
+    /// [`META`](Modifiers::META) (Command) on macOS and on the web in a
+    /// browser on a Mac, iPhone or iPad; [`CTRL`](Modifiers::CTRL)
+    /// elsewhere. Natively the same as [`COMMAND`](Modifiers::COMMAND).
+    pub fn command() -> Modifiers {
+        if apple_keys() {
+            Modifiers::META
+        } else {
+            Modifiers::CTRL
+        }
+    }
 
     /// The modifiers held in either (also `a | b`):
     /// `Modifiers::CTRL.union(Modifiers::SHIFT)`.
@@ -110,6 +126,46 @@ impl Modifiers {
     pub const fn is_empty(self) -> bool {
         !(self.shift || self.ctrl || self.alt || self.meta)
     }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+thread_local! {
+    /// What [`apple_keys`] answers where the build target doesn't settle
+    /// it: on the web, whether the page's host is an Apple one
+    /// (`web/stipple.js` says before the app starts); in tests, a test's
+    /// choice on any host. `None`: the build target's answer.
+    static APPLE_KEYS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the keyboard follows Apple's conventions: Command (reported as
+/// [`meta`](Modifiers::meta)) is the command modifier, so
+/// [`Shortcut::cmd`](crate::platform::Shortcut::cmd) matches it and labels
+/// read ⌘; Option moves and deletes by word; Ctrl+Y isn't redo. On macOS
+/// always; on the web when the browser runs on a Mac, iPhone or iPad (as the
+/// page found); elsewhere never.
+pub(crate) fn apple_keys() -> bool {
+    #[cfg(any(target_arch = "wasm32", test))]
+    if let Some(apple) = APPLE_KEYS.with(|a| a.get()) {
+        return apple;
+    }
+    cfg!(target_os = "macos")
+}
+
+/// Set what [`apple_keys`] answers on this thread (`None`: the build
+/// target's answer): the web page's host, from `web/stipple.js`.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn set_apple_keys(apple: Option<bool>) {
+    APPLE_KEYS.with(|a| a.set(apple));
+}
+
+/// Run `f` with [`apple_keys`] answering `apple` on this thread, as on a
+/// Mac's (or another host's) browser, then put the answer back.
+#[cfg(test)]
+pub(crate) fn with_apple_keys<R>(apple: bool, f: impl FnOnce() -> R) -> R {
+    let before = APPLE_KEYS.with(|a| a.replace(Some(apple)));
+    let out = f();
+    set_apple_keys(before);
+    out
 }
 
 impl std::ops::BitOr for Modifiers {
@@ -781,6 +837,22 @@ pub enum Lifecycle {
     /// The system is short of memory: drop caches and anything that can be
     /// rebuilt.
     LowMemory,
+}
+
+#[cfg(test)]
+mod modifier_tests {
+    use super::*;
+
+    #[test]
+    fn the_command_modifier_follows_the_host() {
+        assert_eq!(with_apple_keys(true, Modifiers::command), Modifiers::META);
+        assert_eq!(with_apple_keys(false, Modifiers::command), Modifiers::CTRL);
+        assert!(with_apple_keys(true, apple_keys));
+        assert!(!with_apple_keys(false, apple_keys));
+        // Without an answer from the page, the build target's.
+        assert_eq!(apple_keys(), cfg!(target_os = "macos"));
+        assert_eq!(Modifiers::command(), Modifiers::COMMAND);
+    }
 }
 
 #[cfg(test)]

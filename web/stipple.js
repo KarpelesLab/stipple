@@ -117,6 +117,19 @@ function hasHardwareGpu() {
   return hardwareGpu;
 }
 
+// Whether the browser runs on an Apple host (a Mac, iPhone or iPad), whose
+// keyboard follows macOS's conventions: Command is the command key (menu
+// shortcuts match ⌘ and read "⌘T"), Option moves by word. The User-Agent
+// Client Hints platform where the browser has them (Chromium), else
+// navigator.platform: "MacIntel" on a Mac, and on an iPad asking for desktop
+// sites (it has touch points then, and an Apple keyboard all the same).
+function appleHost() {
+  const nav = globalThis.navigator;
+  const hint = nav?.userAgentData?.platform;
+  if (hint) return hint === "macOS" || hint === "iOS";
+  return /^(Mac|iPhone|iPad|iPod)/.test(nav?.platform ?? "");
+}
+
 // Bytes as base64 (Web Storage keeps strings).
 function toBase64(bytes) {
   let bin = "";
@@ -1286,6 +1299,9 @@ export async function start(canvas, wasmUrl, options = {}) {
     for (const [path, data, status] of got) deliverAsset(0, path, data, status);
   }
 
+  // The host's keyboard conventions, before the app builds its menus:
+  // ⌘ shortcuts on a Mac, iPhone or iPad (appleHost above).
+  e.stipple_apple_host?.(appleHost() ? 1 : 0);
   // prefers-color-scheme, read before the app is built (Theme::native() reads
   // it) and followed as it changes (Event::ThemeChanged). The accent comes
   // from the CSS AccentColor system color where the browser has one.

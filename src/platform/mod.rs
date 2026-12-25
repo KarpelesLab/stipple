@@ -192,6 +192,9 @@ pub(crate) use bundle::declared_name;
 pub use bundle::{AppDirs, AppInfo, app_info, dirs, set_app_info};
 pub use edit_menu::{EditAction, EditMenu};
 pub use error::PlatformError;
+pub(crate) use event::apple_keys;
+#[cfg(test)]
+pub(crate) use event::with_apple_keys;
 pub use event::{
     ButtonState, DragOffer, DropData, Event, Ime, KeyCode, Lifecycle, Modifiers, PointerButton,
     SCROLL_LINE_PX, ScrollDelta, ScrollPhase, ScrollUnit, Touch, TouchPhase, WindowId,

@@ -1308,3 +1308,30 @@ fn delete_surrounding_is_around_the_selection_which_stays() {
         after: 5,
     }));
 }
+
+#[test]
+fn the_format_keys_take_the_hosts_command_modifier() {
+    let key = |c: char, modifiers: Modifiers| {
+        let mut ev = KeyEvent::new(
+            ButtonState::Pressed,
+            KeyCode::Char(c),
+            PhysicalKey::UNIDENTIFIED,
+        );
+        ev.modifiers = modifiers;
+        command_key(&ev)
+    };
+    // macOS, or a browser on a Mac or an iPad: Cmd+B; Ctrl+B is Emacs's.
+    crate::platform::with_apple_keys(true, || {
+        assert_eq!(key('b', Modifiers::META), Some('b'));
+        assert_eq!(key('B', Modifiers::META), Some('b'));
+        assert_eq!(key('b', Modifiers::CTRL), None);
+        assert_eq!(key('b', Modifiers::command()), Some('b'));
+    });
+    // Elsewhere: Ctrl+B, and the logo key isn't the command key.
+    crate::platform::with_apple_keys(false, || {
+        assert_eq!(key('b', Modifiers::CTRL), Some('b'));
+        assert_eq!(key('b', Modifiers::META), None);
+        assert_eq!(key('b', Modifiers::command()), Some('b'));
+    });
+    assert_eq!(key('b', Modifiers::META | Modifiers::ALT), None);
+}

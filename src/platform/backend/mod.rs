@@ -128,6 +128,10 @@ pub mod web;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "web/aria_runs.rs"]
 mod web_aria_runs;
+// So is what a keydown does there.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "web/keydown.rs"]
+mod web_keydown;
 
 /// Deliver [`Event::ThemeChanged`] (and [`Event::LocaleChanged`]) ahead of the wake that follows an appearance
 /// change, which the OS reports through a notification, a window message or (on

@@ -138,6 +138,11 @@ macro_rules! web_app {
             }
 
             #[unsafe(no_mangle)]
+            pub extern "C" fn stipple_apple_host(apple: u32) {
+                glue::apple_host(apple != 0);
+            }
+
+            #[unsafe(no_mangle)]
             pub extern "C" fn stipple_reduced_motion(reduced: u32) {
                 glue::reduced_motion(reduced != 0);
             }
