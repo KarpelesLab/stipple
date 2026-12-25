@@ -22,8 +22,9 @@
 # - clipboarddemo: Shift+Left twice selects two characters, which typing
 #   replaces; Cmd+A selects all, which typing replaces; Cmd+A, Cmd+C puts the
 #   field on the pasteboard (pbpaste reads it), End, Cmd+V doubles it; the
-#   layout's dead key (Option+E, then E) types é. The app prints each change
-#   as "field: <text>".
+#   layout's dead key (Option+E, then E) types é; Ctrl+A goes to the line's
+#   start and Ctrl+E to its end (Cocoa's bindings). The app prints each
+#   change as "field: <text>".
 #
 #   bash .github/scripts/wheel-keys-macos.sh [examples directory]
 #
@@ -249,6 +250,12 @@ if run_app clipboarddemo 640 240; then
   # E commits é.
   "$helper" keys alt+e e
   expect '^field: CopyCopyé$' "Option+E, E typed é through the dead key"
+  # Cocoa's Control bindings, as a text field's: Ctrl+A to the line's
+  # start, Ctrl+E to its end (with a key between the two Control presses).
+  "$helper" keys ctrl+a W
+  expect '^field: WCopyCopyé$' "Ctrl+A went to the line's start, where W typed"
+  "$helper" keys ctrl+e Z
+  expect '^field: WCopyCopyéZ$' "Ctrl+E went to the line's end, where Z typed"
   sleep 0.5
   shot mac-clip-after
   n=$(ae mac-clip-before mac-clip-after)

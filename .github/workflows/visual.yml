@@ -4512,9 +4512,12 @@ jobs:
       # and Input.dispatchKeyEvent with Ctrl, Shift, Alt and Meta, over
       # scrolldemo, tabledemo, rawkeys and clipboarddemo, with the X11 jobs'
       # checks (pixels of the canvas, the ARIA overlay for what they read in
-      # the log), AltGr typing one character; then, with the browser saying
-      # it runs on a Mac, Command shortcuts over rawkeys, menudemo and
-      # clipboarddemo. See .github/scripts/web-wheel-keys.py.
+      # the log), AltGr typing one character, Ctrl+Home and Ctrl+End in
+      # textarea; then, with the browser saying it runs on a Mac, Command
+      # shortcuts over rawkeys, menudemo and clipboarddemo, a lone Option
+      # leaving menudemo's bar alone, and Cocoa's Control bindings and
+      # Cmd+Up/Down in clipboarddemo and textarea. See
+      # .github/scripts/web-wheel-keys.py.
       - name: The wheel and modified keys in Chrome (DevTools input)
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/web-wheel-keys.py site --chrome google-chrome --out visual_output/wheel-keys
@@ -4820,7 +4823,8 @@ jobs:
       # them: CGEvents posted by a Swift helper (wheel notches in lines, a
       # trackpad's pixels and its gesture's phases, keys with Command,
       # Control, Shift and Option held) into pointerdemo, scrolldemo,
-      # tabledemo, rawkeys and clipboarddemo, with the X11 jobs' checks. See
+      # tabledemo, rawkeys and clipboarddemo, with the X11 jobs' checks, and
+      # Ctrl+A and Ctrl+E as Cocoa binds them in clipboarddemo's field. See
       # .github/scripts/wheel-keys-macos.sh. Required: it passed three times
       # in a row on the runner (probe run 51854966267).
       - name: The wheel and modified keys (CGEvent)

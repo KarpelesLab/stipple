@@ -4,7 +4,7 @@
     python3 .github/scripts/web-wheel-keys.py SITE [--chrome PATH] [--out DIR]
 
 SITE is the generated site (tools/site/build.py site) with the scrolldemo,
-tabledemo, rawkeys, clipboarddemo and menudemo modules. The script serves it, starts
+tabledemo, rawkeys, clipboarddemo, textarea and menudemo modules. The script serves it, starts
 headless Chrome with its DevTools port, and drives each example's page
 (examples/NAME.html?embed, the viewport the example's size) through the
 DevTools protocol: Input.dispatchMouseEvent (mouseWheel) and
@@ -38,6 +38,9 @@ read the app's log, which a wasm module has no stdout for:
 - altgr: AltGr+Q on a German Windows keyboard as Chrome reports it (Ctrl+Alt
   held, key "@", with its text) types one "@" into the field: the page
   keeps it from the hidden textarea, whose input event would type it again.
+- textarea: in a text area of two lines, Ctrl+Home goes to the text's
+  start and Ctrl+End to its end (Home and End, its lines'); Ctrl+Shift+Home
+  selects back to the start.
 
 Those run as on Linux, whatever the host: the browser says its platform is
 Linux (Emulation.setUserAgentOverride). Then the same pages again as in a
@@ -48,14 +51,22 @@ conventions:
 
 - mac-rawkeys: the menu's Shortcut::cmd('t') is Cmd+T there, which never
   reaches the raw-keys element, while Ctrl+T, another key on a Mac, does.
-- mac-menus: in menudemo, Cmd+D runs Edit > Add Item (the status line, read
-  from the overlay, says so) and Ctrl+D adds nothing. The overlay doesn't
-  carry the menu's shortcut labels, so the Edit menu's ⌘D is in a
-  screenshot (web-mac-menu.png), not checked.
+- mac-menus: in menudemo, a lone Option neither underlines the menu bar's
+  mnemonics nor focuses it (its pixels stay; Down and Enter then open no
+  menu), and Option+F opens no File menu: on a Mac, Option types
+  characters. Cmd+D runs Edit > Add Item (the status line, read from the
+  overlay, says so) and Ctrl+D adds nothing. The overlay doesn't carry the
+  menu's shortcut labels, so the Edit menu's ⌘D is in a screenshot
+  (web-mac-menu.png), not checked.
 - mac-clipboard: Cmd+A selects all, which typing replaces; Cmd+A, Cmd+C,
   End, Cmd+V doubles the field (with the browser's selectAll, copy and paste
   commands, see MAC_COMMANDS); Option+Left moves back a word, Cmd+Right to
-  the end of the line.
+  the end of the line; Ctrl+A goes to the line's start and Ctrl+E to its
+  end (Cocoa's bindings, where off a Mac Ctrl+A selects all).
+- mac-textarea: in a text area of two lines, Cmd+Up goes to the text's
+  start and Cmd+Down to its end; Ctrl+A and Ctrl+E to a line's ends; Ctrl+K
+  deletes to the line's end, and at its end joins the next line;
+  Cmd+Shift+Up selects back to the start.
 
 Screenshots go to OUT (default visual_output). Exits non-zero, printing
 ::error:: lines, when a check fails. Standard library only.
@@ -201,8 +212,11 @@ MOD_KEYS = {
 }
 NAMED = {
     "Tab": ("Tab", 9),
+    "Enter": ("Enter", 13),
     "ArrowLeft": ("ArrowLeft", 37),
     "ArrowRight": ("ArrowRight", 39),
+    "ArrowUp": ("ArrowUp", 38),
+    "ArrowDown": ("ArrowDown", 40),
     "Home": ("Home", 36),
     "End": ("End", 35),
 }
@@ -333,6 +347,15 @@ class Page:
         for ch in text:
             self.key(ch, *(["shift"] if ch.isupper() else []))
 
+    def modifier(self, name):
+        """The modifier key `name` (see MOD_KEYS) pressed and let go alone."""
+        key, code, vk = MOD_KEYS[name]
+        self.dt.call("Input.dispatchKeyEvent", type="rawKeyDown", key=key, code=code,
+                     windowsVirtualKeyCode=vk, modifiers=MOD_BITS[name], location=1)
+        self.dt.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=code,
+                     windowsVirtualKeyCode=vk, modifiers=0, location=1)
+        time.sleep(0.15)
+
     # What shows.
     def snap(self, name, out):
         """Keep the canvas's pixels as `name` (for ae/luma), and save the
@@ -403,6 +426,7 @@ HELPERS = """window.__wk = {
       orientation: e.getAttribute('aria-orientation'),
       now: Number(e.getAttribute('aria-valuenow')), max: Number(e.getAttribute('aria-valuemax')) }));
     if (q === 'textbox') return [...o.querySelectorAll('[role=textbox]')].map((e) => e.textContent);
+    if (q === 'menus') return o.querySelectorAll('[role=menu]').length;
     return null;
   },
 };"""
@@ -619,6 +643,41 @@ def altgr(page, out, c):
     c.check("altgr", field == "Clip@", f"End, AltGr+Q: {field!r}")
 
 
+def textarea_lines(page):
+    """examples/textarea, focused, holding "ab", a new line, "cd" (the caret
+    at the end); returns a reader of its text."""
+    page.open("textarea", (640, 320))
+    page.dt.eval("document.querySelector('canvas').focus()")
+    time.sleep(0.3)
+    page.key("Tab")
+    time.sleep(0.3)
+    page.type("ab")
+    page.key("Enter")
+    page.type("cd")
+    time.sleep(0.3)
+    return lambda: (page.overlay("textbox") or [None])[0]
+
+
+def textarea(page, out, c):
+    """Ctrl+Home and Ctrl+End: the text's ends, not the line's."""
+    area = textarea_lines(page)
+    c.check("textarea typed", area() == "ab\ncd", f"ab, Enter, cd: {area()!r}")
+    page.key("Home", "ctrl")
+    page.type("x")
+    time.sleep(0.3)
+    c.check("textarea ctrl-home", area() == "xab\ncd", f"Ctrl+Home, x: {area()!r}")
+    page.key("End", "ctrl")
+    page.type("y")
+    time.sleep(0.3)
+    c.check("textarea ctrl-end", area() == "xab\ncdy", f"Ctrl+End, y: {area()!r}")
+    page.key("ArrowLeft")
+    page.key("Home", "ctrl", "shift")
+    page.type("z")
+    time.sleep(0.3)
+    c.check("textarea ctrl-shift-home", area() == "zy", f"Left, Ctrl+Shift+Home, z: {area()!r}")
+    page.snap("web-textarea", out)
+
+
 def mac_rawkeys(page, out, c):
     """A Mac's browser: the menu's ⌘T is Cmd+T, which runs its command and
     never reaches the element; Ctrl+T, another key there, does."""
@@ -639,7 +698,29 @@ def mac_menus(page, out, c):
     def status():
         return next((t for t in page.overlay("text") or [] if " items, " in t), None)
 
+    def menus():
+        return page.overlay("menus")
+
+    # A lone Option: no mnemonics underlined, and the bar doesn't take the
+    # keyboard (were it to, Down would open File and Enter run its New).
     before = status()
+    page.snap("web-mac-bar", out)
+    page.modifier("alt")
+    time.sleep(0.3)
+    page.snap("web-mac-bar-option", out)
+    bar = page.ae("web-mac-bar", "web-mac-bar-option", [640, 30, 0, 0])
+    c.check("mac lone option", bar == 0, f"{bar} pixels of the menu bar changed after Option alone")
+    page.key("ArrowDown")
+    page.key("Enter")
+    time.sleep(0.3)
+    c.check("mac lone option keys", menus() == 0 and status() == before,
+            f"Option, Down, Enter: {menus()} menus open, status {before!r} -> {status()!r}")
+    # Option and a letter (sent as the letter; a Mac's layout types ƒ for
+    # Option+F) opens no menu.
+    page.key("f", "alt")
+    time.sleep(0.3)
+    c.check("mac option-f", menus() == 0, f"Option+F: {menus()} menus open")
+    page.key("Escape")
     page.key("d", "meta")
     time.sleep(0.3)
     after = status()
@@ -685,7 +766,54 @@ def mac_clipboard(page, out, c):
     page.type("Z")
     time.sleep(0.3)
     c.check("mac cmd-right", field() == "WClipClipZ", f"Cmd+Right, Z: {field()!r}")
+    # Cocoa's Control bindings: Ctrl+A to the line's start (off a Mac it
+    # selects all), Ctrl+E to its end.
+    page.key("a", "ctrl")
+    page.type("q")
+    time.sleep(0.3)
+    c.check("mac ctrl-a", field() == "qWClipClipZ", f"Ctrl+A, q: {field()!r}")
+    page.key("e", "ctrl")
+    page.type("j")
+    time.sleep(0.3)
+    c.check("mac ctrl-e", field() == "qWClipClipZj", f"Ctrl+E, j: {field()!r}")
     page.snap("web-mac-clip", out)
+
+
+def mac_textarea(page, out, c):
+    """examples/textarea in a Mac's browser: Cmd+Up and Cmd+Down to the
+    text's ends, Cocoa's Control bindings for a line's."""
+    area = textarea_lines(page)
+    c.check("mac textarea typed", area() == "ab\ncd", f"ab, Enter, cd: {area()!r}")
+    page.key("ArrowUp", "meta")
+    page.type("x")
+    time.sleep(0.3)
+    c.check("mac cmd-up", area() == "xab\ncd", f"Cmd+Up, x: {area()!r}")
+    page.key("ArrowDown", "meta")
+    page.type("y")
+    time.sleep(0.3)
+    c.check("mac cmd-down", area() == "xab\ncdy", f"Cmd+Down, y: {area()!r}")
+    page.key("a", "ctrl")
+    page.type("w")
+    page.key("e", "ctrl")
+    page.type("v")
+    time.sleep(0.3)
+    c.check("mac textarea ctrl-a-e", area() == "xab\nwcdyv", f"Ctrl+A, w, Ctrl+E, v: {area()!r}")
+    # Ctrl+K in "x|ab": deletes "ab", then (at the line's end) the line break.
+    page.key("ArrowUp", "meta")
+    page.key("ArrowRight")
+    page.key("k", "ctrl")
+    time.sleep(0.3)
+    c.check("mac ctrl-k", area() == "x\nwcdyv", f"Cmd+Up, Right, Ctrl+K: {area()!r}")
+    page.key("k", "ctrl")
+    time.sleep(0.3)
+    c.check("mac ctrl-k joins", area() == "xwcdyv", f"Ctrl+K at the line's end: {area()!r}")
+    page.key("ArrowDown", "meta")
+    page.key("ArrowLeft")
+    page.key("ArrowUp", "meta", "shift")
+    page.type("z")
+    time.sleep(0.3)
+    c.check("mac cmd-shift-up", area() == "zv", f"Cmd+Down, Left, Cmd+Shift+Up, z: {area()!r}")
+    page.snap("web-mac-textarea", out)
 
 
 TESTS = {
@@ -694,9 +822,11 @@ TESTS = {
     "rawkeys": rawkeys,
     "clipboard": clipboard,
     "altgr": altgr,
+    "textarea": textarea,
     "mac-rawkeys": mac_rawkeys,
     "mac-menus": mac_menus,
     "mac-clipboard": mac_clipboard,
+    "mac-textarea": mac_textarea,
 }
 
 
