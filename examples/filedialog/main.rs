@@ -99,3 +99,23 @@ fn in_window(mode: String) {
     app.run();
     println!("filedialog: event loop exited");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What CI checks the app printed and wrote rests on `report`.
+    #[test]
+    fn save_writes_the_file_and_open_and_none_do_not() {
+        let path = std::env::temp_dir().join(format!(
+            "stipple-filedialog-test-{}.txt",
+            std::process::id()
+        ));
+        assert!(report("save", Some(path.clone())));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAVED);
+        std::fs::remove_file(&path).unwrap();
+        assert!(report("open", Some(path.clone())));
+        assert!(!path.exists(), "open doesn't write");
+        assert!(!report("save", None));
+    }
+}
