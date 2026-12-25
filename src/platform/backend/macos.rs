@@ -2370,7 +2370,7 @@ where
                     let view_h = msg_rect(view, sel("bounds")).size.height;
                     // Every key and modifier change is a raw key first (see
                     // `keys`), after the input method had its look.
-                    let raw = match etype {
+                    let mut raw = match etype {
                         NS_KEY_DOWN | NS_KEY_UP | keys::NS_FLAGS_CHANGED => {
                             keys::raw_event(etype, ev)
                         }
@@ -2393,7 +2393,7 @@ where
                         // no text.
                         let mut used = false;
                         if route == text_input::Route::Typed
-                            && let Some(key) = raw.clone()
+                            && let Some(key) = raw.take()
                         {
                             let (u, flow) =
                                 crate::platform::key::deliver_raw(key, |e| handler(e, &*win));
