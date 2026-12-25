@@ -14,8 +14,9 @@
 //! `IndicPositionalCategory.txt`, which `intl` keeps, with its overrides),
 //! the syllables those of its Ragel machine
 //! (`hb-ot-shaper-indic-machine.rl`), each script's virama, reph and
-//! below-base forms its `indic_configs`. The features before the vowel
-//! signs are moved back apply to each syllable on its own.
+//! below-base forms its `indic_configs`. Each feature applies to each
+//! syllable on its own, as HarfBuzz applies them, but the ligatures on by
+//! default.
 
 use super::{FaceShaping, Glyph, Tables, substitute_glyphs};
 use intl::unicode::script::Script;
@@ -102,22 +103,26 @@ const BASIC: &[([u8; 4], u32)] = &[
     (*b"cjct", 0),
 ];
 
-/// The features applied together after the reph is put in its place: the
-/// presentation forms and the ligatures on by default, but `liga`, which
-/// HarfBuzz turns off for these scripts. The caller applies them, with the
-/// positioning.
-pub(super) const LAST: &[([u8; 4], u32)] = &[
+/// The presentation forms, applied together after the reph is put in its
+/// place, each syllable on its own, as HarfBuzz applies them: a halant
+/// form of a consonant takes no VIRAMA of the next syllable, over a vowel
+/// sign its lookup steps over.
+const PRESENTATION: &[([u8; 4], u32)] = &[
     (*b"init", INIT),
     (*b"pres", 0),
     (*b"abvs", 0),
     (*b"blws", 0),
     (*b"psts", 0),
     (*b"haln", 0),
-    (*b"rlig", 0),
-    (*b"calt", 0),
-    (*b"clig", 0),
-    (*b"rclt", 0),
 ];
+
+/// The ligatures on by default, but `liga`, which HarfBuzz turns off for
+/// these scripts, applied to the whole run after the presentation forms
+/// (HarfBuzz applies both at once, a lookup at a time in the font's order,
+/// which in Noto's fonts but a few lookups gives the same). The caller
+/// applies them, with the positioning.
+pub(super) const LAST: &[([u8; 4], u32)] =
+    &[(*b"rlig", 0), (*b"calt", 0), (*b"clig", 0), (*b"rclt", 0)];
 
 /// Whether `script` is shaped here.
 pub(super) fn shapes(script: Script) -> bool {
@@ -571,7 +576,10 @@ pub(super) fn shape(
         glyphs = stage(glyphs, std::slice::from_ref(feature));
     }
     for_each_syllable(&mut glyphs, |syllable| final_reordering(syllable, &plan));
-    glyphs
+    match PRESENTATION.iter().any(|(f, _)| has(f)) {
+        true => each_syllable(font, &glyphs, tag, PRESENTATION),
+        false => glyphs,
+    }
 }
 
 /// `glyphs` after the lookups of `features` (see [`substitute_glyphs`]),
@@ -579,17 +587,29 @@ pub(super) fn shape(
 /// per syllable (`F_PER_SYLLABLE`: the Indic and Khmer shapers' `locl`,
 /// `ccmp` and positional features): a ligature takes no glyph of another
 /// syllable, so a VIRAMA that ends one and the RA that starts the next
-/// form no RA below. Over the whole run at once where no ligature does
-/// (a lookup at a time over each syllable costs half again as much).
+/// form no RA below. Over the whole run at once where no glyph of a
+/// syllable is gone but after a ligature of its own (see
+/// [`super::substitute_glyphs_in`]): one stage over each syllable costs
+/// half again as much.
 pub(super) fn substitute_syllables(
     font: &oxideav_ttf::Font<'_>,
     glyphs: &[Glyph],
     script: [u8; 4],
     features: &[([u8; 4], u32)],
 ) -> Vec<Glyph> {
-    if let Some(out) = super::substitute_glyphs_in(font, glyphs, script, features, true) {
-        return out;
+    match super::substitute_glyphs_in(font, glyphs, script, features, true) {
+        Some(out) => out,
+        None => each_syllable(font, glyphs, script, features),
     }
+}
+
+/// `glyphs` after the lookups of `features`, each syllable on its own.
+fn each_syllable(
+    font: &oxideav_ttf::Font<'_>,
+    glyphs: &[Glyph],
+    script: [u8; 4],
+    features: &[([u8; 4], u32)],
+) -> Vec<Glyph> {
     let mut out = Vec::with_capacity(glyphs.len());
     for syllable in glyphs.chunk_by(|a, b| a.syllable == b.syllable) {
         out.extend(substitute_glyphs(font, syllable, script, features));

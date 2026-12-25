@@ -2489,8 +2489,8 @@ fn substitute_glyphs(
     substitute_glyphs_in(font, glyphs, script, features, false).unwrap_or_default()
 }
 
-/// [`substitute_glyphs`]; with `within`, `None` where a ligature took
-/// glyphs of two syllables.
+/// [`substitute_glyphs`]; with `within`, `None` where a ligature may have
+/// taken glyphs of two syllables.
 fn substitute_glyphs_in(
     font: &oxideav_ttf::Font<'_>,
     glyphs: &[Glyph],
@@ -2531,11 +2531,29 @@ fn substitute_glyphs_in(
         for s in &shaped {
             kept[s.cluster as usize] = true;
         }
-        for gone in (0..glyphs.len()).filter(|&i| !kept[i]) {
-            if let Some(j) = shaped.iter().rposition(|s| (s.cluster as usize) < gone) {
-                if within && out[j].syllable != glyphs[gone].syllable {
+        if within {
+            // A glyph gone from a syllable was taken by a ligature of its
+            // own syllable only where one begins before it there: the
+            // lookup may have stepped over the glyphs between (marks, other
+            // ligatures).
+            let mut ligature = vec![false; glyphs.len()];
+            for s in &shaped {
+                let at = s.cluster as usize;
+                ligature[at] |= s.glyph_id != glyphs[at].gid;
+            }
+            let mut begun = false;
+            for i in 0..glyphs.len() {
+                if i == 0 || glyphs[i].syllable != glyphs[i - 1].syllable {
+                    begun = false;
+                }
+                if !kept[i] && !begun {
                     return None;
                 }
+                begun |= ligature[i];
+            }
+        }
+        for gone in (0..glyphs.len()).filter(|&i| !kept[i]) {
+            if let Some(j) = shaped.iter().rposition(|s| (s.cluster as usize) < gone) {
                 out[j].ligated = true;
             }
         }
