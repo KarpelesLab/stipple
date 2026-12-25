@@ -6,7 +6,7 @@
 use super::marshal::{Args, Body, Value};
 use super::text::{self, Which};
 use super::{
-    Bridge, NULL_PATH, ROOT_PATH, Reply, SCROLL_PANE, Win, clickable, editable, focusable,
+    Action, Bridge, NULL_PATH, ROOT_PATH, Reply, SCROLL_PANE, Win, clickable, editable, focusable,
     node_path, node_role, parse_path, text_role,
 };
 use crate::platform::Event;
@@ -187,13 +187,14 @@ impl Node<'_> {
     }
 
     /// What action `i` does.
-    fn do_action(&self, i: i32) -> Option<Vec<Event>> {
+    fn do_action(&self, i: i32) -> Option<Action> {
         let (name, _) = self.actions().get(usize::try_from(i).ok()?)?;
+        let page = |forward| self.node.scroll_page_events(forward).unwrap_or_default();
         match *name {
             "click" => Some(self.click()),
             // At an end there's nothing to do, which still succeeds.
-            "scroll forward" => Some(self.node.scroll_page_events(true).unwrap_or_default()),
-            "scroll backward" => Some(self.node.scroll_page_events(false).unwrap_or_default()),
+            "scroll forward" => Some(page(true).into()),
+            "scroll backward" => Some(page(false).into()),
             _ => None,
         }
     }
@@ -298,15 +299,12 @@ impl Node<'_> {
         set
     }
 
-    /// The pointer events of a click at the node's middle.
-    /// Brought into view first, in the scroll containers around it, so
-    /// the click lands on it (see `access::reveal`).
-    fn click(&self) -> Vec<Event> {
-        self.win
-            .root
-            .as_deref()
-            .and_then(|root| root.activate_events(&self.chain))
-            .unwrap_or_else(|| self.node.click_events())
+    /// A click at the node's middle, brought into view first, in the
+    /// scroll containers around it, so the click lands on it (see
+    /// `access::reveal`): where, the UI thread works out as it takes it
+    /// (see `take_actions`).
+    fn click(&self) -> Action {
+        Action::Press(self.chain.clone())
     }
 
     /// The caret as a character offset, where the tree says.
@@ -631,9 +629,9 @@ fn app(b: &Bridge, m: &Message) -> Reply {
     }
 }
 
-/// The answer to a call on a window's node, and the events it has the UI
-/// thread deliver (an action).
-fn node(b: &Bridge, n: &Node, m: &Message) -> (Reply, Option<Vec<Event>>) {
+/// The answer to a call on a window's node, and what it has the UI thread
+/// deliver (an action).
+fn node(b: &Bridge, n: &Node, m: &Message) -> (Reply, Option<Action>) {
     let bus = b.bus.as_str();
     let mut args = Args::new(&m.body);
     let reply = match (m.interface.as_str(), m.member.as_str()) {
@@ -644,7 +642,7 @@ fn node(b: &Bridge, n: &Node, m: &Message) -> (Reply, Option<Vec<Event>>) {
                 return (Reply::Error(UNKNOWN_PROPERTY), None);
             }
             return match args.variant_f64().and_then(|v| n.set_value(v)) {
-                Some(events) => (Reply::Return("", Vec::new()), Some(events)),
+                Some(events) => (Reply::Return("", Vec::new()), Some(events.into())),
                 None => (Reply::Error(INVALID_ARGS), None),
             };
         }
@@ -795,9 +793,13 @@ fn node(b: &Bridge, n: &Node, m: &Message) -> (Reply, Option<Vec<Event>>) {
                 _ => Reply::Error(UNKNOWN_METHOD),
             }
         }
-        (TEXT, member) if text_role(n.role()) => return text_call(n, member, &mut args),
+        (TEXT, member) if text_role(n.role()) => {
+            let (reply, events) = text_call(n, member, &mut args);
+            return (reply, events.map(Action::Events));
+        }
         (EDITABLE_TEXT, member) if editable(n.role()) => {
-            return editable_call(n, member, &mut args);
+            let (reply, events) = editable_call(n, member, &mut args);
+            return (reply, events.map(Action::Events));
         }
         (TABLE, member) if table::is_table(n.node) => table::table_call(bus, n, member, &mut args),
         (TABLE_CELL, member) if table::is_cell(n.node) => table::cell_call(bus, n, member),
@@ -888,7 +890,7 @@ fn relations(n: &Node) -> Vec<(u32, Vec<Vec<usize>>)> {
     .collect()
 }
 
-fn component(bus: &str, n: &Node, member: &str, args: &mut Args) -> (Reply, Option<Vec<Event>>) {
+fn component(bus: &str, n: &Node, member: &str, args: &mut Args) -> (Reply, Option<Action>) {
     let reply = match member {
         "GetExtents" => {
             let (x, y, w, h) = n.extents(args.u32().unwrap_or(COORD_SCREEN));
@@ -973,7 +975,7 @@ fn component(bus: &str, n: &Node, member: &str, args: &mut Args) -> (Reply, Opti
                 ret("b", |r| {
                     r.bool(inside);
                 }),
-                events,
+                events.map(Action::Events),
             );
         }
         "SetExtents" | "SetPosition" | "SetSize" => ret("b", |r| {

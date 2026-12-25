@@ -24,7 +24,9 @@
 //! from the path. Nodes answer `Accessible`, `Component` (extents in screen,
 //! window and parent coordinates, hit testing), `Action` (a click at the
 //! node's middle, handed to the UI thread through the loop's wake and
-//! delivered as pointer events, as UIA's Invoke does on Windows), `Text` and
+//! delivered as pointer events, as UIA's Invoke does on Windows; where the
+//! node is, the UI thread works out as it takes the click, from the frame
+//! on screen then: see `take_actions`), `Text` and
 //! `EditableText` (text fields, with their caret and selection, which a
 //! screen reader can move, delivered as
 //! [`Ime::SetSelection`](crate::platform::Ime::SetSelection)), and `Value`
@@ -95,9 +97,26 @@ struct Bridge {
     /// The id the registry gave the application.
     app_id: i32,
     windows: Vec<Win>,
-    /// Pointer and input-method events for the UI thread to deliver to a
-    /// window (an action a screen reader asked for).
-    actions: Vec<(u64, Vec<Event>)>,
+    /// What the UI thread is to deliver to a window: the actions a screen
+    /// reader asked for.
+    actions: Vec<(u64, Action)>,
+}
+
+/// An action a screen reader asked of a window, for the UI thread.
+#[derive(Clone, Debug, PartialEq)]
+enum Action {
+    /// These pointer and input-method events.
+    Events(Vec<Event>),
+    /// A press of the node at this chain (a click, or a focus a click
+    /// gives): its events are worked out as the UI thread takes it, from
+    /// the window's tree then, the frame on screen (see [`take_actions`]).
+    Press(Vec<usize>),
+}
+
+impl From<Vec<Event>> for Action {
+    fn from(events: Vec<Event>) -> Self {
+        Action::Events(events)
+    }
 }
 
 impl Bridge {
@@ -398,22 +417,44 @@ pub(crate) fn closed(id: WindowId) {
     send(signal.as_slice());
 }
 
-/// The events a screen reader's actions left for window `id`.
+/// The events a screen reader's actions left for window `id`, on the UI
+/// thread. A press is worked out now, from the tree the window last handed
+/// over (the frame on screen), not from the one the bus thread had when the
+/// call came in: the UI thread may have drawn a frame since, and a list an
+/// animation moves would be pressed where the node was. Nothing when the
+/// tree no longer has the node.
 fn take_actions(id: u64) -> Vec<Event> {
-    let mut b = lock();
-    if b.actions.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    b.actions.retain_mut(|(w, events)| {
-        if *w == id {
-            out.append(events);
-            false
-        } else {
-            true
+    lock().take_actions(id)
+}
+
+impl Bridge {
+    /// See [`take_actions`].
+    fn take_actions(&mut self, id: u64) -> Vec<Event> {
+        if self.actions.is_empty() {
+            return Vec::new();
         }
-    });
-    out
+        let root = self
+            .windows
+            .iter()
+            .find(|w| w.id == id)
+            .and_then(|w| w.root.clone());
+        let mut out = Vec::new();
+        self.actions.retain_mut(|(w, action)| {
+            if *w != id {
+                return true;
+            }
+            match action {
+                Action::Events(events) => out.append(events),
+                Action::Press(chain) => out.extend(
+                    root.as_deref()
+                        .and_then(|root| root.activate_events(chain))
+                        .unwrap_or_default(),
+                ),
+            }
+            false
+        });
+        out
+    }
 }
 
 /// Wrap the event loop's handler: a window's activation reaches the bridge,

@@ -26,6 +26,15 @@ fn tree() -> A11yNode {
     }
 }
 
+/// The events of an action that is them (not a press, which the UI thread
+/// works out as it takes it).
+fn events(action: Action) -> Vec<Event> {
+    match action {
+        Action::Events(events) => events,
+        other => panic!("not events: {other:?}"),
+    }
+}
+
 fn bridge() -> Bridge {
     let mut b = Bridge::new();
     b.bus = ":1.7".into();
@@ -347,26 +356,51 @@ fn an_action_clicks_the_middle_of_the_node_on_the_ui_thread() {
         "b",
     );
     assert_eq!(read_u32(&r, &mut 0).unwrap(), 1);
-    assert_eq!(b.actions.len(), 1);
-    let (win, events) = &b.actions[0];
-    assert_eq!(*win, 0x42);
-    let at = Point::new(50.0, 95.0);
-    assert_eq!(
-        events,
-        &vec![
+    // A press of the node, worked out as the UI thread takes it.
+    assert_eq!(b.actions, vec![(0x42, Action::Press(vec![2, 0]))]);
+    let click = |at| {
+        vec![
             Event::PointerMoved { position: at },
             Event::PointerButton {
                 button: PointerButton::Left,
                 state: ButtonState::Pressed,
-                position: at
+                position: at,
             },
             Event::PointerButton {
                 button: PointerButton::Left,
                 state: ButtonState::Released,
-                position: at
+                position: at,
             },
         ]
+    };
+    assert_eq!(b.take_actions(0x42), click(Point::new(50.0, 95.0)));
+    assert!(b.actions.is_empty());
+    // Where the node is when the UI thread takes it: a frame drawn since the
+    // call moved the button down 40 px.
+    let mut body = Body::new();
+    body.i32(0);
+    ok(
+        call(&mut b, &button, "org.a11y.atspi.Action", "DoAction", body),
+        "b",
     );
+    let mut moved = tree();
+    moved.children[2].children[0].bounds.1 += 40.0;
+    b.win_mut(0x42).root = Some(Arc::new(moved));
+    assert_eq!(b.take_actions(0x42), click(Point::new(50.0, 135.0)));
+    // A tree without the node any more: nothing is pressed.
+    ok(
+        call(&mut b, &button, "org.a11y.atspi.Action", "DoAction", {
+            let mut body = Body::new();
+            body.i32(0);
+            body
+        }),
+        "b",
+    );
+    let mut gone = tree();
+    gone.children[2].children.clear();
+    b.win_mut(0x42).root = Some(Arc::new(gone));
+    assert_eq!(b.take_actions(0x42), Vec::new());
+    b.win_mut(0x42).root = Some(Arc::new(tree()));
     // A label has no action.
     let mut body = Body::new();
     body.i32(0);
@@ -430,7 +464,7 @@ fn text_and_editable_text() {
     assert_eq!(read_u32(&r, &mut 0).unwrap(), 1);
     assert_eq!(
         b.actions[0].1,
-        vec![
+        Action::Events(vec![
             Event::Ime(Ime::SetSelection {
                 anchor: 0,
                 caret: 0
@@ -440,7 +474,7 @@ fn text_and_editable_text() {
                 after: 1 << 30
             }),
             Event::Ime(Ime::Commit("heyi".into())),
-        ]
+        ])
     );
 }
 
@@ -511,8 +545,12 @@ fn actions_reach_the_window_on_a_wake() {
     let click = Event::PointerMoved {
         position: Point::new(1.0, 2.0),
     };
-    lock().actions.push((id, vec![click.clone()]));
-    lock().actions.push((id ^ 1, vec![Event::PointerLeft]));
+    lock()
+        .actions
+        .push((id, Action::Events(vec![click.clone()])));
+    lock()
+        .actions
+        .push((id ^ 1, Action::Events(vec![Event::PointerLeft])));
     let mut seen = Vec::new();
     let mut handler = wrap(|e: Event, _w: &dyn Window| {
         seen.push(e);
@@ -592,12 +630,13 @@ fn caret_and_selection_read_and_set() {
     let mut body = Body::new();
     body.i32(0).i32(1).i32(4);
     assert!(boolean(text_call(&mut b, &field, "SetSelection", body)));
-    let (win, events) = b.actions.pop().unwrap();
+    let (win, action) = b.actions.pop().unwrap();
+    let selecting = events(action);
     assert_eq!(win, 9);
-    assert_eq!(events.len(), 4);
-    assert!(matches!(events[0], Event::PointerMoved { .. }));
+    assert_eq!(selecting.len(), 4);
+    assert!(matches!(selecting[0], Event::PointerMoved { .. }));
     assert_eq!(
-        events[3],
+        selecting[3],
         Event::Ime(Ime::SetSelection {
             anchor: 1,
             caret: 5
@@ -608,7 +647,7 @@ fn caret_and_selection_read_and_set() {
     body.i32(5);
     assert!(boolean(text_call(&mut b, &field, "SetCaretOffset", body)));
     assert_eq!(
-        b.actions.pop().unwrap().1.last(),
+        events(b.actions.pop().unwrap().1).last(),
         Some(&Event::Ime(Ime::SetSelection {
             anchor: 6,
             caret: 6
@@ -619,7 +658,7 @@ fn caret_and_selection_read_and_set() {
     body.i32(0);
     assert!(boolean(text_call(&mut b, &field, "RemoveSelection", body)));
     assert_eq!(
-        b.actions.pop().unwrap().1.last(),
+        events(b.actions.pop().unwrap().1).last(),
         Some(&Event::Ime(Ime::SetSelection {
             anchor: 3,
             caret: 3
@@ -652,7 +691,7 @@ fn a_focused_field_selects_without_a_click() {
     body.i32(0).i32(5);
     assert!(boolean(text_call(&mut b, &field, "AddSelection", body)));
     assert_eq!(
-        b.actions.pop().unwrap().1,
+        events(b.actions.pop().unwrap().1),
         vec![Event::Ime(Ime::SetSelection {
             anchor: 0,
             caret: 6
@@ -778,7 +817,7 @@ fn scroller() -> Bridge {
 
 /// The wheel delta of the last action's events.
 fn last_wheel(b: &mut Bridge) -> (f64, f64) {
-    match b.actions.pop().and_then(|(_, e)| e.last().cloned()) {
+    match b.actions.pop().and_then(|(_, a)| events(a).last().cloned()) {
         Some(Event::Scroll { delta }) => (delta.dx, delta.dy),
         other => panic!("no wheel: {other:?}"),
     }
@@ -1137,10 +1176,11 @@ fn a_slider_is_a_settable_value_and_a_progress_bar_a_read_one() {
         call(b, path, "org.freedesktop.DBus.Properties", "Set", body)
     };
     ok(set(&mut b, &slider, 0.25), "");
-    let (_, events) = b.actions.pop().expect("events for the window");
-    assert_eq!(events.len(), 4);
+    let (_, action) = b.actions.pop().expect("events for the window");
+    let pressing = events(action);
+    assert_eq!(pressing.len(), 4);
     assert!(matches!(
-        events[3],
+        pressing[3],
         Event::PointerButton { position, state: ButtonState::Released, .. }
             if position == Point::new(50.0, 10.0)
     ));
