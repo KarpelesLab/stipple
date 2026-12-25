@@ -8381,6 +8381,34 @@ jobs:
             exit 1
           fi
 
+      # The wheel and modified keys under the same compositor, through its
+      # own way in for a remote desktop (neither offers the wlroots virtual
+      # pointer and keyboard sway's step uses): Mutter's
+      # org.gnome.Mutter.RemoteDesktop session, KWin's libei socket from
+      # org.kde.KWin.EIS.RemoteDesktop (its eis plugin is packaged in
+      # kwin-common, which kwin-wayland doesn't pull in: installed, and
+      # loaded into the running KWin through its Plugins interface). Into
+      # pointerdemo (notches as lines; a finger's pixels, in phases on
+      # Mutter: KWin passes on no scroll source; the devices removed and
+      # made again), rawkeys (Shift+Tab, Ctrl+Shift+T with their physical
+      # keys, the menu's Ctrl+T) and clipboarddemo (Shift+Left, Shift+Home,
+      # Ctrl+A), checked by their logs. See
+      # .github/scripts/wheel-keys-desktop.sh. Required since it passed on
+      # the runner under both (probe runs 51845922899 and 51846430693, the
+      # latter this job as it is here).
+      - name: The wheel and modified keys (Wayland, ${{ matrix.compositor }}; remote-desktop input)
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get install -y python3-gi libei1
+          if [ "${{ matrix.compositor }}" = kwin ]; then
+            sudo apt-get install -y kwin-common
+            gdbus call --session --dest org.kde.KWin --object-path /Plugins \
+              --method org.kde.KWin.Plugins.LoadPlugin eis
+          fi
+          cargo build --release --example pointerdemo --example rawkeys --example clipboarddemo
+          OUT_DIR=visual_output/wheel-keys timeout 300 \
+            bash .github/scripts/wheel-keys-desktop.sh ${{ matrix.compositor }} target/release/examples
+
       - name: Stop ${{ matrix.compositor }}
         if: always()
         run: |
