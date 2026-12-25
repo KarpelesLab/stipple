@@ -15,6 +15,7 @@ Direct3D 11 samples.
 cargo run --example videoplayer --features video
 cargo run --example videoplayer --features video,audio      # with the clip's sound
 cargo run --example videoplayer --features video -- clip.mp4
+cargo run --example videoplayer --release --features video,audio,h264,hevc,av1 -- clip.mp4
 ```
 
 <!-- live: videoplayer -->
@@ -88,18 +89,27 @@ a video with a track this build decodes opens `Audio::shared()` and plays.
 | Audio codec | `video` | `video` and `audio` | Containers run |
 |---|---|---|---|
 | PCM (16-bit run; 8 to 32-bit integers and floats are read too) | ✅ | ✅ | Matroska, MP4 |
+| AAC: AAC-LC, HE-AAC (SBR), HE-AAC v2 (SBR and PS) | silent | ✅ | Matroska, MP4, fragmented MP4 |
 | Opus | silent | ✅ | Matroska, MP4 |
 | Vorbis | silent | ✅ | Matroska |
 | MP3 | silent | ✅ | Matroska, MP4 |
 | FLAC | silent | ✅ | Matroska, MP4 |
-| AAC, AC-3 and the rest | silent | silent | |
+| AC-3 and the rest | silent | silent | |
 | Web | whatever the browser plays | | |
 
-The compressed codecs are the `audio` feature's oxideav decoders; PCM is
-read here. Mono and stereo play as they are; of more channels, the first
-two. A track that can't be decoded doesn't stop the video: it plays
-silently, and `Video::sound()` says why (`VideoSound::Silent { reason }`;
-`Plays { codec }` when it plays, `None` without a track).
+The compressed codecs are the `audio` feature's oxideav decoders
+(`oxideav-aac` 0.2 takes the bare access units MP4 and Matroska carry, its
+configuration from the track's `AudioSpecificConfig`); PCM is read here.
+Mono and stereo play as they are; of more channels, the first two. The
+rate and the channels are the decoder's, from the first frame it decodes
+when the track opens, not the container's: HE-AAC comes out at twice its
+core's rate, and HE-AAC v2 in stereo from a mono core, which is all an
+implicitly signalled file says. AAC's priming (the encoder's first frame,
+which an MP4 edit list or Matroska puts before zero) is cut, so the sound
+starts with the picture. A track that can't be decoded doesn't stop the
+video: it plays silently, and `Video::sound()` says why
+(`VideoSound::Silent { reason }`; `Plays { codec }` when it plays, `None`
+without a track).
 
 - `Video::set_volume(v)` (linear, 1 as recorded) and `set_muted(bool)`
   (and `VideoOptions::muted`) turn it down or off.
@@ -136,7 +146,8 @@ emulator; none has been checked by ear). So:
 
 A debug build decodes Opus only a few times faster than it plays (see
 [audio.md](audio.md#formats)); a track that underruns holds the picture
-with it.
+with it. The same goes for the software video decoders: build an app that
+plays H.264, HEVC or AV1 in software in release.
 
 ### Closing
 
@@ -188,35 +199,78 @@ does.
 | | Containers | Codecs | Decoder | Frames |
 |---|---|---|---|---|
 | macOS, iOS | MP4, Matroska | H.264, HEVC | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s: drawn by Metal without a copy, locked and converted by the software renderer |
-| | | MPEG-1/2 | oxideav (software) | RGBA pixels, uploaded |
-| Linux | MP4, Matroska | H.264 | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12), converted, uploaded |
-| | | MPEG-1/2 | oxideav (software) | RGBA pixels, uploaded |
+| Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12; P010 taken to 8 bits), converted, uploaded |
 | Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once, converted, uploaded |
-| | | MPEG-1/2 | oxideav (software) | RGBA pixels, uploaded |
 | Android | MP4, Matroska | H.264, HEVC | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer`, sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes read once, converted, uploaded |
-| | | MPEG-1/2 | oxideav (software) | RGBA pixels, uploaded |
+| all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream, and for everything with `hardware(false)` | RGBA pixels (converted from 8 to 12-bit 4:2:0, 4:2:2 or 4:4:4), uploaded |
 | Web | what the browser plays | what the browser plays | the browser, in a `<video>` | the `<video>` itself: imported each frame by WebGPU (`importExternalTexture`), handed to WebGL2's `texImage2D`, drawn into a 2D canvas and read back by the software renderer |
 
 Natively everything needs the **`video` feature**: oxideav's MP4 and
 Matroska demuxers (`oxideav-mp4`, `oxideav-mkv`), its pure-Rust MPEG-1/2
 decoder (`oxideav-mpeg12video`) and, on Linux, its VA-API bridge
-(`oxideav-vaapi`, only its H.264 front end and the run-time libva loader).
-VideoToolbox, Media Foundation (`mfplat.dll`, `d3d11.dll`) and `MediaCodec`
-(`libmediandk.so`) are reached directly, loaded at run time like the
-camera's AVFoundation and Camera2. Without the feature, `Video::open` says `Unsupported`
-everywhere but the web, which needs nothing.
+(`oxideav-vaapi`: its H.264, HEVC and AV1 front ends and the run-time libva
+loader). VideoToolbox, Media Foundation (`mfplat.dll`, `d3d11.dll`) and
+`MediaCodec` (`libmediandk.so`) are reached directly, loaded at run time
+like the camera's AVFoundation and Camera2. Without the feature,
+`Video::open` says `Unsupported` everywhere but the web, which needs
+nothing.
+
+### Software decoding
+
+The **`h264`**, **`hevc`** and **`av1`** features (each implies `video`)
+add oxideav's pure-Rust decoders for those codecs: `oxideav-h264` (every
+profile from Baseline to High 4:4:4, 8 to 14 bits), `oxideav-h265` (Main,
+Main 10 and the range extensions) and `oxideav-av1` (its decoder half: 8,
+10 and 12 bits, film grain). They are features of their own because each
+is a large crate to compile; an app that only needs what the platforms
+decode in hardware leaves them out. With one:
+
+```sh
+cargo add stipple --features video,h264,hevc,av1
+```
+
+- `make_decoder` tries the platform's decoder first (with
+  `VideoOptions::hardware`, the default) and takes the software one when
+  there's none for the codec (AV1 on macOS, Windows and Android; anything
+  on a Linux machine without VA-API, in a VM, in a static fullrust build),
+  when it can't be opened (no device, a busy driver) or when it refuses the
+  stream's profile at the start. `hardware(false)` goes straight to
+  software. Without the feature, such a stream is `VideoError::Unsupported`,
+  saying which feature would play it. `Video::decoder()` says
+  `"software"`.
+- Each decoder gets a thread budget (`ExecutionContext`) of the machine's
+  cores, at most 8: H.264 decodes several frames at once, HEVC and AV1
+  split a picture across threads. One thread isn't enough for 1080p AV1:
+  oxideav's own CLI, on a 64-thread x86-64 machine (not measured here),
+  decoded 1080p AV1 at 26 frames a second on one thread and 113 on all,
+  1080p HEVC at 45 and 177. The CI job under [Checking it](#checking-it)
+  prints how fast its runner goes.
+- Frames come out in presentation order with their packet's time, and the
+  decoder describes them (`Decoder::output_params`): the visible size, the
+  layout and the color signal, where a new sequence changes them. They are
+  converted to RGBA on the player's thread (fixed point, a row at a time:
+  the plane layouts above directly, anything else through oxideav's pixel
+  conversion) and handed over as pixels, which the renderers upload: there
+  is no zero-copy path for a software decoder's frames.
 
 Not yet:
 
-- **AAC sound.** The usual audio codec of an MP4 has no decoder here, so
-  such a file plays silently. `oxideav-aac` (not a dependency yet) would
-  go where the other audio decoders do: tried, its 0.1.7 decodes an AAC-LC
-  track from Matroska and from MP4 once each packet is given an ADTS
-  header made from the track's `AudioSpecificConfig` (its decoder takes
-  ADTS or LOAS, the containers hold bare access units). Without it, the
-  platforms' decoders (AudioToolbox, Media Foundation's AAC transform,
-  `MediaCodec`'s `audio/mp4a-latm`) could be driven as the video ones are,
-  which leaves Linux without one.
+- **A decoder that refuses the stream after it started.** The fallback to
+  software is decided when the video opens: a platform decoder that takes
+  the stream's configuration and then fails on its pictures fails the
+  video, rather than handing it to the software decoder.
+- **AV1 on the platforms' decoders.** VideoToolbox (Apple's M3 and later),
+  Media Foundation (with the AV1 Video Extension) and `MediaCodec`
+  (`video/av01`) decode AV1 on hardware that has it, but Stipple doesn't
+  drive them for it yet: AV1 plays there in software, with the `av1`
+  feature. VP9 (which `oxideav-vaapi` has a front end for too) and VVC
+  don't play at all.
+- **VA-API's HEVC and AV1, run.** Their front ends are wired as H.264's
+  is, and fall back to software where the driver refuses the stream, but
+  they have been compile-checked only (CI's runners have no VA-API).
+- **HDR.** A 10-bit stream's samples are taken to 8 bits and converted
+  with its matrix (BT.2020 included), without tone mapping: PQ and HLG
+  pictures look flat.
 - **The output's latency, checked.** What the outputs say is subtracted
   as it is. Nobody has compared it with what is heard (ears, or a
   loopback), on any platform, and Core Audio's and WASAPI's have never
@@ -228,11 +282,6 @@ Not yet:
   longer (about 0.17 s on the Android emulator, whose output is that far
   behind; a few tens of milliseconds through ALSA).
 - **A choice of audio track, a playback rate, more than two channels.**
-- **H.264 and HEVC in software.** oxideav has no working H.264 decoder yet
-  (its VP8, VP9, AV1 and Theora decoders are scaffolds too), so without the
-  platform's decoder (a Linux machine without VA-API, a Windows without
-  Media Foundation, or `VideoOptions::hardware(false)`) only MPEG-1/2
-  plays. HEVC on Linux would need the bridge's HEVC front end.
 - **Windows without a copy.** A DXVA picture is copied once on the GPU into
   a texture of its own (the decoder's are an array it reuses, not shared),
   and a software-decoded one uploaded; a pool of shared textures opened
@@ -253,8 +302,7 @@ Not yet:
 
 Candidates looked at and left out: `oxideav-videotoolbox` decodes through
 the same VideoToolbox API but copies each `CVPixelBuffer` into its own
-planes, which is the copy this module avoids; `oxideav-h264`'s software
-decoder doesn't decode yet.
+planes, which is the copy this module avoids.
 
 ## Media Foundation and MediaCodec
 
@@ -300,6 +348,16 @@ and a seek flushes them.
 
 ## VA-API
 
+- **H.264, HEVC and AV1.** H.264 (the front end that has run, below),
+  HEVC Main and Main 10 (`hvcC`'s parameter sets fed first; a picture is
+  finished when the next one starts, and takes the time of the packet that
+  brought it) and AV1 profile 0 at 8 and 10 bits (a temporal unit a packet,
+  showing at most one frame; the sequence header from the `av1C` record).
+  10-bit pictures are read as P010 and taken to 8 bits. A stream the
+  bridge or the driver won't take (another profile, a size above the
+  driver's, no such decoder on the GPU) goes to software where the
+  feature is there. After a seek HEVC is given an end of sequence, so the
+  IRAP picture it lands on starts afresh with its RASL pictures skipped.
 - **One display per video.** The decoder opens a display on the first
   render node libva initializes on (`vaInitialize`), makes a context and
   its surfaces for the stream, and keeps them until the video is closed.
@@ -343,12 +401,16 @@ and a seek flushes them.
 Video is limited range YUV. VideoToolbox's frames carry their matrix (a
 `CVPixelBuffer` attachment): BT.709 for HD, else BT.601, and the image says
 so (`ExternalImage::color_space`), which every converter (Metal's shader,
-the CPU) uses. Software-decoded frames are taken as BT.601 up to 576 lines
-and BT.709 above, as MPEG-2 streams nearly always are.
+the CPU) uses. Software-decoded frames are converted by the matrix and
+range their bitstream signals (H.264's and HEVC's VUI, AV1's sequence
+header; else the container's `colr` or `Colour`): BT.601, BT.709, BT.2020,
+SMPTE 240M, FCC, or G, B, R as they are. Where nothing says, they are taken
+as BT.601 up to 576 lines and BT.709 above, as MPEG-2 streams nearly always
+are; so are VA-API's pictures.
 
 ## Checking it
 
-`src/video/tests.rs` plays two clips committed beside it, a second each at
+`src/video/tests.rs` plays clips committed beside it, a second each at
 10 frames per second, 160×120, red and blue halves for half a second, then
 lime and yellow (the sound's tests follow):
 
@@ -365,14 +427,21 @@ lime and yellow (the sound's tests follow):
 - Elsewhere the H.264 clip plays through the platform's decoder (VA-API,
   Media Foundation, `MediaCodec`): every frame in presentation order at its
   time with the right colors, seeking (to a frame, between two, past the
-  end), and a `Video` played to its last frame; with `hardware(false)`
-  it's always `Unsupported`. A decoder that can't be opened (there's
-  none; the driver won't start one just now) says `Unsupported` and the
-  test skips, at the start or at a seek that has to open it again; a
-  decoder that opens and gives a wrong frame, a wrong time or any other
-  error fails. With `STIPPLE_REQUIRE_VIDEO` set it must open (CI's
-  Windows and Android runs; CI's Linux runners have no VA-API, so there
-  these tests skip).
+  end), and a `Video` played to its last frame. A decoder that can't be
+  opened (there's none; the driver won't start one just now) says
+  `Unsupported` and the test skips, at the start or at a seek that has to
+  open it again (and so does one where the software decoder took the
+  clip instead); a decoder that opens and gives a wrong frame, a wrong
+  time or any other error fails. With `STIPPLE_REQUIRE_VIDEO` set it must
+  open (CI's Windows and Android runs; CI's Linux runners have no VA-API,
+  so there these tests skip).
+- In software, with the `h264`, `hevc` and `av1` features: the H.264 clip,
+  `bars-hevc.mp4` (x265, Main with B-frames, `hvc1`) and `bars-av1.mp4`
+  (SVT-AV1 in fragmented MP4, as CMAF segments are), each checked as
+  above, and a `Video` of each played to the end with `hardware(false)`;
+  AV1 opened with `hardware` on goes to software where VA-API can't take
+  it. Without a feature, its codec with `hardware(false)` is
+  `Unsupported`, naming the feature.
 - The last handle's drop waits for the player (nothing of it left, the
   file closed), gives up on one held in its frame callback once its limit
   is over and leaves it to end by itself, and still joins one that has
@@ -396,7 +465,12 @@ against how much sound was rendered.
 
 - The tracks decode whole and from 0.3 s and 0.7 s, with the right length
   and pitch on each side of the change: PCM in Matroska and MP4, and with
-  the `audio` feature Opus, MP3 and FLAC in both and Vorbis in Matroska.
+  the `audio` feature Opus, MP3 and FLAC in both, Vorbis in Matroska, and
+  AAC: AAC-LC in Matroska, MP4 and fragmented MP4, HE-AAC and HE-AAC v2 in
+  MP4 (from fdkaac at 32 kHz; the v2 clip's configuration and sample entry
+  rewritten to say AAC-LC at 16 kHz in one channel, as an implicitly
+  signalled file's do). HE-AAC opens at 32 kHz and HE-AAC v2 in stereo,
+  the tone in both channels.
 - Paused, nothing is heard and the mix going by moves nothing. Playing,
   no frame is ever shown before the sound rendered has reached it, and the
   frame at the sound's time shows once it has: through a pause (the sound
@@ -406,12 +480,16 @@ against how much sound was rendered.
 - Muted, the mix is silent and the picture follows all the same; unmuted
   and at half volume the tone's level is the track's and half of it.
 - With its mixer group paused, the picture waits and carries on with it.
-- An AAC track leaves the video silent, saying why, and playing by the
-  clock; without the `audio` feature an Opus track says it needs it.
+- Without the `audio` feature an AAC track leaves the video silent, saying
+  it needs it, and playing by the clock (an Opus track says so too); with
+  it, an AAC track plays and the picture follows it.
 
 ```sh
 cargo test --features video video::
 cargo test --features video,audio video::    # the compressed audio tracks too
+cargo test --features video,audio,h264,hevc,av1 video::   # and the software decoders
+STIPPLE_VIDEO_CLIPS=DIR cargo test --release --features video,audio,h264,hevc,av1 \
+  clips_made_by_ffmpeg_decode -- --ignored --nocapture   # after .github/scripts/video-clips.sh DIR
 cargo test --features video,mtl video::      # with Metal, on a Mac
 cargo test --features video,d3d video::      # with Direct3D 11, on Windows
 tools/gpu-mobile.sh android video gl         # on an Android device or emulator
@@ -433,8 +511,24 @@ MPEG-2 one everywhere) in the app's window off screen, muted, checks the
 picture in it, plays half a second and checks again, and reports what each
 has for sound.
 
+`.github/scripts/video-clips.sh` makes bigger clips with ffmpeg (testsrc2's
+moving colors, tagged BT.709, and a 440 Hz tone): H.264 High at 720p in
+MP4 and fragmented MP4, HEVC Main at 1080p and Main 10 at 720p, AV1 at
+1080p in fragmented MP4, AAC-LC in each and on its own in ADTS and M4A,
+and, where fdkaac installs, HE-AAC and HE-AAC v2 in M4A, in ADTS, and
+remuxed from ADTS into MP4 and fragmented MP4 (implicitly signalled). The
+ignored test `clips_made_by_ffmpeg_decode` decodes every frame in software
+(the count, the size, the times), compares the first and the middle frame
+with ffmpeg's own decode (a mean difference of at most 6 of 255, at most
+2 % of pixels off by more than 48: chroma is upsampled differently), and
+checks each sound's rate, channels, length and pitch as a video plays it
+and as `Sound::decode` reads it. It prints each decoder's speed.
+
 Run so far: all of the above on an Apple M5 Max (macOS: VideoToolbox, the
-software decoder, Metal and the software renderer). CI runs the MPEG-2 tests
+software decoder, Metal and the software renderer), before the H.264, HEVC
+and AV1 software decoders and AAC; those, and the ffmpeg clips, are CI's
+alone (the `check` job's "on trial" steps and the `video-codecs` job, on
+trial until they have passed there; not yet run when this was written). CI runs the MPEG-2 tests
 and the self-test on Linux; on its Windows runner (required, the
 `visual-windows` job) Media Foundation decodes the H.264 clip in software
 (the runner has only WARP) and Direct3D 11 on WARP draws its shared

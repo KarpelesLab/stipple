@@ -1378,9 +1378,10 @@ CPU elsewhere, and the CPU is always the fallback.
   with a video. Video frames (`stipple::video`, #54): VideoToolbox's NV12
   `CVPixelBuffer`s (H.264, HEVC) are `IOSurface` external images, drawn by
   Metal with nothing uploaded (run on an M5 Max, against the software
-  renderer); VA-API's H.264 surfaces are read back once (exporting them
-  as `dma-buf`s needs surfaces `oxideav-vaapi` doesn't reuse; run on an
-  NVIDIA GPU through `nvidia-vaapi-driver`); Media Foundation's H.264 and
+  renderer); VA-API's H.264, HEVC and AV1 surfaces are read back once
+  (exporting them as `dma-buf`s needs surfaces `oxideav-vaapi` doesn't
+  reuse; H.264 run on an NVIDIA GPU through `nvidia-vaapi-driver`, HEVC
+  and AV1 compile-checked); Media Foundation's H.264 and
   HEVC (Windows: a hand-driven `IMFTransform`, DXVA through an
   `IMFDXGIDeviceManager` where there's a GPU, else software) are shared
   NV12 textures while Direct3D 11 draws, else NV12 converted (run on CI's
@@ -1388,10 +1389,16 @@ CPU elsewhere, and the CPU is always the fallback.
   `MediaCodec`'s (Android) are an `AImageReader`'s `AHardwareBuffer`s
   while the GPU renderer imports them, else converted, with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
-  decodes in software (oxideav) as pixels; the web's `<video>` is a web
-  source. The audio track plays through `stipple::audio` (PCM in Matroska
-  and MP4; with the `audio` feature Opus, MP3 and FLAC in both and Vorbis
-  in Matroska), the picture following what the output has played of it,
+  decodes in software (oxideav) as pixels, and with the `h264`, `hevc` and
+  `av1` features so do H.264, HEVC and AV1 (`oxideav-h264`, `-h265`,
+  `-av1`, a thread budget of up to 8) where the platform's decoder is
+  missing or refuses the stream, or with `hardware(false)` (#117: on
+  trial on CI, against committed clips and ffmpeg's 720p and 1080p ones);
+  the web's `<video>` is a web source. The audio track plays through
+  `stipple::audio` (PCM in Matroska and MP4; with the `audio` feature AAC
+  (#118: AAC-LC, HE-AAC, HE-AAC v2, at the decoder's rate and channels,
+  its priming cut; also `play_music`'s M4A and ADTS), Opus, MP3 and FLAC
+  in both and Vorbis in Matroska), the picture following what the output has played of it,
   less the latency the output says (run on Linux: against an offline
   mixer in the tests, and muted through ALSA, whose latency is
   `snd_pcm_delay`'s; the web's in headless Chrome; on the API 34 Android
@@ -1405,11 +1412,12 @@ CPU elsewhere, and the CPU is always the fallback.
   driver), and the H.264 tests skip where the decoder won't open, at the
   start or at a seek (300 loaded runs passed before and after; with the
   driver limited to two decoders, 100 of 100 failed before and none
-  after). Left: AAC sound
-  (not decoded: none of the decoders Stipple depends on reads it, and
-  `oxideav-aac` isn't one of them yet, so such a file plays silently),
-  and the sound to be heard, and its latency checked, on devices; DXVA, a
-  phone's hardware decoder and HEVC to run on devices.*
+  after). Left: the software decoders and AAC to pass on CI (on trial),
+  VA-API's HEVC and AV1 to run on a GPU, AV1 through VideoToolbox, Media
+  Foundation and `MediaCodec`, a fallback to software for a platform
+  decoder that fails after opening, and the sound to be heard, and its
+  latency checked, on devices; DXVA, a phone's hardware decoder and HEVC
+  to run on devices.*
 - 🚧 Natively drawn controls (`Theme::native()`) kept as cached textures, so
   the native theme works under the GPU renderers.
   *The bitmaps the OS draws, cached by control, value, state, appearance,
