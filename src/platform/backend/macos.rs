@@ -526,10 +526,9 @@ struct MacCtx {
     ime: Option<crate::platform::ImeState>,
     /// The input method's marked (composition) text.
     marked: String,
-    /// Events the `NSTextInputClient` callbacks produced during a key-down.
-    ime_events: Vec<Event>,
-    /// Whether the key-down being interpreted was a command, not text.
-    ime_command: bool,
+    /// What the `NSTextInputClient` callbacks made of the key-down being
+    /// interpreted.
+    ime_out: text_input::Interpreted,
     /// Which Option keys act as Meta for the focused element.
     option_as_meta: crate::platform::OptionAsMeta,
     /// The target of the menu bar's items (a `StippleMenuTarget`), created
@@ -2387,23 +2386,34 @@ where
                     } else {
                         None
                     };
-                    if let Some((events, command)) = ime {
-                        exit = events
-                            .into_iter()
-                            .any(|event| handler(event, &*win) == ControlFlow::Exit);
+                    if let Some(done) = ime {
+                        let route = done.route();
+                        // A key that typed its text is a raw key first, as on
+                        // the other platforms: an app that consumes it gets
+                        // no text.
+                        let mut used = false;
+                        if route == text_input::Route::Typed
+                            && let Some(key) = raw.clone()
+                        {
+                            let (u, flow) =
+                                crate::platform::key::deliver_raw(key, |e| handler(e, &*win));
+                            used = u;
+                            exit |= flow == ControlFlow::Exit;
+                        }
+                        if !used && !exit {
+                            exit = done
+                                .events
+                                .into_iter()
+                                .any(|event| handler(event, &*win) == ControlFlow::Exit);
+                        }
                         // Not text: the key itself, raw first.
-                        if command && !exit {
-                            let used = match raw {
-                                Some(key) => {
-                                    let (used, flow) =
-                                        crate::platform::key::deliver_raw(key, |e| {
-                                            handler(e, &*win)
-                                        });
-                                    exit |= flow == ControlFlow::Exit;
-                                    used
-                                }
-                                None => false,
-                            };
+                        if route == text_input::Route::Command && !exit {
+                            if let Some(key) = raw {
+                                let (u, flow) =
+                                    crate::platform::key::deliver_raw(key, |e| handler(e, &*win));
+                                used = u;
+                                exit |= flow == ControlFlow::Exit;
+                            }
                             if !used
                                 && !exit
                                 && let Some(key) = key_event(ev, ButtonState::Pressed)

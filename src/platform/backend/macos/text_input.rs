@@ -6,7 +6,9 @@
 //! `setMarkedText:selectedRange:replacementRange:` for the composition,
 //! `insertText:replacementRange:` for final text, and `doCommandBySelector:`
 //! for keys that aren't text (arrows, Return, Backspace), which then take the
-//! usual key path. The candidate window asks
+//! usual key path. A key that typed its text with no composition under way
+//! (no dead key, no IME preedit) is a raw key first, as on the other
+//! platforms; see [`Interpreted::route`]. The candidate window asks
 //! `firstRectForCharacterRange:actualRange:` where the caret is, which comes
 //! from [`Window::set_ime`](crate::platform::Window::set_ime).
 
@@ -54,13 +56,63 @@ unsafe fn string_arg(s: Id) -> String {
     nsstring_to_string(s)
 }
 
+/// What the input context made of one key-down, from its calls back.
+#[derive(Debug, Default)]
+pub(super) struct Interpreted {
+    /// The preedits and commits, in order.
+    pub(super) events: Vec<Event>,
+    /// It passed the key on as a command (`doCommandBySelector:`), or
+    /// inserted only control characters (a Tab or Return as "text"): the key
+    /// isn't text.
+    pub(super) command: bool,
+    /// A composition was under way, or the key started, changed or ended
+    /// one (a dead key, an IME's preedit): the input method used the key.
+    pub(super) composed: bool,
+}
+
+/// Where a key-down goes once the input context has had it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    /// The input method used the key: only what it produced (a preedit, a
+    /// commit), no raw key.
+    Ime,
+    /// The key typed its text, with no composition: the raw key first, and
+    /// the text only if the app didn't consume it.
+    Typed,
+    /// Not text: what the input method produced, if anything, then the key
+    /// itself (raw first).
+    Command,
+}
+
+impl Interpreted {
+    /// Where the key goes. A command is a key whatever else happened (as
+    /// before a composition existed); text with no composition is a key that
+    /// types, which a raw key handler (a terminal) sees first, as the other
+    /// platforms give it; and a key that produced nothing was kept by the
+    /// input method.
+    pub(super) fn route(&self) -> Route {
+        if self.command {
+            Route::Command
+        } else if self.composed || self.events.is_empty() {
+            Route::Ime
+        } else {
+            Route::Typed
+        }
+    }
+}
+
 fn queue(event: Ime) {
-    CTX.with(|c| c.borrow_mut().ime_events.push(Event::Ime(event)));
+    CTX.with(|c| c.borrow_mut().ime_out.events.push(Event::Ime(event)));
 }
 
 extern "C" fn insert_text(_this: Id, _cmd: Sel, string: Id, _replace: NsRange) {
     let text = unsafe { string_arg(string) };
-    let had_marked = CTX.with(|c| !std::mem::take(&mut c.borrow_mut().marked).is_empty());
+    let had_marked = CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        let had = !std::mem::take(&mut c.marked).is_empty();
+        c.ime_out.composed |= had;
+        had
+    });
     if !text.is_empty() && !text.chars().all(char::is_control) {
         queue(Ime::Commit(text));
     } else if had_marked {
@@ -68,6 +120,9 @@ extern "C" fn insert_text(_this: Id, _cmd: Sel, string: Id, _replace: NsRange) {
             text: String::new(),
             cursor: None,
         });
+    } else if !text.is_empty() {
+        // A Tab or Return the input context typed: it's a key.
+        CTX.with(|c| c.borrow_mut().ime_out.command = true);
     }
 }
 
@@ -84,7 +139,11 @@ extern "C" fn set_marked_text(
         &text,
         selected.location.saturating_add(selected.length) as usize,
     );
-    CTX.with(|c| c.borrow_mut().marked = text.clone());
+    CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        c.marked = text.clone();
+        c.ime_out.composed = true;
+    });
     queue(Ime::Preedit {
         text,
         cursor: Some((start, end)),
@@ -94,6 +153,7 @@ extern "C" fn set_marked_text(
 extern "C" fn unmark_text(_this: Id, _cmd: Sel) {
     let marked = CTX.with(|c| std::mem::take(&mut c.borrow_mut().marked));
     if !marked.is_empty() {
+        CTX.with(|c| c.borrow_mut().ime_out.composed = true);
         queue(Ime::Commit(marked));
     }
 }
@@ -192,7 +252,7 @@ extern "C" fn first_rect(this: Id, _cmd: Sel, _range: NsRange, _actual: *mut NsR
 }
 
 extern "C" fn do_command(_this: Id, _cmd: Sel, _selector: Sel) {
-    CTX.with(|c| c.borrow_mut().ime_command = true);
+    CTX.with(|c| c.borrow_mut().ime_out.command = true);
 }
 
 /// Key-downs reach us through the event loop, so the view's own `keyDown:`
@@ -281,14 +341,13 @@ pub(super) unsafe fn add_methods(cls: Class) {
 }
 
 /// Run a key-down through the input context when a text field has focus,
-/// returning the events it produced and whether the input context passed the
-/// key on as a command (not text: the caller then sends it as a key), or
-/// `None` to take the plain key path (no text field, or a Command/Control
-/// shortcut).
+/// returning what it made of the key (see [`Interpreted::route`] for where
+/// the key then goes), or `None` to take the plain key path (no text field,
+/// or a Command/Control shortcut).
 ///
 /// # Safety
 /// `view` must be the live `StippleView` and `ev` a key-down `NSEvent`.
-pub(super) unsafe fn key_down(view: Id, ev: Id) -> Option<(Vec<Event>, bool)> {
+pub(super) unsafe fn key_down(view: Id, ev: Id) -> Option<Interpreted> {
     let (active, composing) = CTX.with(|c| {
         let c = c.borrow();
         (c.ime.is_some(), !c.marked.is_empty())
@@ -301,20 +360,23 @@ pub(super) unsafe fn key_down(view: Id, ev: Id) -> Option<(Vec<Event>, bool)> {
     if (modifiers.meta || modifiers.ctrl) && !composing {
         return None;
     }
-    CTX.with(|c| {
-        let mut c = c.borrow_mut();
-        c.ime_events.clear();
-        c.ime_command = false;
-    });
-    unsafe {
+    Some(interpreting(composing, || unsafe {
         let events = msg_id_id(class("NSArray"), sel("arrayWithObject:"), ev);
         msg_void_id(view, sel("interpretKeyEvents:"), events);
-    }
-    let (events, command) = CTX.with(|c| {
-        let mut c = c.borrow_mut();
-        (std::mem::take(&mut c.ime_events), c.ime_command)
+    }))
+}
+
+/// Record what the callbacks `run` makes (the input context's, for one
+/// key-down) do, `composing` saying whether a composition was under way.
+fn interpreting(composing: bool, run: impl FnOnce()) -> Interpreted {
+    CTX.with(|c| {
+        c.borrow_mut().ime_out = Interpreted {
+            composed: composing,
+            ..Interpreted::default()
+        }
     });
-    Some((events, command))
+    run();
+    CTX.with(|c| std::mem::take(&mut c.borrow_mut().ime_out))
 }
 
 /// Record the focused field (or none). Losing it mid-composition drops the
@@ -357,7 +419,7 @@ pub(super) unsafe fn self_check(view: Id) -> String {
             !protocol.is_null() && f(view, sel("conformsToProtocol:"), protocol) != 0
         };
         let context = !msg_id(view, sel("inputContext")).is_null();
-        CTX.with(|c| c.borrow_mut().ime_events.clear());
+        CTX.with(|c| c.borrow_mut().ime_out = Interpreted::default());
         let set: unsafe extern "C" fn(Id, Sel, Id, NsRange, NsRange) =
             std::mem::transmute(objc_msgSend as *const c_void);
         let none = NsRange {
@@ -385,7 +447,129 @@ pub(super) unsafe fn self_check(view: Id) -> String {
             super::nsstring("日本"),
             none,
         );
-        let events = CTX.with(|c| std::mem::take(&mut c.borrow_mut().ime_events));
+        let events = CTX.with(|c| std::mem::take(&mut c.borrow_mut().ime_out).events);
         format!("conforms={conforms} context={context} marked={marked} events={events:?}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONE: NsRange = NsRange {
+        location: NOT_FOUND,
+        length: 0,
+    };
+
+    fn insert(text: &str) {
+        insert_text(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            super::super::nsstring(text),
+            NONE,
+        );
+    }
+
+    fn mark(text: &str) {
+        set_marked_text(
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            super::super::nsstring(text),
+            NsRange {
+                location: utf16_len(text),
+                length: 0,
+            },
+            NONE,
+        );
+    }
+
+    fn command(name: &str) {
+        do_command(std::ptr::null_mut(), std::ptr::null_mut(), sel(name));
+    }
+
+    fn commits(done: &Interpreted) -> Vec<String> {
+        done.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Ime(Ime::Commit(t)) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Shift+A on a plain layout: `insertText:` with no composition. It's a
+    /// raw key first (a terminal's handler sees `Pressed Char('A')` with its
+    /// text), the commit only if the handler passes it on.
+    #[test]
+    fn a_key_that_types_its_text_is_a_raw_key_first() {
+        crate::platform::native::objc::with_pool(|| {
+            CTX.with(|c| c.borrow_mut().marked.clear());
+            let done = interpreting(false, || insert("A"));
+            assert_eq!(done.route(), Route::Typed);
+            assert_eq!(commits(&done), ["A"]);
+        });
+    }
+
+    /// Tab, Return, the arrows: `doCommandBySelector:`, or a Tab the input
+    /// context inserts as "text". Either way a key, raw first.
+    #[test]
+    fn tab_is_a_key_whether_a_command_or_inserted() {
+        crate::platform::native::objc::with_pool(|| {
+            CTX.with(|c| c.borrow_mut().marked.clear());
+            let done = interpreting(false, || command("insertTab:"));
+            assert_eq!(done.route(), Route::Command);
+            assert!(done.events.is_empty());
+            let done = interpreting(false, || insert("\t"));
+            assert_eq!(done.route(), Route::Command);
+            assert!(done.events.is_empty(), "no control character is typed");
+        });
+    }
+
+    /// A dead key (Option+E) marks `´`, and the next key commits `é`: both
+    /// are the input method's, never raw keys.
+    #[test]
+    fn a_dead_key_and_the_key_it_composes_with_are_the_input_methods() {
+        crate::platform::native::objc::with_pool(|| {
+            CTX.with(|c| c.borrow_mut().marked.clear());
+            let dead = interpreting(false, || mark("´"));
+            assert_eq!(dead.route(), Route::Ime);
+            assert!(matches!(
+                dead.events.as_slice(),
+                [Event::Ime(Ime::Preedit { text, .. })] if text == "´"
+            ));
+            let composing = CTX.with(|c| !c.borrow().marked.is_empty());
+            let done = interpreting(composing, || insert("é"));
+            assert_eq!(done.route(), Route::Ime);
+            assert_eq!(commits(&done), ["é"]);
+            assert!(CTX.with(|c| c.borrow().marked.is_empty()));
+        });
+    }
+
+    /// An IME's romaji: each letter changes the preedit; Return commits it
+    /// (with marked text, so not a raw key either).
+    #[test]
+    fn ime_composition_keys_are_never_raw() {
+        crate::platform::native::objc::with_pool(|| {
+            CTX.with(|c| c.borrow_mut().marked.clear());
+            assert_eq!(interpreting(false, || mark("n")).route(), Route::Ime);
+            assert_eq!(interpreting(true, || mark("に")).route(), Route::Ime);
+            let done = interpreting(true, || insert("日本"));
+            assert_eq!(done.route(), Route::Ime);
+            assert_eq!(commits(&done), ["日本"]);
+        });
+    }
+
+    /// A key the input method kept without a word (a mode key), and a
+    /// command it passed on mid-composition.
+    #[test]
+    fn kept_keys_stay_kept_and_commands_stay_keys() {
+        crate::platform::native::objc::with_pool(|| {
+            CTX.with(|c| c.borrow_mut().marked.clear());
+            assert_eq!(interpreting(false, || {}).route(), Route::Ime);
+            assert_eq!(
+                interpreting(true, || command("moveLeft:")).route(),
+                Route::Command
+            );
+        });
     }
 }
