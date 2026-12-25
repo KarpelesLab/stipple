@@ -40,9 +40,25 @@ Shipping apps should bundle their font and load it with `Font::from_bytes`.
 `Theme::native()` reads `color-scheme` and `accent-color` from the XDG desktop
 portal's settings (GNOME, KDE and others provide it). A `GTK_THEME` ending in
 `:dark` also selects dark mode. With no portal, the theme is light. The portal
-call gives up after 250 ms, so a missing portal can't stall startup. With
-`Theme::native()`, a thread listens for the portal's `SettingChanged` signal, so
-switching dark mode or the accent color restyles the app while it runs.
+call gives up after 250 ms, so a missing portal can't stall startup. It's
+`Settings.ReadOne`, and `Settings.Read` where the portal is older than 1.18
+and has no `ReadOne`. With `Theme::native()`, a thread listens for the
+portal's `SettingChanged` signal, so switching dark mode or the accent color
+restyles the app while it runs.
+
+CI checks the live switch on X11 with the real portal
+(`.github/scripts/appearance-linux.sh`): `xdg-desktop-portal` and its GTK
+backend, `xdg-desktop-portal-gtk`, on a private session bus, with a
+`portals.conf` that names the GTK backend (no desktop runs there to pick
+one, and the portal serves settings only from the backends its
+configuration names). The backend serves `org.freedesktop.appearance
+color-scheme` from GSettings' `org.gnome.desktop.interface color-scheme`,
+stored by dconf. While `textinput` runs under `Theme::native()`, `gsettings
+set org.gnome.desktop.interface color-scheme prefer-dark`, then
+`prefer-light`, must each show in the app's log and in a screenshot of its
+window, and the portal must have sent `SettingChanged` for
+`org.freedesktop.appearance`. The check is on trial: it reports a failure
+but doesn't fail the job until it has passed on the runner.
 
 Controls stay self-drawn: Linux has no platform UI framework to draw them.
 

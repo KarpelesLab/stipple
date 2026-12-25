@@ -137,8 +137,18 @@ picker isn't driven. See [windows.md](platforms/windows.md#file-dialogs) and
 [macos.md](platforms/macos.md#file-dialogs).
 ⁶ CI drives these with scripted input on X11 only; on Wayland, Windows, macOS and
 the web they're implemented and unit-tested but not yet exercised end to end.
-⁷ Implemented, but CI can't switch the system's appearance, so it's untested end
-to end. Linux needs the desktop portal (its `SettingChanged` signal).
+⁷ CI switches the system's appearance while `textinput` runs under the native
+theme, light to dark and back, and checks the app follows each switch (its
+log line, and its window's background in a screenshot). Linux, on X11: the
+real XDG desktop portal (`xdg-desktop-portal` with `xdg-desktop-portal-gtk`)
+on a private session bus, the scheme flipped with `gsettings set
+org.gnome.desktop.interface color-scheme`, which the app hears as the
+portal's `SettingChanged`; without a portal the theme stays light. Windows:
+`AppsUseLightTheme` written and `WM_SETTINGCHANGE` "ImmersiveColorSet"
+broadcast, as Settings does. macOS: System Events' `set dark mode` where TCC
+allows it, otherwise the `AppleInterfaceStyle` default and
+`AppleInterfaceThemeChangedNotification` by hand. The three checks are on
+trial (they don't fail their jobs yet) until they've passed on the runners.
 ⁸ Text, HTML and PNG images both ways, plus the primary selection (select,
 middle-click). CI checks each against `xclip` on X11 (including `INCR`
 transfers both ways and a middle-click paste) and `wl-copy`/`wl-paste` under
@@ -188,8 +198,10 @@ lands on the button, `adb shell input swipe` scrolls a list without tapping
 its rows (a tap there still taps one), and Tab plus `adb shell input text`
 type into the field.
 The soft keyboard uses the field's `InputConnection` (⁵⁵).
-²⁰ Implemented and tried by hand on an emulator (night mode switched with
-`adb shell cmd uimode night yes`), but not checked in CI. The accent color needs Android 12.
+²⁰ CI switches night mode while `androiddemo` runs on the API 34 emulator
+(`adb shell cmd uimode night yes`, then `no`) and checks its native theme
+turns dark and back in the same process (its log line, and its background in
+a screenshot); the check is required. The accent color needs Android 12.
 ²¹ `prefers-color-scheme`, and its `change` event; the accent is the CSS
 `AccentColor`, where the browser has one (Chrome reports its own default blue,
 not the OS's). CI runs `webdemo`'s selftest with a dark and a light scheme and

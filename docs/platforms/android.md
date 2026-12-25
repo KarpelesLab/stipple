@@ -167,7 +167,12 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
   420 dpi phone); a density change resizes the content.
 - **System look.** `Theme::native()` follows night mode and, on Android 12 and
   later, the wallpaper's accent color (`system_accent1_*`), and switches live
-  when night mode changes. Its surfaces are Material 3's baseline colors.
+  when night mode changes: with `uiMode` in the manifest's `configChanges`,
+  the switch reaches the running activity as `onConfigurationChanged`, the
+  backend reads the configuration again and the App gets
+  `Event::ThemeChanged` (CI switches it, see
+  [Running on an emulator](#running-on-an-emulator)). Its surfaces are
+  Material 3's baseline colors.
 - **Clipboard.** `ClipboardManager` over JNI, so copy and paste reach other
   apps (checked both ways with another app by `test-services.sh`, below).
 - **Fullscreen.** `WindowAttributes::fullscreen` and `AppHandle::window`
@@ -1226,6 +1231,16 @@ for the part (`/data/local/tmp/chrome-command-line` with `--disable-fre
 --persistent`; both undone afterwards), so the page loads. It passed on
 local API 34, 33 and 30 emulators (several runs each); CI runs it after
 `test-input.sh` on each emulator and requires it.
+
+`.github/scripts/appearance-android.sh stipple.apk` switches night mode
+while androiddemo runs, from light (`adb shell cmd uimode night yes`, then
+`no`). Each switch must show in the app's log (`androiddemo: theme dark`,
+then `light` again) and in a screenshot: its left edge, the app's
+background, below 100 luma in the dark and above 150 in the light
+(`android-appearance-*.png`). The process must stay the same one: the
+switch is followed live, not by restarting the activity. It passed three
+runs in a row on a local arm64 API 34 emulator; CI runs it last on API 34
+and requires it.
 
 CI runs it on x86_64 emulators (the `visual-android` job): everything on
 API 34, and the quick checks on API 33 (`OnBackInvokedCallback` without

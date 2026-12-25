@@ -40,7 +40,20 @@ every other refresh.
 
 `Theme::native()` reads dark mode from the `AppleInterfaceStyle` user default and
 the accent from `NSColor.controlAccentColor`. The window's appearance follows the
-theme's background, so a dark theme gets a dark title bar.
+theme's background, so a dark theme gets a dark title bar. While the app runs,
+the distributed `AppleInterfaceThemeChangedNotification` and
+`AppleColorPreferencesChangedNotification`, and AppKit's
+`NSSystemColorsDidChangeNotification`, have it read them again and restyle.
+
+CI checks the live switch (`.github/scripts/appearance-macos.sh`): while
+`textinput` runs under `Theme::native()`, it switches the system through
+System Events (`tell appearance preferences to set dark mode`, what System
+Settings does) where TCC grants the Automation, and otherwise does by hand
+what the app listens to: it writes `AppleInterfaceStyle` (or deletes it for
+light), then posts `AppleInterfaceThemeChangedNotification`. Its log says
+which way it went. Dark, then light again, must each show in the app's log
+and in a screenshot of its window. The check is on trial: it reports a
+failure but doesn't fail the job until it has passed on the runner.
 
 ## OS-drawn controls
 

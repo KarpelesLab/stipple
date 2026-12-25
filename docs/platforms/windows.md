@@ -20,7 +20,19 @@ two agree.
 `Theme::native()` reads dark mode from `AppsUseLightTheme` in the registry and
 the accent from `DwmGetColorizationColor`. The title bar is made dark through
 `DWMWA_USE_IMMERSIVE_DARK_MODE` whenever the theme's background is dark
-(Windows 10 20H1 and later).
+(Windows 10 20H1 and later). While the app runs, `WM_SETTINGCHANGE` naming
+`ImmersiveColorSet` (what Settings broadcasts when the mode changes),
+`WM_THEMECHANGED` and `WM_DWMCOLORIZATIONCOLORCHANGED` have it read them
+again and restyle.
+
+CI checks the live switch (`.github/scripts/appearance-windows.ps1`): while
+`textinput` runs under `Theme::native()`, it writes `AppsUseLightTheme` and
+`SystemUsesLightTheme` under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` and
+broadcasts `WM_SETTINGCHANGE` with "ImmersiveColorSet", as Settings does.
+Dark, then light again, must each show in the app's log and in a screenshot
+of its window. The check is on trial: it reports a failure but doesn't fail
+the job until it has passed on the runner.
 
 ## OS-drawn controls
 
