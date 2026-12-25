@@ -541,8 +541,9 @@ See [accessibility.md](accessibility.md#keyboard-focus).
 ⁷¹ The mixer (voices, pan, groups, fades, streamed music, rate conversion)
 is in the shared core and unit-tested off line. The macOS output was run
 (`audiodemo --selftest` sees the `AudioUnit`'s callback pull frames at the
-device's rate); CI runs the null output on Linux, and tries ALSA through the
-`snd-dummy` driver without failing the run. The web glue was run against a
+device's rate); CI runs the null output on Linux, and the ALSA output
+through PipeWire's ALSA plugin (a null sink driven in real time), in the
+glibc and the static fullrust builds. The web glue was run against a
 stand-in `AudioContext`. Windows is build-checked. An emulated call
 paused and resumed Android's AAudio stream. The new iOS simulator test
 posts synthetic interruptions with silent output. A call and audible

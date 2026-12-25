@@ -3648,8 +3648,8 @@ game needs on top:
   disconnect), a `ScriptProcessorNode` in `stipple.js` pulling an exported
   `stipple_audio_render` (resumed on the first gesture); a null output that
   keeps time where none opens (`STIPPLE_AUDIO=null`). Run on macOS
-  (`audiodemo --selftest`), the web glue against a stand-in context; CI tries
-  ALSA on `snd-dummy`, non-blocking; Windows, iOS, Android build-checked.*
+  (`audiodemo --selftest`), the web glue against a stand-in context; CI runs
+  ALSA through PipeWire's ALSA plugin; Windows, iOS, Android build-checked.*
 - ✅ A mixer: one-shot sound effects (decoded up front with oxideav), streamed
   music (decoded as it plays), per-sound volume, pan and pitch, and volume
   groups (master, music, effects) for a settings screen.
