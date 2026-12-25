@@ -882,6 +882,8 @@ mod fallback_tests {
 
     /// `STIPPLE_RENDERER` beats what the app asked for, both ways; the
     /// tests' own (`test_env`), since the environment's isn't read in them.
+    // `test_env` (the override's per-thread stand-in) isn't built for wasm32.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_override_beats_the_app_s_renderer() {
         let made = Rc::new(Cell::new(0));
