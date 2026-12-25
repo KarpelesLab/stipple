@@ -100,6 +100,8 @@ pub mod platform;
 mod pointer_tests;
 #[cfg(test)]
 mod reactivity_tests;
+#[cfg(test)]
+mod rebuild_tests;
 pub mod render;
 #[cfg(test)]
 mod scroll_bar_more_tests;
