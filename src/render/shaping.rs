@@ -1742,7 +1742,7 @@ fn shapers(faces: &mut Faces<'_>, chars: &[char], script: Script) -> Vec<(usize,
     let mut out: Vec<(usize, Shaper)> = Vec::new();
     let mut last: Option<(u16, Shaper)> = None;
     for (i, &c) in chars.iter().enumerate() {
-        if intl::unicode::is_mark(c) || intl::unicode::script::script(c) != script {
+        if !intl::unicode::general_category(c).is_letter() {
             continue;
         }
         let Some((idx, _)) = faces.first_with(c) else {

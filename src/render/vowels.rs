@@ -12,7 +12,7 @@
 //! between them (joiners, selectors) are skipped over, as HarfBuzz 15.2
 //! skips them; 8.3 read the pair only with nothing between.
 
-use intl::unicode::script::{Script, script};
+use intl::unicode::script::Script;
 
 /// The character put between a vowel and its sign.
 pub(super) const DOTTED_CIRCLE: char = '\u{25CC}';
@@ -82,6 +82,31 @@ const LIST: [(u32, u32); 99] = [
     (0x11680, 0x116AD), (0x11680, 0x116B4), (0x11680, 0x116B5), (0x11686, 0x116B2),
 ];
 
+/// The script of the pairs whose first character is in the block of 128
+/// that `first` is in: each script's pairs are in a block of its own.
+fn script_of(first: u32) -> Option<Script> {
+    use Script::*;
+    Some(match first >> 7 {
+        0x12 => Devanagari,
+        0x13 => Bengali,
+        0x14 => Gurmukhi,
+        0x15 => Gujarati,
+        0x16 => Oriya,
+        0x17 => Tamil,
+        0x18 => Telugu,
+        0x19 => Kannada,
+        0x1A => Malayalam,
+        0x1B => Sinhala,
+        0x220 => Brahmi,
+        0x224 => Khojki,
+        0x225 => Khudawadi,
+        0x229 => Tirhuta,
+        0x22C => Modi,
+        0x22D => Takri,
+        _ => return None,
+    })
+}
+
 /// Whether `script` has pairs.
 fn has_pairs(script: Script) -> bool {
     use Script::*;
@@ -141,8 +166,8 @@ pub(super) fn constrain(chars: &mut Vec<char>, run: Script) {
             let pair = first << 8 | (second as u32 & 0xFF);
             (second as u32 >> 8 == first >> 8
                 && PAIRS.binary_search(&pair).is_ok()
-                && script(chars[i]) == run)
-                .then_some(then)
+                && script_of(first) == Some(run))
+            .then_some(then)
         };
         i = match circle {
             Some(at) => {
@@ -168,6 +193,7 @@ mod tests {
     /// a run of another script.
     #[test]
     fn every_pair_takes_a_circle_in_its_script() {
+        use intl::unicode::script::script;
         for &(first, second) in &LIST {
             let (a, b) = (
                 char::from_u32(first).unwrap(),
@@ -180,6 +206,8 @@ mod tests {
                 "{first:04X} {second:04X}"
             );
             assert_eq!(constrained(&text, Script::Latin), text);
+            assert_eq!(script_of(first), Some(script(a)));
+            assert!(has_pairs(script(a)));
         }
     }
 
