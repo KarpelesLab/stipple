@@ -4,7 +4,9 @@
 
 use super::cff_tests::ttf_with;
 use crate::geometry::{Point, ScaleFactor, Size};
+use crate::render::color_glyph::{composite_px, premultiplied};
 use crate::render::{Color, Font, Pixmap, Scene, SoftwareRenderer, TextDirection, TextPaint};
+use oxideav_ttf::CompositeMode;
 
 fn be16(v: impl Into<i32>) -> [u8; 2] {
     (v.into() as u16).to_be_bytes()
@@ -134,7 +136,8 @@ fn colr_layers_draw_in_their_colors() {
 /// `COLR` version 1 giving glyph 1 the paint graph `paints` (its tables'
 /// bytes, the root first, each child at an offset from its parent's
 /// start), with the clip box `clip` (font units) when given, and a `CPAL`
-/// of red (entry 0) and blue (entry 1).
+/// of red (entry 0), blue (1), and orange (2) and sky blue (3), whose
+/// channels the blend modes tell apart (see [`ORANGE`], [`SKY`]).
 fn colr_v1(paints: &[&[u8]], clip: Option<[i32; 4]>) -> Vec<(&'static [u8; 4], Vec<u8>)> {
     const LIST: u32 = 34; // the BaseGlyphList, after the header
     let mut list = 1u32.to_be_bytes().to_vec(); // one record: glyph 1,
@@ -159,11 +162,14 @@ fn colr_v1(paints: &[&[u8]], clip: Option<[i32; 4]>) -> Vec<(&'static [u8; 4], V
         colr.push(1); // format 1
         colr.extend(words(&b));
     }
-    let mut cpal = words(&[0, 2, 1, 2]); // v0, 2 entries, 1 palette, 2 colors
+    let mut cpal = words(&[0, 4, 1, 4]); // v0, 4 entries, 1 palette, 4 colors
     cpal.extend_from_slice(&14u32.to_be_bytes());
     cpal.extend(words(&[0]));
     cpal.extend_from_slice(&[0, 0, 255, 255]); // red, BGRA
     cpal.extend_from_slice(&[255, 0, 0, 255]); // blue
+    for [r, g, b] in [ORANGE, SKY] {
+        cpal.extend_from_slice(&[b, g, r, 255]);
+    }
     vec![(b"COLR", colr), (b"CPAL", cpal)]
 }
 
@@ -183,10 +189,132 @@ fn composite(mode: u8, source: u8, backdrop: u8) -> [u8; 8] {
     [32, 0, 0, source, mode, 0, 0, backdrop]
 }
 
+/// Palette entries 2 and 3: (0.8, 0.4, 0.2) and (0.2, 0.6, 1.0).
+const ORANGE: [u8; 3] = [204, 102, 51];
+const SKY: [u8; 3] = [51, 153, 255];
+
 /// Composite modes.
 const SRC_IN: u8 = 5;
 const DEST_IN: u8 = 6;
 const SOFT_LIGHT: u8 = 20;
+
+/// Every composite mode, by its number in the font.
+const MODES: [(u8, CompositeMode); 28] = {
+    use CompositeMode::*;
+    [
+        (0, Clear),
+        (1, Src),
+        (2, Dest),
+        (3, SrcOver),
+        (4, DestOver),
+        (5, SrcIn),
+        (6, DestIn),
+        (7, SrcOut),
+        (8, DestOut),
+        (9, SrcAtop),
+        (10, DestAtop),
+        (11, Xor),
+        (12, Plus),
+        (13, Screen),
+        (14, Overlay),
+        (15, Darken),
+        (16, Lighten),
+        (17, ColorDodge),
+        (18, ColorBurn),
+        (19, HardLight),
+        (20, SoftLight),
+        (21, Difference),
+        (22, Exclusion),
+        (23, Multiply),
+        (24, HslHue),
+        (25, HslSaturation),
+        (26, HslColor),
+        (27, HslLuminosity),
+    ]
+};
+
+/// Each composite mode combines its sides as the W3C's Compositing and
+/// Blending has it (`render::color_glyph`'s unit tests check the formulas
+/// by hand), each drawn into a layer of its own: a sky-blue square at 0.4
+/// moved 300 units right (`PaintTranslate`), the source, over an orange
+/// one at 0.75, the backdrop. Where the backdrop is alone, where they
+/// overlap and where the source is alone, each pixel is the formula's,
+/// drawn over the white page, at 1x and 2x; nothing is drawn beside them.
+///
+/// `SrcIn` and `DestIn` keep a side inside a square of one alpha with a
+/// clip and an opacity; each side also drawn through a `Src` composite of
+/// itself, which hides that, they are drawn in layers like the others,
+/// to the same pixels.
+#[test]
+fn each_composite_mode_combines_its_layers_as_the_spec_says() {
+    let sky = [&[14, 0, 0, 8][..], &be16(300), &be16(0), &paint_glyph(1)].concat();
+    let sky = [sky, vec![2, 0, 3, 0x19, 0x9A]].concat(); // at 0.4, 19 bytes
+    let orange = [&paint_glyph(1)[..], &[2, 0, 2, 0x30, 0]].concat(); // at 0.75
+    let plain = |mode: u8| [composite(mode, 8, 27).to_vec(), sky.clone(), orange.clone()];
+    // Each side the source of a `Src` composite (whose backdrop is the
+    // same paint).
+    let hidden = |mode: u8| {
+        let src = |at: &[u8]| [composite(1, 8, 8).to_vec(), at.to_vec()].concat();
+        [composite(mode, 8, 35).to_vec(), src(&sky), src(&orange)]
+    };
+    let s = premultiplied([SKY[0], SKY[1], SKY[2], 102]);
+    let b = premultiplied([ORANGE[0], ORANGE[1], ORANGE[2], 191]);
+    let ins = MODES.iter().filter(|m| [SRC_IN, DEST_IN].contains(&m.0));
+    let cases = MODES
+        .iter()
+        .map(|m| (m, plain(m.0)))
+        .chain(ins.map(|m| (m, hidden(m.0))));
+    for (&(_, mode), paints) in cases {
+        let paints: Vec<&[u8]> = paints.iter().map(Vec::as_slice).collect();
+        let font =
+            Font::from_bytes(ttf_with("Colr Mode", ['X', 'Y'], colr_v1(&paints, None))).unwrap();
+        for scale in [1.0, 2.0] {
+            let (px, base) = render(&font, "X", Color::BLACK, scale);
+            let at = |x: f64| px.pixel((x * scale) as u32, ((base - 35.0) * scale) as u32);
+            // The backdrop is 10..70 px across, the source 40..100.
+            for (x, s, b) in [(25.0, [0.0; 4], b), (55.0, s, b), (85.0, s, [0.0; 4])] {
+                let o = composite_px(mode, s, b);
+                // Over white.
+                let want: [u8; 3] =
+                    std::array::from_fn(|i| ((o[i] + 1.0 - o[3]) * 255.0).round() as u8);
+                let got = at(x).unwrap();
+                assert!(
+                    (0..3).all(|i| (got[i] as i32 - want[i] as i32).abs() <= 3),
+                    "{mode:?} at {x} ({scale}x): {got:?}, not {want:?}"
+                );
+            }
+            for x in [5.0, 110.0] {
+                assert!(near(at(x), [255, 255, 255]), "{mode:?} at {x}: {:?}", at(x));
+            }
+        }
+    }
+}
+
+/// A composite's layers are drawn in the pixels the glyph is drawn into:
+/// the source alone through layers (`Xor` with a transparent backdrop)
+/// draws the pixels it draws as vectors (`Src`), edges and all, at 1x and
+/// 2x.
+#[test]
+fn a_composite_lands_on_the_pixels_its_vectors_would() {
+    let sky = [&[14, 0, 0, 8][..], &be16(300), &be16(0), &paint_glyph(1)].concat();
+    let sky = [sky, vec![2, 0, 3, 0x19, 0x9A]].concat();
+    let font_for = |mode: u8| {
+        let paints = [&composite(mode, 8, 27)[..], &sky, &[2, 0, 2, 0, 0]];
+        Font::from_bytes(ttf_with("Colr Land", ['X', 'Y'], colr_v1(&paints, None))).unwrap()
+    };
+    let (vectors, layers) = (font_for(1), font_for(11));
+    for scale in [1.0, 2.0] {
+        let (a, _) = render(&vectors, "X", Color::BLACK, scale);
+        let (b, _) = render(&layers, "X", Color::BLACK, scale);
+        let worst = a
+            .as_bytes()
+            .iter()
+            .zip(b.as_bytes())
+            .map(|(x, y)| (*x as i32 - *y as i32).abs())
+            .max();
+        assert!(worst <= Some(3), "{scale}x: {worst:?} levels apart");
+    }
+}
 
 /// A color glyph's paint kept inside another (`SrcIn`, `DestIn`) is
 /// clipped to the other's outline: a red fill kept inside the arch is red

@@ -1018,15 +1018,25 @@ system fonts use: `sbix` bitmaps (Apple Color Emoji: PNGs on macOS, Apple's
 own LZFSE-compressed `emjc` on iOS, and `flip`, another glyph's bitmap
 mirrored, for its people facing right), `CBDT` bitmaps (Noto Color Emoji),
 and `COLR`/`CPAL` layers (Segoe UI Emoji, Twemoji), both version 0's flat
-layers and version 1's paint graphs (gradients, transforms; Noto Color
-Emoji from Android 13). A version 1 glyph is clipped to its clip box (its
-`ClipList` entry), and a paint kept inside another (`SrcIn`, `DestIn`) to
-the other's outline: Android's Noto Color Emoji keeps a gradient inside
-England's, Scotland's and Wales's flags and soft-lights them with it, which
-otherwise shaded everything within four ems of them. A bitmap is
-resampled to the pixels it covers at the window's scale; a layered glyph
-stays vector. Layers in the text's color take the color it is drawn
-in. Both are cached, so a screen of emoji isn't rebuilt every frame.
+layers and version 1's paint graphs (gradients, transforms, composites;
+Noto Color Emoji from Android 13). A version 1 glyph is clipped to its clip
+box (its `ClipList` entry). Its composites combine their two sides in each
+of the spec's 28 modes, Porter-Duff's and the blend modes, as the W3C's
+Compositing and Blending defines them: the source and the backdrop are each
+drawn into a layer of their own, in the pixels the glyph is drawn into,
+combined pixel by pixel, and drawn as an image. Where the scene graph does
+the same, it does it instead, in vectors: clear, either side alone, either
+side over the other, and a side kept inside the other (`SrcIn`, `DestIn`)
+where the other is one alpha inside an outline or everywhere (a clip and an
+opacity). Noto Color Emoji uses two modes. `SrcIn` keeps groups of shapes
+inside a translucent fill, which draws them at 20% to 80% (📖's lines, 📰's
+map; 34 emoji), and a gradient inside a flag. Soft light shades the flag
+with that gradient, the wave's light and shadow (England's, Scotland's and
+Wales's in Android's build, every flag in the build on GitHub). A bitmap
+is resampled to the pixels it covers at the window's scale; a layered
+glyph stays vector but for its composites' images. Layers in the text's
+color take the color it is drawn in. Both are cached, so a screen of emoji
+isn't rebuilt every frame.
 An `sbix` glyph comes from the smallest strike at least as big as the
 pixels per em it is drawn at that has it, else from the biggest that has
 it, as Core Text picks (Apple Color Emoji lacks some glyphs in most of its
@@ -1322,13 +1332,12 @@ Emoji 17.0.
   approximated with ranges where shaping picks the color font for a sequence
   and where Backspace takes a cluster whole (`intl` 0.4 has Unicode's emoji
   properties but keeps them to itself); the clusters themselves are exact.
-- In a `COLR` version 1 glyph, sweep gradients draw as one color and
-  composite modes other than source-over approximately: a paint kept inside
-  another (`SrcIn`, `DestIn`) is clipped to the other's outline, and kept
-  whole where the other is partly transparent; soft light draws the
-  backdrop alone (it moves no channel by more than a quarter, and none at 0
-  or 1), losing what of the source lies outside it; the other blend modes
-  draw the source over the backdrop.
+- In a `COLR` version 1 glyph, sweep gradients draw as one color. A
+  composite drawn in layers is an image at the window's scale: drawn at a
+  fraction of a pixel, or scaled, it is resampled, a little softer than the
+  vectors around it, and an outline or shadow pass, which draws a color
+  glyph's silhouette, draws it in its own colors. Layers over 4096 pixels
+  across draw the source over the backdrop.
 - A font whose `GDEF` classes no glyph has its glyphs classed glyph by
   glyph, where HarfBuzz classes each character: a glyph the `cmap` gives a
   mark and another character is a base (Hiragino's and AquaKana's accents),

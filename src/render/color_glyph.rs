@@ -5,15 +5,20 @@
 //! Emoji) itself.
 //!
 //! `oxideav-ttf` parses the tables; this turns them into what a scene draws:
-//! a vector glyph becomes `oxideav-core` paths in their own paints, a bitmap
-//! glyph a [`Pixmap`] resampled to the pixels it covers. Both are cached,
-//! like outlines, so a screen of emoji isn't rebuilt every frame.
+//! a vector glyph becomes `oxideav-core` paths in their own paints (and a
+//! version 1 composite the scene graph can't draw, a blend mode or most of
+//! Porter-Duff's, an image of its two sides drawn into layers and combined
+//! as the spec says, in the pixels the glyph is drawn into), a bitmap glyph
+//! a [`Pixmap`] resampled to the pixels it covers. Both are cached, like
+//! outlines, so a screen of emoji isn't rebuilt every frame.
 
+use super::lower::{Bounds, invert, map_bounds, path_bounds};
 use super::{Color, Font, Pixmap};
 use crate::geometry::{PhysicalSize, Rect};
 use oxideav_core::{
-    GradientStop, Group, LinearGradient, Node, Paint, Path, PathCommand, PathNode, Point as P,
-    RadialGradient, Rgba, SpreadMethod, Transform2D,
+    GradientStop, Group, ImageRef, LinearGradient, Node, Paint, Path, PathCommand, PathNode,
+    Point as P, RadialGradient, Rect as OxRect, Rgba, SpreadMethod, Transform2D, VideoFrame,
+    VideoPlane,
 };
 use oxideav_ttf::{ColorLine, CompositeMode, Extend, Paint as ColrPaint, PaintRef};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +56,10 @@ const MAX_SCALED: usize = 1024;
 
 /// How deep a COLR v1 paint graph is followed.
 const MAX_DEPTH: usize = 48;
+
+/// The widest and tallest layer a `PaintComposite` is drawn into, in
+/// device pixels.
+const MAX_LAYER: u32 = 4096;
 
 fn lock<T>(m: &Mutex<Option<T>>) -> std::sync::MutexGuard<'_, Option<T>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -136,32 +145,45 @@ fn build(
         fg: fg.to_oxideav(),
         reach: 4.0 * upem,
     };
-    if let Some(root) = font.color_paint_root(glyph) {
+    // A glyph with a paint graph is drawn as it paints, even if that is
+    // nothing (a `Clear` composite, a source kept out of all of itself).
+    if let Some(root) = font
+        .color_paint_root(glyph)
+        .filter(|&r| font.color_paint(r).is_some())
+    {
+        // The glyph's clip box (its `ClipList` entry) bounds what it
+        // paints, whatever its graph reaches.
+        let clip_box = font
+            .color_clip_box(glyph)
+            .map(|b| [b.x_min, b.y_min, b.x_max, b.y_max].map(|v| v as f32));
+        // Font units to the device pixels the glyph is drawn into, where
+        // its composites' layers are drawn.
+        let k = (ppem / size) as f32;
+        let to_device = Transform2D {
+            a: s * k,
+            d: -s * k,
+            ..to_px
+        };
+        let r = painter.reach;
+        let place = Place {
+            to_device,
+            clip: map_bounds(&to_device, clip_box.unwrap_or([-r, -r, r, r])),
+        };
         let mut seen = HashSet::new();
-        let mut children = painter.paint(root, 0, &mut seen);
-        if !children.is_empty() {
-            // The glyph's clip box (its `ClipList` entry) bounds what it
-            // paints, whatever its graph reaches.
-            if let Some(b) = font.color_clip_box(glyph) {
-                let (x0, y0, x1, y1) = (
-                    b.x_min as f32,
-                    b.y_min as f32,
-                    b.x_max as f32,
-                    b.y_max as f32,
-                );
-                let mut clip = Path::new();
-                clip.move_to(P::new(x0, y0))
-                    .line_to(P::new(x1, y0))
-                    .line_to(P::new(x1, y1))
-                    .line_to(P::new(x0, y1))
-                    .close();
-                children = vec![Node::Group(
-                    Group::new().with_clip(clip).with_children(children),
-                )];
-            }
-            let group = Group::new().with_transform(to_px).with_children(children);
-            return Some(ColorGlyph::Vector(Node::Group(group)));
+        let mut children = painter.paint(root, 0, &mut seen, place);
+        if let (false, Some([x0, y0, x1, y1])) = (children.is_empty(), clip_box) {
+            let mut clip = Path::new();
+            clip.move_to(P::new(x0, y0))
+                .line_to(P::new(x1, y0))
+                .line_to(P::new(x1, y1))
+                .line_to(P::new(x0, y1))
+                .close();
+            children = vec![Node::Group(
+                Group::new().with_clip(clip).with_children(children),
+            )];
         }
+        let group = Group::new().with_transform(to_px).with_children(children);
+        return Some(ColorGlyph::Vector(Node::Group(group)));
     }
     let layers = font.color_layers(glyph);
     if !layers.is_empty() {
@@ -319,6 +341,45 @@ pub(crate) fn resample(src: &Pixmap, size: PhysicalSize) -> Pixmap {
     Pixmap::from_rgba8(size, data)
 }
 
+/// Where a paint is drawn: the transform from its units to the device
+/// pixels the glyph is drawn into, and the box of them its clips (its
+/// glyph's clip box, the outlines it is painted inside) leave it.
+#[derive(Clone, Copy)]
+struct Place {
+    to_device: Transform2D,
+    clip: Bounds,
+}
+
+impl Place {
+    /// For a paint under transform `t`.
+    fn transformed(self, t: &Transform2D) -> Self {
+        Place {
+            to_device: self.to_device.compose(t),
+            ..self
+        }
+    }
+
+    /// For a paint inside `outline` (in this place's units).
+    fn within(self, outline: &Path) -> Self {
+        match path_bounds(outline) {
+            Some(b) => Place {
+                clip: intersect(self.clip, map_bounds(&self.to_device, b)),
+                ..self
+            },
+            None => self,
+        }
+    }
+}
+
+/// What a paint's alpha is, where it is simple enough for another paint
+/// to be kept inside it (`SrcIn`, `DestIn`) with a clip and an opacity
+/// instead of layers: `alpha` throughout `outline` (in the paint's units)
+/// and nothing outside it, or `alpha` everywhere if it has none.
+struct Cover {
+    outline: Option<Path>,
+    alpha: f32,
+}
+
 /// Turns a COLR v1 paint graph into nodes, in font units (y up).
 struct Painter<'f, 'a> {
     face: &'f oxideav_scribe::Face,
@@ -438,40 +499,36 @@ impl Painter<'_, '_> {
         p
     }
 
-    fn transformed(
+    /// The nodes `paint` draws, at `place`.
+    fn paint(
         &self,
-        t: Transform2D,
-        child: PaintRef,
+        at: PaintRef,
         depth: usize,
         seen: &mut HashSet<PaintRef>,
+        place: Place,
     ) -> Vec<Node> {
-        let children = self.paint(child, depth + 1, seen);
-        if children.is_empty() {
-            return children;
-        }
-        vec![Node::Group(
-            Group::new().with_transform(t).with_children(children),
-        )]
-    }
-
-    /// The nodes `paint` draws.
-    fn paint(&self, at: PaintRef, depth: usize, seen: &mut HashSet<PaintRef>) -> Vec<Node> {
         if depth > MAX_DEPTH || !seen.insert(at) {
             return Vec::new();
         }
-        let out = self.paint_inner(at, depth, seen);
+        let out = self.paint_inner(at, depth, seen, place);
         seen.remove(&at);
         out
     }
 
-    fn paint_inner(&self, at: PaintRef, depth: usize, seen: &mut HashSet<PaintRef>) -> Vec<Node> {
+    fn paint_inner(
+        &self,
+        at: PaintRef,
+        depth: usize,
+        seen: &mut HashSet<PaintRef>,
+        place: Place,
+    ) -> Vec<Node> {
         let Some(paint) = self.font.color_paint(at) else {
             return Vec::new();
         };
         match paint {
             ColrPaint::ColrLayers { layers } => layers
                 .into_iter()
-                .flat_map(|l| self.paint(l, depth + 1, seen))
+                .flat_map(|l| self.paint(l, depth + 1, seen, place))
                 .collect(),
             ColrPaint::Glyph { paint, glyph_id } => {
                 let Some(outline) = self.face.glyph_path(glyph_id) else {
@@ -482,7 +539,7 @@ impl Painter<'_, '_> {
                 if let Some(fill) = self.font.color_paint(paint).and_then(|p| self.fill(&p)) {
                     return vec![Node::Path(PathNode::new(outline).with_fill(fill))];
                 }
-                let children = self.paint(paint, depth + 1, seen);
+                let children = self.paint(paint, depth + 1, seen, place.within(&outline));
                 if children.is_empty() {
                     return children;
                 }
@@ -491,20 +548,26 @@ impl Painter<'_, '_> {
                 vec![Node::Group(g)]
             }
             ColrPaint::ColrGlyph { glyph_id } => match self.font.color_paint_root(glyph_id) {
-                Some(root) => self.paint(root, depth + 1, seen),
+                Some(root) => self.paint(root, depth + 1, seen, place),
                 None => Vec::new(),
             },
             ColrPaint::Composite {
                 source,
                 mode,
                 backdrop,
-            } => self.composite(source, mode, backdrop, depth, seen),
+            } => self.composite(source, mode, backdrop, depth, seen, place),
             // A transform; or a fill with no outline around it (under a
             // transform inside a glyph): the whole plane, clipped by the
             // glyph above.
             other => {
                 if let Some((t, child)) = transform_of(&other) {
-                    return self.transformed(t, child, depth, seen);
+                    let children = self.paint(child, depth + 1, seen, place.transformed(&t));
+                    if children.is_empty() {
+                        return children;
+                    }
+                    return vec![Node::Group(
+                        Group::new().with_transform(t).with_children(children),
+                    )];
                 }
                 match self.fill(&other) {
                     Some(fill) => vec![Node::Path(PathNode::new(self.plane()).with_fill(fill))],
@@ -514,15 +577,18 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// A `PaintComposite`. Compositing other than source-over isn't in the
-    /// scene graph: the modes that keep one side keep it, the one kept
-    /// inside the other (`SrcIn`, `DestIn`) clipped to the other's outline,
-    /// soft light the backdrop as it is, and the rest draw the source over
-    /// the backdrop. (Soft light leaves a channel at 0 or 1 as it is and
-    /// moves none by more than a quarter: Noto Color Emoji's COLR flags
-    /// shade their white and red with it, which the source drawn over them
-    /// would wash gray. What of the source lies outside the backdrop is
-    /// lost.)
+    /// A `PaintComposite`, as the OpenType spec has it (the W3C's
+    /// Compositing and Blending, the result drawn source-over): its source
+    /// and backdrop each drawn into a layer of its own, in the device
+    /// pixels the glyph is drawn into, and the layers combined pixel by
+    /// pixel ([`composite_px`]), the result an image in their place.
+    ///
+    /// Where the scene graph does the same, it does it instead, in
+    /// vectors: `Clear`, `Src` and `Dest` (nothing, or one side), source-
+    /// and destination-over (both sides, in their order), and a side kept
+    /// inside the other (`SrcIn`, `DestIn`) where the other's alpha is one
+    /// value inside an outline or everywhere (a clip and an opacity; see
+    /// [`Cover`]).
     fn composite(
         &self,
         source: PaintRef,
@@ -530,108 +596,472 @@ impl Painter<'_, '_> {
         backdrop: PaintRef,
         depth: usize,
         seen: &mut HashSet<PaintRef>,
+        place: Place,
     ) -> Vec<Node> {
-        let side = |at: PaintRef, seen: &mut HashSet<PaintRef>| self.paint(at, depth + 1, seen);
+        let mut side = |at: PaintRef| self.paint(at, depth + 1, seen, place);
         match mode {
             CompositeMode::Clear => Vec::new(),
-            CompositeMode::Src | CompositeMode::SrcOut => side(source, seen),
-            CompositeMode::Dest | CompositeMode::DestOut | CompositeMode::SoftLight => {
-                side(backdrop, seen)
+            CompositeMode::Src => side(source),
+            CompositeMode::Dest => side(backdrop),
+            CompositeMode::SrcOver => [side(backdrop), side(source)].concat(),
+            CompositeMode::DestOver => [side(source), side(backdrop)].concat(),
+            CompositeMode::SrcIn | CompositeMode::DestIn => {
+                let (kept, within) = match mode {
+                    CompositeMode::SrcIn => (source, backdrop),
+                    _ => (backdrop, source),
+                };
+                match self.cover(within, depth + 1, seen) {
+                    Some(cover) => self.kept_in(kept, cover, depth, seen, place),
+                    None => self.layered(source, mode, backdrop, depth, seen, place),
+                }
             }
-            CompositeMode::SrcIn => self.inside(source, backdrop, depth, seen),
-            CompositeMode::DestIn => self.inside(backdrop, source, depth, seen),
-            CompositeMode::DestOver => {
-                let mut v = side(source, seen);
-                v.extend(side(backdrop, seen));
-                v
-            }
-            _ => {
-                let mut v = side(backdrop, seen);
-                v.extend(side(source, seen));
-                v
-            }
+            _ => self.layered(source, mode, backdrop, depth, seen, place),
         }
     }
 
-    /// `kept` where `within` paints: clipped to `within`'s outline, when it
-    /// has one. (A gradient kept inside a flag, as Noto Color Emoji's COLR
-    /// flags shade themselves, is otherwise a fill with no outline: the
-    /// whole plane.) Where `within` is partly transparent, `kept` is kept
-    /// whole.
-    fn inside(
+    /// `kept` where `cover` is: clipped to its outline, at its alpha.
+    fn kept_in(
         &self,
         kept: PaintRef,
-        within: PaintRef,
+        cover: Cover,
         depth: usize,
         seen: &mut HashSet<PaintRef>,
+        place: Place,
     ) -> Vec<Node> {
-        let children = self.paint(kept, depth + 1, seen);
-        if children.is_empty() {
+        if cover.alpha <= 0.0 {
+            return Vec::new();
+        }
+        let place = match &cover.outline {
+            Some(outline) => place.within(outline),
+            None => place,
+        };
+        let children = self.paint(kept, depth + 1, seen, place);
+        if children.is_empty() || (cover.outline.is_none() && cover.alpha >= 1.0) {
             return children;
         }
-        match self.outline(within, depth + 1, seen) {
-            Some(outline) => vec![Node::Group(
-                Group::new().with_clip(outline).with_children(children),
-            )],
-            None => children,
-        }
+        let mut g = Group::new().with_children(children);
+        g.clip = cover.outline;
+        g.opacity = cover.alpha.min(1.0);
+        vec![Node::Group(g)]
     }
 
-    /// The outline `at` paints inside, in its own units: the outlines of
-    /// the glyphs it paints, through layers, transforms and composites, as
-    /// one path, filled nonzero (an outline a mirroring transform turns the
-    /// other way round cancels another where they overlap). `None` when it
-    /// reaches past them (a fill outside any glyph, or an arc under a
-    /// transform).
-    fn outline(&self, at: PaintRef, depth: usize, seen: &mut HashSet<PaintRef>) -> Option<Path> {
+    /// `source` and `backdrop` drawn into layers of their own, combined in
+    /// `mode`, as an image in device pixels. Layers too big to draw (a
+    /// glyph thousands of pixels high) are drawn as the source over the
+    /// backdrop.
+    fn layered(
+        &self,
+        source: PaintRef,
+        mode: CompositeMode,
+        backdrop: PaintRef,
+        depth: usize,
+        seen: &mut HashSet<PaintRef>,
+        place: Place,
+    ) -> Vec<Node> {
+        let src = self.paint(source, depth + 1, seen, place);
+        let dst = self.paint(backdrop, depth + 1, seen, place);
+        if src.is_empty() && dst.is_empty() {
+            return Vec::new();
+        }
+        let t = &place.to_device;
+        let b = intersect(union(reach(&src, t), reach(&dst, t)), place.clip);
+        // (Written so that a NaN box draws nothing.)
+        if !(b[0] < b[2] && b[1] < b[3]) {
+            return Vec::new();
+        }
+        // A pixel more each side for antialiasing.
+        let (x0, y0) = (b[0].floor() as i64 - 1, b[1].floor() as i64 - 1);
+        let (x1, y1) = (b[2].ceil() as i64 + 1, b[3].ceil() as i64 + 1);
+        let (w, h) = (x1 - x0, y1 - y0);
+        let Some(back) = invert(t) else {
+            return Vec::new();
+        };
+        if w > MAX_LAYER as i64 || h > MAX_LAYER as i64 {
+            return [dst, src].concat();
+        }
+        let (w, h) = (w as u32, h as u32);
+        let shift = Transform2D::translate(-x0 as f32, -y0 as f32).compose(t);
+        let layer = |nodes: Vec<Node>| {
+            (!nodes.is_empty()).then(|| {
+                let group = Node::Group(Group::new().with_children(nodes));
+                // A one-off render: no need for the bitmap cache.
+                let mut frame = oxideav_raster::Renderer::with_cache_capacity(w, h, 1)
+                    .render_node(&group, shift);
+                std::mem::take(&mut frame.planes[0].data)
+            })
+        };
+        let (src, dst) = (layer(src), layer(dst));
+        let Some(data) = combine(mode, src.as_deref(), dst.as_deref(), (w * h) as usize) else {
+            return Vec::new();
+        };
+        vec![Node::Image(ImageRef {
+            frame: Box::new(VideoFrame {
+                pts: None,
+                planes: vec![VideoPlane {
+                    stride: w as usize * 4,
+                    data,
+                }],
+            }),
+            bounds: OxRect {
+                x: x0 as f32,
+                y: y0 as f32,
+                width: w as f32,
+                height: h as f32,
+            },
+            transform: back,
+        })]
+    }
+
+    /// What `at`'s alpha is, when it is simple ([`Cover`]): a fill of one
+    /// alpha everywhere (a solid, or a gradient whose colors all have it;
+    /// not a radial one, which may paint only a cone), an outline filled
+    /// so, opaque outlines together, and those transformed.
+    fn cover(&self, at: PaintRef, depth: usize, seen: &mut HashSet<PaintRef>) -> Option<Cover> {
         if depth > MAX_DEPTH || !seen.insert(at) {
             return None;
         }
-        let out = self.outline_inner(at, depth, seen);
+        let out = self.cover_inner(at, depth, seen);
         seen.remove(&at);
         out
     }
 
-    fn outline_inner(
+    fn cover_inner(
         &self,
         at: PaintRef,
         depth: usize,
         seen: &mut HashSet<PaintRef>,
-    ) -> Option<Path> {
-        let union = |parts: &[PaintRef], seen: &mut HashSet<PaintRef>| {
-            let mut path = Path::new();
-            for &part in parts {
-                path.commands
-                    .extend(self.outline(part, depth + 1, seen)?.commands);
-            }
-            Some(path)
+    ) -> Option<Cover> {
+        let everywhere = |alpha: u8| {
+            Some(Cover {
+                outline: None,
+                alpha: alpha as f32 / 255.0,
+            })
+        };
+        let one_alpha = |line: &ColorLine| {
+            let mut alphas = line
+                .stops
+                .iter()
+                .map(|s| self.color(s.palette_index, s.alpha).a);
+            let first = alphas.next()?;
+            alphas.all(|a| a == first).then_some(first)
         };
         match self.font.color_paint(at)? {
-            ColrPaint::Glyph { glyph_id, .. } => self.face.glyph_path(glyph_id),
-            ColrPaint::ColrLayers { layers } => union(&layers, seen),
-            ColrPaint::ColrGlyph { glyph_id } => {
-                self.outline(self.font.color_paint_root(glyph_id)?, depth + 1, seen)
+            ColrPaint::Solid {
+                palette_index,
+                alpha,
+            } => everywhere(self.color(palette_index, alpha).a),
+            ColrPaint::LinearGradient { color_line, .. }
+            | ColrPaint::SweepGradient { color_line, .. } => everywhere(one_alpha(&color_line)?),
+            ColrPaint::Glyph { paint, glyph_id } => {
+                let fill = self.cover(paint, depth + 1, seen)?;
+                if fill.outline.is_some() {
+                    return None;
+                }
+                Some(Cover {
+                    outline: Some(self.face.glyph_path(glyph_id)?),
+                    alpha: fill.alpha,
+                })
             }
-            ColrPaint::Composite {
-                source,
-                mode,
-                backdrop,
-            } => match mode {
-                CompositeMode::Clear => Some(Path::new()),
-                CompositeMode::Src | CompositeMode::SrcOut | CompositeMode::DestIn => {
-                    union(&[source], seen)
+            ColrPaint::ColrLayers { layers } => {
+                if let [layer] = layers[..] {
+                    return self.cover(layer, depth + 1, seen);
                 }
-                CompositeMode::Dest | CompositeMode::DestOut | CompositeMode::SrcIn => {
-                    union(&[backdrop], seen)
+                // Opaque outlines, each over the others: opaque where any
+                // of them is (one path, filled nonzero; an outline a
+                // mirroring transform turned the other way round cancels
+                // another where they overlap).
+                let mut path = Path::new();
+                for layer in layers {
+                    let c = self.cover(layer, depth + 1, seen)?;
+                    if c.alpha < 1.0 {
+                        return None;
+                    }
+                    path.commands.extend(c.outline?.commands);
                 }
-                _ => union(&[backdrop, source], seen),
-            },
+                Some(Cover {
+                    outline: Some(path),
+                    alpha: 1.0,
+                })
+            }
+            ColrPaint::ColrGlyph { glyph_id } => {
+                self.cover(self.font.color_paint_root(glyph_id)?, depth + 1, seen)
+            }
             other => {
                 let (t, child) = transform_of(&other)?;
-                transform_path(self.outline(child, depth + 1, seen)?, &t)
+                let c = self.cover(child, depth + 1, seen)?;
+                Some(Cover {
+                    outline: match c.outline {
+                        Some(p) => Some(transform_path(p, &t)?),
+                        None => None,
+                    },
+                    alpha: c.alpha,
+                })
             }
         }
     }
+}
+
+/// No box: what draws nothing reaches.
+const NOWHERE: Bounds = [
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    f32::NEG_INFINITY,
+];
+
+/// The box `a` and `b` both cover.
+fn intersect(a: Bounds, b: Bounds) -> Bounds {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
+/// The box around `a` and `b`.
+fn union(a: Bounds, b: Bounds) -> Bounds {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+/// The box `nodes` drawn through `t` can ink, their groups' clips taken
+/// in; [`NOWHERE`] if nothing.
+fn reach(nodes: &[Node], t: &Transform2D) -> Bounds {
+    nodes.iter().fold(NOWHERE, |out, node| {
+        let b = match node {
+            Node::Path(p) => path_bounds(&p.path).map_or(NOWHERE, |b| map_bounds(t, b)),
+            Node::Group(g) => {
+                let local = t.compose(&g.transform);
+                let b = reach(&g.children, &local);
+                match g.clip.as_ref().and_then(path_bounds) {
+                    Some(clip) => intersect(b, map_bounds(&local, clip)),
+                    None => b,
+                }
+            }
+            Node::Image(i) => {
+                let r = i.bounds;
+                let b = [r.x, r.y, r.x + r.width, r.y + r.height];
+                map_bounds(&t.compose(&i.transform), b)
+            }
+            // Nothing else is drawn here; were it, it could reach
+            // anywhere.
+            _ => [
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+                f32::INFINITY,
+                f32::INFINITY,
+            ],
+        };
+        union(out, b)
+    })
+}
+
+/// The layers `source` and `backdrop` (straight-alpha RGBA, `len` pixels
+/// each; `None`: transparent) combined in `mode`, straight alpha; `None`
+/// if the result is transparent throughout.
+fn combine(
+    mode: CompositeMode,
+    source: Option<&[u8]>,
+    backdrop: Option<&[u8]>,
+    len: usize,
+) -> Option<Vec<u8>> {
+    let (source, backdrop) = (
+        source.map(|l| l.as_chunks::<4>().0),
+        backdrop.map(|l| l.as_chunks::<4>().0),
+    );
+    let mut out = vec![[0u8; 4]; len];
+    let mut inked = false;
+    for (i, o) in out.iter_mut().enumerate() {
+        let px = |layer: Option<&[[u8; 4]]>| layer.map_or([0.0; 4], |l| premultiplied(l[i]));
+        let (s, b) = (px(source), px(backdrop));
+        // Nothing combined with nothing is nothing, in every mode.
+        if s[3] == 0.0 && b[3] == 0.0 {
+            continue;
+        }
+        *o = straight(composite_px(mode, s, b));
+        inked |= o[3] != 0;
+    }
+    inked.then(|| out.into_flattened())
+}
+
+/// An 8-bit straight-alpha pixel as premultiplied channels `0.0..=1.0`.
+pub(crate) fn premultiplied(p: [u8; 4]) -> [f32; 4] {
+    let a = p[3] as f32 / 255.0;
+    [
+        p[0] as f32 / 255.0 * a,
+        p[1] as f32 / 255.0 * a,
+        p[2] as f32 / 255.0 * a,
+        a,
+    ]
+}
+
+/// A premultiplied pixel as an 8-bit straight-alpha one.
+fn straight(p: [f32; 4]) -> [u8; 4] {
+    let a = p[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return [0; 4];
+    }
+    let c = |v: f32| ((v / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+    [c(p[0]), c(p[1]), c(p[2]), (a * 255.0).round() as u8]
+}
+
+/// Source pixel `s` composited onto backdrop pixel `b` in `mode`, as the
+/// W3C's Compositing and Blending Level 1 defines it; each premultiplied,
+/// `0.0..=1.0`.
+///
+/// Porter-Duff: `co = cs·Fa + cb·Fb`, `αo = αs·Fa + αb·Fb`, `Fa` and `Fb`
+/// as each operator has them (`Plus` adds both and clamps at 1). A blend:
+/// the source's color mixed with the backdrop's by `B(Cb, Cs)` (on the
+/// colors unpremultiplied) where both are, drawn source-over: `co =
+/// cs·(1 − αb) + cb·(1 − αs) + αs·αb·B(Cb, Cs)`, `αo = αs + αb·(1 − αs)`.
+pub(crate) fn composite_px(mode: CompositeMode, s: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    use CompositeMode::*;
+    let (sa, ba) = (s[3], b[3]);
+    let porter_duff =
+        |fa: f32, fb: f32| -> [f32; 4] { std::array::from_fn(|i| s[i] * fa + b[i] * fb) };
+    match mode {
+        Clear => [0.0; 4],
+        Src => s,
+        Dest => b,
+        SrcOver => porter_duff(1.0, 1.0 - sa),
+        DestOver => porter_duff(1.0 - ba, 1.0),
+        SrcIn => porter_duff(ba, 0.0),
+        DestIn => porter_duff(0.0, sa),
+        SrcOut => porter_duff(1.0 - ba, 0.0),
+        DestOut => porter_duff(0.0, 1.0 - sa),
+        SrcAtop => porter_duff(ba, 1.0 - sa),
+        DestAtop => porter_duff(1.0 - ba, sa),
+        Xor => porter_duff(1.0 - ba, 1.0 - sa),
+        Plus => std::array::from_fn(|i| (s[i] + b[i]).min(1.0)),
+        _ => {
+            let color = |p: [f32; 4]| -> [f32; 3] {
+                if p[3] > 0.0 {
+                    std::array::from_fn(|i| (p[i] / p[3]).clamp(0.0, 1.0))
+                } else {
+                    [0.0; 3]
+                }
+            };
+            let mixed = blend(mode, color(b), color(s));
+            let mut out: [f32; 4] = std::array::from_fn(|i| s[i] * (1.0 - ba) + b[i] * (1.0 - sa));
+            for (o, m) in out.iter_mut().zip(mixed) {
+                *o += sa * ba * m;
+            }
+            out[3] = sa + ba * (1.0 - sa);
+            out
+        }
+    }
+}
+
+/// The blend function `B(Cb, Cs)` of a blend mode (the separable ones
+/// channel by channel, the non-separable ones on hue, saturation and
+/// luminosity), on straight colors `0.0..=1.0`; the source's color for
+/// the Porter-Duff modes.
+fn blend(mode: CompositeMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    use CompositeMode::*;
+    let each = |f: fn(f32, f32) -> f32| -> [f32; 3] { std::array::from_fn(|i| f(cb[i], cs[i])) };
+    match mode {
+        Multiply => each(|b, s| b * s),
+        Screen => each(screen),
+        Overlay => each(|b, s| hard_light(s, b)),
+        Darken => each(f32::min),
+        Lighten => each(f32::max),
+        ColorDodge => each(|b, s| {
+            if b <= 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }),
+        ColorBurn => each(|b, s| {
+            if b >= 1.0 {
+                1.0
+            } else if s <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }),
+        HardLight => each(hard_light),
+        SoftLight => each(|b, s| {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }),
+        Difference => each(|b, s| (b - s).abs()),
+        Exclusion => each(|b, s| b + s - 2.0 * b * s),
+        HslHue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
+        HslSaturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),
+        HslColor => set_lum(cs, lum(cb)),
+        HslLuminosity => set_lum(cb, lum(cs)),
+        _ => cs,
+    }
+}
+
+fn screen(b: f32, s: f32) -> f32 {
+    b + s - b * s
+}
+
+fn hard_light(b: f32, s: f32) -> f32 {
+    if s <= 0.5 {
+        b * 2.0 * s
+    } else {
+        screen(b, 2.0 * s - 1.0)
+    }
+}
+
+/// A color's luminosity, as the non-separable blend modes weigh it.
+fn lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+/// `c` moved to luminosity `l`, brought back inside `0..=1` keeping its
+/// luminosity.
+fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - lum(c);
+    let c = c.map(|v| v + d);
+    let l = lum(c);
+    let (n, x) = (c[0].min(c[1]).min(c[2]), c[0].max(c[1]).max(c[2]));
+    let mut c = c;
+    if n < 0.0 && l > n {
+        c = c.map(|v| l + (v - l) * l / (l - n));
+    }
+    if x > 1.0 && x > l {
+        c = c.map(|v| l + (v - l) * (1.0 - l) / (x - l));
+    }
+    c
+}
+
+/// A color's saturation: its greatest channel less its least.
+fn sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+/// `c` with saturation `s`: its least channel 0, its greatest `s`, the
+/// middle one where it was between them.
+fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut order = [0, 1, 2];
+    order.sort_by(|&i, &j| c[i].total_cmp(&c[j]));
+    let [min, mid, max] = order;
+    let mut out = [0.0; 3];
+    if c[max] > c[min] {
+        out[mid] = (c[mid] - c[min]) * s / (c[max] - c[min]);
+        out[max] = s;
+    }
+    out
 }
 
 /// The transform a transform paint applies (in font units), and the paint
@@ -759,6 +1189,151 @@ fn about(t: Transform2D, cx: f32, cy: f32) -> Transform2D {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use CompositeMode::*;
+
+    /// Straight color `c` at alpha `a`, premultiplied.
+    fn pm(c: [f32; 3], a: f32) -> [f32; 4] {
+        [c[0] * a, c[1] * a, c[2] * a, a]
+    }
+
+    fn assert_close(mode: CompositeMode, got: [f32; 4], want: [f32; 4]) {
+        assert!(
+            (0..4).all(|i| (got[i] - want[i]).abs() < 1e-4),
+            "{mode:?}: {got:?}, not {want:?}"
+        );
+    }
+
+    /// The colors the modes are worked out on by hand below: each channel
+    /// of the source on another side of ½ (hard light, soft light) than the
+    /// backdrop's, the backdrop's blue under ¼ (soft light's D).
+    const CB: [f32; 3] = [0.8, 0.4, 0.2];
+    const CS: [f32; 3] = [0.2, 0.6, 1.0];
+
+    /// The Porter-Duff modes weigh each side by the other's alpha (W3C
+    /// Compositing and Blending §9.1): the source at 0.4, premultiplied
+    /// (0.08, 0.24, 0.4, 0.4), over the backdrop at 0.75, (0.6, 0.3, 0.15,
+    /// 0.75).
+    #[test]
+    fn porter_duff_modes_follow_their_fractions() {
+        let (s, b) = (pm(CS, 0.4), pm(CB, 0.75));
+        for (mode, want) in [
+            (Clear, [0.0; 4]),
+            (Src, s),
+            (Dest, b),
+            // s + b·0.6
+            (SrcOver, [0.44, 0.42, 0.49, 0.85]),
+            // s·0.25 + b
+            (DestOver, [0.62, 0.36, 0.25, 0.85]),
+            // s·0.75
+            (SrcIn, [0.06, 0.18, 0.3, 0.3]),
+            // b·0.4
+            (DestIn, [0.24, 0.12, 0.06, 0.3]),
+            // s·0.25
+            (SrcOut, [0.02, 0.06, 0.1, 0.1]),
+            // b·0.6
+            (DestOut, [0.36, 0.18, 0.09, 0.45]),
+            // s·0.75 + b·0.6
+            (SrcAtop, [0.42, 0.36, 0.39, 0.75]),
+            // s·0.25 + b·0.4
+            (DestAtop, [0.26, 0.18, 0.16, 0.4]),
+            // s·0.25 + b·0.6
+            (Xor, [0.38, 0.24, 0.19, 0.55]),
+            // s + b, the alpha clamped
+            (Plus, [0.68, 0.54, 0.55, 1.0]),
+        ] {
+            assert_close(mode, composite_px(mode, s, b), want);
+        }
+    }
+
+    /// Each blend mode's `B(Cb, Cs)` (W3C Compositing and Blending §10),
+    /// opaque over opaque, where the result is `B` itself.
+    #[test]
+    fn blend_modes_follow_their_functions() {
+        let (s, b) = (pm(CS, 1.0), pm(CB, 1.0));
+        // Lum(Cb) = 0.498, Lum(Cs) = 0.524; Sat(Cb) = 0.6, Sat(Cs) = 0.8.
+        for (mode, want) in [
+            (Multiply, [0.16, 0.24, 0.2]),
+            // Cb + Cs − Cb·Cs
+            (Screen, [0.84, 0.76, 1.0]),
+            // HardLight(Cs, Cb): Screen(0.2, 0.6), 2·0.4·0.6, 2·0.2·1
+            (Overlay, [0.68, 0.48, 0.4]),
+            (Darken, [0.2, 0.4, 0.2]),
+            (Lighten, [0.8, 0.6, 1.0]),
+            // 1 − min(1, (1 − Cb)/Cs): 1 − 0.2/0.2, 1 − 0.6/0.6, 1 − 0.8
+            (ColorBurn, [0.0, 0.0, 0.2]),
+            // 2·0.8·0.2, Screen(0.4, 0.2), Screen(0.2, 1)
+            (HardLight, [0.32, 0.52, 1.0]),
+            // 0.8 − 0.6·0.8·0.2; 0.4 + 0.2·(√0.4 − 0.4);
+            // 0.2 + 1·(((16·0.2 − 12)·0.2 + 4)·0.2 − 0.2)
+            (SoftLight, [0.704, 0.446_491, 0.448]),
+            (Difference, [0.6, 0.2, 0.8]),
+            // Cb + Cs − 2·Cb·Cs
+            (Exclusion, [0.68, 0.52, 0.8]),
+            // SetSat(Cs, 0.6) = (0, 0.3, 0.6), its Lum 0.243 moved to 0.498
+            (HslHue, [0.255, 0.555, 0.855]),
+            // SetSat(Cb, 0.8) = (0.8, 0.2667, 0), its Lum 0.3973 moved to 0.498
+            (HslSaturation, [0.900_667, 0.367_333, 0.100_667]),
+            // Cs, its Lum moved to 0.498
+            (HslColor, [0.174, 0.574, 0.974]),
+            // Cb, its Lum moved to 0.524
+            (HslLuminosity, [0.826, 0.426, 0.226]),
+        ] {
+            let [r, g, b2] = want;
+            assert_close(mode, composite_px(mode, s, b), [r, g, b2, 1.0]);
+        }
+        // Color dodge's three cases: Cb/(1 − Cs), Cb = 0 and Cs = 1.
+        let (s, b) = (pm([0.6, 0.3, 1.0], 1.0), pm([0.2, 0.0, 0.5], 1.0));
+        assert_close(
+            ColorDodge,
+            composite_px(ColorDodge, s, b),
+            [0.5, 0.0, 1.0, 1.0],
+        );
+        // Color burn's: Cb = 1, Cs = 0, and 1 − (1 − 0.8)/0.5.
+        let (s, b) = (pm([0.5, 0.2, 0.0], 1.0), pm([0.8, 1.0, 0.5], 1.0));
+        assert_close(
+            ColorBurn,
+            composite_px(ColorBurn, s, b),
+            [0.6, 1.0, 0.0, 1.0],
+        );
+        // A luminosity moved out of range is brought back keeping it
+        // (ClipColor): red at 0.9 is (1.6, 0.6, 0.6), scaled about 0.9 to
+        // reach 1; blue at 0.1 is (−0.01, −0.01, 0.99), scaled to reach 0.
+        let (s, b) = (pm([0.9; 3], 1.0), pm([1.0, 0.0, 0.0], 1.0));
+        let want = [1.0, 0.857_143, 0.857_143, 1.0];
+        assert_close(HslLuminosity, composite_px(HslLuminosity, s, b), want);
+        let (s, b) = (pm([0.0, 0.0, 1.0], 1.0), pm([0.1; 3], 1.0));
+        let want = [0.0, 0.0, 0.909_091, 1.0];
+        assert_close(HslColor, composite_px(HslColor, s, b), want);
+    }
+
+    /// A blend mixes where both sides are and draws the source over the
+    /// backdrop: `cs·(1 − αb) + cb·(1 − αs) + αs·αb·B`; over nothing, a
+    /// side is itself.
+    #[test]
+    fn a_blend_is_drawn_source_over() {
+        let (s, b) = (pm(CS, 0.4), pm(CB, 0.75));
+        // (0.02, 0.06, 0.1) + (0.36, 0.18, 0.09) + 0.3·(0.16, 0.24, 0.2)
+        let want = [0.428, 0.312, 0.25, 0.85];
+        assert_close(Multiply, composite_px(Multiply, s, b), want);
+        for mode in [Multiply, SoftLight, HslHue, Difference] {
+            assert_close(mode, composite_px(mode, s, [0.0; 4]), s);
+            assert_close(mode, composite_px(mode, [0.0; 4], b), b);
+        }
+    }
+
+    /// Layers combine pixel by pixel, straight alpha in and out, and come
+    /// to nothing where neither has anything.
+    #[test]
+    fn layers_combine_pixel_by_pixel() {
+        let src = [0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+        let dst = [255, 0, 0, 128, 255, 0, 0, 255, 0, 0, 0, 0];
+        let out = combine(SrcAtop, Some(&src), Some(&dst), 3).unwrap();
+        // Blue atop half red: blue at the red's alpha; red alone; nothing.
+        assert_eq!(out, [0, 0, 255, 128, 255, 0, 0, 255, 0, 0, 0, 0]);
+        assert_eq!(combine(SrcOut, Some(&src[4..]), None, 2), None);
+        assert_eq!(combine(Clear, Some(&src), Some(&dst), 3), None);
+    }
 
     /// Shrinking averages the area each pixel covers, weighting colors by
     /// alpha (a transparent pixel's color doesn't bleed in); growing keeps
