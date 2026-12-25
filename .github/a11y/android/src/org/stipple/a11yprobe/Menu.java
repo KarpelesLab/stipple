@@ -8,7 +8,8 @@
 // on `am broadcast -a org.stipple.a11yprobe.CLICK --es text Copy` looks
 // through every window's node tree (getWindows()) for a visible node whose
 // text or description is that text, and clicks it (or the nearest clickable
-// node holding it). What it finds and does goes to logcat under the
+// node holding it), looking again for up to five seconds while no window
+// has it. What it finds and does goes to logcat under the
 // `a11yprobe` tag, as "menu ..." lines.
 //
 // On `am broadcast -a org.stipple.a11yprobe.FLING_CLICK --es prefix Row` it
@@ -65,7 +66,7 @@ public class Menu extends AccessibilityService {
                 }
                 String text = intent.getStringExtra("text");
                 if (text != null) {
-                    click(text);
+                    click(text, LOOKS);
                 }
             }
         };
@@ -93,7 +94,16 @@ public class Menu extends AccessibilityService {
     @Override
     public void onInterrupt() {}
 
-    void click(String text) {
+    /** How many times click looks through the windows, half a second apart. */
+    static final int LOOKS = 10;
+
+    /**
+     * Click the node labelled `text` in any window, looking again `left` more
+     * times while none has it: the windows a service just connected sees can
+     * come empty for a moment (getWindows() listed none on API 33 once, the
+     * menu showing).
+     */
+    void click(final String text, final int left) {
         List<AccessibilityWindowInfo> windows = getWindows();
         log("looking for \"" + text + "\" in " + windows.size() + " window(s)");
         for (AccessibilityWindowInfo w : windows) {
@@ -118,6 +128,14 @@ public class Menu extends AccessibilityService {
             boolean done = target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
             log("click \"" + text + "\" (" + target.getClassName() + " " + b.toShortString()
                     + ", window type=" + w.getType() + ") -> " + done);
+            return;
+        }
+        if (left > 1) {
+            handler.postDelayed(new Runnable() {
+                public void run() {
+                    click(text, left - 1);
+                }
+            }, 500);
             return;
         }
         log("no \"" + text + "\" in any window");
