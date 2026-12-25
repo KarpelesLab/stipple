@@ -1735,8 +1735,9 @@ fn has_shaper(script: Script) -> bool {
 /// shaper. A stretch begins at a letter of the script whose face (the
 /// first that has it) has another shaper than the one before; what goes
 /// with a letter (a mark, a space, a digit) stays in its stretch, and so
-/// does a letter no face has. One stretch, of the script's own shaper,
-/// where no face has any of its letters.
+/// does a letter no face has. One stretch where no face has any of its
+/// letters (marks alone, say), of the shaper of the face of the first
+/// character a face has, else of the first face.
 fn shapers(faces: &mut Faces<'_>, chars: &[char], script: Script) -> Vec<(usize, Shaper)> {
     let mut out: Vec<(usize, Shaper)> = Vec::new();
     let mut last: Option<(u16, Shaper)> = None;
@@ -1762,7 +1763,9 @@ fn shapers(faces: &mut Faces<'_>, chars: &[char], script: Script) -> Vec<(usize,
         }
     }
     if out.is_empty() {
-        out.push((chars.len(), Shaper::of(script, None)));
+        let idx = chars.iter().find_map(|&c| faces.first_with(c));
+        let shaper = faces.shaper(idx.map_or(0, |(idx, _)| idx), script);
+        out.push((chars.len(), shaper));
     }
     out
 }
