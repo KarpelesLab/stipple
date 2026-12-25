@@ -31,6 +31,28 @@ pub(super) fn pointer_button(code: u32) -> PointerButton {
     }
 }
 
+/// What a `wl_seat.capabilities` event means for the seat's `wl_pointer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SeatPointer {
+    /// Nothing changes.
+    Keep,
+    /// The seat has a pointer and we have none: get one.
+    Get,
+    /// The seat's pointer went away: ours is inert from now on, drop it (a
+    /// pointer that comes back is a [`Get`](SeatPointer::Get) again).
+    Drop,
+}
+
+/// [`SeatPointer`] for whether we `have` a `wl_pointer` and the seat now
+/// says it has a pointer (`seat_has`).
+pub(super) fn seat_pointer(have: bool, seat_has: bool) -> SeatPointer {
+    match (have, seat_has) {
+        (false, true) => SeatPointer::Get,
+        (true, false) => SeatPointer::Drop,
+        _ => SeatPointer::Keep,
+    }
+}
+
 /// The scroll state of a `wl_pointer` between events: the wheel notches
 /// (`axis_discrete`) and source (`axis_source`) of the frame being read, and
 /// whether a finger scroll is under way (for its phase).
@@ -248,6 +270,19 @@ mod tests {
         assert_eq!((end.dy, end.phase), (0.0, ScrollPhase::Ended));
         assert_eq!(axes.stop(), None, "the other axis stopping adds nothing");
         assert_eq!(axes.axis(2, 0), None);
+    }
+
+    #[test]
+    fn a_pointer_that_comes_back_is_got_again() {
+        // A seat with no pointer (a headless compositor), then a mouse.
+        assert_eq!(seat_pointer(false, false), SeatPointer::Keep);
+        assert_eq!(seat_pointer(false, true), SeatPointer::Get);
+        // Its capabilities again (a keyboard came): ours stays.
+        assert_eq!(seat_pointer(true, true), SeatPointer::Keep);
+        // Unplugged: the compositor made ours inert; plugged back in, the
+        // inert one would hear nothing, so a fresh one.
+        assert_eq!(seat_pointer(true, false), SeatPointer::Drop);
+        assert_eq!(seat_pointer(false, true), SeatPointer::Get);
     }
 
     #[test]

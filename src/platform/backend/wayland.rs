@@ -2417,7 +2417,36 @@ where
                 keys.reset();
                 dbg(format_args!("keyboard dropped (caps={caps})"));
             }
-            if pointer.is_none() && caps & WL_SEAT_CAP_POINTER != 0 {
+            let change = pointer::seat_pointer(pointer.is_some(), caps & WL_SEAT_CAP_POINTER != 0);
+            if change == pointer::SeatPointer::Drop {
+                // The seat's last pointer went away (a mouse unplugged, a
+                // virtual pointer destroyed): the compositor made our
+                // wl_pointer inert, so one that comes back needs a fresh
+                // wl_pointer, or the app never hears from it again. As for
+                // the keyboard, no release (it races the teardown).
+                pointer = None;
+                conn.pointer = None;
+                conn.enter_serial = None;
+                conn.cursor_device = None;
+                axes = pointer::Axes::default();
+                let locked = conn.lock.active.map(|(_, _, surface)| surface);
+                if let Some(surface) = locked {
+                    conn.set_pointer_lock(surface, false);
+                }
+                drop(conn);
+                dbg(format_args!("pointer dropped (caps={caps})"));
+                // The hover ends with it, and a lock it held.
+                if handler(Event::PointerLeft, find(&windows, pointer_focus)) == ControlFlow::Exit
+                    || locked.is_some_and(|surface| {
+                        handler(Event::PointerLockLost, find(&windows, surface))
+                            == ControlFlow::Exit
+                    })
+                {
+                    break;
+                }
+                continue;
+            }
+            if change == pointer::SeatPointer::Get {
                 let ptr = conn.new_id();
                 let mut a = Vec::new();
                 arg_u32(&mut a, ptr);
