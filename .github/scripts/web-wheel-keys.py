@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""The wheel and modified keys on the web, as a browser delivers them.
+
+    python3 .github/scripts/web-wheel-keys.py SITE [--chrome PATH] [--out DIR]
+
+SITE is the generated site (tools/site/build.py site) with the scrolldemo,
+tabledemo, rawkeys and clipboarddemo modules. The script serves it, starts
+headless Chrome with its DevTools port, and drives each example's page
+(examples/NAME.html?embed, the viewport the example's size) through the
+DevTools protocol: Input.dispatchMouseEvent (mouseWheel) and
+Input.dispatchKeyEvent with modifiers. Those go through the browser's input
+pipeline as a real wheel or keyboard's do (trusted events, the browser's own
+default actions), unlike events a page script makes up. The checks are the
+X11 jobs' own (.github/workflows/visual.yml, visual-scroll, visual-table,
+interaction-x11, visual-clipboard), measured on the canvas's pixels where
+those compare screenshots, and on the ARIA overlay (the scroll bars'
+aria-valuenow, a field's value, what the raw-keys terminal shows) where they
+read the app's log, which a wasm module has no stdout for:
+
+- scrolldemo: the wheel over the list scrolls it (more than 2,000 pixels of
+  the frame change, its bar's value off 0), by the wheel's pixels (Chrome's
+  wheel says pixels, deltaMode 0: a 37 px wheel up moves the list 37 px
+  back); a mouse drag over it doesn't scroll it; a press held on its scroll
+  bar's track pages until the thumb reaches it.
+- tabledemo: the wheel over the body scrolls the rows; a sideways wheel
+  scrolls the columns and their headers, the frozen "#" column and its
+  header staying put, and the bottom bar goes from its left end to its right
+  one (its value: the bars here are thin ones over the content, not where
+  the X11 job's classic bar is).
+- rawkeys: the Control key itself, Ctrl+D, Shift+A, Meta+K, Alt+X, Shift+Tab
+  and Ctrl+Shift+T reach the element with their modifiers; the menu's Ctrl+T
+  shortcut runs its command and never reaches it.
+- clipboarddemo: Shift+Left twice selects two characters, which typing
+  replaces; Ctrl+A and Meta+A select all, which typing replaces; then Ctrl+A,
+  Ctrl+C, End, Ctrl+V doubles the field through the browser's own clipboard
+  commands (copy and paste events, the clipboard the headless browser keeps),
+  which ride along with the keys as puppeteer sends them (see COMMANDS).
+
+Screenshots go to OUT (default visual_output). Exits non-zero, printing
+::error:: lines, when a check fails. Standard library only.
+"""
+
+import argparse
+import base64
+import http.server
+import json
+import os
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+# ---- A WebSocket client (RFC 6455), enough for the DevTools protocol ---------
+
+
+class WebSocket:
+    def __init__(self, url, timeout=60):
+        u = urllib.parse.urlsplit(url)
+        self.sock = socket.create_connection((u.hostname, u.port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall(
+            (
+                f"GET {u.path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ).encode()
+        )
+        self.buf = bytearray()
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("the DevTools socket closed during the handshake")
+            self.buf += chunk
+        head, _, rest = bytes(self.buf).partition(b"\r\n\r\n")
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise RuntimeError(f"no WebSocket upgrade: {head[:200]!r}")
+        self.buf = bytearray(rest)
+
+    def _frame(self, opcode, data):
+        head = bytearray([0x80 | opcode])
+        n = len(data)
+        if n < 126:
+            head.append(0x80 | n)
+        elif n < 1 << 16:
+            head.append(0x80 | 126)
+            head += struct.pack(">H", n)
+        else:
+            head.append(0x80 | 127)
+            head += struct.pack(">Q", n)
+        mask = os.urandom(4)
+        head += mask
+        body = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        self.sock.sendall(bytes(head) + body)
+
+    def send(self, text):
+        self._frame(1, text.encode())
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(1 << 16)
+            if not chunk:
+                raise EOFError("the DevTools socket closed")
+            self.buf += chunk
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def recv(self):
+        message = bytearray()
+        while True:
+            b0, b1 = self._read(2)
+            opcode, n = b0 & 0x0F, b1 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            mask = self._read(4) if b1 & 0x80 else None
+            data = self._read(n)
+            if mask:
+                data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+            if opcode == 8:
+                raise EOFError("the DevTools socket closed")
+            if opcode == 9:
+                self._frame(10, data)
+                continue
+            if opcode == 10:
+                continue
+            message += data
+            if b0 & 0x80:
+                return message.decode()
+
+
+class DevTools:
+    """One page's DevTools session: calls, and the console it logged."""
+
+    def __init__(self, ws):
+        self.ws = ws
+        self.next = 0
+        self.console = []
+
+    def call(self, method, **params):
+        self.next += 1
+        self.ws.send(json.dumps({"id": self.next, "method": method, "params": params}))
+        while True:
+            m = json.loads(self.ws.recv())
+            if m.get("id") == self.next:
+                if "error" in m:
+                    raise RuntimeError(f"{method}: {m['error']}")
+                return m.get("result", {})
+            if m.get("method") == "Runtime.consoleAPICalled":
+                args = m["params"].get("args", [])
+                self.console.append(" ".join(str(a.get("value", a.get("description", ""))) for a in args))
+            elif m.get("method") == "Runtime.exceptionThrown":
+                d = m["params"].get("exceptionDetails", {})
+                self.console.append(f"exception: {d.get('exception', {}).get('description', d.get('text'))}")
+
+    def eval(self, expr):
+        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        if "exceptionDetails" in r:
+            raise RuntimeError(f"evaluating {expr[:80]!r}: {r['exceptionDetails']}")
+        return r.get("result", {}).get("value")
+
+
+# ---- Input, as a mouse and a keyboard give it -------------------------------
+
+MOD_BITS = {"alt": 1, "ctrl": 2, "meta": 4, "shift": 8}
+MOD_KEYS = {
+    "alt": ("Alt", "AltLeft", 18),
+    "ctrl": ("Control", "ControlLeft", 17),
+    "meta": ("Meta", "MetaLeft", 91),
+    "shift": ("Shift", "ShiftLeft", 16),
+}
+NAMED = {
+    "Tab": ("Tab", 9),
+    "ArrowLeft": ("ArrowLeft", 37),
+    "ArrowRight": ("ArrowRight", 39),
+    "Home": ("Home", 36),
+    "End": ("End", 35),
+}
+# The editing commands that go with a key, as puppeteer sends them: a Mac's
+# browser leaves Cmd+C / V to its menu, which a headless one hasn't, so its
+# key bindings don't map them. Sent on every host, the browser runs the same
+# commands everywhere (the commands replace the key bindings, they don't add
+# to them).
+COMMANDS = {("ctrl", "c"): "copy", ("ctrl", "v"): "paste"}
+
+
+class Page:
+    def __init__(self, devtools, base):
+        self.dt = devtools
+        self.base = base
+
+    def open(self, name, size):
+        w, h = size
+        self.size = size
+        self.dt.call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=1, mobile=False)
+        # The light scheme, as on the Linux runner (a host in dark mode
+        # would give the apps that follow it their dark theme).
+        self.dt.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "light"}])
+        self.dt.call("Page.navigate", url=f"{self.base}/examples/{name}.html?embed")
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            time.sleep(0.25)
+            try:
+                if self.dt.eval(READY):
+                    break
+            except RuntimeError:
+                pass  # the page is still loading
+        else:
+            raise RuntimeError(f"{name} never drew (console: {self.dt.console[-5:]})")
+        self.dt.eval(HELPERS)
+        time.sleep(1.0)
+
+    # The mouse.
+    def move(self, x, y):
+        self.dt.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+
+    def wheel(self, x, y, dx=0, dy=0):
+        self.dt.call("Input.dispatchMouseEvent", type="mouseWheel", x=x, y=y, deltaX=dx, deltaY=dy)
+
+    def press(self, x, y):
+        self.dt.call("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button="left", buttons=1, clickCount=1)
+
+    def release(self, x, y):
+        self.dt.call("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button="left", buttons=0, clickCount=1)
+
+    def drag_to(self, x, y):
+        self.dt.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y, button="left", buttons=1)
+
+    def click(self, x, y):
+        self.move(x, y)
+        self.press(x, y)
+        self.release(x, y)
+
+    # The keyboard: the modifiers go down first and up last, as typed.
+    def key(self, name, *mods, press_modifiers=True):
+        held = 0
+        for m in mods:
+            held |= MOD_BITS[m]
+            key, code, vk = MOD_KEYS[m]
+            if press_modifiers:
+                self.dt.call("Input.dispatchKeyEvent", type="rawKeyDown", key=key, code=code,
+                             windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, modifiers=held, location=1)
+        if name in NAMED:
+            code, vk = NAMED[name]
+            text = None
+        else:
+            code = f"Key{name.upper()}" if name.isalpha() else f"Digit{name}"
+            vk = ord(name.upper())
+            text = name if not {"ctrl", "meta", "alt"} & set(mods) else None
+        down = {"type": "keyDown" if text else "rawKeyDown", "key": name, "code": code,
+                "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": held}
+        if text:
+            down["text"] = down["unmodifiedText"] = text
+        command = next((c for (m, k), c in COMMANDS.items() if m in mods and k == name), None)
+        if command:
+            down["commands"] = [command]
+        self.dt.call("Input.dispatchKeyEvent", **down)
+        self.dt.call("Input.dispatchKeyEvent", type="keyUp", key=name, code=code,
+                     windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, modifiers=held)
+        for m in reversed(mods if press_modifiers else ()):
+            held &= ~MOD_BITS[m]
+            key, code, vk = MOD_KEYS[m]
+            self.dt.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=code,
+                         windowsVirtualKeyCode=vk, nativeVirtualKeyCode=vk, modifiers=held, location=1)
+        time.sleep(0.15)
+
+    def type(self, text):
+        for ch in text:
+            self.key(ch, *(["shift"] if ch.isupper() else []))
+
+    # What shows.
+    def snap(self, name, out):
+        """Keep the canvas's pixels as `name` (for ae/luma), and save the
+        page as OUT/NAME.png."""
+        self.dt.eval(f"__wk.snap({json.dumps(name)})")
+        shot = self.dt.call("Page.captureScreenshot", format="png")
+        (out / f"{name}.png").write_bytes(base64.b64decode(shot["data"]))
+
+    def ae(self, a, b, crop=None):
+        """How many pixels differ between snapshots `a` and `b` (in `crop`,
+        [w, h, x, y] as ImageMagick's WxH+X+Y), as `compare -metric AE`."""
+        return self.dt.eval(f"__wk.ae({json.dumps(a)}, {json.dumps(b)}, {json.dumps(crop)})")
+
+    def luma(self, name, x, y):
+        return self.dt.eval(f"__wk.luma({json.dumps(name)}, {x}, {y})")
+
+    def settle(self, seconds=10):
+        """Wait until two frames 0.5 s apart are the same (a scroll animating
+        to its place is done)."""
+        self.dt.eval("__wk.snap('__a')")
+        for _ in range(int(seconds * 2)):
+            time.sleep(0.5)
+            self.dt.eval("__wk.snap('__b')")
+            if self.ae("__a", "__b") == 0:
+                return
+            self.dt.eval("__wk.shots.__a = __wk.shots.__b")
+
+    def overlay(self, query):
+        return self.dt.eval(f"__wk.overlay({json.dumps(query)})")
+
+
+READY = """(() => {
+  const s = document.querySelector('.status');
+  const c = document.querySelector('canvas');
+  return !!(s && s.hidden && c && c.width > 0 && document.querySelector('.stipple-overlay'));
+})()"""
+
+# Reading the canvas: snapshots of its pixels, the pixels that differ between
+# two (in a crop), a pixel's luminance (Rec. 709, as ImageMagick's
+# `luminance`, 0-255), and the ARIA overlay.
+HELPERS = """window.__wk = {
+  shots: {},
+  snap(name) {
+    const c = document.querySelector('canvas');
+    this.shots[name] = { w: c.width, h: c.height,
+      d: c.getContext('2d').getImageData(0, 0, c.width, c.height).data };
+  },
+  ae(a, b, crop) {
+    const A = this.shots[a], B = this.shots[b];
+    const [w, h, x0, y0] = crop ?? [A.w, A.h, 0, 0];
+    let n = 0;
+    for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++) {
+      const o = (y * A.w + x) * 4;
+      if (A.d[o] !== B.d[o] || A.d[o + 1] !== B.d[o + 1] || A.d[o + 2] !== B.d[o + 2]) n++;
+    }
+    return n;
+  },
+  luma(name, x, y) {
+    const S = this.shots[name], o = (y * S.w + x) * 4;
+    return Math.floor(0.2126 * S.d[o] + 0.7152 * S.d[o + 1] + 0.0722 * S.d[o + 2]);
+  },
+  overlay(q) {
+    const o = document.querySelector('.stipple-overlay');
+    if (q === 'text') return [...o.querySelectorAll('*')]
+      .filter((e) => e.childElementCount === 0 && e.tagName !== 'TEXTAREA')
+      .map((e) => e.textContent).filter(Boolean);
+    if (q === 'scrollbars') return [...o.querySelectorAll('[role=scrollbar]')].map((e) => ({
+      orientation: e.getAttribute('aria-orientation'),
+      now: Number(e.getAttribute('aria-valuenow')), max: Number(e.getAttribute('aria-valuemax')) }));
+    if (q === 'textbox') return [...o.querySelectorAll('[role=textbox]')].map((e) => e.textContent);
+    return null;
+  },
+};"""
+
+
+# ---- The checks ---------------------------------------------------------------
+
+
+class Checks:
+    def __init__(self):
+        self.failed = []
+
+    def check(self, name, ok, detail):
+        print(f"{'ok    ' if ok else 'FAILED'} {name}: {detail}", flush=True)
+        if not ok:
+            print(f"::error::web wheel and keys: {name}: {detail}", flush=True)
+            self.failed.append(name)
+        return ok
+
+
+def vertical(bars):
+    return next((b for b in bars if b["orientation"] == "vertical"), None)
+
+
+def horizontal(bars):
+    return next((b for b in bars if b["orientation"] == "horizontal"), None)
+
+
+def scroll(page, out, c):
+    """visual-scroll: the list at (210, 200), its bar at x 368, 80-320."""
+    page.open("scrolldemo", (420, 360))
+    page.snap("web-scroll-before", out)
+    page.move(210, 200)
+    time.sleep(0.3)
+    for _ in range(8):
+        page.wheel(210, 200, dy=100)
+        time.sleep(0.05)
+    page.settle()
+    page.snap("web-scroll-after", out)
+    changed = page.ae("web-scroll-before", "web-scroll-after")
+    bar = vertical(page.overlay("scrollbars"))
+    c.check("scroll-wheel", changed > 2000 and bar and bar["now"] > 0,
+            f"{changed} pixels changed, the bar's value {bar}")
+    # Pixels as pixels: a wheel that says 37 px moves the list 37 px, up.
+    before = bar["now"] if bar else 0
+    page.wheel(210, 200, dy=-37)
+    page.settle()
+    bar = vertical(page.overlay("scrollbars"))
+    c.check("scroll-pixels", bar and abs(before - bar["now"] - 37) < 0.5,
+            f"offset {before} -> {bar and bar['now']} after a 37 px wheel up")
+    # A mouse drag over the list doesn't scroll it (dragging is for fingers).
+    page.snap("web-scroll-settled", out)
+    page.move(210, 300)
+    page.press(210, 300)
+    for y in (280, 260, 240, 220, 200, 180):
+        page.drag_to(210, y)
+        time.sleep(0.05)
+    page.release(210, 180)
+    time.sleep(1)
+    page.snap("web-scroll-dragged", out)
+    changed = page.ae("web-scroll-settled", "web-scroll-dragged")
+    c.check("scroll-mouse-drag", changed < 200, f"{changed} pixels changed by a mouse drag")
+    # Back to the top with the wheel, then a press held on the track's top
+    # end (the thumb there stays) and on its bottom end (it pages on until
+    # the thumb reaches the pointer). The dark theme's thumb is lighter.
+    for _ in range(20):
+        page.wheel(210, 200, dy=-100)
+    page.settle()
+    page.move(368, 310)
+    page.press(368, 310)
+    time.sleep(1.5)
+    page.release(368, 310)
+    page.move(200, 30)
+    time.sleep(1)
+    page.snap("web-scroll-held-bottom", out)
+    top, low = page.luma("web-scroll-held-bottom", 368, 100), page.luma("web-scroll-held-bottom", 368, 310)
+    c.check("scroll-track-held", low > top, f"held at the bottom: track end {top}, thumb end {low}")
+
+
+def table(page, out, c):
+    """visual-table: the body at (250, 300), the frozen column x 20-80."""
+    page.open("tabledemo", (900, 560))
+    page.snap("web-table", out)
+    page.move(250, 300)
+    time.sleep(0.3)
+    for _ in range(8):
+        page.wheel(250, 300, dy=100)
+        time.sleep(0.1)
+    page.move(252, 302)
+    page.settle()
+    page.snap("web-table-scrolled", out)
+    changed = page.ae("web-table", "web-table-scrolled")
+    c.check("table-wheel", changed > 2000, f"{changed} pixels changed by the wheel")
+    # Sideways: the columns and their headers move, the frozen ones don't,
+    # and the bottom bar goes from its left end to its right one (its value;
+    # the bars here are thin ones over the content, so not where the X11
+    # job's classic bar is).
+    page.snap("web-table-before-sideways", out)
+    start = horizontal(page.overlay("scrollbars"))
+    for _ in range(20):
+        page.wheel(250, 300, dx=120)
+        time.sleep(0.05)
+    page.settle()
+    page.snap("web-table-sideways", out)
+    b, a = "web-table-before-sideways", "web-table-sideways"
+    frozen, frozen_head = page.ae(b, a, [60, 370, 20, 100]), page.ae(b, a, [60, 22, 20, 74])
+    head, body = page.ae(b, a, [380, 22, 90, 74]), page.ae(b, a, [380, 370, 90, 100])
+    c.check("table-sideways", frozen == 0 and frozen_head == 0 and head > 300 and body > 5000,
+            f"changed: frozen column {frozen}, its header {frozen_head}, the other headers {head}, the body {body}")
+    end = horizontal(page.overlay("scrollbars"))
+    c.check("table-sideways-bar", start and end and start["now"] == 0 and end["max"] > 0 and end["now"] == end["max"],
+            f"the sideways bar's value: {start} -> {end}")
+
+
+def rawkeys(page, out, c):
+    """interaction-x11's raw keys. The terminal keeps its last five presses
+    (MODS+KEY: `ctrl+Char('d')`), and the overlay names it by the first: so
+    each key goes to a freshly loaded page, after the Tab that focuses the
+    element, with its modifiers held (as the key event's flags; the
+    modifier key's own press is checked once, first)."""
+
+    def first_line(key, mods, held_keys):
+        page.open("rawkeys", (800, 440))
+        page.dt.eval("document.querySelector('canvas').focus()")
+        time.sleep(0.3)
+        page.key("Tab")  # focus the element (no raw handler yet)
+        page.key(key, *mods, press_modifiers=held_keys)
+        page.key("q")
+        time.sleep(0.3)
+        return (page.overlay("textbox") or [None])[0]
+
+    line = first_line("d", ("ctrl",), True)
+    c.check("rawkeys Control", line == "ctrl+Control", f"pressing Control first: {line!r}")
+    for key, mods, want in (
+        ("d", ("ctrl",), "ctrl+Char('d')"),
+        ("A", ("shift",), "shift+Char('A')"),
+        ("k", ("meta",), "meta+Char('k')"),
+        ("x", ("alt",), "alt+Char('x')"),
+        ("Tab", ("shift",), "shift+Tab"),
+        ("T", ("ctrl", "shift"), "ctrl+shift+Char('T')"),
+    ):
+        line = first_line(key, mods, False)
+        c.check(f"rawkeys {'+'.join(mods)}+{key}", line == want, f"the terminal's first line: {line!r}")
+    # The menu's Ctrl+T comes before the element: it never shows there.
+    line = first_line("t", ("ctrl",), False)
+    c.check("rawkeys menu shortcut", line == "Char('q')", f"after Ctrl+T, q: {line!r}")
+    page.snap("web-rawkeys", out)
+
+
+def clipboard(page, out, c):
+    """visual-clipboard's field ("Clip"), clicked into."""
+    page.open("clipboarddemo", (640, 240))
+    page.dt.eval("document.querySelector('canvas').focus()")
+    time.sleep(0.3)
+    page.key("Tab")
+    time.sleep(0.3)
+    field = lambda: (page.overlay("textbox") or [None])[0]  # noqa: E731
+    c.check("field-focus", field() == "Clip", f"the field holds {field()!r}")
+    page.snap("web-clip-before", out)
+    page.key("End")
+    page.key("ArrowLeft", "shift")
+    page.key("ArrowLeft", "shift")
+    page.type("X")
+    time.sleep(0.3)
+    c.check("shift-select", field() == "ClX", f"Shift+Left twice, X: {field()!r}")
+    page.key("a", "ctrl")
+    page.type("Yy")
+    time.sleep(0.3)
+    c.check("ctrl-a", field() == "Yy", f"Ctrl+A, Yy: {field()!r}")
+    page.key("a", "meta")
+    page.type("Clip")
+    time.sleep(0.3)
+    c.check("meta-a", field() == "Clip", f"Meta+A, Clip: {field()!r}")
+    page.key("a", "ctrl")
+    page.key("c", "ctrl")
+    time.sleep(0.3)
+    page.key("End")
+    page.key("v", "ctrl")
+    time.sleep(0.5)
+    page.snap("web-clip-after", out)
+    c.check("copy-paste", field() == "ClipClip", f"Ctrl+A, Ctrl+C, End, Ctrl+V: {field()!r}")
+    changed = page.ae("web-clip-before", "web-clip-after")
+    c.check("copy-paste-frame", changed > 60, f"{changed} pixels changed by the paste")
+
+
+TESTS = {"scroll": scroll, "table": table, "rawkeys": rawkeys, "clipboard": clipboard}
+
+
+# ---- The browser and the server ----------------------------------------------
+
+
+def find_chrome(explicit):
+    for c in (
+        explicit,
+        os.environ.get("CHROME"),
+        shutil.which("google-chrome"),
+        shutil.which("google-chrome-stable"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ):
+        if c and Path(c).exists():
+            return c
+    return None
+
+
+def serve(site):
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(site), **k)
+
+        def log_message(self, *a):
+            pass
+
+    Handler.extensions_map = {**Handler.extensions_map, ".wasm": "application/wasm", ".js": "text/javascript"}
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("site", type=Path)
+    ap.add_argument("--chrome")
+    ap.add_argument("--out", type=Path, default=Path("visual_output"))
+    ap.add_argument("--only", help="comma-separated: " + ",".join(TESTS))
+    a = ap.parse_args()
+    chrome = find_chrome(a.chrome)
+    if not chrome:
+        print("::error::no Chrome found (--chrome, or $CHROME)")
+        sys.exit(2)
+    a.out.mkdir(parents=True, exist_ok=True)
+    server = serve(a.site)
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    profile = tempfile.mkdtemp(prefix="stipple-wheel-keys-")
+    proc = subprocess.Popen(
+        [chrome, "--headless=new", "--no-sandbox", "--disable-gpu", "--hide-scrollbars",
+         "--no-first-run", "--no-default-browser-check", "--mute-audio",
+         "--force-device-scale-factor=1", "--window-size=1000,700",
+         f"--user-data-dir={profile}", "--remote-debugging-port=0", "about:blank"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    c = Checks()
+    try:
+        port_file = Path(profile, "DevToolsActivePort")
+        for _ in range(100):
+            if port_file.exists() and port_file.read_text().count("\n") >= 1:
+                break
+            time.sleep(0.1)
+        port = int(port_file.read_text().split("\n")[0])
+        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=10).read())
+        ws = next(t["webSocketDebuggerUrl"] for t in targets if t.get("type") == "page")
+        dt = DevTools(WebSocket(ws))
+        dt.call("Page.enable")
+        dt.call("Runtime.enable")
+        page = Page(dt, base)
+        for name in (a.only.split(",") if a.only else TESTS):
+            print(f"--- {name}", flush=True)
+            try:
+                TESTS[name](page, a.out, c)
+            except Exception as e:  # one example failing to run fails its checks
+                c.check(name, False, f"{type(e).__name__}: {e}")
+            errors = [m for m in dt.console if "panicked" in m or m.startswith("exception")]
+            c.check(f"{name} console", not errors, f"{len(errors)} panics or exceptions {errors[:3]}")
+            dt.console.clear()
+    finally:
+        proc.kill()
+        proc.wait()
+        server.shutdown()
+        shutil.rmtree(profile, ignore_errors=True)
+    print(f"web wheel and keys: {len(c.failed)} failed" + (f" ({', '.join(c.failed)})" if c.failed else ""))
+    sys.exit(1 if c.failed else 0)
+
+
+if __name__ == "__main__":
+    main()

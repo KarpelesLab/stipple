@@ -4417,6 +4417,25 @@ jobs:
       - name: Run every example in headless Chrome, and check the links
         run: python3 tools/site/check.py site --chrome google-chrome
 
+      # The wheel and modified keys as the browser delivers them (trusted
+      # events, through its input pipeline): headless Chrome driven over its
+      # DevTools protocol, Input.dispatchMouseEvent (mouseWheel, both ways)
+      # and Input.dispatchKeyEvent with Ctrl, Shift, Alt and Meta, over
+      # scrolldemo, tabledemo, rawkeys and clipboarddemo, with the X11 jobs'
+      # checks (pixels of the canvas, the ARIA overlay for what they read in
+      # the log). See .github/scripts/web-wheel-keys.py.
+      - name: The wheel and modified keys in Chrome (DevTools input)
+        if: ${{ !cancelled() }}
+        run: python3 .github/scripts/web-wheel-keys.py site --chrome google-chrome --out visual_output/wheel-keys
+
+      - name: Upload the wheel and keys screenshots
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stipple-web-wheel-keys
+          path: visual_output/wheel-keys/*
+          if-no-files-found: warn
+
       - name: Upload the thumbnails
         uses: actions/upload-artifact@v4
         if: always()
