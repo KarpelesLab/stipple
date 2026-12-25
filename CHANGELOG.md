@@ -7,6 +7,188 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.12](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.11...stipple-v0.0.12) - 2026-12-25
+
+### Added
+
+- *(shapecheck)* stipple's glyphs are compared with hb-shape's, string by string, in Ubuntu's Noto, DejaVu and Liberation fonts
+- *(fontdemo)* --scripts checks text in two dozen scripts as an app draws it from the system's fonts
+- *(fonts)* text in any script falls back to the system's family for it ([#110](https://github.com/KarpelesLab/stipple/pull/110))
+- *(text)* a soft hyphen shows a hyphen where a line breaks at it, and nothing in a line
+- *(text)* a Latin word or a number inside Japanese, Chinese or Thai is a word
+- *(locale)* plural rules are CLDR's table, through intl
+- *(text)* grapheme clusters are Unicode's own, through intl
+- *(text)* lines break where UAX #14 allows, through intl ([#109](https://github.com/KarpelesLab/stipple/pull/109))
+- *(videoplayer)* an Android app, and a log of what plays against the sound
+- *(audio)* each output says its latency, measured as it plays
+- *(game)* ParticleSystem::draw_interpolated, between the last two steps
+- *(game)* square particles turn with their rotation and spin
+- *(prelude)* BlendMode, beside Color
+- *(game)* a blend mode on particle emitters, one scope per system
+- *(videoplayer)* mute and volume, and a sound track in the clips
+- *(video)* sound on the web, muted where the browser won't start it
+- *(video)* play the audio track, the picture following the sound (6g)
+- *(audio)* a stream played for a video, with a clock of what the output played
+- *(examples)* Lampwick as an Android app
+- *(web)* blend modes on WebGPU and WebGL2
+- *(d3d)* a blend state per blend mode
+- *(metal)* a pipeline state per blend mode
+- *(render)* blend scopes (add, multiply, screen) on the software, GLES2 and Vulkan renderers
+- *(spritedemo)* dust and coin sparkles from particle systems, and a particle bench case
+- *(game)* particles: a seeded emitter and a pooled system drawn as rects, discs or sheet frames
+
+### Fixed
+
+- *(android)* a line written to stderr reaches logcat whole, however stdout's lines fall around it
+- *(text)* a Myanmar run is cut into HarfBuzz's syllables, a sign with no consonant gets its dotted circle and each syllable is put in order by Microsoft's rules, as HarfBuzz shapes it
+- *(text)* an Indic syllable's presentation forms stay within it, so a consonant's halant form takes no VIRAMA of the next syllable, as HarfBuzz forms them
+- *(text)* a run of marks alone, of a script whose shaper the font picks, is shaped by the shaper of the font that draws them, as HarfBuzz shapes it
+- *(text)* the Indic scripts' characters take HarfBuzz's categories, their syllables' features stay within the syllable, and a dot reph keeps its place before a dotted circle
+- *(text)* a Khmer robat after a vowel sign, or with no consonant before it, begins a cluster on a dotted circle, as HarfBuzz's Khmer shaper cuts it
+- *(text)* the shaper a run of an Indic script, Myanmar or a USE script goes through is the one its font's script tags pick, as HarfBuzz picks it
+- *(text)* a vowel sign that would look like another vowel with the vowel before it is drawn on a dotted circle in the Indic scripts too, as HarfBuzz draws it
+- *(text)* a mark after a ZWJ isn't stacked across it by a mark-to-mark lookup that steps over the marks between, as HarfBuzz stacks it
+- *(text)* a ligature of a letter and the marks after it is positioned as a letter, a mark after it stacking on the marks it stepped over, as HarfBuzz positions it
+- *(text)* the marks of the Universal Shaping Engine's scripts and Myanmar lose their advance before positioning, which can give them one back, as HarfBuzz takes it
+- *(text)* positioning steps over joiners and other default-ignorable characters, drawn as a space with no advance, as HarfBuzz does
+- *(text)* Hebrew in a font shaped with morx is normalized as Latin, its morx forming the pointed letters, as HarfBuzz does
+- *(text)* marks after a Hangul syllable in a font with nothing to place them are placed by fallback, as HarfBuzz 12.2 and later place them
+- *(text)* marks in a font with CFF outlines and nothing to place them are placed by fallback against the outlines' boxes, as HarfBuzz places them
+- *(text)* a mark placed by fallback on a ligature goes over the part of it the mark follows, as HarfBuzz places it
+- *(text)* a Hangul tone mark goes before its syllable, or on a dotted circle where none comes before it, as HarfBuzz's Hangul shaper puts it
+- *(text)* a letter decomposed for a font that lacks it is composed again past the marks it brings in, as HarfBuzz 15.2 composes it
+- *(text)* every script HarfBuzz shapes with its Universal Shaping Engine is normalized as it normalizes them, and New Tai Lue as the default shaper's
+- *(text)* a dotted circle goes between a vowel and a vowel sign that would look like another vowel, as HarfBuzz puts one, in the USE scripts
+- *(text)* a glyph a USE font's rphf or pref gives back unchanged is taken for a repha or a pre-base form, as HarfBuzz takes it
+- *(text)* the scripts of HarfBuzz's Universal Shaping Engine are cut into syllables and reordered as it reorders them
+- *(text)* a font with morx is shaped with it and not its GSUB, its characters mapped as they come, as HarfBuzz and Core Text shape it
+- *(text)* Apple's kern formats 1 to 3 and kerx formats 1, 4 and 6 kern and attach as HarfBuzz reads them
+- *(text)* morx subtables run in layout order and insert their glyphs, as HarfBuzz and Core Text run them
+- *(text)* a mark stacks on a mark alone, not on a letter a mark-to-mark lookup has an anchor for
+- *(text)* marks in a font with nothing to place them are placed by their class, as HarfBuzz places them
+- *(text)* the glyphs of a font that classes none are classed by their characters, as HarfBuzz classes them
+- *(text)* the Indic scripts and Khmer are reordered as HarfBuzz reorders them
+- *(text)* accents written apart, Hebrew points and conjoining jamo are composed and ordered as HarfBuzz does
+- *(text)* an emoji a strike lacks is drawn from the strike Core Text takes, at its size
+- *(text)* Helvetica, Times, Optima and Apple's other fonts with a kern table in Apple's format are kerned, as Core Text kerns them
+- *(text)* Helvetica Neue, Helvetica Light and Malayalam MN are kerned by their kerx table, as Core Text and HarfBuzz kern them
+- *(text)* a Telugu or Kannada sign with no consonant is drawn on the dotted circle of its own font
+- *(text)* Apple's SF fonts are spaced by their trak table, as Core Text and HarfBuzz space them
+- *(text)* Telugu and Kannada vowel signs stay on their consonant, and conjuncts and reph form as HarfBuzz forms them
+- *(text)* Persian, Urdu, Syriac, N'Ko, Mongolian and Adlam letters join as HarfBuzz joins them
+- *(text)* a mark inside a ligature sits on the part of it the mark follows
+- *(text)* Apple Color Emoji's people facing right draw, mirrored as Core Text draws them
+- *(text)* emoji draw on iOS, whose Apple Color Emoji keeps them as emjc bitmaps
+- *(text)* Khmer, Lao, Sinhala and Myanmar draw as HarfBuzz shapes them in the fonts Apple falls back to
+- *(fonts)* on macOS and iOS a family Core Text keeps elsewhere is read from its files, and the simulator reads its own fonts
+- *(fonts)* a family named in English in a Mac record alone is found by that name
+- *(text)* a mark stacks on the marks of its own base, not on those of the base before
+- *(text)* CJK punctuation keeps its width and marks sit on their base (#108, #110)
+- *(fonts)* flags draw on Android 13 and later, from the font the system keeps them in
+- *(bidi)* a zero-width mark inside a word doesn't cut the word in two runs
+- *(android)* the run-time classes load on Android 7, their dex kept apart from the runtime's output
+- *(flow)* text flowing around an object in no width hangs
+- *(video)* VA-API keeps its display across seeks and loops
+- *(gpu)* presents that block stop a window's frames (display asleep)
+- *(gpu)* stats count a thread's shared GLES caches once
+- *(gpu)* one Vulkan executor set up or torn down at a time
+- *(video)* give up waiting for a player that doesn't stop
+- *(video)* wait for the player's thread when the last handle is dropped
+- *(bench)* time each web event from an app at rest and a GPU caught up
+- *(android)* color the bars and the window's margin from the GPU's frames too
+- *(android)* resume the frame clock when a recreated activity runs the app again
+- *(x11)* don't take a Present notify short of its MSC for a vblank
+- *(game)* ParticleSystem is non_exhaustive, as the API audit asks of public fields
+
+### Other
+
+- *(fonts)* Myanmar is shaped by HarfBuzz's Myanmar grammar and rules, with its dotted circles, and where HarfBuzz 8.3 and 15.2 differ on it is said
+- *(shapecheck)* the corpus holds Myanmar's anusvara before a vowel sign below, vowel signs drawn first in reverse, selectors and placeholders, dotted circles, a kinzi with no consonant and joiners
+- *(text)* the shaper choice and the vowel constraints look up no character's script, which takes 16 KB less code
+- *(fonts)* the shaper a run of the Indic scripts, Khmer, Myanmar or the Universal Shaping Engine's goes through is the font's, and the vowel constraints and syllable-bound features are documented
+- *(shapecheck)* the corpus holds the Indic scripts' and Sinhala's lookalike vowels, HarfBuzz's Indic categories, syllable-bound features, Khmer's robats and marks in a default-only font
+- *(linux)* CI's fullrust audio goes through PipeWire's ALSA plugin, the runners having no ALSA dummy driver
+- *(ios)* a scheduled notification's answer is read from the app's stderr, where it is, and required
+- the macOS AX --links check is documented as required
+- *(perf)* a GPU benchmark run that doesn't finish fails its job
+- the virtual gamepad and the fullrust audio steps block their jobs
+- the media browser's AT-SPI walk is documented as required
+- *(android)* the emulator checks that passed their last 40 runs block the build
+- the iOS edit menu and the iPad's closed session are documented as required
+- *(ios)* the folder picker, Assets::open_fd and the edit menu in touchdemo's self-test are required
+- *(os-integration)* an editor showing the opened .txt, the runner's Ethernet, the status item's window and Kotoeri's preedit are required
+- *(web)* the overlay's rich text markup is required
+- *(x11)* IBus's preedit for a pending dead key is required
+- *(wayland)* frame pacing, the transparent window and urgency under sway, fcitx5's surrounding text and KWin's readback block the build
+- *(gpu)* the dma-buf imports and Direct3D 11's device loss are documented as required
+- the checks that block the build since the first batch are documented as required
+- *(visual)* the 25 soft steps that passed every run they had block the build
+- *(fonts)* positioning steps over default-ignorable characters, the Universal Shaping Engine's marks lose their advance first, a letter's ligature with its marks is a letter
+- update screenshots from CI
+- *(text)* a USE run's morx faces are shaped through their morx, as the engine's comment now says
+- *(text)* the AAT paragraphs say how morx, kerx and Apple's kern are read now
+- *(clippy)* the code passes Rust 1.101's clippy, its test modules last in their files
+- *(ios)* an empty pbpaste after the app's copy is tried again before the step fails
+- *(shaping)* shapecheck blocks the build, having passed twice on HarfBuzz 8.3
+- *(macos)* the SF fonts' trak and Apple's kerx and kern tables are applied, as the fonts page says
+- *(fonts)* why native text draws emoji lower, and bigger when small, and a test that checks it
+- *(fonts)* Apple's kerx and kern tables are read, where and how, and how they were compared with Core Text
+- update screenshots from CI
+- *(fonts)* how joining scripts, Telugu, Kannada and SF tracking are shaped, and what was compared with HarfBuzz
+- *(fonts)* emoji draw on iOS from Apple Color Emoji's emjc bitmaps, and how they were compared with Core Text
+- *(fonts)* what shapecheck compares with HarfBuzz, what still differs, and where CI runs it
+- *(shaping)* shapecheck compares with hb-shape on Ubuntu 24.04's fonts, not blocking until its first green run
+- *(visual)* fontdemo --scripts blocks the Windows and X11 jobs, which it passed on their first run
+- *(fonts)* what was run on macOS 26 and in the iOS 26.3 simulator, and what Apple's fonts still don't get
+- *(fonts)* what androiddemo checks of every script on Android, and where it was run
+- *(android)* androiddemo checks text in every script as it starts, and CI requires it
+- *(fonts)* what fontdemo --scripts checks, and where CI runs it
+- *(visual)* fontdemo --scripts runs on X11, Windows and macOS, not blocking until its first green run
+- *(android)* the long press on "Stipple日本!" selects "Stipple", a word of its own since UAX #29 words
+- update screenshots from CI
+- *(fonts)* what glyph positioning does per script, and how it was checked
+- *(fonts)* how a script's fallback family is found on each system, and how it was checked
+- *(fonts)* the script fallbacks pass clippy, and ask nothing where no font is installed
+- *(fonts)* fonts.xml reads the same as Android 11 and Android 16 ship it
+- *(fonts)* what of soft hyphens has a test, and that plain text wraps at the cost it had
+- *(text)* wrapping text with no soft hyphen costs what it did before them
+- *(fonts)* what a soft hyphen does in a line and where a line breaks at it
+- *(text)* a caret step in a long line with no ASCII reads the characters next to it
+- *(android)* the class loader's comment says what its file is named
+- *(android)* Android 7 is the oldest release run, and what was checked on API 24 and 25
+- *(api)* the library's rustdoc builds without a warning on Linux
+- *(performance)* what a frame's layout and text cost since the baselines, and what was fixed
+- *(layout)* the test switch of what measuring keeps reads as one expression (clippy)
+- *(text)* a glyph's cache key is hashed once, not each time it is drawn
+- *(layout)* a stack with no aspect-ratio child settles nothing, and allocates nothing for it
+- *(layout)* an element measured in some space once in a pass isn't measured again
+- *(text)* a face's stable id is hashed once, not three times per glyph
+- *(video)* VA-API's display, the H.264 tests under a refusing driver, Android run
+- *(video)* skip where the decoder won't open, wait by condition, the drop's limit
+- *(app)* the renderer override an app reads in tests is the test's own
+- *(canvas)* why a vector export loses a blend scope's mode, and how the modes would map
+- *(gpu)* blend scopes of one mode in a row are one change of state
+- *(gpu)* a frame's vectors are kept for the next, its quads copied once
+- *(gpu)* the Vulkan threads test is required only where the suite is on Vulkan
+- *(gpu)* the driver's device limit is 64
+- *(video)* the crash at exit, counted before and after
+- *(video)* wait for the paused status, not just the first frame
+- *(video, audio)* closing a video, the outputs' latency, what was run
+- *(video)* the MP4 Opus header workaround, and that it applies once
+- *(perf)* web events are timed from rest; a job no runner took fails the run
+- the Android emulator follow-ups (bars on GPU builds, the flare, sound)
+- *(app)* an app run again after one left frames suspended has frames
+- particles' blend mode, turned squares, interpolated drawing, draw calls
+- *(game)* draw calls of square, disc and mixed particle systems
+- *(video)* what an AAC decoder would take
+- *(video)* sound, what plays it and how the picture follows it
+- record the real X server and Android emulator runs
+- blend modes (canvas, games, gpu, roadmap)
+- *(render)* only look for blend scopes in a group when the scene has one
+- *(metal)* make a blend mode's pipeline states when it is first drawn with
+- *(vk)* make a blend mode's pipelines when it is first drawn with
+- particles in games.md and the Phase 9 roadmap
+
 ## [0.0.11](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.10...stipple-v0.0.11) - 2026-12-21
 
 ### Added
