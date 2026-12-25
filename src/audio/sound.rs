@@ -55,8 +55,9 @@ impl fmt::Debug for Sound {
 
 impl Sound {
     /// Decode an encoded sound: WAV (PCM or float) always; with the `audio`
-    /// feature also Ogg Vorbis, MP3, FLAC and Opus. The
-    /// format is recognized from the bytes.
+    /// feature also Ogg Vorbis, MP3, FLAC, Opus and AAC (ADTS `.aac`, MP4
+    /// `.m4a`; HE-AAC at the rate and channels it decodes to). The format is
+    /// recognized from the bytes.
     ///
     /// More than two channels keep the first two (front left and right).
     pub fn decode(bytes: &[u8]) -> Result<Sound, AudioError> {

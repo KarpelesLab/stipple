@@ -1,9 +1,11 @@
 //! Decoding encoded audio into `f32` frames.
 //!
 //! Plain PCM and float WAV files are read here, always. With the `audio`
-//! feature everything else (Ogg Vorbis, MP3, FLAC, Opus, and WAV in other
-//! encodings) goes through oxideav: a container demuxer finds the audio
-//! stream and the codec's decoder turns its packets into samples.
+//! feature everything else (Ogg Vorbis, MP3, FLAC, Opus, AAC in ADTS or
+//! MP4, and WAV in other encodings) goes through oxideav: a container
+//! demuxer finds the audio stream and the codec's decoder turns its packets
+//! into samples. The rate and channels are the decoder's, as its first
+//! frame has them (HE-AAC's are not what its container says).
 //!
 //! Every stream comes out as one or two channels: mono stays mono, and of
 //! more than two channels the first two (front left and right) are kept.
@@ -233,7 +235,8 @@ pub(crate) mod oxide {
 
     use super::{AudioError, PcmStream};
     use oxideav_core::{
-        CodecParameters, Decoder, Demuxer, Error, Frame, MediaType, RuntimeContext, SampleFormat,
+        CodecParameters, Decoder, Demuxer, Error, Frame, MediaType, Packet, RuntimeContext,
+        SampleFormat,
     };
     use std::io::Cursor;
     use std::sync::{Arc, OnceLock};
@@ -249,6 +252,10 @@ pub(crate) mod oxide {
             oxideav_mp3::register(&mut ctx);
             oxideav_flac::register(&mut ctx);
             oxideav_opus::register(&mut ctx);
+            // The decoder and the ADTS container (`.aac`).
+            oxideav_aac::register(&mut ctx);
+            // `.m4a`, and a video's file when its sound is decoded here.
+            oxideav_mp4::register(&mut ctx);
             ctx
         })
     }
@@ -277,9 +284,19 @@ pub(crate) mod oxide {
         decoder: Box<dyn Decoder>,
         stream: u32,
         format: SampleFormat,
+        /// Channels decoded: the decoder's, as `rate`.
         file_channels: usize,
+        /// The decoder's rate (the container's until its first frame).
         rate: u32,
         flushed: bool,
+        /// The first packet, read at the open.
+        first: Option<Packet>,
+        /// The first samples, decoded at the open to learn the rate.
+        ready: Option<Vec<f32>>,
+        /// Frames to drop at the start: an MP4 edit list puts an AAC
+        /// encoder's priming before zero.
+        skip: u64,
+        started: bool,
     }
 
     impl OxideStream {
@@ -314,7 +331,7 @@ pub(crate) mod oxide {
             let file_channels = usize::from(params.channels.unwrap_or(2).max(1));
             let format = emitted_format(&params);
             let decoder = ctx.codecs.first_decoder(&params).map_err(err)?;
-            Ok(Self {
+            let mut me = Self {
                 data,
                 demuxer,
                 decoder,
@@ -323,7 +340,109 @@ pub(crate) mod oxide {
                 file_channels,
                 rate,
                 flushed: false,
-            })
+                first: None,
+                ready: None,
+                skip: 0,
+                started: false,
+            };
+            // The first packet's time, and its samples: the rate and the
+            // channels are known from them.
+            let start = me.packet()?.map(|p| {
+                let (pts, tb) = (p.pts.unwrap_or(0), p.time_base.0);
+                me.first = Some(p);
+                (pts, tb)
+            });
+            me.ready = me.decode()?;
+            // An AAC decoder gives the encoder's priming as it is: what an
+            // edit list puts before zero is cut. (Opus drops its header's
+            // pre-skip itself; the others are left as they were read.)
+            if let Some((pts, tb)) = start
+                && pts < 0
+                && codec == "aac"
+                && tb.num > 0
+                && tb.den > 0
+            {
+                let secs = -(pts as f64) * tb.num as f64 / tb.den as f64;
+                me.skip = (secs * f64::from(me.rate)).round() as u64;
+            }
+            Ok(me)
+        }
+
+        /// The stream's next packet; `None` at the end.
+        fn packet(&mut self) -> Result<Option<Packet>, AudioError> {
+            if let Some(p) = self.first.take() {
+                return Ok(Some(p));
+            }
+            loop {
+                match self.demuxer.next_packet() {
+                    Ok(p) if p.stream_index == self.stream => return Ok(Some(p)),
+                    Ok(_) => {}
+                    Err(Error::Eof) => return Ok(None),
+                    Err(e) => return Err(err(e)),
+                }
+            }
+        }
+
+        /// The next decoded samples; `None` at the end.
+        fn decode(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+            loop {
+                match self.decoder.receive_frame() {
+                    Ok(Frame::Audio(a)) => {
+                        if !self.started {
+                            self.started = true;
+                            // The first frame's shape, as the decoder states
+                            // it once it has one (the older decoders state
+                            // none: the container's stands).
+                            if let Some(p) = self.decoder.output_params() {
+                                if let Some(rate) = p.sample_rate.filter(|&r| r > 0) {
+                                    self.rate = rate;
+                                }
+                                self.shape(&p);
+                            }
+                        }
+                        let out =
+                            convert(self.format, self.file_channels, &a.data, a.samples as usize);
+                        if out.is_empty() {
+                            continue;
+                        }
+                        return Ok(Some(out));
+                    }
+                    // A new shape from here on (a stream spliced from
+                    // others): the channels follow, the rate stays the
+                    // first one's.
+                    Ok(Frame::StreamParams(p)) => {
+                        self.shape(&p);
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(Error::NeedMore) => {}
+                    Err(Error::Eof) => return Ok(None),
+                    Err(e) => return Err(err(e)),
+                }
+                if self.flushed {
+                    return Ok(None);
+                }
+                match self.packet()? {
+                    // A packet that won't decode is skipped, as players do.
+                    Some(p) => {
+                        let _ = self.decoder.send_packet(&p);
+                    }
+                    None => {
+                        self.flushed = true;
+                        self.decoder.flush().map_err(err)?;
+                    }
+                }
+            }
+        }
+
+        /// The channels and sample format the decoder states.
+        fn shape(&mut self, p: &CodecParameters) {
+            if let Some(ch) = p.channels.filter(|&c| c > 0) {
+                self.file_channels = usize::from(ch);
+            }
+            if let Some(f) = p.sample_format {
+                self.format = f;
+            }
         }
     }
 
@@ -341,7 +460,7 @@ pub(crate) mod oxide {
         match params.codec_id.as_str() {
             "vorbis" => SampleFormat::F32P,
             "mp3" => SampleFormat::S16P,
-            "opus" => SampleFormat::S16,
+            "opus" | "aac" => SampleFormat::S16,
             _ => params.sample_format.unwrap_or(SampleFormat::S16),
         }
     }
@@ -412,41 +531,90 @@ pub(crate) mod oxide {
 
         fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
             loop {
-                match self.decoder.receive_frame() {
-                    Ok(Frame::Audio(a)) => {
-                        let out =
-                            convert(self.format, self.file_channels, &a.data, a.samples as usize);
-                        if out.is_empty() {
-                            continue;
-                        }
-                        return Ok(Some(out));
-                    }
-                    Ok(_) => continue,
-                    Err(Error::NeedMore) => {}
-                    Err(Error::Eof) => return Ok(None),
-                    Err(e) => return Err(err(e)),
-                }
-                if self.flushed {
+                let next = match self.ready.take() {
+                    Some(chunk) => Some(chunk),
+                    None => self.decode()?,
+                };
+                let Some(mut chunk) = next else {
                     return Ok(None);
-                }
-                match self.demuxer.next_packet() {
-                    Ok(p) if p.stream_index == self.stream => {
-                        // A packet that won't decode is skipped, as players do.
-                        let _ = self.decoder.send_packet(&p);
+                };
+                if self.skip > 0 {
+                    let ch = self.file_channels.min(2);
+                    let n = self.skip.min((chunk.len() / ch) as u64);
+                    self.skip -= n;
+                    chunk.drain(..n as usize * ch);
+                    if chunk.is_empty() {
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(Error::Eof) => {
-                        self.flushed = true;
-                        self.decoder.flush().map_err(err)?;
-                    }
-                    Err(e) => return Err(err(e)),
                 }
+                return Ok(Some(chunk));
             }
         }
 
         fn rewind(&mut self) -> Result<(), AudioError> {
             *self = Self::open(self.data.clone())?;
             Ok(())
+        }
+    }
+}
+
+/// AAC through `Sound::decode` and `Audio::play_music`: a 440 Hz sine at
+/// -9 dB, stereo, 44.1 kHz. `sine440.m4a` (ffmpeg's AAC-LC in MP4, 0.25 s,
+/// its edit list putting the priming before zero), `sine440.aac` (the same
+/// in ADTS, priming and all) and `sine440-he.m4a` (fdkaac's HE-AAC v2,
+/// 0.5 s: a mono core at 22.05 kHz that comes out stereo at 44.1 kHz).
+#[cfg(all(test, feature = "audio"))]
+mod aac_tests {
+    use crate::audio::{Audio, MusicParams, Sound};
+
+    #[test]
+    fn aac_decodes_from_mp4_and_adts() {
+        // (name, bytes, seconds, peak)
+        let files: [(&str, &[u8], f64, f32); 3] = [
+            ("m4a", include_bytes!("testdata/sine440.m4a"), 0.25, 0.35),
+            ("adts", include_bytes!("testdata/sine440.aac"), 0.25, 0.35),
+            (
+                "he-aac v2",
+                include_bytes!("testdata/sine440-he.m4a"),
+                0.5,
+                0.35,
+            ),
+        ];
+        for (name, bytes, secs, want) in files {
+            let s = Sound::decode(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((s.rate(), s.channels()), (44_100, 2), "{name}");
+            let d = s.duration().as_secs_f64();
+            // The start's priming is cut where an edit list says (not in
+            // ADTS); the last frame is padded.
+            assert!(d >= secs - 0.001 && d < secs + 0.08, "{name}: {d} s");
+            for ch in 0..2 {
+                let samples: Vec<f32> = s.samples().iter().skip(ch).step_by(2).copied().collect();
+                let peak = samples.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(
+                    (peak - want).abs() < 0.06,
+                    "{name}, channel {ch}: peak {peak}"
+                );
+                let mid = &samples[samples.len() / 4..samples.len() * 3 / 4];
+                let ups = mid.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+                let hz = ups as f64 / (mid.len() as f64 / 44_100.0);
+                assert!((hz - 440.0).abs() < 15.0, "{name}, channel {ch}: {hz} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn aac_streams_as_music() {
+        for bytes in [
+            &include_bytes!("testdata/sine440.m4a")[..],
+            &include_bytes!("testdata/sine440.aac")[..],
+            &include_bytes!("testdata/sine440-he.m4a")[..],
+        ] {
+            let audio = Audio::offline(48_000);
+            let _voice = audio.play_music(bytes, MusicParams::default()).unwrap();
+            let mut out = vec![0.0; 2 * 9_600];
+            assert!(audio.render(&mut out));
+            let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak > 0.2, "peak {peak}");
         }
     }
 }

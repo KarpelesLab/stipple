@@ -35,8 +35,8 @@
 //!   [`Group::MUSIC`], [`Group::EFFECTS`] and any made with [`Audio::group`],
 //!   each with a volume and a pause.
 //!
-//! Formats: PCM and float WAV always; Ogg Vorbis, MP3, FLAC and Opus with
-//! the `audio` feature, which brings oxideav's decoders. Output stops while a
+//! Formats: PCM and float WAV always; Ogg Vorbis, MP3, FLAC, Opus and AAC
+//! (ADTS, M4A) with the `audio` feature, which brings oxideav's decoders. Output stops while a
 //! phone app is in the background or interrupted (a call, another app's
 //! playback), and starts again afterwards: see [`session`]. See
 //! `docs/audio.md`.

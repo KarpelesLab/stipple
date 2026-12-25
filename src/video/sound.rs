@@ -4,12 +4,17 @@
 //! [`stipple::audio`](crate::audio)'s mixer as streamed music is. What the
 //! output has played of it is the clock the player shows its frames against.
 //!
-//! PCM is read here. Vorbis, Opus, MP3 and FLAC go through the `audio`
-//! feature's decoders; without it (or for a codec there's no decoder for:
-//! AAC, AC-3) the track is left silent and [`Video::sound`](super::Video::sound)
-//! says why.
+//! PCM is read here. Vorbis, Opus, MP3, FLAC and AAC go through the
+//! `audio` feature's decoders; without it (or for a codec there's no
+//! decoder for: AC-3, DTS) the track is left silent and
+//! [`Video::sound`](super::Video::sound) says why.
+//!
+//! The rate and the channels are the decoder's, as its first frame has
+//! them, not the container's: HE-AAC's sample entry may state its core's
+//! rate (half the one decoded, SBR doubling it) and one channel where
+//! parametric stereo makes two.
 
-use super::player::{open_demuxer, to_duration, to_ticks};
+use super::player::{open_demuxer, to_ticks};
 use super::{Source, VideoSound};
 use crate::audio::{Audio, AudioError, Group, PcmStream, PlayParams, StreamClock, Voice};
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
@@ -97,6 +102,9 @@ enum Dec {
     Codec {
         decoder: Box<dyn oxideav_core::Decoder>,
         format: oxideav_core::SampleFormat,
+        /// Whether a frame has come out: the shape the decoder states
+        /// from then on is its frames'.
+        started: bool,
     },
 }
 
@@ -153,11 +161,12 @@ fn decoder(params: &CodecParameters) -> Result<Dec, String> {
         return Ok(Dec::Pcm(pcm));
     }
     #[cfg(feature = "audio")]
-    if matches!(codec, "vorbis" | "opus" | "mp3" | "flac") {
+    if matches!(codec, "vorbis" | "opus" | "mp3" | "flac" | "aac") {
         return match crate::audio::decoder_for(params) {
             Ok(decoder) => Ok(Dec::Codec {
                 decoder,
                 format: crate::audio::emitted_format(params),
+                started: false,
             }),
             Err(e) => Err(format!("{codec} audio: {e}")),
         };
@@ -166,7 +175,7 @@ fn decoder(params: &CodecParameters) -> Result<Dec, String> {
         "vorbis" | "opus" | "mp3" | "flac" => {
             format!("{codec} audio needs stipple's `audio` feature")
         }
-        "aac" => "AAC audio: Stipple has no AAC decoder yet".into(),
+        "aac" => "AAC audio needs stipple's `audio` feature".into(),
         other => format!("{other} audio: no decoder for it"),
     })
 }
@@ -208,14 +217,21 @@ pub(super) struct TrackStream {
     demuxer: Box<dyn Demuxer>,
     index: u32,
     dec: Dec,
+    /// The decoder's rate (the container's until its first frame).
     rate: u32,
-    /// Channels in the file (one or two come out).
+    /// Channels decoded (one or two come out); the decoder's, as `rate`.
     channels: usize,
     /// Where the stream starts.
     at: Duration,
     /// The first packet, read to learn its time.
     first: Option<Packet>,
-    aligned: bool,
+    /// The first samples, decoded at the open to learn the rate.
+    ready: Option<Vec<f32>>,
+    /// A first packet before zero (an MP4 edit list's, a Matroska
+    /// block's) holds the encoder's priming, which is cut. Only AAC's: an
+    /// Opus decoder drops its header's pre-skip itself, and the others are
+    /// taken from zero as they were before.
+    cut_priming: bool,
     /// Frames to drop (the packet at the seek point starts before `at`).
     skip: u64,
     /// Frames of silence to play first (the track starts after `at`).
@@ -223,8 +239,19 @@ pub(super) struct TrackStream {
     flushed: bool,
 }
 
+/// `ticks` of `tb` in nanoseconds, negative ones too (an MP4 edit list
+/// puts an AAC encoder's priming before zero).
+fn signed_nanos(ticks: i64, tb: TimeBase) -> i128 {
+    let (num, den) = (tb.0.num as i128, tb.0.den as i128);
+    if den <= 0 || num <= 0 {
+        return 0;
+    }
+    ticks as i128 * num * 1_000_000_000 / den
+}
+
 impl TrackStream {
-    /// Open `source` again for its audio track, at `at`.
+    /// Open `source` again for its audio track, at `at`: its first packet
+    /// read and decoded, which says the rate and the channels.
     pub(super) fn open(source: &Source, at: Duration) -> Result<Self, String> {
         let (mut demuxer, _) = open_demuxer(source).map_err(|e| e.to_string())?;
         let info = audio_stream(&*demuxer)
@@ -247,7 +274,7 @@ impl TrackStream {
             demuxer = open_demuxer(source).map_err(|e| e.to_string())?.0;
             demuxer.set_active_streams(&[info.index]);
         }
-        Ok(Self {
+        let mut me = Self {
             demuxer,
             index: info.index,
             dec,
@@ -255,11 +282,14 @@ impl TrackStream {
             channels: usize::from(params.channels.unwrap_or(2).max(1)),
             at,
             first: None,
-            aligned: false,
+            ready: None,
+            cut_priming: params.codec_id.as_str() == "aac",
             skip: 0,
             lead: 0,
             flushed: false,
-        })
+        };
+        me.align().map_err(|e| e.to_string())?;
+        Ok(me)
     }
 
     /// The track's next packet; `None` at the end.
@@ -277,24 +307,29 @@ impl TrackStream {
         }
     }
 
-    /// Read the first packet and line the stream up with `at`: what the
-    /// packet holds before it is dropped, a track that starts after it
-    /// waits in silence.
+    /// Read the first packet and decode up to its samples (the decoder's
+    /// rate and channels are then known), and line the stream up with
+    /// `at`: what the packet holds before it is dropped, a track that
+    /// starts after it waits in silence.
     fn align(&mut self) -> Result<(), AudioError> {
-        self.aligned = true;
         let Some(p) = self.packet()? else {
             return Ok(());
         };
-        if let Some(pts) = p.pts {
-            let time = to_duration(pts, p.time_base);
-            let frames = |d: Duration| (d.as_secs_f64() * f64::from(self.rate)).round() as u64;
-            if time < self.at {
-                self.skip = frames(self.at - time);
-            } else if time - self.at <= MAX_LEAD {
-                self.lead = frames(time - self.at);
+        let time = p
+            .pts
+            .map(|pts| signed_nanos(pts, p.time_base))
+            .map(|t| if self.cut_priming { t } else { t.max(0) });
+        self.first = Some(p);
+        self.ready = self.decode()?;
+        if let Some(time) = time {
+            let at = self.at.as_nanos() as i128;
+            let frames = |ns: i128| (ns as f64 / 1e9 * f64::from(self.rate)).round() as u64;
+            if time < at {
+                self.skip = frames(at - time);
+            } else if time - at <= MAX_LEAD.as_nanos() as i128 {
+                self.lead = frames(time - at);
             }
         }
-        self.first = Some(p);
         Ok(())
     }
 
@@ -302,9 +337,26 @@ impl TrackStream {
     fn decode(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
         loop {
             #[cfg(feature = "audio")]
-            if let Dec::Codec { decoder, format } = &mut self.dec {
+            if let Dec::Codec {
+                decoder,
+                format,
+                started,
+            } = &mut self.dec
+            {
                 match decoder.receive_frame() {
                     Ok(oxideav_core::Frame::Audio(a)) => {
+                        if !*started {
+                            *started = true;
+                            // The first frame's shape, as the decoder states
+                            // it once it has one (the older decoders state
+                            // none: the container's stands).
+                            if let Some(p) = decoder.output_params() {
+                                if let Some(rate) = p.sample_rate.filter(|&r| r > 0) {
+                                    self.rate = rate;
+                                }
+                                shape(&p, &mut self.channels, format);
+                            }
+                        }
                         let out = crate::audio::convert_frame(
                             *format,
                             self.channels,
@@ -315,6 +367,13 @@ impl TrackStream {
                             continue;
                         }
                         return Ok(Some(out));
+                    }
+                    // A new shape from here on (a stream spliced from
+                    // others). The channels follow; the rate stays the
+                    // first one's, the voice's.
+                    Ok(oxideav_core::Frame::StreamParams(p)) => {
+                        shape(&p, &mut self.channels, format);
+                        continue;
                     }
                     Ok(_) => continue,
                     Err(Error::NeedMore) => {}
@@ -351,6 +410,17 @@ impl TrackStream {
     }
 }
 
+/// The channels and sample format a decoder states for its frames.
+#[cfg(feature = "audio")]
+fn shape(p: &CodecParameters, channels: &mut usize, format: &mut oxideav_core::SampleFormat) {
+    if let Some(ch) = p.channels.filter(|&c| c > 0) {
+        *channels = usize::from(ch);
+    }
+    if let Some(f) = p.sample_format {
+        *format = f;
+    }
+}
+
 impl PcmStream for TrackStream {
     fn rate(&self) -> u32 {
         self.rate
@@ -361,9 +431,6 @@ impl PcmStream for TrackStream {
     }
 
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
-        if !self.aligned {
-            self.align()?;
-        }
         let out_ch = self.channels.min(2);
         if self.lead > 0 {
             let n = self.lead.min(SILENCE_CHUNK);
@@ -371,9 +438,15 @@ impl PcmStream for TrackStream {
             return Ok(Some(vec![0.0; n as usize * out_ch]));
         }
         loop {
-            let Some(mut chunk) = self.decode()? else {
+            let next = match self.ready.take() {
+                Some(chunk) => Some(chunk),
+                None => self.decode()?,
+            };
+            let Some(mut chunk) = next else {
                 return Ok(None);
             };
+            // (The channels the chunk was decoded with.)
+            let out_ch = self.channels.min(2);
             if self.skip > 0 {
                 let n = self.skip.min((chunk.len() / out_ch) as u64);
                 self.skip -= n;

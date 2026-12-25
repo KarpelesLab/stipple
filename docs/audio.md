@@ -207,15 +207,22 @@ script processor takes 1024 frames at a time).
 | MP3 | ❌ | ✅ |
 | FLAC | ❌ | ✅ |
 | Ogg Opus | ❌ | ✅ (always 48 kHz) |
+| AAC: ADTS (`.aac`), MP4 (`.m4a`); AAC-LC, HE-AAC, HE-AAC v2 | ❌ | ✅ |
 
 The `audio` Cargo feature brings oxideav's pure-Rust decoders
-(`oxideav-basic`, `-ogg`, `-vorbis`, `-mp3`, `-flac`, `-opus`). It's off by
+(`oxideav-basic`, `-ogg`, `-vorbis`, `-mp3`, `-flac`, `-opus`, `-aac`) and
+its MP4 demuxer (`oxideav-mp4`, for `.m4a`, which may hold the others'
+codecs too). It's off by
 default since they add compile time; the output, the mixer, the synthesizer
 and plain WAV need nothing (with the feature, a WAV file the built-in reader
 turns down goes to oxideav-basic's). Compressed WAV encodings (ADPCM, µ-law)
 aren't decoded. The format is recognized from the bytes, not a file name. Of more than two channels the first two (front left and right)
-are kept. Decoding a format the build can't is an `AudioError::Unsupported`,
-damaged data an `AudioError::Decode`.
+are kept. The rate and the channels are the decoder's, from its first frame:
+HE-AAC comes out at twice the rate of its core, which is what an
+implicitly signalled file's header says, and HE-AAC v2 in stereo from a
+mono core. An M4A's edit list cuts the AAC encoder's priming from the start
+(ADTS has none to say how much). Decoding a format the build can't is an
+`AudioError::Unsupported`, damaged data an `AudioError::Decode`.
 
 Decode speed matters for streamed music in debug builds: Vorbis, MP3 and
 FLAC decode many times faster than real time; Opus only a few times faster

@@ -7,6 +7,14 @@
 //! ones carry the MPEG-2 picture, which decodes in software everywhere; the
 //! MP4 ones the H.264 picture, so only their audio track is read here.
 //!
+//! The AAC ones: `tones-aac.mkv` and `tones-aac.mp4` (ffmpeg's AAC-LC, the
+//! MP4's edit list putting its priming before zero), `tones-aac-frag.mp4`
+//! (the same track alone in fragmented MP4, without an edit list), and two from fdkaac
+//! at 32 kHz: `tones-heaac.mp4` (HE-AAC, its configuration signalling SBR)
+//! and `tones-heaacv2.mp4` (HE-AAC v2, its configuration and its sample
+//! entry rewritten to say what an implicitly signalled stream's say: AAC-LC
+//! at 16 kHz, one channel).
+//!
 //! Nothing here plays through a device or waits for the clock: each video
 //! plays through an offline mixer the test renders, and the frames shown
 //! are checked against how much sound was rendered.
@@ -134,6 +142,44 @@ fn compressed_tracks_decode_from_any_time() {
     check_track(include_bytes!("testdata/tones-mp3.mp4"), "MP3 in MP4");
     check_track(include_bytes!("testdata/tones-opus.mp4"), "Opus in MP4");
     check_track(include_bytes!("testdata/tones-flac.mp4"), "FLAC in MP4");
+    check_track(AAC, "AAC in Matroska");
+    check_track(include_bytes!("testdata/tones-aac.mp4"), "AAC in MP4");
+    check_track(
+        include_bytes!("testdata/tones-aac-frag.mp4"),
+        "AAC in fragmented MP4",
+    );
+    check_track(include_bytes!("testdata/tones-heaac.mp4"), "HE-AAC in MP4");
+    check_track(
+        include_bytes!("testdata/tones-heaacv2.mp4"),
+        "HE-AAC v2 in MP4",
+    );
+}
+
+/// HE-AAC comes out at twice its core's rate (SBR), and parametric stereo
+/// makes two channels of a mono core: the track plays at the decoder's
+/// rate and channels, whatever the container says.
+#[cfg(feature = "audio")]
+#[test]
+fn he_aac_plays_at_the_decoders_rate_and_channels() {
+    let heaac: &'static [u8] = include_bytes!("testdata/tones-heaac.mp4");
+    let s = TrackStream::open(&Source::Bytes(heaac.into()), Duration::ZERO).unwrap();
+    assert_eq!((s.rate(), s.channels()), (32_000, 1), "HE-AAC");
+
+    let v2: &'static [u8] = include_bytes!("testdata/tones-heaacv2.mp4");
+    let (demuxer, _) = super::player::open_demuxer(&Source::Bytes(v2.into())).unwrap();
+    let said = super::sound::audio_params(&*demuxer).unwrap();
+    eprintln!(
+        "HE-AAC v2: the container says {:?} Hz, {:?} channels",
+        said.sample_rate, said.channels
+    );
+    let mut s = TrackStream::open(&Source::Bytes(v2.into()), Duration::ZERO).unwrap();
+    assert_eq!((s.rate(), s.channels()), (32_000, 2), "HE-AAC v2");
+    // Both channels carry the tone.
+    let mut right = Vec::new();
+    while let Some(chunk) = s.next_chunk().unwrap() {
+        right.extend(chunk.chunks(2).map(|f| f[1]));
+    }
+    assert_pitch(&right[3_200..12_800], 32_000, 440.0, "HE-AAC v2, right");
 }
 
 /// MP4's `dOps` behind the `OpusHead` magic becomes the header, once: a
@@ -468,12 +514,20 @@ fn the_picture_stops_while_its_mixer_group_is_paused() {
     rig.shown = Arc::new(Mutex::new(Vec::new()));
 }
 
+/// Without the `audio` feature an AAC track is silent, says what it
+/// needs, and the picture plays by the clock.
+#[cfg(not(feature = "audio"))]
 #[test]
 fn an_aac_track_is_left_silent_and_the_picture_plays_by_the_clock() {
     let audio = Audio::offline(RATE);
     let video = Video::open_with_audio(AAC, VideoOptions::new(), &audio).unwrap();
     match video.sound() {
-        VideoSound::Silent { reason } => assert!(reason.contains("AAC"), "{reason}"),
+        VideoSound::Silent { reason } => {
+            assert!(
+                reason.contains("AAC") && reason.contains("`audio` feature"),
+                "{reason}"
+            )
+        }
         other => panic!("{other:?}"),
     }
     wait_until("the first frame", || video.frame().is_some());
@@ -482,8 +536,10 @@ fn an_aac_track_is_left_silent_and_the_picture_plays_by_the_clock() {
     wait_until("the end", || video.status() == VideoStatus::Ended);
     assert_eq!(video.position(), ms(900));
     assert_eq!(audio.stats().voices, 0);
+}
 
-    // A file without an audio track says so.
+#[test]
+fn a_file_without_sound_says_so() {
     let plain = Video::open(
         &include_bytes!("testdata/bars-mpeg2.mkv")[..],
         VideoOptions::new(),
@@ -508,14 +564,22 @@ fn compressed_tracks_need_the_audio_feature() {
 #[cfg(feature = "audio")]
 #[test]
 fn an_opus_track_plays_with_the_picture() {
-    let rig = Rig::new(
-        include_bytes!("testdata/tones-opus.mkv"),
-        VideoOptions::new().autoplay(true),
-    );
+    plays_with_the_picture(include_bytes!("testdata/tones-opus.mkv"), "opus");
+}
+
+#[cfg(feature = "audio")]
+#[test]
+fn an_aac_track_plays_with_the_picture() {
+    plays_with_the_picture(AAC, "aac");
+}
+
+#[cfg(feature = "audio")]
+fn plays_with_the_picture(clip: &'static [u8], codec: &str) {
+    let rig = Rig::new(clip, VideoOptions::new().autoplay(true));
     assert_eq!(
         rig.video.sound(),
         VideoSound::Plays {
-            codec: "opus".into()
+            codec: codec.into()
         }
     );
     rig.wait_status(VideoStatus::Playing);
