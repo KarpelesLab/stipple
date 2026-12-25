@@ -387,6 +387,3 @@ those checks:
   suite's `weston-test` module, which Ubuntu doesn't ship (its VNC and RDP
   backends take a remote viewer's input, but in place of the headless
   backend the jobs run).
-
-"On trial" steps run with `continue-on-error` until they've passed on a
-runner; they say what failed (`::error::`) without failing the job.

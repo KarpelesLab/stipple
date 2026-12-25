@@ -261,8 +261,7 @@ Mutter and KWin (required) the same keys come through each compositor's
 remote-desktop input (Mutter's `org.gnome.Mutter.RemoteDesktop`, KWin's
 libei socket), as evdev key codes in the compositor's own keymap, so the
 physical keys are checked too (`Tab`, `KeyT`)
-([`wheel-keys-desktop.sh`](../.github/scripts/wheel-keys-desktop.sh)). "On
-trial" steps run with `continue-on-error` until they've passed on a runner.
+([`wheel-keys-desktop.sh`](../.github/scripts/wheel-keys-desktop.sh)).
 iOS and Android are build-checked, with their pure mapping code unit-tested
 on Linux.
 
