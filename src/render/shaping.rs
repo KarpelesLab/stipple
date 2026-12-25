@@ -2483,6 +2483,18 @@ fn substitute_glyphs(
     script: [u8; 4],
     features: &[([u8; 4], u32)],
 ) -> Vec<Glyph> {
+    substitute_glyphs_in(font, glyphs, script, features, false).unwrap_or_default()
+}
+
+/// [`substitute_glyphs`]; with `within`, `None` where a ligature took
+/// glyphs of two syllables.
+fn substitute_glyphs_in(
+    font: &oxideav_ttf::Font<'_>,
+    glyphs: &[Glyph],
+    script: [u8; 4],
+    features: &[([u8; 4], u32)],
+    within: bool,
+) -> Option<Vec<Glyph>> {
     let run: Vec<RunGlyph> = glyphs
         .iter()
         .enumerate()
@@ -2518,11 +2530,14 @@ fn substitute_glyphs(
         }
         for gone in (0..glyphs.len()).filter(|&i| !kept[i]) {
             if let Some(j) = shaped.iter().rposition(|s| (s.cluster as usize) < gone) {
+                if within && out[j].syllable != glyphs[gone].syllable {
+                    return None;
+                }
                 out[j].ligated = true;
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// `glyphs` after each of `stages` in turn whose features the font lists
@@ -2898,13 +2913,22 @@ fn shape_indic(
     };
     let mut props: Vec<(u8, u8)> = chars.iter().map(|&c| props_of(c)).collect();
     let mut cuts = cut(&props);
-    // A dotted circle before a syllable that has no base, as HarfBuzz puts
-    // one, where the face that draws the syllable has one.
+    // A dotted circle at the start of a syllable that has no base (after
+    // its repha, Malayalam's DOT REPH), as HarfBuzz puts one, where the
+    // face that draws the syllable has one.
     const DOTTED_CIRCLE: char = '\u{25CC}';
     if cuts.iter().any(|&(_, kind)| kind == broken) {
         let mut with: Vec<char> = Vec::with_capacity(chars.len() + 2);
         let mut start = 0;
         for &(end, kind) in &cuts {
+            let repha = match khmer {
+                true => 0,
+                false => props[start..end]
+                    .iter()
+                    .take_while(|p| p.0 == indic::REPHA)
+                    .count(),
+            };
+            with.extend(&chars[start..start + repha]);
             if kind == broken
                 && let Some((idx, _)) = faces.first_with(chars[start])
                 && faces.info(idx).morx.is_none()
@@ -2912,7 +2936,7 @@ fn shape_indic(
             {
                 with.push(DOTTED_CIRCLE);
             }
-            with.extend(&chars[start..end]);
+            with.extend(&chars[start + repha..end]);
             start = end;
         }
         chars = with;

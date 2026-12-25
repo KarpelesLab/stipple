@@ -3,13 +3,14 @@
 //! grammar (`hb-ot-shaper-khmer-machine.rl`), and in each syllable, before
 //! any lookup, a COENG RO (the subscript RO, drawn before its consonant)
 //! and a vowel sign drawn before the consonant moved to its start; then
-//! `locl`, `ccmp` and the positional features together (`pref` on the
+//! `locl`, `ccmp` and the positional features together, each syllable on
+//! its own (`pref` on the
 //! COENG RO alone; `blwf`, `abvf`, `pstf` on all but the syllable's first
 //! character; `cfar` after a COENG RO), and last the presentation forms
 //! with the ligatures on by default (not `liga`, which HarfBuzz leaves off
 //! for Khmer), which the caller applies with the positioning.
 
-use super::{Glyph, Tables, substitute_glyphs};
+use super::{Glyph, Tables};
 use intl::unicode::{
     IndicPositionalCategory as Ipc, IndicSyllabicCategory as Isc, indic_positional_category,
     indic_syllabic_category,
@@ -243,7 +244,7 @@ pub(super) fn shape(
     }
     match &tables.gsub {
         Some((script, listed)) if FIRST.iter().any(|(f, _)| listed.contains(f)) => {
-            substitute_glyphs(font, &glyphs, *script, FIRST)
+            super::indic::substitute_syllables(font, &glyphs, *script, FIRST)
         }
         _ => glyphs,
     }

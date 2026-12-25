@@ -11,9 +11,11 @@
 //!
 //! A character's category and position are HarfBuzz's (its
 //! `gen-indic-table.py` over Unicode's `IndicSyllabicCategory.txt` and
-//! `IndicPositionalCategory.txt`, which `intl` keeps), the syllables those
-//! of its Ragel machine (`hb-ot-shaper-indic-machine.rl`), each script's
-//! virama, reph and below-base forms its `indic_configs`.
+//! `IndicPositionalCategory.txt`, which `intl` keeps, with its overrides),
+//! the syllables those of its Ragel machine
+//! (`hb-ot-shaper-indic-machine.rl`), each script's virama, reph and
+//! below-base forms its `indic_configs`. The features before the vowel
+//! signs are moved back apply to each syllable on its own.
 
 use super::{FaceShaping, Glyph, Tables, substitute_glyphs};
 use intl::unicode::script::Script;
@@ -39,7 +41,7 @@ const PLACEHOLDER: u8 = 10;
 const DOTTED_CIRCLE: u8 = 11;
 const RS: u8 = 12;
 const MPST: u8 = 13;
-const REPHA: u8 = 14;
+pub(super) const REPHA: u8 = 14;
 const RA: u8 = 15;
 const CM: u8 = 16;
 const SYMBOL: u8 = 17;
@@ -199,33 +201,39 @@ pub(super) fn props(c: char) -> (u8, u8) {
     if cat == SM && ipc == Ipc::NotApplicable {
         cat = SMPST;
     }
+    // HarfBuzz's own (its `category_overrides`).
     cat = match c {
         '\u{0930}' | '\u{09B0}' | '\u{09F0}' | '\u{0A30}' | '\u{0AB0}' | '\u{0B30}'
         | '\u{0BB0}' | '\u{0C30}' | '\u{0CB0}' | '\u{0D30}' => RA,
-        '\u{0953}' | '\u{0954}' => SM,
+        '\u{0953}' | '\u{0954}' | '\u{0CF3}' => SM,
+        '\u{0A40}' => MPST,
+        '\u{0A51}' => M,
+        '\u{0A72}' | '\u{0A73}' => C,
         '\u{0AFB}' | '\u{0B55}' => N,
-        '\u{0C80}' | '\u{0D04}' => PLACEHOLDER,
-        '\u{0CF1}'..='\u{0CF3}' => CS,
+        '\u{09FC}' | '\u{0C80}' | '\u{0D04}' => PLACEHOLDER,
+        '\u{2015}' | '\u{2022}' | '\u{25FB}'..='\u{25FE}' => PLACEHOLDER,
+        '\u{0CF1}' | '\u{0CF2}' => CS,
+        '\u{1CE2}'..='\u{1CE8}' | '\u{1CED}' => A,
+        '\u{1CE9}'..='\u{1CEC}' | '\u{1CEE}'..='\u{1CF1}' | '\u{A8F2}'..='\u{A8F7}' => SYMBOL,
         '\u{25CC}' => DOTTED_CIRCLE,
         _ => cat,
     };
-    let side = match (c, ipc) {
-        ('\u{0A51}', _) => BELOW_C,
-        (_, ipc) => match ipc {
-            Ipc::NotApplicable => END,
-            Ipc::Left => PRE_C,
-            Ipc::Top | Ipc::TopAndLeft => ABOVE_C,
-            Ipc::Bottom | Ipc::TopAndBottom | Ipc::TopAndBottomAndLeft => BELOW_C,
-            Ipc::Overstruck => AFTER_MAIN,
-            Ipc::VisualOrderLeft => PRE_M,
-            _ => POST_C,
-        },
+    let side = match ipc {
+        Ipc::NotApplicable => END,
+        Ipc::Left => PRE_C,
+        Ipc::Top | Ipc::TopAndLeft => ABOVE_C,
+        Ipc::Bottom | Ipc::TopAndBottom | Ipc::TopAndBottomAndLeft => BELOW_C,
+        Ipc::Overstruck => AFTER_MAIN,
+        Ipc::VisualOrderLeft => PRE_M,
+        _ => POST_C,
     };
     let pos = match cat {
+        // Gurmukhi's UDAAT goes where a consonant below would, Oriya's
+        // CANDRABINDU where a vowel sign above would.
+        M if c == '\u{0A51}' => BELOW_C,
+        SM if c == '\u{0B01}' => BEFORE_SUB,
         C | CS | RA | CM | V | PLACEHOLDER | DOTTED_CIRCLE => BASE_C,
         M | MPST => matra_position(c, side),
-        // Oriya's CANDRABINDU goes where a vowel sign above would.
-        SM if c == '\u{0B01}' => BEFORE_SUB,
         SM | SMPST | A | SYMBOL => SMVD,
         RS | H => side,
         _ => END,
@@ -528,7 +536,7 @@ pub(super) fn shape(
     };
     let stage = |glyphs: Vec<Glyph>, features: &[([u8; 4], u32)]| {
         if features.iter().any(|(f, _)| has(f)) {
-            substitute_glyphs(font, &glyphs, tag, features)
+            substitute_syllables(font, &glyphs, tag, features)
         } else {
             glyphs
         }
@@ -564,6 +572,29 @@ pub(super) fn shape(
     }
     for_each_syllable(&mut glyphs, |syllable| final_reordering(syllable, &plan));
     glyphs
+}
+
+/// `glyphs` after the lookups of `features` (see [`substitute_glyphs`]),
+/// each syllable on its own, as HarfBuzz applies the features it applies
+/// per syllable (`F_PER_SYLLABLE`: the Indic and Khmer shapers' `locl`,
+/// `ccmp` and positional features): a ligature takes no glyph of another
+/// syllable, so a VIRAMA that ends one and the RA that starts the next
+/// form no RA below. Over the whole run at once where no ligature does
+/// (a lookup at a time over each syllable costs half again as much).
+pub(super) fn substitute_syllables(
+    font: &oxideav_ttf::Font<'_>,
+    glyphs: &[Glyph],
+    script: [u8; 4],
+    features: &[([u8; 4], u32)],
+) -> Vec<Glyph> {
+    if let Some(out) = super::substitute_glyphs_in(font, glyphs, script, features, true) {
+        return out;
+    }
+    let mut out = Vec::with_capacity(glyphs.len());
+    for syllable in glyphs.chunk_by(|a, b| a.syllable == b.syllable) {
+        out.extend(substitute_glyphs(font, syllable, script, features));
+    }
+    out
 }
 
 /// `f` on each syllable of `glyphs` (the glyphs of one syllable follow each
@@ -1008,6 +1039,26 @@ mod tests {
         assert_eq!(props('\u{0C30}'), (RA, BASE_C));
         assert_eq!(props('\u{0C4D}').0, H);
         assert_eq!(props('\u{0C02}'), (SM, SMVD));
+    }
+
+    /// HarfBuzz gives some characters other categories than Unicode's (its
+    /// `category_overrides`): Bengali's VEDIC ANUSVARA and the bullet are
+    /// placeholders, Gurmukhi's IRI and URA consonants, its UDAAT a vowel
+    /// sign below, its II drawn after, the Vedic signs cantillation marks
+    /// or symbols.
+    #[test]
+    fn categories_are_harfbuzzs() {
+        assert_eq!(props('\u{09FC}'), (PLACEHOLDER, BASE_C));
+        assert_eq!(props('\u{2022}'), (PLACEHOLDER, BASE_C));
+        assert_eq!(props('\u{0A72}'), (C, BASE_C));
+        assert_eq!(props('\u{0A51}'), (M, BELOW_C));
+        assert_eq!(props('\u{0A40}'), (MPST, AFTER_POST));
+        assert_eq!(props('\u{0CF2}'), (CS, BASE_C));
+        assert_eq!(props('\u{0CF3}'), (SM, SMVD));
+        assert_eq!(props('\u{1CE2}'), (A, SMVD));
+        assert_eq!(props('\u{1CEF}'), (SYMBOL, SMVD));
+        assert_eq!(props('\u{A8F2}'), (SYMBOL, SMVD));
+        assert_eq!(props('\u{0B01}'), (SM, BEFORE_SUB));
     }
 
     #[test]
