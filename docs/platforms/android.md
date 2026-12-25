@@ -475,10 +475,14 @@ focus, click (a press of the pointer at the node's middle, then the pointer
 let go, as a finger's tap ends), focus and select (the same press), scroll
 forward and backward on any scroll container whose content overflows
 (a page, as a wheel over it, sideways for a horizontal strip; each offered
-only while it can go that way), show on screen (`ACTION_SHOW_ON_SCREEN`,
+only while it can go that way), scroll up, down, left and right (the
+directional actions, API 23 and later, as `ScrollView` and
+`HorizontalScrollView` offer them: a table scrolling both ways takes left
+and right for its columns), show on screen (`ACTION_SHOW_ON_SCREEN`,
 API 23 and later, on a node inside a container that scrolls: it is scrolled
 into view), set text (a press, select all, then type). A scroll bar has its
-`RangeInfo` (its container's offset, 0 to the largest) and is set with
+`RangeInfo` (its container's offset, 0 to the largest) and its state
+description (the percentage, API 30 and later), and is set with
 `ACTION_SET_PROGRESS` (API 24 and later) or stepped a page with scroll
 forward and backward, each scrolling its container there. A click, focus or
 select on a node scrolled out of view scrolls it into view first and
@@ -491,7 +495,12 @@ slider) as it takes the action, from the tree of the frame it drew last, so
 a list that glided on in between is pressed where the row is now, and a
 node gone by then is pressed nowhere. Changes to
 the tree send `TYPE_WINDOW_CONTENT_CHANGED`, a moved focus
-`TYPE_VIEW_FOCUSED`, and a container that scrolled `TYPE_VIEW_SCROLLED`. A hovering finger (TalkBack's explore by
+`TYPE_VIEW_FOCUSED`, a container that scrolled `TYPE_VIEW_SCROLLED` (with
+its scroll x and y and their largest, in pixels, and how far it moved, API
+28 and later, as a `ScrollView`'s), and a scroll bar that moved what a
+`SeekBar` sends as its progress moves: `TYPE_WINDOW_CONTENT_CHANGED` with
+`CONTENT_CHANGE_TYPE_STATE_DESCRIPTION` (API 30 and later),
+`TYPE_VIEW_SELECTED` before. A hovering finger (TalkBack's explore by
 touch) goes to the host view, which announces the node under it. The host
 view's own node (the window) isn't focusable to accessibility, though the
 view takes input focus: TalkBack folds the text of a focusable node's

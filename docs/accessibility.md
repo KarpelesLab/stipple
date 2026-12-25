@@ -128,27 +128,33 @@ A scroll container (`Element::scrollable`, which `widgets::scroll` and
 `scroll_horizontal` make) carries where it is scrolled in its node
 (`AccessNode::scroll`, an `AccessScroll`: the offset from its start, the
 largest offset, the viewport's length, whether it scrolls sideways and
-whether it runs right to left). A list, tree or table takes the scroll of
-the container that is its body, so the one container isn't reported twice.
-Every platform exposes it, and every one scrolls it the same way: a wheel at
-the container's middle, which the app gives the innermost container under it
-that scrolls that way (`platform::access`, shared by the bridges):
+whether it runs right to left). A container that scrolls both ways (a
+[`scroll_both`](widgets.md#scrolling-both-ways-and-grids) viewport, a table
+wider than its view, a text view's long lines) carries its sideways
+scrolling too, in `AccessNode::scroll_x` (its `scroll` being then the
+vertical one). A list, tree or table takes the scroll (both, for a table
+scrolling both ways) of the container that is its body, so the one
+container isn't reported twice. Every platform exposes it, and every one
+scrolls it the same way: a wheel at the container's middle, which the app
+gives the innermost container under it that scrolls that way
+(`platform::access`, shared by the bridges; `scroll_along_*_events` for
+one axis of a container scrolling both ways):
 
 | Platform | What a scroll container is | How a screen reader scrolls it |
 | --- | --- | --- |
-| Windows | a pane (or the list) with the Scroll pattern; its items have ScrollItem | `SetScrollPercent`, `Scroll` (a page or a line), `ScrollIntoView` |
-| macOS | an `AXScrollArea` (a list keeps its role) with an `AXScrollBar` | the bar's `AXValue` (0 to 1), `AXIncrement` / `AXDecrement` |
-| iOS | elements inside it | `accessibilityScroll:` (VoiceOver's three-finger swipe), a page, with "Page N of M" |
-| Android | a scrollable node | `ACTION_SCROLL_FORWARD` / `BACKWARD`, a page, offered only where it can go; `ACTION_SHOW_ON_SCREEN` on what's inside; `TYPE_VIEW_SCROLLED` when it moved |
-| Linux | a scroll pane (a list keeps its role) with `Value` (the offset) | `Action` "scroll forward" / "scroll backward", setting `Value.CurrentValue`, `Component.ScrollTo` on what's inside |
+| Windows | a pane (or the list, or the table's DataGrid) with the Scroll pattern, its percent, view size and scrollability on each axis it scrolls on (both, for a table wider than its view) and a property change for each that moves; its items have ScrollItem | `SetScrollPercent`, `Scroll` (a page or a line; each axis it names), `ScrollIntoView` |
+| macOS | an `AXScrollArea` (a list or a table keeps its role) with an `AXScrollBar` each way it overflows | a bar's `AXValue` (0 to 1), `AXIncrement` / `AXDecrement` |
+| iOS | elements inside it | `accessibilityScroll:` (VoiceOver's three-finger swipe: up and down, or left and right on a container scrolling sideways or both ways), a page, with "Page N of M" |
+| Android | a scrollable node | `ACTION_SCROLL_FORWARD` / `BACKWARD` (a page along its rows), and the directional `ACTION_SCROLL_UP` / `DOWN` / `LEFT` / `RIGHT` (API 23, as `ScrollView` and `HorizontalScrollView` offer them; a table's columns sideways), each offered only where it can go; `ACTION_SHOW_ON_SCREEN` on what's inside; `TYPE_VIEW_SCROLLED` when it moved, with its scroll x and y, their largest and (API 28) their deltas |
+| Linux | a scroll pane (a list keeps its role) with `Value` (the offset; sideways, its horizontal scroll bar's) | `Action` "scroll forward" / "scroll backward", setting `Value.CurrentValue`, `Component.ScrollTo` on what's inside |
 | Web | the overlay element, with the scroll in its data | focus moving to a control scrolled out of view brings it back |
 
 A page is 80% of the viewport. Bringing a node into view
 (`platform::access::reveal`) scrolls every container on the way down to it,
 outermost first, by the least that shows it whole, each with a wheel over a
 part of that container that shows and isn't an inner container scrolling
-the same way; a container scrolling both ways (a wide table's body, read
-from its horizontal bar) scrolls down then sideways, and a cell of a table
+the same way; a container scrolling both ways (a wide table) scrolls down
+then sideways, and a cell of a table
 with frozen columns comes out beside them, not under them. **An activation or a focus on a node scrolled out of view
 brings it into view first**, then clicks it where it then is (its middle,
 within what the containers show): AT-SPI's "click" action and `GrabFocus`,
@@ -288,9 +294,9 @@ actions.
 | Platform | What a scroll bar is |
 | --- | --- |
 | Windows | a `ScrollBar` control with its `Orientation` and the `RangeValue` pattern (`Value` the offset, `Minimum` 0, `Maximum` the largest offset, `LargeChange` a page, `SmallChange` a line; `SetValue` scrolls, a value outside the range is refused; a `RangeValue.Value` property change as it moves); its container is the pane with the Scroll pattern (above) |
-| macOS | the scroll area's `AXScrollBar` (above; settable), and an `AXScrollBar` with its `AXOrientation` and `AXValue` for a two-way area's horizontal bar |
+| macOS | the scroll area's `AXScrollBar`s (above; settable), its `accessibilityVerticalScrollBar` and `…HorizontalScrollBar`, with `AXOrientation` and `AXValue` |
 | iOS | left out: UIKit has no scroll bar elements |
-| Android | a node with its `RangeInfo` (a float range, 0 to the largest offset, at the offset), set with `ACTION_SET_PROGRESS` and stepped a page with `ACTION_SCROLL_FORWARD` / `BACKWARD`, each offered only the ways it can go |
+| Android | a node with its `RangeInfo` (a float range, 0 to the largest offset, at the offset) and its state description (the percentage, API 30), set with `ACTION_SET_PROGRESS` and stepped a page with `ACTION_SCROLL_FORWARD` / `BACKWARD`, each offered only the ways it can go; as it moves it says so as a `SeekBar` does, `TYPE_WINDOW_CONTENT_CHANGED` with `CONTENT_CHANGE_TYPE_STATE_DESCRIPTION` (API 30), `TYPE_VIEW_SELECTED` before |
 | Linux | a scroll bar (`ROLE_SCROLL_BAR`) with the `HORIZONTAL` or `VERTICAL` state and `Value` (settable) |
 | Web | an ARIA `scrollbar` with `aria-orientation`, `aria-valuenow`, `aria-valuemin`, `aria-valuemax`, and `aria-controls` naming its container |
 
@@ -313,14 +319,35 @@ and the swaps raise the bar's Value and the list's Scroll percent
   .NET client; each time the app must scroll the list there, `Value` read
   it back, the list's `VerticalScrollPercent` follow, "Row 29" move on
   screen by as much and a `RangeValue.Value` change come, and a value past
-  the end must be refused.
+  the end must be refused; then the strip of chips' horizontal bar the
+  same way (the strip's offset, its `HorizontalScrollPercent`, "Chip 11"
+  moving left by the whole range and back by half). `uia-patterns.ps1
+  -Table` drives `tabledemo`'s table, which scrolls both ways: its
+  DataGrid's Scroll pattern is horizontally and vertically scrollable,
+  `SetScrollPercent(100, NoScroll)` takes its columns to the end (the last
+  header comes in, the frozen `#` stays put, the rows stay, the
+  `HorizontalScrollPercent` change comes), `Scroll(LargeDecrement,
+  NoAmount)` pages back, and its sideways bar's `SetValue` to the maximum
+  and the middle moves the columns there. `uiademo --patterns` drives a
+  both-ways pane's Scroll pattern through its COM interface. Each passed on
+  a windows-latest probe run before it was required, as did the wheel and
+  keys script's check that the table's `HorizontalScrollPercent` goes from
+  0 to 100 under a sideways wheel.
 - Android (API 34, required): `.github/a11y/android/test-scrollbar.sh`
   has the probe's `Menu` service set androiddemo's list bar to its start,
   its end and its middle with `ACTION_SET_PROGRESS`, then step it a page
   back and forward; each time the app's offset, the bar's `RangeInfo` and
   "Row 0"'s place on screen must agree, and the bar offer scroll forward
-  and backward only the ways it can go. It passed on a local API 34
-  emulator in every run before it was made required.
+  and backward only the ways it can go. Each move must be announced: the
+  list's `TYPE_VIEW_SCROLLED` with its scroll y (its largest at the end,
+  half of it in the middle) and its delta, the bar's state description
+  change with its new value ("100%", "50%"). Then the strip of chips'
+  sideways bar the same way ("Chip 1" moving, the strip's scroll x), its
+  directional actions (scroll right at its start, left at its end) and a
+  scroll right and left on it. It passed on a local API 34 emulator in
+  every run, and on an API 34 probe run (x86_64), before the sideways part
+  was made part of the required step; on API 26 the bar's moves come as
+  `TYPE_VIEW_SELECTED` and the rest passes the same.
 
 ## Toasts
 
