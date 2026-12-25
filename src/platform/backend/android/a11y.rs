@@ -6,11 +6,21 @@
 //! the pointer (a list gliding from a fling takes it as a press of the row,
 //! where a finger would only stop the list), scroll forward and backward
 //! scroll it (any scroll container, plain or a list, a page at a time,
-//! offered only where it can go), and set text replaces a field's text. A scroll container that scrolled sends `TYPE_VIEW_SCROLLED`.
+//! offered only where it can go), the directional scroll actions (API 23:
+//! up and down, left and right, as `ScrollView` and `HorizontalScrollView`
+//! offer them) scroll it a page that way (a table's columns sideways, its
+//! rows up and down), and set text replaces a field's text. A scroll
+//! container that scrolled sends `TYPE_VIEW_SCROLLED` with where it is and
+//! how far it moved (its scroll x and y, their largest, their deltas), as a
+//! `ScrollView`'s does (see [`scroll`]).
 //! A scroll bar has its `RangeInfo` (its container's offset, from 0 to the
-//! largest) and, where its container scrolls, is set with
-//! `ACTION_SET_PROGRESS` (an offset) or stepped a page with scroll forward
-//! and backward, as a `SeekBar` is: each scrolls its container there.
+//! largest) and its state description (the percentage, API 30), and, where
+//! its container scrolls, is set with `ACTION_SET_PROGRESS` (an offset) or
+//! stepped a page with scroll forward and backward, as a `SeekBar` is: each
+//! scrolls its container there. A bar that moved says so as a `SeekBar`
+//! does: `TYPE_WINDOW_CONTENT_CHANGED` with
+//! `CONTENT_CHANGE_TYPE_STATE_DESCRIPTION` from API 30, `TYPE_VIEW_SELECTED`
+//! before.
 //! A slider, progress bar or number input has its `RangeInfo` (a slider's
 //! and a number input's set with `ACTION_SET_PROGRESS`, or stepped with
 //! scroll forward and backward, as a `SeekBar` is), and a moved one sends
@@ -40,6 +50,7 @@
 use std::sync::Mutex;
 
 mod ids;
+mod scroll;
 mod spans;
 
 use super::classes;
@@ -67,6 +78,15 @@ const ACTION_SET_TEXT: i32 = 0x20_0000;
 /// `android.R.id.accessibilityActionSetProgress` (API 24).
 const ACTION_SET_PROGRESS: i32 = 0x0102_003d;
 const SET_PROGRESS_SDK: i32 = 24;
+use scroll::{ACTION_SCROLL_DOWN, ACTION_SCROLL_LEFT, ACTION_SCROLL_RIGHT, ACTION_SCROLL_UP};
+/// The API level the directional scroll actions came in.
+const DIRECTIONAL_SDK: i32 = 23;
+/// `AccessibilityNodeInfo.setStateDescription` and
+/// `AccessibilityEvent.CONTENT_CHANGE_TYPE_STATE_DESCRIPTION` (API 30).
+const STATE_DESCRIPTION_SDK: i32 = 30;
+const CONTENT_CHANGE_TYPE_STATE_DESCRIPTION: i32 = 0x40;
+/// `AccessibilityRecord.setScrollDeltaX` / `…Y` (API 28).
+const SCROLL_DELTA_SDK: i32 = 28;
 
 // AccessibilityEvent types.
 const TYPE_VIEW_CLICKED: i32 = 0x1;
@@ -113,6 +133,9 @@ struct Node {
     visible: bool,
     /// For a scroll container, where it is scrolled.
     scroll: Option<A11yScroll>,
+    /// For a scroll container scrolling both ways, where it is scrolled
+    /// sideways (`scroll` being its vertical scrolling).
+    scroll_x: Option<A11yScroll>,
     /// For a scroll bar, the scrolling it shows (its range info).
     bar: Option<A11yScroll>,
     /// Its place in the tree (child indices from the root).
@@ -146,9 +169,16 @@ impl Node {
         A11yNode {
             focused: self.focused,
             range: self.range,
+            scroll: self.scroll,
+            scroll_x: self.scroll_x,
             scroll_bar: self.bar,
             ..A11yNode::new(self.role, self.name.clone(), self.logical)
         }
+    }
+
+    /// The ways it scrolls (a scroll container).
+    fn axes(&self) -> scroll::Axes {
+        scroll::Axes::of(self.scroll, self.scroll_x)
     }
 
     /// A scroll bar whose container scrolls: where it is. A screen reader
@@ -221,10 +251,14 @@ pub(super) struct Changes {
     pub(super) focused: Option<i32>,
     /// This alert (a toast) appeared (the last one, if several did).
     pub(super) alert: Option<i32>,
-    /// This scroll container scrolled (the first one, if several did).
-    pub(super) scrolled: Option<i32>,
+    /// This scroll container scrolled (the first one, if several did):
+    /// where it is now, and how far it moved.
+    pub(super) scrolled: Option<scroll::Scrolled>,
     /// This slider's (progress bar's, number input's) value moved.
     pub(super) moved: Option<i32>,
+    /// This scroll bar moved (its container scrolled): its value and state
+    /// description (the first one, if several did).
+    pub(super) bar: Option<i32>,
 }
 
 impl Changes {
@@ -232,8 +266,18 @@ impl Changes {
         self.content |= other.content;
         self.focused = other.focused.or(self.focused);
         self.alert = other.alert.or(self.alert);
-        self.scrolled = other.scrolled.or(self.scrolled);
+        // Where the container is now, and how far it moved since the
+        // changes not announced yet.
+        self.scrolled = match (self.scrolled, other.scrolled) {
+            (Some(a), Some(b)) if a.id == b.id => Some(scroll::Scrolled {
+                dx: a.dx + b.dx,
+                dy: a.dy + b.dy,
+                ..b
+            }),
+            (a, b) => b.or(a),
+        };
         self.moved = other.moved.or(self.moved);
+        self.bar = other.bar.or(self.bar);
     }
 }
 
@@ -306,6 +350,7 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
             hint: n.hint().unwrap_or_default().to_string(),
             visible,
             scroll: n.scroll,
+            scroll_x: n.scroll_x,
             bar: n.scroll_bar,
             path: at.path.clone(),
             in_scroller: at.in_scroller,
@@ -320,7 +365,7 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
             runs: n.runs.clone(),
         });
         let was = at.in_scroller;
-        at.in_scroller |= n.scroll.is_some_and(|s| s.scrolls());
+        at.in_scroller |= n.scroll_axes().any(|s| s.scrolls());
         let mut children = Vec::with_capacity(n.children.len());
         for (i, c) in n.children.iter().enumerate() {
             at.path.push(i);
@@ -415,8 +460,9 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
     let was = focus_of(&t.nodes);
     let now = focus_of(&nodes);
     let alert = new_alert(&t.nodes, &nodes);
-    let scrolled = scrolled(&t.nodes, &nodes);
+    let scrolled = scrolled(&t.nodes, &nodes, scale);
     let moved = moved(&t.nodes, &nodes);
+    let bar = bar_moved(&t.nodes, &nodes);
     t.index = Some(nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect());
     t.nodes = nodes;
     // TalkBack's focus and the hovered node stay on their nodes while they
@@ -433,6 +479,7 @@ pub(super) fn update(root: &A11yNode, content: ARect, scale: f64) -> Changes {
         alert,
         scrolled,
         moved,
+        bar,
     }
 }
 
@@ -459,10 +506,19 @@ fn moved(old: &[Node], new: &[Node]) -> Option<i32> {
 }
 
 /// The first scroll container in `new` whose offset moved since `old` (the
-/// same node, still scrolling), by virtual view id.
-fn scrolled(old: &[Node], new: &[Node]) -> Option<i32> {
+/// same node, still scrolling; either way, for one scrolling both ways):
+/// what its `TYPE_VIEW_SCROLLED` says, in window pixels at `scale`.
+fn scrolled(old: &[Node], new: &[Node], scale: f64) -> Option<scroll::Scrolled> {
     same(old, new)
-        .find(|(n, o)| match (n.scroll, o.scroll) {
+        .filter(|(n, o)| n.scroll.is_some() && o.scroll.is_some())
+        .find_map(|(n, o)| scroll::Scrolled::between(n.id, o.axes(), n.axes(), scale))
+}
+
+/// The first scroll bar in `new` whose value moved since `old` (the same
+/// node: its container scrolled), by virtual view id.
+fn bar_moved(old: &[Node], new: &[Node]) -> Option<i32> {
+    same(old, new)
+        .find(|(n, o)| match (n.bar, o.bar) {
             (Some(a), Some(b)) => (a.offset - b.offset).abs() > 0.5,
             _ => false,
         })
@@ -488,11 +544,31 @@ pub(super) fn announce(jni: &Jni, changes: Changes) {
     if let Some(id) = changes.focused {
         send_event(jni, id, TYPE_VIEW_FOCUSED);
     }
-    if let Some(id) = changes.scrolled.filter(|&id| id > 0) {
-        send_event(jni, id, TYPE_VIEW_SCROLLED);
+    if let Some(s) = changes.scrolled.filter(|s| s.id > 0) {
+        send_event_with(jni, s.id, TYPE_VIEW_SCROLLED, |event| {
+            scroll_record(jni, event, &s)
+        });
     }
     if let Some(id) = changes.moved.filter(|&id| id > 0) {
         send_event(jni, id, TYPE_VIEW_SELECTED);
+    }
+    // A scroll bar that moved, as a `SeekBar` whose progress moved: its
+    // state description changed (API 30), else it is "selected".
+    if let Some(id) = changes.bar.filter(|&id| id > 0) {
+        if sdk_int(jni) >= STATE_DESCRIPTION_SDK {
+            send_event_with(jni, id, TYPE_WINDOW_CONTENT_CHANGED, |event| {
+                jni.call_void(
+                    event,
+                    c"setContentChangeTypes",
+                    c"(I)V",
+                    &[JValue {
+                        i: CONTENT_CHANGE_TYPE_STATE_DESCRIPTION,
+                    }],
+                )
+            });
+        } else {
+            send_event(jni, id, TYPE_VIEW_SELECTED);
+        }
     }
     // (Still an alert: the tree may have changed again since.)
     if let Some(id) = changes
@@ -555,19 +631,34 @@ fn editable(role: A11yRole) -> bool {
 }
 
 /// Whether node `n` scrolls: a scroll container (a plain one, or a list,
-/// tree or table around one) whose content overflows; a list, tree or table
-/// that says nothing of its scrolling is taken to.
+/// tree or table around one) whose content overflows (either way, for one
+/// scrolling both ways); a list, tree or table that says nothing of its
+/// scrolling is taken to.
 fn scrollable(n: &Node) -> bool {
     match n.scroll {
-        Some(s) => s.scrolls(),
+        Some(_) => [n.scroll, n.scroll_x]
+            .into_iter()
+            .flatten()
+            .any(|s| s.scrolls()),
         None => matches!(n.role, A11yRole::List | A11yRole::Tree | A11yRole::Table),
     }
 }
 
+/// What scroll forward and backward move on node `n`: a scroll container's
+/// own scrolling (its rows', for a table scrolling both ways), or its
+/// sideways scrolling when only that overflows; a scroll bar's container's
+/// along the bar.
+fn forward_axis(n: &Node) -> Option<A11yScroll> {
+    let own = n.scroll.filter(A11yScroll::scrolls);
+    own.or(n.scroll_x.filter(A11yScroll::scrolls))
+        .or(n.scroll)
+        .or(n.bar)
+}
+
 /// Which ways node `n` (a scroll container, or a scroll bar: its
-/// container) can scroll: `(back, forward)`.
+/// container) can scroll forward and back: `(back, forward)`.
 fn scroll_ways(n: &Node) -> (bool, bool) {
-    match n.scroll.or(n.bar) {
+    match forward_axis(n) {
         Some(s) => (s.offset > 0.5, s.offset < s.max - 0.5),
         None => (true, true),
     }
@@ -576,7 +667,7 @@ fn scroll_ways(n: &Node) -> (bool, bool) {
 /// The wheel `(dx, dy)` that scrolls node `n` (a scroll container, or a
 /// scroll bar's container) a page forward or back.
 fn scroll_wheel(n: &Node, forward: bool) -> (f64, f64) {
-    match n.scroll.or(n.bar) {
+    match forward_axis(n) {
         Some(s) => {
             let page = if forward { s.page() } else { -s.page() };
             s.wheel(s.to(s.offset + page))
@@ -793,6 +884,13 @@ fn node_info(jni: &Jni, id: i32) -> Option<JObject> {
             &[JValue { l: range }],
         );
     }
+    // And what its value reads as, as a seek bar's (API 30).
+    if let Some(bar) = node.bar
+        && sdk_int(jni) >= STATE_DESCRIPTION_SDK
+        && let Some(state) = jni.string(&scroll::bar_state(&bar))
+    {
+        let _ = jni.call_void(info, c"setStateDescription", seq, &[JValue { l: state }]);
+    }
     // What it says of its range, table and caption leaves the rest of the
     // node as it is when a call fails.
     let _ = collection_info(jni, info, &node);
@@ -876,6 +974,12 @@ fn node_info(jni: &Jni, id: i32) -> Option<JObject> {
     }
     if (node.adjustable() || node.settable_bar().is_some()) && sdk_int(jni) >= SET_PROGRESS_SDK {
         let _ = add_standard_action(jni, info, ACTION_SET_PROGRESS);
+    }
+    // Up, down, left and right, the ways a scroll container can go.
+    if node.scroll.is_some() && sdk_int(jni) >= DIRECTIONAL_SDK {
+        for a in node.axes().directional_actions() {
+            let _ = add_standard_action(jni, info, a);
+        }
     }
     Some(info)
 }
@@ -1002,6 +1106,35 @@ fn progress_value(jni: &Jni, args: JObject) -> Option<f64> {
 /// Send accessibility event `kind` for virtual view `id`, through the host
 /// view's parent as `ExploreByTouchHelper` does.
 fn send_event(jni: &Jni, id: i32, kind: i32) -> Option<()> {
+    send_event_with(jni, id, kind, |_| Some(()))
+}
+
+/// What a `TYPE_VIEW_SCROLLED` event says of the container that scrolled,
+/// as a `ScrollView`'s: it scrolls, where it is and how far it goes
+/// (pixels), and how far it moved (API 28).
+fn scroll_record(jni: &Jni, event: JObject, s: &scroll::Scrolled) -> Option<()> {
+    let int =
+        |setter: &std::ffi::CStr, v: i32| jni.call_void(event, setter, c"(I)V", &[JValue { i: v }]);
+    set_bool(jni, event, c"setScrollable", true);
+    int(c"setScrollX", s.x)?;
+    int(c"setScrollY", s.y)?;
+    int(c"setMaxScrollX", s.max_x)?;
+    int(c"setMaxScrollY", s.max_y)?;
+    if sdk_int(jni) >= SCROLL_DELTA_SDK {
+        int(c"setScrollDeltaX", s.dx)?;
+        int(c"setScrollDeltaY", s.dy)?;
+    }
+    Some(())
+}
+
+/// [`send_event`], with `fill` saying more of the event first (a failure
+/// there sends it as it is).
+fn send_event_with(
+    jni: &Jni,
+    id: i32,
+    kind: i32,
+    fill: impl FnOnce(JObject) -> Option<()>,
+) -> Option<()> {
     let host = classes::host();
     let view = host.view.get();
     if view.is_null() {
@@ -1045,6 +1178,7 @@ fn send_event(jni: &Jni, id: i32, kind: i32) -> Option<()> {
             &[JValue { l: name }],
         )?;
     }
+    let _ = fill(event);
     let parent = jni.call_object(view, c"getParent", c"()Landroid/view/ViewParent;", &[])?;
     jni.call_bool(
         parent,
@@ -1075,6 +1209,9 @@ pub(super) enum Act {
     Progress(f64),
     /// Scroll a container (a scroll bar's) a page forward or back.
     Page(bool),
+    /// Scroll a container a page along an axis (sideways or not), towards
+    /// its end or back: a directional scroll action.
+    PageAlong(bool, bool),
     /// Scroll a scroll bar's container to that offset (clamped to its
     /// range), from where it is then.
     Offset(f64),
@@ -1123,6 +1260,9 @@ pub(super) fn resolve(identity: u64, act: Act) -> Vec<Event> {
                 },
             ]
         }),
+        Act::PageAlong(sideways, forward) => {
+            node().and_then(|n| n.a11y().scroll_along_page_events(sideways, forward))
+        }
         Act::Show => root.scroll_into_view_events(path),
     };
     events.unwrap_or_default()
@@ -1203,6 +1343,16 @@ fn act(jni: &Jni, id: i32, action: i32, args: JObject) -> bool {
                 return false;
             }
             post(&node, Act::Page(forward));
+            true
+        }
+        // Up, down, left or right: a page that way, where it can go.
+        ACTION_SCROLL_UP | ACTION_SCROLL_DOWN | ACTION_SCROLL_LEFT | ACTION_SCROLL_RIGHT
+            if node.scroll.is_some() =>
+        {
+            let Some((sideways, forward)) = node.axes().directional(action) else {
+                return false;
+            };
+            post(&node, Act::PageAlong(sideways, forward));
             true
         }
         _ if Some(action) == show_on_screen(jni) && node.in_scroller => {

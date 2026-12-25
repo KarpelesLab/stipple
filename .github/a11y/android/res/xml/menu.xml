@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The Menu service: the node trees of every interactive window (popups
-     included), no events it acts on, and gestures of its own (a flick). -->
+     included), gestures of its own (a flick), and the events a scroll
+     sends, which it logs (it acts on none). -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowsChanged"
+    android:accessibilityEventTypes="typeWindowsChanged|typeViewScrolled|typeViewSelected|typeWindowContentChanged"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagRetrieveInteractiveWindows"
     android:canPerformGestures="true"

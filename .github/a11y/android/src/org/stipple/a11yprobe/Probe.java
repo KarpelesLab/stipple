@@ -100,9 +100,8 @@ public class Probe extends AccessibilityService {
         return d != null ? d.toString() : "";
     }
 
-    static String describe(AccessibilityNodeInfo n) {
-        Rect r = new Rect();
-        n.getBoundsInScreen(r);
+    /** A node's actions, by name, comma-separated. */
+    static String actions(AccessibilityNodeInfo n) {
         StringBuilder actions = new StringBuilder();
         for (AccessibilityNodeInfo.AccessibilityAction a : n.getActionList()) {
             if (actions.length() > 0) {
@@ -110,6 +109,13 @@ public class Probe extends AccessibilityService {
             }
             actions.append(a.getLabel() != null ? a.getLabel().toString() : actionName(a.getId()));
         }
+        return actions.toString();
+    }
+
+    static String describe(AccessibilityNodeInfo n) {
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        String actions = actions(n);
         AccessibilityNodeInfo.RangeInfo range = n.getRangeInfo();
         AccessibilityNodeInfo.CollectionInfo coll = n.getCollectionInfo();
         AccessibilityNodeInfo.CollectionItemInfo item = n.getCollectionItemInfo();
@@ -136,6 +142,10 @@ public class Probe extends AccessibilityService {
             case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD: return "scroll_backward";
             case AccessibilityNodeInfo.ACTION_SET_TEXT: return "set_text";
             case 0x0102003d: return "set_progress";
+            case 0x01020038: return "scroll_up";
+            case 0x01020039: return "scroll_left";
+            case 0x0102003a: return "scroll_down";
+            case 0x0102003b: return "scroll_right";
             default: return "0x" + Integer.toHexString(id);
         }
     }
