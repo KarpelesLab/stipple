@@ -13,8 +13,9 @@
 # then back. Each time the app must log the new look (`androiddemo: theme
 # dark|light background=#rrggbb`), and a screenshot must turn dark and light
 # with it: the luma of the screen's left edge, the app's background there
-# (appearance-luma.py), below 100 in the dark and above 150 in the light. The
-# process must be the same one throughout (followed live, not restarted).
+# (appearance-luma.py), below 100 in the dark and above 150 in the light.
+# The switches must be followed live: the same process throughout, and the
+# activity not recreated (its event loop doesn't exit) while they happen.
 # Screenshots land in the log directory as android-appearance-*.png.
 # Exits 1 with what failed (as ::error:: lines on GitHub).
 set -uo pipefail
@@ -64,10 +65,16 @@ adb shell am force-stop "$pkg"
 adb logcat -c
 adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null
 
+count() { log | grep -c "$1"; }
+
 if wait_for "androiddemo: theme light" 60 >/dev/null; then
-  # A few frames in, so the first one is on screen.
-  wait_for "androiddemo: tick 2 " 30 >/dev/null || true
+  # A few frames in, so the first one is on screen. (On a freshly booted
+  # emulator the system can recreate the activity once, just after it
+  # starts: it settles first.)
+  wait_for "androiddemo: tick 3 " 30 >/dev/null || true
   pid="$(adb shell pidof "$pkg" | tr -d '\r')"
+  starts="$(count 'androiddemo: event loop exited')"
+  lights="$(count 'androiddemo: theme light')"
   echo "app running as pid $pid"
   light="$(shot light)" || light=""
   [ -n "$light" ] && [ "$light" -gt 150 ] || fail "the light screen's edge luma is ${light:-unknown}, not above 150"
@@ -84,7 +91,7 @@ if wait_for "androiddemo: theme light" 60 >/dev/null; then
 
   echo "== cmd uimode night no"
   adb shell cmd uimode night no
-  if wait_for "androiddemo: theme light" 30 2; then
+  if wait_for "androiddemo: theme light" 30 "$((lights + 1))"; then
     sleep 1
     back="$(shot light-again)" || back=""
     [ -n "$back" ] && [ "$back" -gt 150 ] || fail "the screen back in light mode has edge luma ${back:-unknown}, not above 150"
@@ -94,12 +101,13 @@ if wait_for "androiddemo: theme light" 60 >/dev/null; then
 
   now="$(adb shell pidof "$pkg" | tr -d '\r')"
   [ "$now" = "$pid" ] || fail "the app's process changed ($pid, then ${now:-none}): restarted, not followed live"
-  [ "$(log | grep -c 'androiddemo: starting')" -eq 1 ] || fail "the app started more than once"
+  [ "$(count 'androiddemo: event loop exited')" = "$starts" ] \
+    || fail "the activity was recreated during the switches: restarted, not followed live"
 else
   fail "the app didn't log 'androiddemo: theme light' at start"
 fi
 
-log | grep -E "androiddemo: (starting|theme)|uimode|AndroidRuntime" > "$logs/android-appearance.log"
+log | grep -E "androiddemo: (starting|theme|event loop)|uimode|AndroidRuntime" > "$logs/android-appearance.log"
 cat "$logs/android-appearance.log"
 adb shell am force-stop "$pkg" || true
 # Leave night mode as it was.
