@@ -9,14 +9,16 @@
 # The probe's Menu service (build-probe.sh) flicks the list with a gesture of
 # its own, towards the middle of its rows, and the moment the gesture ends
 # clicks the row the drag brought to the list's middle (ACTION_CLICK, as
-# TalkBack's double tap), while the list glides on. Each
-# try must tap the row it clicked: the press lands where the row is when the
-# app takes it, not where it was a frame or two earlier, when the click came
-# in. Every try is reported; a row other than the one clicked fails the
-# check. A list glides only with animations on (reduced motion has none,
-# and CI's emulators run with animator_duration_scale at 0): the scale is
-# set to 1 for the check, which the app reads as it comes back from Home,
-# and put back at the end, the service turned off again.
+# TalkBack's double tap), while the list glides on. Each try must tap the
+# row it clicked: the press lands where the row is when the app takes it,
+# not where it was a frame or two earlier, when the click came in. Every try
+# is reported; a row other than the one clicked fails the check.
+#
+# A list glides only with animations on (reduced motion has none, and CI's
+# emulators run with animator_duration_scale at 0): the scale is set to 1
+# for the check, which the app reads as it comes back from Home, and put
+# back at the end (the app sent Home and back again to read it), the
+# service turned off again.
 set -euo pipefail
 
 probe="${1:?usage: test-fling.sh a11yprobe.apk [screenshot-dir] [tries]}"
@@ -51,6 +53,10 @@ disable() {
   else
     adb shell settings delete global animator_duration_scale >/dev/null 2>&1 || true
   fi
+  # The app reads it again as it comes back from Home, for the scripts after.
+  adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
+  sleep 2
+  adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null 2>&1 || true
 }
 trap disable EXIT
 
