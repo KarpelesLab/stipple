@@ -330,8 +330,10 @@ fn the_cache_lets_go_of_the_least_recently_shown_past_its_budget() {
     // `b`, kept, shows at once when it comes back.
     assert!(matches!(screen.show(&["b"])[..], [Look::Shown(_)]));
 
-    // Pictures on screen stay, whatever the budget...
-    screen.show(&["a", "b", "c"]);
+    // Pictures on screen stay, whatever the budget... (`a`, which loads, is
+    // shown last: one landing mid-build may let go of a picture the build
+    // hasn't shown yet.)
+    screen.show(&["b", "c", "a"]);
     assert!(matches!(landed(&loader, "a"), ImageState::Ready(_)));
     let stats = loader.stats();
     assert_eq!((stats.images, stats.decoded_bytes), (3, 3 * one));
