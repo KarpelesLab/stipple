@@ -39,7 +39,7 @@ use super::ops::{
 use super::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::geometry::{PhysicalSize, ScaleFactor};
 use crate::platform::GpuLayer;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::{HALF_CODE_SCALE, YuvConvert};
 use crate::render::{BlendMode, Pixmap, YuvImage};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -392,19 +392,22 @@ struct Texture {
 }
 
 /// A YUV picture's textures, one a plane (`R8Unorm`, `RG8Unorm` for
-/// NV12's chroma), each holding its plane as of `versions`.
+/// NV12's chroma; `R16Float` and `RG16Float` holding a 10-bit picture's
+/// codes), each holding its plane as of `versions`.
 struct YuvTex {
     image: Weak<YuvImage>,
     tex: Vec<Id>,
     versions: Vec<u64>,
+    /// Half floats (10-bit samples' codes), else 8-bit.
+    half: bool,
     used: u64,
     bytes: usize,
 }
 
 /// The chroma textures a batch of YUV quads samples beside its luma: Cb
 /// and Cr (or Cb), Cr where it's a plane of its own (else the chroma
-/// again), and the color space they're converted in.
-type Chroma = (Id, Id, YuvColorSpace);
+/// again), and how they're converted.
+type Chroma = (Id, Id, YuvConvert);
 
 /// An atlas page's texture, holding `version` of it.
 struct AtlasTex {
@@ -911,13 +914,18 @@ impl MetalExecutor {
                 {
                     continue;
                 }
+                // A 10-bit picture's samples go up as half floats of their
+                // codes: every Apple GPU samples and filters those.
+                let half = image.deep();
+                let bytes_per = if half { 2 } else { 1 };
                 if !self.yuvs.contains_key(&key) {
                     let mut tex = Vec::with_capacity(planes.len());
                     for &(w, h, channels) in &planes {
-                        let format = if channels == 2 {
-                            external::PIXEL_RG8
-                        } else {
-                            PIXEL_R8
+                        let format = match (channels, half) {
+                            (2, false) => external::PIXEL_RG8,
+                            (_, false) => PIXEL_R8,
+                            (2, true) => external::PIXEL_RG16F,
+                            (_, true) => external::PIXEL_R16F,
                         };
                         let desc = send!(Id; class(c"MTLTextureDescriptor"),
                             c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
@@ -936,13 +944,17 @@ impl MetalExecutor {
                         }
                         continue;
                     }
-                    let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+                    let bytes = planes
+                        .iter()
+                        .map(|&(w, h, c)| (w * h * c) as usize * bytes_per)
+                        .sum();
                     self.yuvs.insert(
                         key,
                         YuvTex {
                             image: Arc::downgrade(image),
                             versions: vec![u64::MAX; tex.len()],
                             tex,
+                            half,
                             used: self.count,
                             bytes,
                         },
@@ -956,7 +968,7 @@ impl MetalExecutor {
                     if t.versions[i] == v {
                         continue;
                     }
-                    let row = (w * channels) as usize;
+                    let row = (w * channels) as usize * bytes_per;
                     let len = row * h as usize;
                     let buf = send!(Id; self.device, c"newBufferWithLength:options:",
                         len; usize, 0u64; u64);
@@ -964,7 +976,12 @@ impl MetalExecutor {
                         continue;
                     }
                     let ptr = send!(*mut c_void; buf, c"contents") as *mut u8;
-                    read.copy8(i, std::slice::from_raw_parts_mut(ptr, len), row);
+                    let dst = std::slice::from_raw_parts_mut(ptr, len);
+                    if half {
+                        read.copy_half(i, dst, row);
+                    } else {
+                        read.copy8(i, dst, row);
+                    }
                     if blit.is_null() {
                         f.end();
                         blit = send!(Id; f.cmd, c"blitCommandEncoder");
@@ -997,7 +1014,8 @@ impl MetalExecutor {
         let t = self.yuvs.get(&(Arc::as_ptr(image) as usize))?;
         let (y, uv) = (*t.tex.first()?, *t.tex.get(1)?);
         let v = t.tex.get(2).copied().unwrap_or(uv);
-        Some((y, (uv, v, image.yuv_color_space())))
+        let scale = if t.half { HALF_CODE_SCALE } else { 1.0 };
+        Some((y, (uv, v, image.yuv_color().convert(scale))))
     }
 
     /// Free textures whose image is gone or hasn't been drawn lately.
@@ -1289,10 +1307,10 @@ impl MetalExecutor {
             Self::clips(f, level);
             if let Some(tex) = tex {
                 send!((); f.enc, c"setFragmentTexture:atIndex:", tex; Id, 0usize; usize);
-                if let Some((uv, v, color)) = chroma {
+                if let Some((uv, v, convert)) = chroma {
                     send!((); f.enc, c"setFragmentTexture:atIndex:", uv; Id, 1usize; usize);
                     send!((); f.enc, c"setFragmentTexture:atIndex:", v; Id, 2usize; usize);
-                    Self::uniforms(f, &external::yuv_uniforms(nearest, color));
+                    Self::uniforms(f, &external::yuv_uniforms(nearest, convert));
                 } else {
                     let flag: f32 = if nearest { 1.0 } else { 0.0 };
                     Self::uniforms(f, &flag);
