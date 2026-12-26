@@ -10,7 +10,7 @@
 //! itself ([`Cx::request_frame`](crate::core::Cx::request_frame)), padding or
 //! sizes in motion, enter/exit/layout animations, OS-drawn controls
 //! cross-fading, a fling, a drag's drop-target fade, or an element moving into or out of the pointer's way
-//! when its look or the view depends on that.
+//! when its look, the view or the theme's hover highlight depends on that.
 
 use crate::Pane;
 use crate::core::ActionId;
@@ -57,6 +57,11 @@ impl<S: 'static> Pane<S> {
             // rebuild if a look or the view depends on that. (The frame on
             // screen is still the baseline to diff against.)
             if !self.watch.is_empty() && self.watch.changed(&self.interactions()) {
+                return None;
+            }
+            // And the hover (the theme's highlight, the pointer handlers')
+            // goes to what is under it now: built for that.
+            if self.rest_moved() {
                 return None;
             }
             let presented = self.presented.as_mut()?;

@@ -200,12 +200,21 @@ impl<S: 'static> Pane<S> {
     /// The bar under `pos` (window coordinates) that the pointer can use,
     /// and the part of it, in the layer a press there reaches.
     fn bar_under(&self, theme: &Theme, pos: Point) -> Option<(ScrollId, Part)> {
+        self.bar_under_in(self.tree.as_ref()?, theme, pos)
+    }
+
+    /// [`bar_under`](Self::bar_under) in the frame `tree`.
+    fn bar_under_in(
+        &self,
+        tree: &crate::core::LayoutNode,
+        theme: &Theme,
+        pos: Point,
+    ) -> Option<(ScrollId, Part)> {
         let look = theme.scroll_bar;
         // A finger scrolls the content itself, and doesn't hover.
         if !look.interactive || self.touch.primary().is_some() {
             return None;
         }
-        let tree = self.tree.as_ref()?;
         let layer = crate::press_layer(tree, self.overlay_active, pos).0;
         scroll_bar::bar_at(layer, pos, &look, &self.scroll_offsets)
     }
@@ -344,6 +353,26 @@ impl<S: 'static> Pane<S> {
     /// overlay bar shows). Returns whether to repaint.
     pub(crate) fn scroll_bar_hover(&mut self, theme: &Theme, pos: Option<Point>) -> bool {
         let over = pos.and_then(|p| self.bar_under(theme, p));
+        self.hover_bar(over)
+    }
+
+    /// A pointer at rest at `pos`, in the frame just laid out (`tree`,
+    /// before its bars are stamped): the bar part under it now shows its
+    /// hover look, as after a move there (a scroll took the thumb from
+    /// under it, or brought it there).
+    pub(crate) fn rest_bar_hover(
+        &mut self,
+        tree: &crate::core::LayoutNode,
+        theme: &Theme,
+        pos: Point,
+    ) {
+        let over = self.bar_under_in(tree, theme, pos);
+        self.hover_bar(over);
+    }
+
+    /// The pointer is over bar part `over` now. Returns whether that
+    /// changed (to repaint).
+    fn hover_bar(&mut self, over: Option<(ScrollId, Part)>) -> bool {
         let old = self.scroll_bars.hover;
         if over == old {
             return false;

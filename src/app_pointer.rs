@@ -6,14 +6,25 @@
 //! pointer leaving the window clears every hover. The pointer lock (relative
 //! motion with the cursor hidden and held in place) is kept here too. See
 //! `docs/pointer-events.md`.
+//!
+//! A pointer at rest is over whatever comes under it: after a frame is
+//! built, the hover is taken again where the pointer is, as a move there
+//! would take it (see [`Pane::rest_hover`]). So after a list scrolls under a
+//! mouse that doesn't move (by the wheel, the keys, a scroll bar or the
+//! app), or content grows or shrinks under it, the hover highlight,
+//! `.hovered` looks, the cursor and the pointer handlers' `Leave` follow
+//! what is under the pointer now, not what was.
+
+use std::collections::HashMap;
 
 use crate::core::{
-    PointerButtons, PointerEvent, PointerEventKind, PointerId, WheelEvent, WheelTarget, pointer_at,
-    pointer_local, wheel_target_at,
+    ElementKey, LayoutNode, PointerButtons, PointerEvent, PointerEventKind, PointerId, ScrollId,
+    WheelEvent, WheelTarget, hit_test, pointer_at, pointer_local, wheel_target_at,
 };
 use crate::geometry::{Point, Vec2};
 use crate::platform::time::Instant;
 use crate::platform::{ButtonState, Event, PointerButton, ScrollDelta, Window, WindowId};
+use crate::style::Theme;
 use crate::{App, ClickCounter, Pane, press_layer};
 
 /// The pointer as the pointer handlers of one window see it.
@@ -34,6 +45,18 @@ pub(crate) struct PointerTrack {
     /// Whether the pointer is locked to the window (see
     /// [`App::pane_pointer_lock`]).
     pub(crate) locked: bool,
+    /// Whether the pointer hovers where it is (`Pane::last_pointer`): a
+    /// mouse (or a pen) moved there. What a build puts under it is hovered
+    /// then (see [`Pane::rest_hover`]); a finger has no hover.
+    pub(crate) hovering: bool,
+    /// The elements the primary press went down on (see
+    /// [`press_path`](crate::core::interact::press_path)): pressed while
+    /// `Pane::press_at` holds and the pointer is over them.
+    pub(crate) press_path: Vec<ElementKey>,
+    /// Where the pointer was and how far each container was scrolled when
+    /// the states of a pointer at rest last asked for a build (see
+    /// [`Pane::rest_states`]).
+    rest_built: Option<(Point, HashMap<ScrollId, f64>)>,
 }
 
 impl PointerTrack {
@@ -314,6 +337,7 @@ impl<S: 'static> App<S> {
                         out.redraw |= pane.pointer_leave(state, position);
                         out.redraw |= pane.hovered.take().is_some();
                         pane.pointer_in = false;
+                        pane.pointer.hovering = false;
                     } else if pane.pointer_target(position) != pane.pointer.hover {
                         // Released over something else: that's where it is.
                         out.redraw |= pane.pointer_hover(state, position);
@@ -397,7 +421,112 @@ impl<S: 'static> App<S> {
         // The theme's hover highlight, and `.hovered` looks.
         redraw |= pane.hovered.take().is_some();
         pane.pointer_in = false;
+        pane.pointer.hovering = false;
         redraw | pane.refresh_interactions()
+    }
+}
+
+impl<S: 'static> Pane<S> {
+    /// Whether the hover follows what comes under the pointer where it
+    /// rests (`last_pointer`), as it follows the pointer's moves: a mouse's
+    /// in the window, its moves not held by a gesture (a drag, a text
+    /// selection, a press on a scroll bar), not locked, with no drag from
+    /// another application over the window. Not a finger's: touch has no
+    /// hover.
+    pub(crate) fn hover_follows(&self) -> bool {
+        self.pointer.hovering
+            && self.pointer_in
+            && !self.pointer.locked
+            && self.touch.primary().is_none()
+            && !self.pointer_latched()
+            && !self.scroll_bars.holding()
+            && !self.dnd.offered()
+    }
+
+    /// The frame just laid out (`tree`, scrolled) may have put something
+    /// else under a pointer at rest (a scroll by the wheel, the keys, a
+    /// scroll bar or the app, content that grew or shrank): the hovered
+    /// element is the tappable one under it now, as a move there would
+    /// make it, so the theme's hover highlight (and an OS-drawn control's
+    /// hover) is on that one in this very frame; the scroll bar part under
+    /// it shows its hover look. A press keeps what it pressed (`pressed`),
+    /// as when the pointer moves off it. Returns whether the view must be
+    /// built again: an open menu follows the hover to the row under the
+    /// pointer.
+    pub(crate) fn rest_hover(&mut self, tree: &LayoutNode, theme: &Theme) -> bool {
+        if !self.hover_follows() {
+            return false;
+        }
+        let at = self.last_pointer;
+        self.rest_bar_hover(tree, theme, at);
+        let under = hit_test(press_layer(tree, self.overlay_active, at).0, at);
+        if under == self.hovered {
+            return false;
+        }
+        crate::app_dbg(format_args!(
+            "pointer at rest at {at:?}: hover {:?} -> {under:?}",
+            self.hovered
+        ));
+        self.hovered = under;
+        under.is_some_and(|id| self.menu_ui.borrow_mut().hover(id))
+    }
+
+    /// After a build, with the frame on `self.tree`: whether the states a
+    /// look or the view depends on (`.hovered`, `.pressed`,
+    /// `Cx::interaction`) differ for a pointer at rest over what moved
+    /// under it, so the view is built again with them (the build worked
+    /// them out on the frame before). Once for the same pointer and scroll
+    /// offsets: a look that takes its element from under the pointer, and
+    /// gives it back when it goes, rests there.
+    pub(crate) fn rest_states(&mut self) -> bool {
+        let built = self.pointer.rest_built.take();
+        if !self.hover_follows()
+            || self.watch.is_empty()
+            || !self.watch.changed(&self.interactions())
+        {
+            return false;
+        }
+        let now = (self.last_pointer, self.scroll_offsets.clone());
+        if built.as_ref() == Some(&now) {
+            return false;
+        }
+        self.pointer.rest_built = Some(now);
+        true
+    }
+
+    /// Whether the element under a pointer at rest is no longer the hovered
+    /// one on the tree on screen (an animation frame moved them), the
+    /// tappable one or the one with `on_pointer`: the frame is built then,
+    /// to hover it.
+    pub(crate) fn rest_moved(&self) -> bool {
+        if !self.hover_follows() {
+            return false;
+        }
+        let at = self.last_pointer;
+        self.tap_at(at) != self.hovered
+            || (self.pointer.capture.is_none() && self.pointer_target(at) != self.pointer.hover)
+    }
+
+    /// After a frame is built, the pointer handlers' side of
+    /// [`rest_hover`](Self::rest_hover): when the element with `on_pointer`
+    /// under a pointer at rest is another one now, the one it was over gets
+    /// its `Leave` and the one under it a `Move`, as a move there would send
+    /// them. One still under it gets nothing (the pointer didn't move). A
+    /// press holding the capture keeps it. Returns whether a handler ran
+    /// (the view is built again, next frame).
+    pub(crate) fn pointer_rest(&mut self, state: &mut S) -> bool {
+        if !self.hover_follows() || self.pointer.capture.is_some() {
+            return false;
+        }
+        let at = self.last_pointer;
+        if self.pointer_target(at) == self.pointer.hover {
+            return false;
+        }
+        let ran = self.pointer_hover(state, at);
+        if ran {
+            crate::platform::frame::request();
+        }
+        ran
     }
 }
 

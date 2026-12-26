@@ -197,6 +197,9 @@ impl<S: 'static> App<S> {
             ..
         } = self;
         let pane = &mut panes[idx];
+        // The pointer is a finger now: no hover follows it where it rests
+        // (a fling scrolling under where it lifted lights nothing).
+        pane.pointer.hovering = false;
         if touch.phase == TouchPhase::Started {
             pane.ensure_tree(state, theme, font.get());
         }

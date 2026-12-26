@@ -382,11 +382,14 @@ pub struct Reactive {
 
 /// What the app knows about input, to work out elements' states.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Inputs {
+pub(crate) struct Inputs<'a> {
     /// The pointer, while it is in the window.
     pub pointer: Option<Point>,
-    /// Where the primary button went down, while it is down.
-    pub press: Option<Point>,
+    /// The elements the primary button went down on, while it is down: what
+    /// [`press_path`] found under the press. A press keeps them whatever
+    /// comes under it later (a list the wheel scrolls while the button is
+    /// held): one of them is pressed while the pointer is over it.
+    pub press: Option<&'a [ElementKey]>,
     pub focused: Option<FocusId>,
     /// Focus last moved by the keyboard.
     pub focus_visible: bool,
@@ -400,32 +403,18 @@ pub(crate) struct Inputs {
 
 /// Each identified element's states in the laid-out `tree`, given `inputs`
 /// (`DISABLED` and `SELECTED` aside: the view declares those).
-pub(crate) fn collect(tree: &LayoutNode, inputs: &Inputs) -> HashMap<ElementKey, Interaction> {
-    /// `pointer` and `press` are in the parent's coordinates, and `None` off
-    /// the path to the top-most element under them.
+pub(crate) fn collect(tree: &LayoutNode, inputs: &Inputs<'_>) -> HashMap<ElementKey, Interaction> {
+    /// `pointer` is in the parent's coordinates, and `None` off the path to
+    /// the top-most element under it.
     fn walk(
         node: &LayoutNode,
-        inputs: &Inputs,
+        inputs: &Inputs<'_>,
         pointer: Option<Point>,
-        press: Option<Point>,
         out: &mut HashMap<ElementKey, Interaction>,
     ) -> Interaction {
-        // A transformed node is under the pointer where it's drawn.
-        let local = |p: Option<Point>| {
-            p.and_then(|p| node.to_local(p))
-                .filter(|p| node.bounds.contains(*p))
-        };
-        let (pointer, press) = (local(pointer), local(press));
-        let (hovered, pressed) = (pointer.is_some(), press.is_some());
-        // The pointer is over the top-most child under it (the last drawn).
-        let top = |p: Option<Point>| {
-            p.and_then(|p| {
-                node.children
-                    .iter()
-                    .rposition(|c| !c.ghost && c.to_local(p).is_some_and(|q| c.bounds.contains(q)))
-            })
-        };
-        let (hover_child, press_child) = (top(pointer), top(press));
+        let pointer = pointer.and_then(|p| under(node, p));
+        let hovered = pointer.is_some();
+        let hover_child = pointer.and_then(|p| top_child(node, p));
         let mut within = Interaction::NONE;
         if node.focus.is_some() && node.focus == inputs.focused {
             within |= Interaction::FOCUSED;
@@ -455,7 +444,6 @@ pub(crate) fn collect(tree: &LayoutNode, inputs: &Inputs) -> HashMap<ElementKey,
                 child,
                 inputs,
                 pointer.filter(|_| hover_child == Some(i)),
-                press.filter(|_| press_child == Some(i)),
                 out,
             );
         }
@@ -463,7 +451,7 @@ pub(crate) fn collect(tree: &LayoutNode, inputs: &Inputs) -> HashMap<ElementKey,
             let mut states = within;
             if hovered {
                 states |= Interaction::HOVERED;
-                if pressed {
+                if inputs.press.is_some_and(|p| p.contains(&key)) {
                     states |= Interaction::PRESSED;
                 }
             }
@@ -472,8 +460,45 @@ pub(crate) fn collect(tree: &LayoutNode, inputs: &Inputs) -> HashMap<ElementKey,
         within
     }
     let mut out = HashMap::new();
-    walk(tree, inputs, inputs.pointer, inputs.press, &mut out);
+    walk(tree, inputs, inputs.pointer, &mut out);
     out
+}
+
+/// `point` (in `node`'s parent's coordinates) in `node`'s own, if it is over
+/// the node: a transformed node is under the pointer where it's drawn.
+fn under(node: &LayoutNode, point: Point) -> Option<Point> {
+    node.to_local(point).filter(|p| node.bounds.contains(*p))
+}
+
+/// The top-most child of `node` under `point` (in `node`'s coordinates): the
+/// last drawn, of those not leaving.
+fn top_child(node: &LayoutNode, point: Point) -> Option<usize> {
+    node.children
+        .iter()
+        .rposition(|c| !c.ghost && under(c, point).is_some())
+}
+
+/// The identities of the elements a press at `point` (window coordinates)
+/// goes down on in `tree`: the top-most one there and every one around it,
+/// as [`collect`] finds them under the pointer. The press keeps them for
+/// [`Inputs::press`] until it is released, so what scrolls or moves under a
+/// press held still isn't pressed, and the pressed element is again when
+/// it comes back under the pointer.
+pub(crate) fn press_path(tree: &LayoutNode, point: Point) -> Vec<ElementKey> {
+    let mut path = Vec::new();
+    let mut node = tree;
+    let mut at = point;
+    while let Some(local) = under(node, at) {
+        path.extend(node.key);
+        match top_child(node, local) {
+            Some(i) => {
+                node = &node.children[i];
+                at = local;
+            }
+            None => break,
+        }
+    }
+    path
 }
 
 /// The elements whose look (or whose view) depends on states, with the states
@@ -724,9 +749,10 @@ mod tests {
         laid.children[0].key = Some(ElementKey::new("inner"));
         laid.children[0].focus = Some(FocusId(0));
         laid.children[0].drop = Some(DropId(3));
+        let pressed = press_path(&laid, Point::new(5.0, 5.0));
         let inputs = Inputs {
             pointer: Some(Point::new(10.0, 10.0)),
-            press: Some(Point::new(5.0, 5.0)),
+            press: Some(&pressed),
             focused: Some(FocusId(0)),
             focus_visible: true,
             drop_over: Some((DropId(3), false)),
@@ -744,6 +770,35 @@ mod tests {
             ..inputs
         };
         assert!(!collect(&laid, &off)[&ElementKey::new("inner")].pressed());
+    }
+
+    #[test]
+    fn a_press_keeps_the_elements_it_went_down_on() {
+        // The column keeps its cards' width: they span x 0..50.
+        let column = |first: &str, second: &str| {
+            Element::stack(Axis::Vertical, vec![card(first), card(second)])
+        };
+        let (a, b) = (ElementKey::new("a"), ElementKey::new("b"));
+        let (before, _) = tree(&mut column("a", "b"), &HashMap::new());
+        let pressed = press_path(&before, Point::new(10.0, 10.0));
+        assert!(pressed.contains(&a) && !pressed.contains(&b));
+        // What is under the press held still moved (a list scrolled by the
+        // wheel): `b` is under it now.
+        let (after, _) = tree(&mut column("b", "a"), &HashMap::new());
+        let held = Inputs {
+            pointer: Some(Point::new(10.0, 10.0)),
+            press: Some(&pressed),
+            ..Inputs::default()
+        };
+        let states = collect(&after, &held);
+        assert!(states[&b].hovered() && !states[&b].pressed(), "not pressed");
+        assert!(!states[&a].pressed(), "pressed, but not under the pointer");
+        // Back under the pointer, the element pressed is pressed again.
+        let over_a = Inputs {
+            pointer: Some(Point::new(10.0, 60.0)),
+            ..held
+        };
+        assert!(collect(&after, &over_a)[&a].pressed());
     }
 
     #[test]

@@ -61,6 +61,12 @@ impl DndState {
         self.internal.is_some()
     }
 
+    /// Whether a drag is over the window (another application's, or an
+    /// in-app one): it, not the pointer, is what hovers.
+    pub(crate) fn offered(&self) -> bool {
+        self.offer.is_some()
+    }
+
     /// Hand what the drag keeps by handle to its elements' handles in the
     /// frame just built (see `core::runtime::follow`): the drag source
     /// pressed or dragged from, the target under the drag and the targets'

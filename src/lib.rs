@@ -1966,10 +1966,6 @@ impl<S: 'static> Pane<S> {
                 }
             }
         }
-        // A press-outside catcher covers the window: it takes clicks but
-        // shows no hover or press highlight.
-        let lit = |id: Option<ActionId>| id.filter(|id| !self.catchers.contains(id));
-        let (hovered, pressed) = (lit(self.hovered), lit(self.pressed));
         // Scrolls the build itself asked for (a list revealing a row, or
         // following rows appended at its end) show in this frame, which was
         // built for them: a first build's that was built again too.
@@ -2002,6 +1998,9 @@ impl<S: 'static> Pane<S> {
             // Moved by the app: its ring shows if the keyboard was in use.
             self.focus_visible = self.keyboard_led;
         }
+        // What this frame put under a pointer at rest (a scroll, content
+        // that grew or shrank) is hovered, as after a move there.
+        let rehover = self.rest_hover(&tree, &theme);
         // The scroll bars of the containers whose content overflows.
         self.stamp_scroll_bars(&mut tree, &theme, now);
         // A spatial group (a game's menu) takes focus when nothing in the
@@ -2012,6 +2011,10 @@ impl<S: 'static> Pane<S> {
             // Its ring shows unless a press (a tap) was the last input.
             self.focus_visible = self.keyboard_led;
         }
+        // A press-outside catcher covers the window: it takes clicks but
+        // shows no hover or press highlight.
+        let lit = |id: Option<ActionId>| id.filter(|id| !self.catchers.contains(id));
+        let (hovered, pressed) = (lit(self.hovered), lit(self.pressed));
         crate::core::mark_native_states(&mut tree, hovered, pressed, self.focused);
         self.native_fades.update(&mut tree, &theme.motion, now);
         self.update_highlights(&theme, now);
@@ -2036,11 +2039,15 @@ impl<S: 'static> Pane<S> {
         self.plan_native_views(&mut tree);
         self.tree = Some(tree);
         self.dirty = false;
-        if entered.is_some() || refocused || later {
+        // The states the view was built from came from the frame before:
+        // under a pointer at rest, this one may change them.
+        let rehover = rehover | self.rest_states();
+        if entered.is_some() || refocused || later || rehover {
             // Built before it had focus: again, with its focused look (or,
             // where the frame was built twice already, for the height a
             // container turned out to have, or with what the view read by
-            // handles that moved again).
+            // handles that moved again, or with the states of what came
+            // under the pointer).
             self.dirty = true;
             crate::platform::frame::request();
         }
@@ -2467,7 +2474,7 @@ impl<S: 'static> Pane<S> {
         };
         let inputs = crate::core::interact::Inputs {
             pointer: self.pointer_in.then_some(self.last_pointer),
-            press: self.press_at,
+            press: self.press_at.map(|_| self.pointer.press_path.as_slice()),
             focused: self.focused,
             focus_visible: self.focus_visible,
             drag_source: self.dnd.source,
@@ -3159,10 +3166,15 @@ impl<S: 'static> Pane<S> {
     /// Update the hovered element to whatever tappable sits under `pos`.
     /// Returns `true` if the hovered element changed (the UI should repaint).
     fn hover_at(&mut self, state: &S, theme: &Theme, font: Option<&Font>, pos: Point) -> bool {
+        // Built first, with the pointer where it was: the hover it takes
+        // again there (see `Pane::rest_hover`) is what this move changes.
+        self.ensure_tree(state, theme, font);
         // The wheel targets the container under the pointer.
         self.last_pointer = pos;
         self.pointer_in = true;
-        self.ensure_tree(state, theme, font);
+        // A mouse's hover, which follows what comes under it while it rests;
+        // a finger's isn't one.
+        self.pointer.hovering = self.touch.primary().is_none();
         let now = self.tap_at(pos);
         let changed = now != self.hovered;
         self.hovered = now;
@@ -3361,6 +3373,9 @@ impl<S: 'static> App<S> {
         } = self;
         let frame = panes[0].render_frame(state, theme, font.get(), viewport_content);
         clipboard.sync_primary(panes[0].tree.as_ref(), panes[0].focused, None);
+        // What the frame put under a pointer at rest (a scroll) is what its
+        // pointer handlers are over, as in the run loop.
+        panes[0].pointer_rest(state);
         frame
     }
 
@@ -3438,6 +3453,7 @@ impl<S: 'static> App<S> {
             Some(frame) => frame,
             None => {
                 let scene = pane.build_frame(state, theme, font.get());
+                pane.pointer_rest(state);
                 (scene, pane.take_damage())
             }
         };
@@ -3833,6 +3849,12 @@ impl<S: 'static> App<S> {
         self.panes[idx].pointer_in = true;
         self.panes[idx].last_pointer = position;
         self.panes[idx].press_at = Some(position);
+        // What it went down on is pressed, whatever comes under it later.
+        self.panes[idx].pointer.press_path = self.panes[idx]
+            .tree
+            .as_ref()
+            .map(|t| crate::core::interact::press_path(t, position))
+            .unwrap_or_default();
         self.panes[idx].pressed = self.panes[idx].tap_at(position);
         app_dbg(format_args!(
             "press at {position:?}: target {:?}",
@@ -4128,8 +4150,12 @@ impl<S: 'static> App<S> {
                     pane.sync_ime(window, font.get());
                     pane.sync_edit_menu(window);
                     retitled = pane.sync_title(window);
+                    // What the frame put under a pointer at rest (a scroll)
+                    // is what its pointer handlers are over.
+                    pane.pointer_rest(state);
                     // The view may have changed the cursor under a pointer at
-                    // rest (a terminal hiding it while the user types).
+                    // rest (a terminal hiding it while the user types), or
+                    // put another element under it (a scroll).
                     if pane.pointer_in
                         && let Some(cursor) = pane.cursor_change(pane.last_pointer)
                     {
