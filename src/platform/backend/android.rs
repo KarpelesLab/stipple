@@ -6,7 +6,7 @@
 //! `ANativeActivity_onCreate` on its main (Java) thread; the app hands that to
 //! [`start`], which registers the activity callbacks and runs the app's own
 //! `main` on a thread of its own, the UI thread. There [`App::run`] reaches
-//! [`run`], which drives everything from an `ALooper`:
+//! `run`, which drives everything from an `ALooper`:
 //!
 //! - **Lifecycle.** Each activity callback queues a command and writes a byte
 //!   to a pipe the looper watches. Callbacks the framework needs finished before
@@ -17,7 +17,7 @@
 //!   pointer events for the first finger, the mouse its buttons, hover and
 //!   wheel, and keys go through the device's key character map (over JNI) so
 //!   any layout types the right characters.
-//! - **Wakeups.** [`wake`](crate::platform::wake) interrupts the poll with
+//! - **Wakeups.** `platform::wake` interrupts the poll with
 //!   `ALooper_wake`, and timers bound its timeout.
 //! - **Frames.** `AChoreographer` paces animations at the display's refresh.
 //! - **The window.** The software [`Pixmap`] is copied into the
@@ -25,12 +25,12 @@
 //!   the system leaves free of its bars; the rest takes the background color.
 //!
 //! - **Run-time classes.** A host `View` on top of the activity, written as
-//!   a dex file at start-up (see [`classes`]), gives input methods an
-//!   `InputConnection` ([`ime`]) and accessibility services a node per element
-//!   ([`a11y`]).
+//!   a dex file at start-up (see `classes`), gives input methods an
+//!   `InputConnection` (`ime`) and accessibility services a node per element
+//!   (`a11y`).
 //! - **Back and the lifecycle.** The Back key is [`Event::BackRequested`]
 //!   (the system's default only when unhandled), and on Android 13 and later
-//!   predictive back's `OnBackInvokedCallback` (see [`back`]); pause, resume
+//!   predictive back's `OnBackInvokedCallback` (see `back`); pause, resume
 //!   and memory warnings are [`Event::Lifecycle`], and `onSaveInstanceState`
 //!   is [`Event::SaveState`], kept in the activity's saved `Bundle`.
 //!
