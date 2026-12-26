@@ -68,9 +68,11 @@ fn assert_pitch(samples: &[f32], rate: u32, want: f64, what: &str) {
 /// A clip's audio track from `at`, decoded whole: (one channel, its rate).
 fn decode(clip: &'static [u8], at: Duration) -> (Vec<f32>, u32) {
     let mut s = TrackStream::open(&Source::Bytes(clip.into()), at).unwrap();
-    let ch = usize::from(s.channels());
     let mut out = Vec::new();
     while let Some(chunk) = s.next_chunk().unwrap() {
+        // Each chunk's channels, as the mixer reads them: HE-AAC v2 joined
+        // mid-way is mono until the decoder reads its parametric stereo.
+        let ch = usize::from(s.channels());
         out.extend(chunk.chunks(ch).map(|f| f[0]));
     }
     (out, s.rate())

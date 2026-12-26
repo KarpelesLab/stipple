@@ -49,13 +49,37 @@ pub(crate) fn open(data: Arc<[u8]>) -> Result<Box<dyn PcmStream>, AudioError> {
 }
 
 /// Decode all of `data`: (interleaved samples, channels, rate).
+///
+/// The channels are each chunk's, as the stream says after it: a stream
+/// whose channels change (HE-AAC v2 is mono until its decoder has read the
+/// parametric stereo) comes out in stereo, its mono stretches in both.
 pub(crate) fn decode_all(data: Arc<[u8]>) -> Result<(Vec<f32>, u16, u32), AudioError> {
     let mut s = open(data)?;
     let mut out = Vec::new();
+    // Where each stretch of one channel count starts in `out`.
+    let mut stretches: Vec<(usize, u16)> = Vec::new();
     while let Some(chunk) = s.next_chunk()? {
+        let ch = s.channels();
+        if stretches.last().is_none_or(|&(_, c)| c != ch) {
+            stretches.push((out.len(), ch));
+        }
         out.extend_from_slice(&chunk);
     }
-    Ok((out, s.channels(), s.rate()))
+    if stretches.len() < 2 {
+        let ch = stretches.first().map_or_else(|| s.channels(), |&(_, c)| c);
+        return Ok((out, ch, s.rate()));
+    }
+    let mut stereo = Vec::with_capacity(out.len() * 2);
+    for (i, &(start, ch)) in stretches.iter().enumerate() {
+        let end = stretches.get(i + 1).map_or(out.len(), |&(next, _)| next);
+        let part = &out[start..end];
+        if ch == 1 {
+            stereo.extend(part.iter().flat_map(|&x| [x, x]));
+        } else {
+            stereo.extend_from_slice(part);
+        }
+    }
+    Ok((stereo, 2, s.rate()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,7 +354,7 @@ pub(crate) mod oxide {
                 .ok_or_else(|| AudioError::Decode("no sample rate".into()))?;
             let file_channels = usize::from(params.channels.unwrap_or(2).max(1));
             let format = emitted_format(&params);
-            let decoder = ctx.codecs.first_decoder(&params).map_err(err)?;
+            let decoder = decoder_for(&params)?;
             let mut me = Self {
                 data,
                 demuxer,
@@ -447,11 +471,24 @@ pub(crate) mod oxide {
     }
 
     /// The decoder for `params`, of those Stipple has.
-    #[cfg_attr(
-        not(all(feature = "video", not(target_arch = "wasm32"))),
-        allow(dead_code)
-    )]
+    ///
+    /// An AAC track with its `AudioSpecificConfig` goes to the decoder
+    /// without the container's rate and channels. Given a rate equal to
+    /// the configuration's, `oxideav-aac` (0.2) takes an implicitly
+    /// signalled HE-AAC stream (its configuration says AAC-LC at the
+    /// core's rate; the SBR data is in the stream) for one whose output
+    /// was set up at that rate before it decoded, and decodes it at that
+    /// rate (downsampled SBR), without the band above the core's. Stipple
+    /// takes the rate from the decoder's first frame, so it gets the whole
+    /// band, at twice the core's rate. (Without a configuration, the rate
+    /// and channels are what the decoder makes one of.)
     pub(crate) fn decoder_for(params: &CodecParameters) -> Result<Box<dyn Decoder>, AudioError> {
+        if params.codec_id.as_str() == "aac" && !params.extradata.is_empty() {
+            let mut bare = params.clone();
+            bare.sample_rate = None;
+            bare.channels = None;
+            return context().codecs.first_decoder(&bare).map_err(err);
+        }
         context().codecs.first_decoder(params).map_err(err)
     }
 

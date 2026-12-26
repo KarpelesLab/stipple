@@ -104,7 +104,9 @@ Mono and stereo play as they are; of more channels, the first two. The
 rate and the channels are the decoder's, from the first frame it decodes
 when the track opens, not the container's: HE-AAC comes out at twice its
 core's rate, and HE-AAC v2 in stereo from a mono core, which is all an
-implicitly signalled file says. AAC's priming (the encoder's first frame,
+implicitly signalled file says. (Opened mid-way, HE-AAC v2 is mono until
+the decoder reads the stereo with the stream's next SBR header; the sound
+follows.) AAC's priming (the encoder's first frame,
 which an MP4 edit list puts before zero) is cut, so the sound starts with
 the picture; Matroska's `CodecDelay` isn't read, so there it is heard,
 a frame late (64 ms at 16 kHz). A track that can't be decoded doesn't stop the

@@ -220,7 +220,8 @@ aren't decoded. The format is recognized from the bytes, not a file name. Of mor
 are kept. The rate and the channels are the decoder's, from its first frame:
 HE-AAC comes out at twice the rate of its core, which is what an
 implicitly signalled file's header says, and HE-AAC v2 in stereo from a
-mono core. An M4A's edit list cuts the AAC encoder's priming from the start
+mono core (a stream whose channels change partway is decoded in stereo).
+An M4A's edit list cuts the AAC encoder's priming from the start
 (ADTS has none to say how much). Decoding a format the build can't is an
 `AudioError::Unsupported`, damaged data an `AudioError::Decode`.
 
