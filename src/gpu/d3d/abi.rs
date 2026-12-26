@@ -39,6 +39,8 @@ pub(crate) const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub(crate) const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45;
 pub(crate) const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 pub(crate) const DXGI_FORMAT_R8_UNORM: u32 = 61;
+pub(crate) const DXGI_FORMAT_R16G16_FLOAT: u32 = 34;
+pub(crate) const DXGI_FORMAT_R16_FLOAT: u32 = 54;
 pub(crate) const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 
 // --- d3d11.h: resources ---
@@ -645,9 +647,15 @@ pub(crate) fn quad_constants(xf: [f32; 4], nearest: bool) -> [[f32; 4]; 2] {
     [xf, [if nearest { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0]]
 }
 
-/// `quad_yuv_ps`: `u1.x` nearest, `u2`..`u4` the YUV matrix's rows
-/// (`YuvColorSpace::rows`).
-pub(crate) fn quad_yuv_constants(xf: [f32; 4], nearest: bool, rows: [f32; 12]) -> [[f32; 4]; 5] {
+/// `quad_yuv_ps`: `u1.x` nearest, `u1.yz` the HDR parameters (the
+/// transfer and the gamut flag: `YuvColor::hdr`), `u2`..`u4` the YUV
+/// matrix's rows (`YuvColor::rows`).
+pub(crate) fn quad_yuv_constants(
+    xf: [f32; 4],
+    nearest: bool,
+    rows: [f32; 12],
+    hdr: [f32; 2],
+) -> [[f32; 4]; 5] {
     let row = |i: usize| {
         [
             rows[i * 4],
@@ -656,7 +664,9 @@ pub(crate) fn quad_yuv_constants(xf: [f32; 4], nearest: bool, rows: [f32; 12]) -
             rows[i * 4 + 3],
         ]
     };
-    let [q0, q1] = quad_constants(xf, nearest);
+    let [q0, mut q1] = quad_constants(xf, nearest);
+    q1[1] = hdr[0];
+    q1[2] = hdr[1];
     [q0, q1, row(0), row(1), row(2)]
 }
 
@@ -727,6 +737,20 @@ pub(crate) fn scissor_rect(s: [i32; 4]) -> D3dRect {
 mod tests {
     use super::*;
     use std::mem::size_of;
+
+    /// `quad_yuv_ps`'s constants: the HDR parameters beside `nearest` in
+    /// `u1`, the matrix's rows in `u2`..`u4`.
+    #[test]
+    fn the_yuv_constants_carry_the_matrix_and_the_hdr_parameters() {
+        let rows: [f32; 12] = std::array::from_fn(|i| i as f32);
+        let u = quad_yuv_constants([1.0, 2.0, 3.0, 4.0], true, rows, [2.0, 1.0]);
+        assert_eq!(u[0], [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(u[1], [1.0, 2.0, 1.0, 0.0]);
+        assert_eq!(u[2], [0.0, 1.0, 2.0, 3.0]);
+        assert_eq!(u[4], [8.0, 9.0, 10.0, 11.0]);
+        let sdr = quad_yuv_constants([0.0; 4], false, rows, [0.0, 0.0]);
+        assert_eq!(sdr[1], [0.0; 4]);
+    }
 
     /// The descriptors match the sizes the Windows SDK headers give them
     /// (64-bit), so the driver reads every field where it expects it.

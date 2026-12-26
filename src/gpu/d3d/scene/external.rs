@@ -10,7 +10,7 @@
 //! frame drew are held until the next one begins.
 
 use super::*;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::YuvConvert;
 use crate::render::{ExternalFormat, ExternalImage};
 
 /// `ID3D11Device::OpenSharedResource`.
@@ -55,11 +55,11 @@ struct Import {
 }
 
 /// The views an external image is drawn from: one, or NV12's luma and
-/// chroma and the color space they're converted in.
+/// chroma and how they're converted.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Views {
     pub srv: *mut c_void,
-    pub chroma: Option<(*mut c_void, YuvColorSpace)>,
+    pub chroma: Option<(*mut c_void, YuvConvert)>,
 }
 
 /// The executor's imports.
@@ -117,7 +117,7 @@ impl Imports {
             chroma: o
                 .chroma
                 .as_ref()
-                .map(|c| (c.ptr(), image.yuv_color_space())),
+                .map(|c| (c.ptr(), image.yuv_color().convert(1.0))),
         })
     }
 }
@@ -279,7 +279,7 @@ mod tests {
             ExternalFormat::Nv12,
             size,
             &planes,
-            YuvColorSpace::default(),
+            crate::render::external::YuvColorSpace::default(),
         )
         .unwrap();
         let image =

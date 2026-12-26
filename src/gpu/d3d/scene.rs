@@ -43,7 +43,7 @@ use crate::gpu::ops::{
 const _: () = assert!(ROUND_CLIPS == 2, "scene.hlsl tests two rounded clips");
 use crate::gpu::renderer::{Api, DamageLog, Executor, GpuError};
 use crate::platform::GpuLayer;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::{HALF_CODE_SCALE, YuvConvert};
 use crate::render::{BlendMode, Pixmap, YuvImage};
 use core::ffi::c_void;
 use std::collections::HashMap;
@@ -180,20 +180,23 @@ struct Texture {
 }
 
 /// A YUV picture's textures and their views, one a plane (`R8_UNORM`,
-/// `R8G8_UNORM` for NV12's chroma), each holding its plane as of
-/// `versions`.
+/// `R8G8_UNORM` for NV12's chroma; `R16_FLOAT` and `R16G16_FLOAT`, which
+/// every feature level from 10 filters, holding a 10-bit picture's codes),
+/// each holding its plane as of `versions`.
 struct YuvTex {
     image: Weak<YuvImage>,
     planes: Vec<(Com, Com)>,
     versions: Vec<u64>,
+    /// Half floats (10-bit samples' codes), else 8-bit.
+    half: bool,
     used: u64,
     bytes: usize,
 }
 
 /// The chroma views a batch of YUV quads samples beside its luma: Cb and
 /// Cr (or Cb), Cr where it's a plane of its own (else the chroma again),
-/// and the color space they're converted in.
-type Chroma = (*mut c_void, *mut c_void, YuvColorSpace);
+/// and how they're converted.
+type Chroma = (*mut c_void, *mut c_void, YuvConvert);
 
 /// An atlas page's texture, holding `version` of it.
 struct AtlasTex {
@@ -806,13 +809,16 @@ impl D3dExecutor {
             {
                 return None;
             }
+            let half = image.deep();
+            let bytes_per = if half { 2 } else { 1 };
             if !self.yuvs.contains_key(&key) {
                 let mut made = Vec::with_capacity(planes.len());
                 for &(w, h, channels) in &planes {
-                    let format = if channels == 2 {
-                        DXGI_FORMAT_R8G8_UNORM
-                    } else {
-                        DXGI_FORMAT_R8_UNORM
+                    let format = match (channels, half) {
+                        (2, false) => DXGI_FORMAT_R8G8_UNORM,
+                        (_, false) => DXGI_FORMAT_R8_UNORM,
+                        (2, true) => DXGI_FORMAT_R16G16_FLOAT,
+                        (_, true) => DXGI_FORMAT_R16_FLOAT,
                     };
                     let desc = Texture2dDesc::new(
                         w,
@@ -833,13 +839,17 @@ impl D3dExecutor {
                     let srv = view(self.device.ptr(), VT_DEVICE_CREATE_SRV, tex.ptr()).ok()?;
                     made.push((tex, srv));
                 }
-                let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+                let bytes = planes
+                    .iter()
+                    .map(|&(w, h, c)| (w * h * c) as usize * bytes_per)
+                    .sum();
                 self.yuvs.insert(
                     key,
                     YuvTex {
                         image: Arc::downgrade(image),
                         versions: vec![u64::MAX; made.len()],
                         planes: made,
+                        half,
                         used: self.count,
                         bytes,
                     },
@@ -854,17 +864,24 @@ impl D3dExecutor {
                 if t.versions[i] == v {
                     continue;
                 }
-                let rows = read.packed8(i);
+                let rows = if t.half {
+                    std::borrow::Cow::Owned(read.packed_half(i))
+                } else {
+                    read.packed8(i)
+                };
+                let pitch = w * channels * if t.half { 2 } else { 1 };
                 com!(ctx, VT_CTX_UPDATE_SUBRESOURCE,
                     (*mut c_void, u32, *const D3d11Box, *const c_void, u32, u32) -> (),
                     t.planes[i].0.ptr(), 0, std::ptr::null(), rows.as_ptr() as *const c_void,
-                    w * channels, 0);
+                    pitch, 0);
                 t.versions[i] = v;
                 self.uploads += 1;
             }
             let srv = |i: usize| t.planes.get(i).map(|p| p.1.ptr());
             let (y, uv) = (srv(0)?, srv(1)?);
-            Some((y, (uv, srv(2).unwrap_or(uv), image.yuv_color_space())))
+            let scale = if t.half { HALF_CODE_SCALE } else { 1.0 };
+            let convert = image.yuv_color().convert(scale);
+            Some((y, (uv, srv(2).unwrap_or(uv), convert)))
         }
     }
 
@@ -1217,7 +1234,7 @@ impl D3dExecutor {
             }
             self.use_quads(true);
             let xf = device_to_clip(f.w, f.h);
-            let Some((uv, v, color)) = chroma else {
+            let Some((uv, v, convert)) = chroma else {
                 let u = quad_constants(xf, nearest);
                 return self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
             };
@@ -1225,7 +1242,7 @@ impl D3dExecutor {
             let both = [uv, v];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
                 (u32, u32, *const *mut c_void) -> (), 1, 2, both.as_ptr());
-            let u = quad_yuv_constants(xf, nearest, color.rows());
+            let u = quad_yuv_constants(xf, nearest, convert.rows, convert.hdr);
             let drawn = self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
             let none: [*mut c_void; 2] = [std::ptr::null_mut(); 2];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
@@ -1488,7 +1505,7 @@ impl D3dExecutor {
                                 let dev = self.device.ptr();
                                 match self.externals.get(dev, image, self.count) {
                                     Some(v) => {
-                                        chroma = v.chroma.map(|(uv, color)| (uv, uv, color));
+                                        chroma = v.chroma.map(|(uv, convert)| (uv, uv, convert));
                                         Some(v.srv)
                                     }
                                     // Its pixels, if it has some for the CPU.

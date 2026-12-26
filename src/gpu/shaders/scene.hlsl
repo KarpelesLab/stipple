@@ -164,11 +164,74 @@ float4 quad_ps(QOut i) : SV_Target {
     return c * min(cov, clipped);
 }
 
+// PQ's EOTF, to light in units of SDR white (203 cd/m2), and its inverse.
+float pq_eotf(float e) {
+    float p = pow(max(e, 0.0), 0.012683314);
+    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 6.2773946) * 49.261084;
+}
+
+float pq_inverse(float l) {
+    float y = pow(max(l / 49.261084, 0.0), 0.15930176);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+// HLG's inverse OETF, to scene light.
+float hlg_inverse(float e) {
+    e = saturate(e);
+    return e <= 0.5 ? e * e / 3.0 : (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+
+float srgb_decode(float c) {
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float srgb_encode(float c) {
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666667) - 0.055;
+}
+
+// R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
+// primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF
+// at 1000 cd/m2), BT.2390's EETF on the brightest channel down to SDR
+// white, BT.2020 to BT.709, clipped, encoded. The steps and constants are
+// those of src/platform/external/yuv/hdr.rs.
+float3 to_sdr(float3 e, float2 hdr) {
+    bool wide = hdr.y > 0.5;
+    float3 l;
+    if (hdr.x > 1.5) {
+        float3 s = float3(hlg_inverse(e.r), hlg_inverse(e.g), hlg_inverse(e.b));
+        float3 weights = wide ? float3(0.2627, 0.678, 0.0593) : float3(0.2126, 0.7152, 0.0722);
+        l = s * (4.9261084 * pow(max(dot(s, weights), 0.0), 0.2));
+    } else if (hdr.x > 0.5) {
+        l = float3(pq_eotf(e.r), pq_eotf(e.g), pq_eotf(e.b));
+    } else {
+        l = float3(srgb_decode(e.r), srgb_decode(e.g), srgb_decode(e.b));
+    }
+    float m = max(l.r, max(l.g, l.b));
+    if (hdr.x > 0.5 && m > 0.43269097) {
+        float e1 = min(pq_inverse(m) / 0.7518271, 1.0);
+        float t = (e1 - 0.65855537) / 0.34144463;
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463
+                 + (3.0 * t2 - 2.0 * t3) * 0.77237025;
+        l *= pq_eotf(e2 * 0.7518271) / m;
+    }
+    if (wide) {
+        l = float3(dot(l, float3(1.660491, -0.5876411, -0.0728499)),
+                   dot(l, float3(-0.1245505, 1.1328999, -0.0083494)),
+                   dot(l, float3(-0.0181508, -0.1005789, 1.1187297)));
+    }
+    l = saturate(l);
+    return float3(srgb_encode(l.r), srgb_encode(l.g), srgb_encode(l.b));
+}
+
 // `quad_ps` sampling YUV (NV12: an external image or a YuvImage; I420: a
 // YuvImage): luma from tex0 (.r), chroma from tex1 (.rg: Cb, Cr) or, for a
 // quad of mode 3 (MODE_TEX_PLANAR in src/gpu/batch.rs: Cb and Cr in planes
 // of their own), Cb from tex1 and Cr from tex2, turned into RGB by the
-// matrix rows u2..u4 (taking [y, cb, cr, 1] to r, g and b). u1.x = nearest.
+// matrix rows u2..u4 (taking [y, cb, cr, 1] to r, g and b). u1.x = nearest;
+// u1.yz the transfer and the gamut flag of a PQ, HLG or BT.2020 picture,
+// which then goes through to_sdr.
 float4 quad_yuv_ps(QOut i) : SV_Target {
     float clipped = rclip_cov(i.pos.xy);
     if (i.mode < 0.5) {
@@ -189,8 +252,11 @@ float4 quad_yuv_ps(QOut i) : SV_Target {
     if (i.mode > 2.5) {
         yuv.z = v;
     }
-    float4 c = float4(saturate(float3(dot(u2, yuv), dot(u3, yuv), dot(u4, yuv))), 1.0);
-    c *= i.a3;
+    float3 rgb = saturate(float3(dot(u2, yuv), dot(u3, yuv), dot(u4, yuv)));
+    if (u1.y > 0.5 || u1.z > 0.5) {
+        rgb = to_sdr(rgb, u1.yz);
+    }
+    float4 c = float4(rgb, 1.0) * i.a3;
     float cov = saturate(min(i.a1.x, i.a1.z) + 0.5) * saturate(min(i.a1.y, i.a1.w) + 0.5);
     return c * min(cov, clipped);
 }
