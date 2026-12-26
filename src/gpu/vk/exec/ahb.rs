@@ -301,7 +301,7 @@ impl VkExecutor {
                 pNext: std::ptr::null(),
                 handleTypes: 0,
             };
-            let size = image.size();
+            let size = image.buffer_size();
             let ci = VkImageCreateInfo {
                 sType: ST_IMAGE_CREATE_INFO,
                 pNext: image_chain(&mut memory_ci, &external),

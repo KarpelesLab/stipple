@@ -273,6 +273,21 @@ impl Sample {
             tint,
         }
     }
+
+    /// The same, its samples kept within `bounds` too (`[u0, v0, u1, v1]`:
+    /// an external image's crop, `ExternalImage::crop_clamp`): the clamp
+    /// moved inside them, to their nearest edge where it was all outside.
+    pub(crate) fn within(mut self, bounds: [f32; 4]) -> Sample {
+        let fit = |v: f32, lo: f32, hi: f32| v.clamp(lo, hi.max(lo));
+        let c = &mut self.clamp;
+        *c = [
+            fit(c[0], bounds[0], bounds[2]),
+            fit(c[1], bounds[1], bounds[3]),
+            fit(c[2], bounds[0], bounds[2]),
+            fit(c[3], bounds[1], bounds[3]),
+        ];
+        self
+    }
 }
 
 /// A clip region, in device pixels.
@@ -1570,9 +1585,11 @@ impl Walker<'_> {
     }
 
     /// A region of an external image: its texture, imported by the
-    /// executor, sampled over the region as a sprite's.
+    /// executor, sampled over the region as a sprite's. The region is in
+    /// the buffer's pixels (a cropped image's moved into its crop), and so
+    /// are its texture coordinates: of the whole buffer, as imported.
     fn external(&mut self, e: &ExternalDraw, img: &oxideav_core::ImageRef, local: &Transform2D) {
-        let size = e.image.size();
+        let size = e.image.buffer_size();
         let (w, h) = (size.width as f32, size.height as f32);
         let [x0, y0, x1, y1] = e.src.map(|v| v as f32);
         let (mut u0, mut u1) = (x0 / w, x1 / w);

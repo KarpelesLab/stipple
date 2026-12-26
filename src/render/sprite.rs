@@ -165,7 +165,7 @@ impl ImageOptions {
 #[derive(Clone, Debug)]
 pub(crate) struct ExternalDraw {
     pub image: Arc<crate::render::ExternalImage>,
-    /// As [`SpriteDraw::src`].
+    /// As [`SpriteDraw::src`], in the buffer's pixels (inside its crop).
     pub src: [u32; 4],
     pub flip_x: bool,
     pub flip_y: bool,
@@ -175,14 +175,15 @@ pub(crate) struct ExternalDraw {
 }
 
 impl ExternalDraw {
-    /// `src` (pixels, rounded to whole ones and clipped to the image) of
-    /// `image`, drawn with `opts`; `None` if nothing of it is left.
+    /// `src` (the buffer's pixels, rounded to whole ones and clipped to the
+    /// buffer) of `image`, drawn with `opts`; `None` if nothing of it is
+    /// left.
     pub fn new(
         image: Arc<crate::render::ExternalImage>,
         src: Rect,
         opts: &ImageOptions,
     ) -> Option<Self> {
-        let size = image.size();
+        let size = image.buffer_size();
         let (src, tint, opacity) = Self::region(size.width, size.height, src, opts)?;
         Some(Self {
             image,
@@ -216,10 +217,10 @@ impl ExternalDraw {
     }
 
     /// The same region of the image's pixels read on the CPU (see
-    /// [`ExternalImage::pixmap`](crate::render::ExternalImage::pixmap)), if
-    /// they can be.
+    /// [`ExternalImage::pixmap`](crate::render::ExternalImage::pixmap): the
+    /// whole buffer's, the region in them), if they can be.
     pub fn sprite(&self) -> Option<SpriteDraw> {
-        let image = self.image.pixmap()?;
+        let image = self.image.buffer_pixmap()?;
         let size = image.size();
         if self.src[2] > size.width || self.src[3] > size.height {
             return None;

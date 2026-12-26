@@ -185,11 +185,14 @@ pub(crate) fn batch_into(
                         )
                     }
                     Source::External(image) => {
-                        let size = image.size();
-                        (
-                            TexRef::External(image.clone()),
-                            Sample::region(*uv, size.width, size.height, *tint),
-                        )
+                        // The whole buffer, sampled within its crop.
+                        let size = image.buffer_size();
+                        let sample = Sample::region(*uv, size.width, size.height, *tint);
+                        let sample = match image.crop_clamp() {
+                            Some(bounds) => sample.within(bounds),
+                            None => sample,
+                        };
+                        (TexRef::External(image.clone()), sample)
                     }
                     Source::Atlas { page, region } => {
                         let Some(p) = atlas.get(*page) else {
@@ -606,6 +609,78 @@ mod tests {
         let clamp = &plan.quads[q[1].first as usize * QUAD_FLOATS + 8..][..4];
         for (got, want) in clamp.iter().zip([0.1, 1.0 / 6.0, 0.9, 5.0 / 6.0]) {
             assert!((got - want).abs() < 1e-6, "{clamp:?}");
+        }
+    }
+
+    /// A cropped external image is drawn from its whole buffer, its
+    /// texture coordinates moved and scaled into the crop, and its samples
+    /// kept inside it: half a texel in for RGBA, a texel in for YUV at an
+    /// edge inside the buffer, and a texel and a half at the right and
+    /// bottom for an Android buffer the driver converts. Every executor
+    /// draws these quads: GLES (an external texture, or NV12's plane
+    /// textures), Vulkan (a sampler YCbCr conversion, or planes), Metal and
+    /// Direct3D 11 (plane textures), the web (its source), and each one's
+    /// pixels read on the CPU where it can't import the buffer.
+    #[test]
+    fn a_cropped_external_image_is_sampled_inside_its_crop() {
+        use crate::render::ExternalFormat::{Nv12, Rgba8, Yuv420};
+        use crate::render::ImageOptions;
+        use crate::render::external::CropRect;
+        let near = |got: &[f32], want: [f32; 4]| {
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+                "{got:?}, not {want:?}"
+            );
+        };
+        // 12×10 of a 20×16 buffer, from (4, 2).
+        let (bw, bh) = (20.0, 16.0);
+        for (format, lo, hi) in [(Rgba8, 0.5, 0.5), (Nv12, 1.0, 1.0), (Yuv420, 1.0, 1.5)] {
+            let pixels = Arc::new(Pixmap::new(PhysicalSize::new(20, 16)));
+            let image = Arc::new(
+                ExternalImage::from_pixels(pixels)
+                    .with_format(format)
+                    .with_crop(CropRect::new(4, 2, 12, 10)),
+            );
+            let mut s = Scene::new(Size::new(100.0, 100.0));
+            s.draw_external(Rect::from_xywh(0.0, 0.0, 24.0, 20.0), &image);
+            // A region of it, mirrored: kept inside the region.
+            let part = Rect::from_xywh(2.0, 1.0, 4.0, 3.0);
+            let flipped = ImageOptions::new().flip_x(true);
+            s.draw_external_region(part, Rect::from_xywh(40.0, 0.0, 8.0, 6.0), &image, &flipped);
+            let plan = ops::plan(
+                &s,
+                Color::BLACK,
+                PhysicalSize::new(100, 100),
+                &mut RasterCache::default(),
+            );
+            let uvs: Vec<[f32; 4]> = plan
+                .ops
+                .iter()
+                .filter_map(|o| match o {
+                    Op::Image { uv, .. } => Some(*uv),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(uvs.len(), 2, "{format:?}");
+            near(&uvs[0], [4.0 / bw, 2.0 / bh, 16.0 / bw, 12.0 / bh]);
+            near(&uvs[1], [10.0 / bw, 3.0 / bh, 6.0 / bw, 6.0 / bh]);
+            let q = quads(&plan.cmds);
+            assert_eq!(q.len(), 1, "one texture, one batch");
+            assert!(matches!(&q[0].texture, Some(TexRef::External(i)) if Arc::ptr_eq(i, &image)));
+            let clamp = |quad: usize| {
+                let at = (q[0].first as usize + quad * QUAD_VERTICES) * QUAD_FLOATS + 8;
+                plan.quads[at..at + 4].to_vec()
+            };
+            near(
+                &clamp(0),
+                [
+                    (4.0 + lo) / bw,
+                    (2.0 + lo) / bh,
+                    (16.0 - hi) / bw,
+                    (12.0 - hi) / bh,
+                ],
+            );
+            near(&clamp(1), [6.5 / bw, 3.5 / bh, 9.5 / bw, 5.5 / bh]);
         }
     }
 

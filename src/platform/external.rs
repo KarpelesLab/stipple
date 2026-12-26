@@ -22,6 +22,7 @@
 //! | `IOSurface` | Metal | `newTextureWithDescriptor:iosurface:plane:`, a texture per plane |
 //! | DXGI shared handle | Direct3D 11 | `ID3D11Device1::OpenSharedResource1` (NT handle) or `OpenSharedResource` |
 //! | `AHardwareBuffer` | GLES (Android) | `eglGetNativeClientBufferANDROID`, `EGL_NATIVE_BUFFER_ANDROID` |
+//! | `AHardwareBuffer` | Vulkan (Android) | `VK_ANDROID_external_memory_android_hardware_buffer`, a YUV one through a sampler YCbCr conversion |
 //!
 //! Two-plane YUV ([`ExternalFormat::Nv12`]) is imported as two textures,
 //! luma and chroma, and converted in the quad shader (GLES and Metal); a
@@ -29,6 +30,15 @@
 //! buffer on the CPU instead ([`ExternalImage::pixmap`]: a `dma-buf` with a
 //! linear layout is mapped, an `IOSurface` or `AHardwareBuffer` locked) and
 //! draw that, converted once per image.
+//!
+//! **The visible part.** A buffer may hold more than its picture: a decoder
+//! that aligns its rows and lines (a 1920×1088 buffer for a 1080-line
+//! frame) says which part shows. [`with_crop`](ExternalImage::with_crop)
+//! gives that part (a [`CropRect`]); the image's
+//! [`size`](ExternalImage::size) is then the crop's, the regions a scene
+//! draws are of it, and the renderers sample the buffer only inside it. The
+//! buffer is still what's imported (each renderer's texture coordinates
+//! scaled and moved into the crop) and read on the CPU.
 //!
 //! A video frame decoded into memory (by a software decoder, or read back
 //! from a hardware one) is an external image too, of a
@@ -51,7 +61,7 @@
 
 #![allow(unsafe_code)] // the handles' FFI
 
-use crate::geometry::PhysicalSize;
+use crate::geometry::{PhysicalSize, Rect, Vec2};
 use crate::render::{Pixmap, YuvFormat, YuvImage};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -206,6 +216,48 @@ pub struct PlaneLayout {
     pub stride: u32,
 }
 
+/// The part of an [`ExternalImage`]'s buffer that is its picture
+/// ([`ExternalImage::with_crop`]): `width`×`height` pixels from (`x`, `y`),
+/// the buffer's top left being (0, 0). A decoder that aligns its rows and
+/// lines says so (Android's `AImage_getCropRect`, `MediaFormat`'s
+/// `crop-*` keys, a pixel buffer's clean aperture).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CropRect {
+    /// `width`×`height` pixels from (`x`, `y`).
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Its width and height.
+    pub const fn size(self) -> PhysicalSize {
+        PhysicalSize::new(self.width, self.height)
+    }
+
+    /// The part of it inside a `size` buffer; `None` if that's nothing or
+    /// all of the buffer (no crop).
+    fn within(self, size: PhysicalSize) -> Option<CropRect> {
+        let x0 = self.x.min(size.width);
+        let y0 = self.y.min(size.height);
+        let x1 = self.x.saturating_add(self.width).min(size.width);
+        let y1 = self.y.saturating_add(self.height).min(size.height);
+        let crop = CropRect::new(x0, y0, x1 - x0, y1 - y0);
+        let whole = CropRect::new(0, 0, size.width, size.height);
+        (crop.width > 0 && crop.height > 0 && crop != whole).then_some(crop)
+    }
+}
+
 /// One plane of a `dma-buf` handed to [`ExternalImage::dma_buf`]: the file
 /// descriptor (several planes may share one buffer; each comes with its own
 /// descriptor, a `dup` of it then), and where the plane is in it.
@@ -295,9 +347,12 @@ type ReleaseFn = Box<dyn FnOnce() + Send>;
 /// or show it in a viewport with
 /// [`App::set_viewport_external`](crate::App::set_viewport_external). The
 /// GPU renderers import it as a texture (GLES: `dma-buf`, `AHardwareBuffer`;
-/// Vulkan: `dma-buf`; Metal: `IOSurface`; Direct3D 11: shared handles); the
-/// others, and the software renderer, read it on the CPU once
-/// ([`pixmap`](Self::pixmap)). `docs/gpu.md` has the details.
+/// Vulkan: `dma-buf`, `AHardwareBuffer`; Metal: `IOSurface`; Direct3D 11:
+/// shared handles); the others, and the software renderer, read it on the
+/// CPU once ([`pixmap`](Self::pixmap)). `docs/gpu.md` has the details.
+///
+/// A buffer whose picture is only part of it (rows and lines a decoder
+/// aligned) is drawn as that part: [`with_crop`](Self::with_crop).
 ///
 /// It owns its handle, released when the last `Arc` goes, after the
 /// [`on_release`](Self::on_release) callback. Renderers hold the images a
@@ -311,9 +366,14 @@ pub struct ExternalImage {
     planes: Vec<PlaneLayout>,
     modifier: u64,
     color: YuvColor,
+    /// The part of the buffer that shows; `None` for all of it.
+    crop: Option<CropRect>,
     #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
     acquire: Mutex<Option<OwnedFd>>,
+    /// The buffer's pixels, read on the CPU (or given).
     pixmap: OnceLock<Option<Arc<Pixmap>>>,
+    /// The crop of them.
+    cropped: OnceLock<Option<Arc<Pixmap>>>,
     release: Mutex<Option<ReleaseFn>>,
 }
 
@@ -341,6 +401,7 @@ impl std::fmt::Debug for ExternalImage {
         f.debug_struct("ExternalImage")
             .field("handle", &kind)
             .field("size", &self.size)
+            .field("crop", &self.crop)
             .field("format", &self.format)
             .field("planes", &self.planes)
             .field("modifier", &format_args!("{:#x}", self.modifier))
@@ -367,9 +428,11 @@ impl ExternalImage {
             planes,
             modifier,
             color: YuvColor::default(),
+            crop: None,
             #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
             acquire: Mutex::new(None),
             pixmap: OnceLock::new(),
+            cropped: OnceLock::new(),
             release: Mutex::new(None),
         }
     }
@@ -395,6 +458,14 @@ impl ExternalImage {
         );
         let _ = me.pixmap.set(Some(pixels));
         me
+    }
+
+    /// The same image, taken to be laid out as `format`: for tests of what
+    /// a renderer does with a format, drawn from pixels.
+    #[cfg(test)]
+    pub(crate) fn with_format(mut self, format: ExternalFormat) -> Self {
+        self.format = format;
+        self
     }
 
     /// A YUV picture in memory as an image: a video frame decoded on the
@@ -676,7 +747,8 @@ impl ExternalImage {
 
     /// Pixels for a renderer that can't import the buffer (the software
     /// renderer, a DXGI texture under it): kept as [`pixmap`](Self::pixmap)
-    /// instead of reading the buffer.
+    /// instead of reading the buffer. They're the whole buffer's, its size,
+    /// even where the image shows only a [`crop`](Self::crop) of it.
     pub fn cpu_pixels(self, pixels: Arc<Pixmap>) -> Self {
         let _ = self.pixmap.set(Some(pixels));
         self
@@ -697,9 +769,97 @@ impl ExternalImage {
         self
     }
 
-    /// Its size in pixels.
+    /// Show only `crop` of the buffer (the part of it inside the buffer):
+    /// the picture of a buffer whose rows and lines a decoder aligned, a
+    /// part of a larger surface. Its [`size`](Self::size) is the crop's from
+    /// then on, the regions a scene draws of it are of the crop, and no
+    /// renderer samples the buffer outside it. A GPU renderer imports the
+    /// whole buffer and moves and scales its texture coordinates into the
+    /// crop, sampling half a pixel inside its edges; a YUV buffer's
+    /// ([`Nv12`](ExternalFormat::Nv12), [`Yuv420`](ExternalFormat::Yuv420))
+    /// a pixel or so further in where the edge is inside the buffer, so its
+    /// chroma, a sample for each 2×2 pixels read between its samples, comes
+    /// from inside too (as Android's own `GLConsumer` keeps a YUV buffer's
+    /// crop). The software renderer reads the buffer and draws the crop of
+    /// it. A crop of nothing, or of the whole buffer, is none.
+    pub fn with_crop(mut self, crop: CropRect) -> Self {
+        self.crop = crop.within(self.size);
+        self.cropped = OnceLock::new();
+        self
+    }
+
+    /// The part of the buffer that shows ([`with_crop`](Self::with_crop));
+    /// `None` when all of it does.
+    pub fn crop(&self) -> Option<CropRect> {
+        self.crop
+    }
+
+    /// Its size in pixels: its [`crop`](Self::crop)'s where it has one,
+    /// else the buffer's.
     pub fn size(&self) -> PhysicalSize {
+        self.crop.map_or(self.size, CropRect::size)
+    }
+
+    /// The size of its whole buffer (its [`size`](Self::size) unless it
+    /// has a [`crop`](Self::crop)).
+    pub fn buffer_size(&self) -> PhysicalSize {
         self.size
+    }
+
+    /// `src` (a region of the picture, in its pixels) clipped to the
+    /// picture and in the buffer's pixels: moved by the crop's corner.
+    /// Without a crop, `src` as it is.
+    pub(crate) fn buffer_region(&self, src: Rect) -> Rect {
+        let Some(crop) = self.crop else {
+            return src;
+        };
+        let shown = Rect::from_xywh(0.0, 0.0, crop.width as f64, crop.height as f64);
+        let corner = Vec2::new(crop.x as f64, crop.y as f64);
+        match src.intersection(shown) {
+            Some(r) => r.translate(corner),
+            None => Rect::from_xywh(corner.dx, corner.dy, 0.0, 0.0),
+        }
+    }
+
+    /// The texture coordinates (`[u0, v0, u1, v1]`, of the whole buffer) a
+    /// GPU renderer keeps its samples of a cropped image within; `None`
+    /// without a crop. Half a pixel inside the crop's edges, as any
+    /// region's; where an edge is inside the buffer, a YUV buffer's a pixel
+    /// in, so that the chroma it reads (one sample a 2×2 block, between its
+    /// samples) is the crop's too: NV12's planes are sampled at one point
+    /// by the shaders (the chroma sited between its luma pixels), and an
+    /// Android buffer's [`Yuv420`](ExternalFormat::Yuv420) is converted by
+    /// the driver (GLES's external texture, Vulkan's sampler YCbCr
+    /// conversion at its suggested siting), which may site it with the even
+    /// pixels instead: half a pixel more on the right and bottom.
+    pub(crate) fn crop_clamp(&self) -> Option<[f32; 4]> {
+        let crop = self.crop?;
+        let yuv = matches!(self.format, ExternalFormat::Nv12 | ExternalFormat::Yuv420);
+        let cosited = self.format == ExternalFormat::Yuv420;
+        let axis = |lo: u32, len: u32, n: u32| {
+            let hi = lo + len;
+            let (mut a, mut b) = (lo as f32 + 0.5, hi as f32 - 0.5);
+            if yuv {
+                // The first and last chroma samples covering the crop: the
+                // edge pixels' own.
+                let (first, last) = ((lo / 2) as f32, ((hi - 1) / 2) as f32);
+                if lo > 0 {
+                    a = a.max(2.0 * first + 1.0);
+                }
+                if hi < n {
+                    b = b.min(2.0 * last + if cosited { 0.5 } else { 1.0 });
+                }
+            }
+            if a > b {
+                // Too narrow to keep off both edges: its middle.
+                a = (lo + hi) as f32 / 2.0;
+                b = a;
+            }
+            (a / n as f32, b / n as f32)
+        };
+        let (u0, u1) = axis(crop.x, crop.width, self.size.width);
+        let (v0, v1) = axis(crop.y, crop.height, self.size.height);
+        Some([u0, v0, u1, v1])
     }
 
     /// How its pixels are laid out.
@@ -733,10 +893,27 @@ impl ExternalImage {
 
     /// The pixels, read from the buffer on the CPU once and kept (or the
     /// ones given with [`cpu_pixels`](Self::cpu_pixels)), converted to
-    /// straight RGBA: what the software renderer draws, and a GPU renderer
-    /// that can't import the buffer. `None` when it can't be read here (a
-    /// tiled `dma-buf`, a DXGI texture).
+    /// straight RGBA, of its [`crop`](Self::crop) where it has one: what the
+    /// software renderer draws, and a GPU renderer that can't import the
+    /// buffer. `None` when it can't be read here (a tiled `dma-buf`, a DXGI
+    /// texture).
     pub fn pixmap(&self) -> Option<Arc<Pixmap>> {
+        let whole = self.buffer_pixmap()?;
+        let Some(crop) = self.crop else {
+            return Some(whole);
+        };
+        if let Handle::Yuv(_) = &self.handle {
+            // The picture may be written again: cropped as it is now.
+            return Some(Arc::new(crop_pixels(&whole, crop)));
+        }
+        self.cropped
+            .get_or_init(|| Some(Arc::new(crop_pixels(&whole, crop))))
+            .clone()
+    }
+
+    /// The pixels of the whole buffer ([`pixmap`](Self::pixmap) but for a
+    /// crop): what the renderers draw a region of, in the buffer's pixels.
+    pub(crate) fn buffer_pixmap(&self) -> Option<Arc<Pixmap>> {
         if let Handle::Yuv(image) = &self.handle {
             // Converted, and kept, by the picture itself.
             return Some(image.to_pixmap());
@@ -891,6 +1068,21 @@ pub fn imported_natively(format: ExternalFormat) -> bool {
 }
 
 // ---- Converting on the CPU -------------------------------------------------
+
+/// The `crop` of `pixels` (the part of it they have).
+fn crop_pixels(pixels: &Pixmap, crop: CropRect) -> Pixmap {
+    let size = pixels.size();
+    let (x0, y0) = (crop.x.min(size.width), crop.y.min(size.height));
+    let x1 = crop.x.saturating_add(crop.width).min(size.width);
+    let y1 = crop.y.saturating_add(crop.height).min(size.height);
+    let row = (x1 - x0) as usize * 4;
+    let (src, stride) = (pixels.as_bytes(), pixels.stride());
+    let mut out = Vec::with_capacity(row * (y1 - y0) as usize);
+    for y in y0 as usize..y1 as usize {
+        out.extend_from_slice(&src[y * stride + x0 as usize * 4..][..row]);
+    }
+    Pixmap::from_rgba8(PhysicalSize::new(x1 - x0, y1 - y0), out)
+}
 
 /// Convert `planes` (each its bytes from the plane's first row, and its
 /// stride) of a `size` image in `format` (YUV in `color`) to straight RGBA.
@@ -1672,6 +1864,96 @@ mod tests {
                 YuvColorSpace::default()
             )
             .is_none()
+        );
+    }
+
+    /// A crop is kept inside the buffer: the image's size is its, the
+    /// buffer's is kept, its pixels are its part of the buffer's, and a
+    /// region of the picture is that region of the buffer, moved by the
+    /// crop's corner. One of nothing or of everything is none.
+    #[test]
+    fn a_crop_is_the_part_of_the_buffer_that_shows() {
+        // 6×4: each pixel's red its column, green its row.
+        let mut px = Pixmap::new(PhysicalSize::new(6, 4));
+        for (i, p) in px
+            .as_bytes_mut()
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            *p = [(i % 6) as u8, (i / 6) as u8, 0, 255];
+        }
+        let px = Arc::new(px);
+        let img = ExternalImage::from_pixels(px.clone()).with_crop(CropRect::new(1, 2, 4, 9));
+        assert_eq!(img.crop(), Some(CropRect::new(1, 2, 4, 2)), "clipped");
+        assert_eq!(img.size(), PhysicalSize::new(4, 2));
+        assert_eq!(img.buffer_size(), PhysicalSize::new(6, 4));
+        let shown = img.pixmap().unwrap();
+        assert_eq!(shown.size(), PhysicalSize::new(4, 2));
+        assert_eq!(shown.pixel(0, 0), Some([1, 2, 0, 255]));
+        assert_eq!(shown.pixel(3, 1), Some([4, 3, 0, 255]));
+        assert!(Arc::ptr_eq(&img.pixmap().unwrap(), &shown), "kept");
+        assert!(Arc::ptr_eq(&img.buffer_pixmap().unwrap(), &px));
+        assert_eq!(
+            img.buffer_region(Rect::from_xywh(-1.0, 1.0, 3.0, 5.0)),
+            Rect::from_xywh(1.0, 3.0, 2.0, 1.0)
+        );
+        let none = |crop| ExternalImage::from_pixels(px.clone()).with_crop(crop);
+        for crop in [
+            CropRect::new(0, 0, 6, 4),
+            CropRect::new(0, 0, 60, 40),
+            CropRect::new(2, 1, 0, 3),
+            CropRect::new(6, 0, 2, 2),
+        ] {
+            let img = none(crop);
+            assert_eq!(img.crop(), None, "{crop:?}");
+            assert_eq!(img.size(), PhysicalSize::new(6, 4));
+            assert!(Arc::ptr_eq(&img.pixmap().unwrap(), &px));
+            let r = Rect::from_xywh(-1.0, 1.0, 3.0, 5.0);
+            assert_eq!(img.buffer_region(r), r, "as it is");
+        }
+        assert!(format!("{img:?}").contains("crop: Some"));
+    }
+
+    /// Where a renderer keeps its samples of a cropped buffer (texels of
+    /// a 20×16 buffer): half a texel inside the crop's edges for RGBA; for
+    /// YUV, a texel inside an edge within the buffer (NV12: chroma read
+    /// between its samples), and a texel and a half at the right and bottom
+    /// for a driver's conversion (`Yuv420`), which may site it with the even
+    /// pixels; half a texel at the buffer's own edges. An odd edge's chroma
+    /// sample is half the crop's: half a texel then.
+    #[test]
+    fn a_crop_keeps_the_samples_inside_it() {
+        let check = |format: ExternalFormat, crop: CropRect, want: [f32; 4]| {
+            let img = ExternalImage::from_pixels(Arc::new(Pixmap::new(PhysicalSize::new(20, 16))))
+                .with_format(format)
+                .with_crop(crop);
+            let c = img.crop_clamp().unwrap();
+            let got = [c[0] * 20.0, c[1] * 16.0, c[2] * 20.0, c[3] * 16.0];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-4),
+                "{format:?} {crop:?}: {got:?}, not {want:?}"
+            );
+        };
+        let inside = CropRect::new(4, 2, 12, 10);
+        check(ExternalFormat::Rgba8, inside, [4.5, 2.5, 15.5, 11.5]);
+        check(ExternalFormat::Nv12, inside, [5.0, 3.0, 15.0, 11.0]);
+        check(ExternalFormat::Yuv420, inside, [5.0, 3.0, 14.5, 10.5]);
+        // 12 of 16 lines, as 1080 of 1088: only the bottom is inside.
+        let lines = CropRect::new(0, 0, 20, 12);
+        check(ExternalFormat::Yuv420, lines, [0.5, 0.5, 19.5, 10.5]);
+        // Odd edges: their chroma samples straddle them.
+        let odd = CropRect::new(3, 1, 10, 12);
+        check(ExternalFormat::Nv12, odd, [3.5, 1.5, 12.5, 12.5]);
+        check(ExternalFormat::Yuv420, odd, [3.5, 1.5, 12.5, 12.5]);
+        // Too narrow to keep off both edges: its middle.
+        let thin = CropRect::new(4, 4, 2, 1);
+        check(ExternalFormat::Yuv420, thin, [5.0, 4.5, 5.0, 4.5]);
+        assert!(
+            ExternalImage::from_pixels(Arc::new(Pixmap::new(PhysicalSize::new(4, 4))))
+                .crop_clamp()
+                .is_none()
         );
     }
 

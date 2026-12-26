@@ -1508,8 +1508,10 @@ impl D3dExecutor {
                                         chroma = v.chroma.map(|(uv, convert)| (uv, uv, convert));
                                         Some(v.srv)
                                     }
-                                    // Its pixels, if it has some for the CPU.
-                                    None => image.pixmap().and_then(|p| self.texture(&p)),
+                                    // Its pixels, if it has some for the CPU
+                                    // (the whole buffer's, as the quads
+                                    // sample).
+                                    None => image.buffer_pixmap().and_then(|p| self.texture(&p)),
                                 }
                             }
                         };

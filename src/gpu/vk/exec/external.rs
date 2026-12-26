@@ -288,7 +288,9 @@ impl VkExecutor {
                     [(_, _, luma), (_, _, chroma)] => {
                         ExtView::Yuv(luma, chroma, image.yuv_color().convert(1.0))
                     }
-                    _ => match image.pixmap() {
+                    // Its pixels, read on the CPU (the whole buffer's, as
+                    // the quads sample).
+                    _ => match image.buffer_pixmap() {
                         Some(p)
                             if p.size().width as i32 <= self.max_size
                                 && p.size().height as i32 <= self.max_size =>
@@ -345,7 +347,7 @@ impl VkExecutor {
         for (i, (&(format, opaque), &(fd, offset, stride))) in
             formats.iter().zip(&planes).enumerate()
         {
-            let (w, h, _) = image.format().plane_extent(i, image.size());
+            let (w, h, _) = image.format().plane_extent(i, image.buffer_size());
             match unsafe { self.import_plane(fd, offset, stride, modifier, format, opaque, w, h) } {
                 Some(p) => made.push(p),
                 None => {

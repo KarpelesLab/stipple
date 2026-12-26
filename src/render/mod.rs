@@ -81,7 +81,7 @@ pub mod external {
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     pub use crate::platform::external::udmabuf;
     pub use crate::platform::external::{
-        DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, ExternalError, ExternalFormat,
+        CropRect, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, ExternalError, ExternalFormat,
         ExternalImage, PlaneLayout, YuvColorSpace, YuvPrimaries, YuvTransfer, imported_natively,
     };
 }

@@ -1570,8 +1570,9 @@ impl MetalExecutor {
                                         chroma = uv.map(|(uv, color)| (uv, uv, color));
                                         Some(t)
                                     }
-                                    // Its pixels, read on the CPU.
-                                    None => image.pixmap().and_then(|p| self.texture(&p)),
+                                    // Its pixels, read on the CPU (the
+                                    // whole buffer's, as the quads sample).
+                                    None => image.buffer_pixmap().and_then(|p| self.texture(&p)),
                                 }
                             }
                         };

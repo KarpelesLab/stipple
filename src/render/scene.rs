@@ -298,8 +298,10 @@ impl Scene {
 
     /// Draw all of `image`, a buffer in another API's memory (a `dma-buf`,
     /// an `IOSurface`, a DXGI shared handle, an `AHardwareBuffer`), into
-    /// `dst`. A GPU renderer imports it as a texture without a copy; the
-    /// software renderer draws its pixels, read on the CPU (see
+    /// `dst`: the part of the buffer that shows, where it has a
+    /// [`crop`](crate::render::ExternalImage::crop). A GPU renderer imports
+    /// it as a texture without a copy; the software renderer draws its
+    /// pixels, read on the CPU (see
     /// [`ExternalImage`](crate::render::ExternalImage)). One that is a YUV
     /// picture in memory (a video frame decoded on the CPU:
     /// [`ExternalImage::yuv_image`](crate::render::ExternalImage::yuv_image))
@@ -313,7 +315,9 @@ impl Scene {
     /// Draw the part `src` (pixels) of the external `image` into `dst`
     /// with `options`, as [`draw_image_region`](Self::draw_image_region)
     /// draws a bitmap's: rotated, mirrored, faded, sampled smoothly or as
-    /// hard pixels. A camera frame is drawn upright this way.
+    /// hard pixels. A camera frame is drawn upright this way. `src` is in
+    /// the picture's pixels, of its [`size`](crate::render::ExternalImage::size):
+    /// a cropped image's from its crop's corner.
     pub fn draw_external_region(
         &mut self,
         src: Rect,
@@ -324,6 +328,7 @@ impl Scene {
         if dst.width() <= 0.0 || dst.height() <= 0.0 || options.opacity <= 0.0 {
             return;
         }
+        let src = image.buffer_region(src);
         if let Some(yuv) = image.yuv_image() {
             // Its planes, converted on the GPU.
             self.draw_yuv_image_region(src, dst, yuv, options);
@@ -992,6 +997,86 @@ mod tests {
         let nv12 = ExternalImage::from_yuv(Arc::new(nv12));
         assert_eq!(nv12.format(), ExternalFormat::Nv12);
         assert_eq!(nv12.planes().len(), 2);
+    }
+
+    /// A cropped external image is drawn by the software renderer as its
+    /// crop alone would be: whole, scaled smoothly, a region of it turned
+    /// and mirrored. None of the buffer around the crop (magenta here)
+    /// shows, filtered in or not. A cropped YUV picture in memory is drawn
+    /// as its crop too.
+    #[test]
+    fn a_cropped_external_image_draws_only_its_crop() {
+        use crate::geometry::{PhysicalSize, ScaleFactor};
+        use crate::platform::external::YuvColorSpace;
+        use crate::render::external::CropRect;
+        use crate::render::software::SoftwareRenderer;
+        use crate::render::{ExternalImage, ImageOptions, YuvFormat, YuvImage};
+
+        // A 10×8 buffer, magenta but for its 6×5 picture from (3, 1): a
+        // ramp of reds across and greens down.
+        let (bw, bh) = (10u32, 8u32);
+        let crop = CropRect::new(3, 1, 6, 5);
+        let mut buffer = Pixmap::new(PhysicalSize::new(bw, bh));
+        let mut picture = Pixmap::new(crop.size());
+        for y in 0..bh {
+            for x in 0..bw {
+                let inside = (crop.x..crop.x + crop.width).contains(&x)
+                    && (crop.y..crop.y + crop.height).contains(&y);
+                let px = if inside {
+                    let (px, py) = (x - crop.x, y - crop.y);
+                    let px = [40 + px as u8 * 30, 60 + py as u8 * 35, 90, 255];
+                    let at = ((py * crop.width + (x - crop.x)) * 4) as usize;
+                    picture.as_bytes_mut()[at..at + 4].copy_from_slice(&px);
+                    px
+                } else {
+                    [255, 0, 255, 255]
+                };
+                let at = ((y * bw + x) * 4) as usize;
+                buffer.as_bytes_mut()[at..at + 4].copy_from_slice(&px);
+            }
+        }
+        let image = Arc::new(ExternalImage::from_pixels(Arc::new(buffer)).with_crop(crop));
+        let picture = Arc::new(picture);
+        let scene = |draw: &dyn Fn(&mut Scene, Rect, Rect, &ImageOptions)| {
+            let mut s = Scene::new(Size::new(64.0, 40.0));
+            let whole = Rect::from_xywh(0.0, 0.0, 6.0, 5.0);
+            let o = ImageOptions::new();
+            draw(&mut s, whole, Rect::from_xywh(1.0, 1.0, 6.0, 5.0), &o);
+            draw(&mut s, whole, Rect::from_xywh(10.0, 2.0, 21.0, 17.5), &o);
+            let turned = o.rotate(0.5).flip_x(true);
+            let part = Rect::from_xywh(1.0, 1.0, 4.0, 4.0);
+            draw(
+                &mut s,
+                part,
+                Rect::from_xywh(36.0, 8.0, 20.0, 20.0),
+                &turned,
+            );
+            SoftwareRenderer::new().render(s, ScaleFactor::IDENTITY)
+        };
+        let cropped = scene(&|s, src, dst, o| s.draw_external_region(src, dst, &image, o));
+        let alone = scene(&|s, src, dst, o| s.draw_image_region(src, dst, &picture, o));
+        assert_eq!(cropped.as_bytes(), alone.as_bytes());
+        for px in cropped.as_bytes().as_chunks::<4>().0 {
+            assert!(!(px[0] > 200 && px[1] < 40 && px[2] > 200), "{px:?}");
+        }
+        // A YUV picture in memory, cropped: as its crop's region of it.
+        let yuv = YuvImage::new(YuvFormat::I420, PhysicalSize::new(8, 6))
+            .color_space(YuvColorSpace::Bt709Limited);
+        let luma: Vec<u8> = (0..48).map(|i| 16 + i * 4).collect();
+        yuv.write(&[(&luma, 8), (&[128; 12], 4), (&[128; 12], 4)])
+            .unwrap();
+        let yuv = Arc::new(yuv);
+        let image =
+            Arc::new(ExternalImage::from_yuv(yuv.clone()).with_crop(CropRect::new(2, 2, 4, 2)));
+        let dst = Rect::from_xywh(0.0, 0.0, 8.0, 4.0);
+        let mut a = Scene::new(Size::new(8.0, 4.0));
+        a.draw_external(dst, &image);
+        let mut b = Scene::new(Size::new(8.0, 4.0));
+        let o = ImageOptions::new();
+        b.draw_yuv_image_region(Rect::from_xywh(2.0, 2.0, 4.0, 2.0), dst, &yuv, &o);
+        let render = |s| SoftwareRenderer::new().render(s, ScaleFactor::IDENTITY);
+        assert_eq!(render(a).as_bytes(), render(b).as_bytes());
+        assert_eq!(image.pixmap().unwrap().size(), PhysicalSize::new(4, 2));
     }
 
     /// An image lands where it's placed, keeps its colors, and blends its alpha

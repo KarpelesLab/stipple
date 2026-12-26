@@ -124,7 +124,7 @@ unsafe fn import(device: Id, image: &ExternalImage) -> Vec<Id> {
         ExternalFormat::Nv12 => &[PIXEL_R8, PIXEL_RG8],
         _ => return Vec::new(),
     };
-    let size = image.size();
+    let size = image.buffer_size();
     let mut out = Vec::new();
     unsafe {
         for (plane, &format) in formats.iter().enumerate() {

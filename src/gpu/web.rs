@@ -499,10 +499,12 @@ impl WebExecutor {
                             .and_then(|p| self.atlas.get(&p.id))
                             .map_or(0, |t| t.id),
                         // No platform buffer to import in a browser: what
-                        // pixels it was given.
-                        Some(TexRef::External(e)) => {
-                            e.pixmap().and_then(|p| self.texture(&p)).unwrap_or(0)
-                        }
+                        // pixels it was given (the whole buffer's, as the
+                        // quads sample).
+                        Some(TexRef::External(e)) => e
+                            .buffer_pixmap()
+                            .and_then(|p| self.texture(&p))
+                            .unwrap_or(0),
                         // Planes the page couldn't take: the picture
                         // converted on the CPU.
                         Some(TexRef::Yuv(y)) => self.texture(&y.to_pixmap()).unwrap_or(0),

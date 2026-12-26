@@ -1742,8 +1742,11 @@ impl State {
                                         oes = true;
                                         Some(t)
                                     }
-                                    // Its pixels, read on the CPU.
-                                    None => image.pixmap().and_then(|p| self.image_texture(&p)),
+                                    // Its pixels, read on the CPU (the
+                                    // whole buffer's, as the quads sample).
+                                    None => {
+                                        image.buffer_pixmap().and_then(|p| self.image_texture(&p))
+                                    }
                                 }
                             }
                         };
