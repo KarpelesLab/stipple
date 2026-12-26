@@ -1463,23 +1463,23 @@ CPU elsewhere, and the CPU is always the fallback.
   the chroma: off there unless `debug.stipple.vk_ahb` is `1`). Left:
   Metal, the Android camera and the web's sources to run on devices and in a browser
   with a video. Video frames (`stipple::video`, #54): VideoToolbox's NV12
-  `CVPixelBuffer`s (H.264, HEVC) are `IOSurface` external images, drawn by
+  `CVPixelBuffer`s (H.264, HEVC; AV1 and VP9 compile-checked) are `IOSurface` external images, drawn by
   Metal with nothing uploaded (run on an M5 Max, against the software
-  renderer); VA-API's H.264, HEVC and AV1 surfaces are read back once
+  renderer); VA-API's H.264, HEVC, AV1 and VP9 surfaces are read back once
   (exporting them as `dma-buf`s needs surfaces `oxideav-vaapi` doesn't
-  reuse; H.264 run on an NVIDIA GPU through `nvidia-vaapi-driver`, HEVC
-  and AV1 compile-checked); Media Foundation's H.264 and
-  HEVC (Windows: a hand-driven `IMFTransform`, DXVA through an
+  reuse; H.264 run on an NVIDIA GPU through `nvidia-vaapi-driver`, HEVC,
+  AV1 and VP9 compile-checked); Media Foundation's H.264 and
+  HEVC (AV1 and VP9 compile-checked; Windows: a hand-driven `IMFTransform`, DXVA through an
   `IMFDXGIDeviceManager` where there's a GPU, else software) are shared
   NV12 textures while Direct3D 11 draws, else NV12 `YuvImage`s (run on CI's
   WARP-only runner: software decoding, D3D11 drawing the textures);
-  `MediaCodec`'s (Android) are an `AImageReader`'s `AHardwareBuffer`s
+  `MediaCodec`'s (Android; AV1 and VP9 compile-checked) are an `AImageReader`'s `AHardwareBuffer`s
   while the GPU renderer imports them, else NV12 `YuvImage`s, with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
-  decodes in software (oxideav) into `YuvImage`s, and with the `h264`, `hevc` and
-  `av1` features so do H.264, HEVC and AV1 (`oxideav-h264`, `-h265`,
-  `-av1`, a thread budget of up to 8) where the platform's decoder is
-  missing or refuses the stream, or with `hardware(false)` (#117: on
+  decodes in software (oxideav) into `YuvImage`s, and with the `h264`, `hevc`,
+  `av1` and `vp9` features so do H.264, HEVC, AV1 and VP9 (`oxideav-h264`, `-h265`,
+  `-av1`, `-vp9`, a thread budget of up to 8) where the platform's decoder is
+  missing or refuses the stream, at the start or partway (the packets since the last sync sample fed again to the software decoder; tested with a stand-in that refuses), or with `hardware(false)` (#117: on
   trial on CI, against committed clips and ffmpeg's 720p and 1080p ones);
   the web's `<video>` is a web source. The audio track plays through
   `stipple::audio` (PCM in Matroska and MP4; with the `audio` feature AAC
@@ -1500,9 +1500,9 @@ CPU elsewhere, and the CPU is always the fallback.
   start or at a seek (300 loaded runs passed before and after; with the
   driver limited to two decoders, 100 of 100 failed before and none
   after). Left: the software decoders and AAC to pass on CI (on trial),
-  VA-API's HEVC and AV1 to run on a GPU, AV1 through VideoToolbox, Media
-  Foundation and `MediaCodec`, a fallback to software for a platform
-  decoder that fails after opening, and the sound to be heard, and its
+  VA-API's HEVC, AV1 and VP9 to run on a GPU, AV1 and VP9 through VideoToolbox, Media
+  Foundation and `MediaCodec` to run where they decode, the handover to
+  software seen with a real platform decoder refusing a stream, and the sound to be heard, and its
   latency checked, on devices; DXVA, a phone's hardware decoder and HEVC
   to run on devices.*
 - 🚧 Video streams the app feeds (#116, for #120's HLS client).

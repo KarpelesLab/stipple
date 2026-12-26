@@ -18,7 +18,7 @@ converted in the shader too.
 cargo run --example videoplayer --features video
 cargo run --example videoplayer --features video,audio      # with the clip's sound
 cargo run --example videoplayer --features video -- clip.mp4
-cargo run --example videoplayer --release --features video,audio,h264,hevc,av1 -- clip.mp4
+cargo run --example videoplayer --release --features video,audio,h264,hevc,av1,vp9 -- clip.mp4
 cargo run --example videostream --features video            # a stream fed as it asks
 ```
 
@@ -656,18 +656,18 @@ is none among the committed clips.
 
 | | Containers | Codecs | Decoder | Frames |
 |---|---|---|---|---|
-| macOS, iOS | MP4, Matroska | H.264, HEVC | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s: drawn by Metal without a copy, locked and converted by the software renderer |
-| Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12, or P010) into a `YuvImage`: its planes uploaded and converted in the GPU renderer's shader, converted once by the software renderer |
-| Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once into a `YuvImage`, its planes uploaded and converted in the shader |
-| Android | MP4, Matroska | H.264, HEVC | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer`, sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into an NV12 `YuvImage`, uploaded and converted in the shader |
-| all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream, and for everything with `hardware(false)` | 8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020: the decoder's planes, moved into a `YuvImage` (not copied), uploaded and converted in the GPU renderer's shader; anything else (4:2:2, 4:4:4, 12 bits, gray, SMPTE 240M, FCC, GBR) RGBA pixels converted on the player's thread, uploaded |
+| macOS, iOS | MP4, Matroska | H.264, HEVC; AV1 where the media engine has it (Apple's M3, A17 Pro and later); VP9 through the system's decoder (macOS 11, iOS 26.2) | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s: drawn by Metal without a copy, locked and converted by the software renderer |
+| Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits), VP9 (profiles 0 and 2: 4:2:0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12, or P010) into a `YuvImage`: its planes uploaded and converted in the GPU renderer's shader, converted once by the software renderer |
+| Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed), VP9 (the system's VP9 decoder), AV1 (where the AV1 Video Extension is installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once into a `YuvImage`, its planes uploaded and converted in the shader |
+| Android | MP4, Matroska | H.264, HEVC, AV1, VP9, as the device has them | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer`, sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into an NV12 `YuvImage`, uploaded and converted in the shader |
+| all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`), VP9 (`vp9`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream (at the start, or partway: [below](#software-decoding)), and for everything with `hardware(false)` | 8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020: the decoder's planes, moved into a `YuvImage` (not copied), uploaded and converted in the GPU renderer's shader; anything else (4:2:2, 4:4:4, 12 bits, gray, SMPTE 240M, FCC, GBR) RGBA pixels converted on the player's thread, uploaded |
 | Web | what the browser plays | what the browser plays | the browser, in a `<video>` | the `<video>` itself: imported each frame by WebGPU (`importExternalTexture`), handed to WebGL2's `texImage2D`, drawn into a 2D canvas and read back by the software renderer |
 
 Natively everything needs the **`video` feature**: oxideav's MP4 and
 Matroska demuxers (`oxideav-mp4`, `oxideav-mkv`), its pure-Rust MPEG-1/2
 decoder (`oxideav-mpeg12video`) and, on Linux, its VA-API bridge
-(`oxideav-vaapi`: its H.264, HEVC and AV1 front ends and the run-time libva
-loader). VideoToolbox, Media Foundation (`mfplat.dll`, `d3d11.dll`) and
+(`oxideav-vaapi`: its H.264, HEVC, AV1 and VP9 front ends and the run-time
+libva loader). VideoToolbox, Media Foundation (`mfplat.dll`, `d3d11.dll`) and
 `MediaCodec` (`libmediandk.so`) are reached directly, loaded at run time
 like the camera's AVFoundation and Camera2. Without the feature,
 `Video::open` says `Unsupported` everywhere but the web, which needs
@@ -675,27 +675,52 @@ nothing.
 
 ### Software decoding
 
-The **`h264`**, **`hevc`** and **`av1`** features (each implies `video`)
-add oxideav's pure-Rust decoders for those codecs: `oxideav-h264` (every
-profile from Baseline to High 4:4:4, 8 to 14 bits), `oxideav-h265` (Main,
-Main 10 and the range extensions) and `oxideav-av1` (its decoder half: 8,
-10 and 12 bits, film grain). They are features of their own because each
-is a large crate to compile; an app that only needs what the platforms
-decode in hardware leaves them out. With one:
+The **`h264`**, **`hevc`**, **`av1`** and **`vp9`** features (each implies
+`video`) add oxideav's pure-Rust decoders for those codecs: `oxideav-h264`
+(every profile from Baseline to High 4:4:4, 8 to 14 bits), `oxideav-h265`
+(Main, Main 10 and the range extensions), `oxideav-av1` (its decoder half:
+8, 10 and 12 bits, film grain) and `oxideav-vp9` (every profile, 8 to 12
+bits, 4:2:0 to 4:4:4: superframes with hidden alternate references,
+frames shown again, reference scaling, tiles on threads; byte-exact on its
+own corpus of libvpx streams). They are features of their own because
+each is a large crate to compile; an app that only needs what the
+platforms decode in hardware leaves them out. With one:
 
 ```sh
-cargo add stipple --features video,h264,hevc,av1
+cargo add stipple --features video,h264,hevc,av1,vp9
 ```
 
 - `make_decoder` tries the platform's decoder first (with
   `VideoOptions::hardware`, the default) and takes the software one when
-  there's none for the codec (AV1 on macOS, Windows and Android; anything
-  on a Linux machine without VA-API, in a VM, in a static fullrust build),
-  when it can't be opened (no device, a busy driver) or when it refuses the
+  there's none for the codec (AV1 on a Mac without it in its media engine,
+  on a Windows without the AV1 Video Extension, on a device without an
+  `av01` decoder; VP9 on an older macOS or iOS; anything on a Linux
+  machine without VA-API, in a VM, in a static fullrust build), when it
+  can't be opened (no device, a busy driver) or when it refuses the
   stream's profile at the start. `hardware(false)` goes straight to
   software. Without the feature, such a stream is `VideoError::Unsupported`,
   saying which feature would play it. `Video::decoder()` says
   `"software"`.
+- A platform decoder that takes the stream and **refuses it partway** (a
+  profile, a size change or a feature it turns out not to do, a device
+  lost, a failing seek) hands it over to the software decoder, where the
+  feature is there: the player keeps the packets since the last sync
+  sample (up to 64 MB; past that, until the next one, a failure fails the
+  video), and when the platform's decoder fails on a packet, at the end
+  or at a seek, opens the software decoder, feeds it those packets again
+  and plays on. Frames the platform's decoder gave already aren't shown
+  twice; those it held from before the sync sample are lost.
+  `Video::decoder()` says `"software"` from the next frame shown, and the
+  reason is written to stderr, as a failure's is. To refuse, the platform
+  decoders that skip what they can't decode (as players skip bad data)
+  say so where a software decoder would take over: VideoToolbox after
+  eight packets in a row that don't decode, or a session that has
+  malfunctioned or isn't available now (an iOS app in the background);
+  Media Foundation after eight packets in a row it won't take; VA-API at
+  a picture the bridge can't decode (H.264 field coding, a VP9 frame at a
+  size of its own). `MediaCodec` says its failures as they come. Without
+  the software decoder, they skip as before, and a failure fails the
+  video.
 - Each decoder gets a thread budget (`ExecutionContext`) of the machine's
   cores, at most 8: H.264 decodes several frames at once, HEVC and AV1
   split a picture across threads. One thread isn't enough for 1080p AV1:
@@ -721,16 +746,24 @@ cargo add stipple --features video,h264,hevc,av1
 
 Not yet:
 
-- **A decoder that refuses the stream after it started.** The fallback to
-  software is decided when the video opens: a platform decoder that takes
-  the stream's configuration and then fails on its pictures fails the
-  video, rather than handing it to the software decoder.
-- **AV1 on the platforms' decoders.** VideoToolbox (Apple's M3 and later),
-  Media Foundation (with the AV1 Video Extension) and `MediaCodec`
-  (`video/av01`) decode AV1 on hardware that has it, but Stipple doesn't
-  drive them for it yet: AV1 plays there in software, with the `av1`
-  feature. VP9 (which `oxideav-vaapi` has a front end for too) and VVC
-  don't play at all.
+- **The handover, seen on a platform's decoder.** It is tested with a
+  stand-in that decodes in software and refuses the stream after a given
+  number of frames (every point of the MPEG-2 clip, a seek after it, the
+  player playing on to the end); no real VideoToolbox, Media Foundation,
+  VA-API or `MediaCodec` decoder has been seen refusing a stream partway,
+  and the runs of eight that make VideoToolbox and Media Foundation say so
+  are a guess, not a measure.
+- **AV1 and VP9 on the platforms' decoders, run.** VideoToolbox (AV1 from
+  the `av1C` record, VP9 from the `vpcC` one, made from the track where
+  Matroska has none), Media Foundation (`MFVideoFormat_AV1`,
+  `MFVideoFormat_VP90`), `MediaCodec` (`video/av01` with its `av1C` as
+  `csd-0`, `video/x-vnd.on2.vp9`) and VA-API's VP9 are wired as H.264's
+  are, and go to software where they can't be opened, but they have been
+  compile-checked only: CI's Macs (M1) have no AV1 in their media engine,
+  its Windows has neither extension, its Linux no VA-API, and the tests
+  that open AV1 and VP9 with `hardware` on only check which decoder took
+  them. VideoToolbox gets VP9's superframes whole, as Safari's WebM
+  playback gives them. VVC doesn't play at all.
 - **VA-API's HEVC and AV1, run.** Their front ends are wired as H.264's
   is, and fall back to software where the driver refuses the stream, but
   they have been compile-checked only (CI's runners have no VA-API).
@@ -779,18 +812,24 @@ planes, which is the copy this module avoids.
 
 ## Media Foundation and MediaCodec
 
-Both take Annex B: the demuxer's length-prefixed units get start codes, and
-the `avcC`/`hvcC` record's parameter sets go first (in-band to Media
-Foundation, as `csd-0`/`csd-1` to `MediaCodec`), and in-band again after a
-seek. Both give pictures in presentation order with the times they were
+Both take H.264 and HEVC as Annex B: the demuxer's length-prefixed units
+get start codes, and the `avcC`/`hvcC` record's parameter sets go first
+(in-band to Media Foundation, as `csd-0`/`csd-1` to `MediaCodec`), and
+in-band again after a seek. AV1's temporal units go to Media Foundation in
+the low-overhead format (each led by a temporal delimiter, which MP4 and
+Matroska leave out; the `av1C` record's sequence header before the first
+and after a seek), to `MediaCodec` as they are with the record as
+`csd-0`. VP9's frames (superframes, with their hidden alternate
+references) go to both as they are. Both give pictures in presentation order with the times they were
 given. A stream that changes size mid-way (`MF_E_TRANSFORM_STREAM_CHANGE`,
 `INFO_OUTPUT_FORMAT_CHANGED`) is followed; the end of the stream drains
 what they hold (`MFT_MESSAGE_COMMAND_DRAIN`, `BUFFER_FLAG_END_OF_STREAM`)
 and a seek flushes them.
 
 - **Media Foundation.** `CLSID_MSH264DecoderMFT` (HEVC:
-  `CLSID_MSH265DecoderMFT`, else the first synchronous decoder `MFTEnumEx`
-  lists) driven as an `IMFTransform` through its vtable. It's made on a
+  `CLSID_MSH265DecoderMFT`; VP9: `CLSID_MSVPxDecoder`; else, and for AV1,
+  the first synchronous decoder `MFTEnumEx` lists for the subtype) driven
+  as an `IMFTransform` through its vtable. It's made on a
   thread of its own in the multithreaded apartment, so the caller's thread
   (the UI's, single-threaded for OLE) is left alone; the player's thread
   joins the MTA. Where a hardware Direct3D 11 device with video support
@@ -806,7 +845,7 @@ and a seek flushes them.
   without the feature) says `Unsupported`. `STIPPLE_VIDEO_NO_DXVA` keeps it
   in software.
 - **MediaCodec.** `AMediaCodec_createDecoderByType` (`video/avc`,
-  `video/hevc`) in synchronous mode, rendering into an `AImageReader` of
+  `video/hevc`, `video/av01`, `video/x-vnd.on2.vp9`) in synchronous mode, rendering into an `AImageReader` of
   `YUV_420_888` images the GPU can sample and the CPU read
   (`AImageReader_newWithUsage`, Android 8). Each picture is acquired before
   the next is rendered (the decoder's surface drops a queued picture for a
@@ -834,6 +873,14 @@ and a seek flushes them.
   driver's, no such decoder on the GPU) goes to software where the
   feature is there. After a seek HEVC is given an end of sequence, so the
   IRAP picture it lands on starts afresh with its RASL pictures skipped.
+- **VP9.** Profiles 0 and 2 (4:2:0 at 8 and 10 bits), a frame or a
+  superframe a packet, showing at most one frame (a frame shown again
+  included); the session is made for the size and layout the track says
+  (its pixel format, which the demuxers read from the first key frame),
+  and again at a key frame that changes them. A frame at a size of its own
+  between key frames (reference scaling) is a picture the bridge doesn't
+  decode: the stream goes on in software from its last key frame, with the
+  `vp9` feature.
 - **One display per video.** The decoder opens a display on the first
   render node libva initializes on (`vaInitialize`), makes a context and
   its surfaces for the stream, and keeps them until the video is closed.
@@ -914,13 +961,26 @@ lime and yellow (the sound's tests follow):
   time or any other error fails. With `STIPPLE_REQUIRE_VIDEO` set it must
   open (CI's Windows and Android runs; CI's Linux runners have no VA-API,
   so there these tests skip).
-- In software, with the `h264`, `hevc` and `av1` features: the H.264 clip,
-  `bars-hevc.mp4` (x265, Main with B-frames, `hvc1`) and `bars-av1.mp4`
-  (SVT-AV1 in fragmented MP4, as CMAF segments are), each checked as
-  above, and a `Video` of each played to the end with `hardware(false)`;
-  AV1 opened with `hardware` on goes to software where VA-API can't take
-  it. Without a feature, its codec with `hardware(false)` is
-  `Unsupported`, naming the feature.
+- In software, with the `h264`, `hevc`, `av1` and `vp9` features: the
+  H.264 clip, `bars-hevc.mp4` (x265, Main with B-frames, `hvc1`),
+  `bars-av1.mp4` (SVT-AV1 in fragmented MP4, as CMAF segments are),
+  `bars-vp9.webm` (libvpx-vp9 in two passes: key frames at 0 and 0.5 s,
+  a hidden alternate reference in a superframe; the commands are in
+  `tests.rs`) and `bars-vp9.mp4` (the same in MP4, with its `vpcC`
+  record), each checked as above, and a `Video` of each played to the end
+  with `hardware(false)`; AV1 and VP9 opened with `hardware` on go to
+  software where the platform's decoder can't take them. Without a
+  feature, its codec with `hardware(false)` is `Unsupported`, naming the
+  feature.
+- A platform decoder refusing the stream partway (`src/video/handover.rs`:
+  a stand-in, the software MPEG-2 decoder failing every packet once it has
+  given a number of frames, from none to all ten) hands the clip over: every
+  frame once, in order, its right picture, from whichever point; a seek
+  after it; and a `Video` played on in software to its last frame, saying
+  `"software"`. `src/video/records.rs` checks the AV1 and VP9 records:
+  `av1C` and its OBUs, AV1 units framed with one temporal delimiter, VP9's
+  layout from the pixel format, a `vpcC` taken from MP4 or made from a
+  track (Matroska's features, the level from the size, the colors).
 - The last handle's drop waits for the player (nothing of it left, the
   file closed), gives up on one held in its frame callback once its limit
   is over and leaves it to end by itself, and still joins one that has
@@ -997,8 +1057,8 @@ against how much sound was rendered.
 ```sh
 cargo test --features video video::
 cargo test --features video,audio video::    # the compressed audio tracks too
-cargo test --features video,audio,h264,hevc,av1 video::   # and the software decoders
-STIPPLE_VIDEO_CLIPS=DIR cargo test --release --features video,audio,h264,hevc,av1 \
+cargo test --features video,audio,h264,hevc,av1,vp9 video::   # and the software decoders
+STIPPLE_VIDEO_CLIPS=DIR cargo test --release --features video,audio,h264,hevc,av1,vp9 \
   clips_made_by_ffmpeg_decode -- --ignored --nocapture   # after .github/scripts/video-clips.sh DIR
 cargo test --features video,mtl video::      # with Metal, on a Mac
 cargo test --features video,d3d video::      # with Direct3D 11, on Windows
@@ -1103,14 +1163,16 @@ what was asked for.
 
 ```sh
 cargo test --features video video::stream_tests -- --ignored
-cargo test --features video,audio,h264,hevc,av1 video::stream_tests -- --ignored
+cargo test --features video,audio,h264,hevc,av1,vp9 video::stream_tests -- --ignored
 cargo run --example videostream --features video -- --selftest
 ```
 
 `.github/scripts/video-clips.sh` makes bigger clips with ffmpeg (testsrc2's
 moving colors, tagged BT.709, and a 440 Hz tone): H.264 High at 720p in
 MP4 and fragmented MP4, HEVC Main at 1080p and Main 10 at 720p, AV1 at
-1080p in fragmented MP4, AAC-LC in each and on its own in ADTS and M4A,
+1080p in fragmented MP4, VP9 at 720p in WebM and MP4 (libvpx-vp9 in two
+passes, with hidden alternate references; no sound), AAC-LC in the others
+and on its own in ADTS and M4A,
 and, where fdkaac installs, HE-AAC and HE-AAC v2 in M4A, in ADTS, and
 remuxed from ADTS into MP4 and fragmented MP4 (implicitly signalled). The
 ignored test `clips_made_by_ffmpeg_decode` decodes every frame in software
@@ -1124,7 +1186,9 @@ Run so far: all of the above on an Apple M5 Max (macOS: VideoToolbox, the
 software decoder, Metal and the software renderer), before the H.264, HEVC
 and AV1 software decoders and AAC, the playback rate and the audio tracks
 (their tests compile-checked only when this was written: CI's to run, the
-stream's among the on-trial ones); those, and the ffmpeg clips, are CI's
+stream's among the on-trial ones), the VP9 software decoder and the
+handover from a platform decoder that refuses the stream (compile-checked
+only, likewise); those, and the ffmpeg clips, are CI's
 alone (the `check` job's "on trial" steps and the `video-codecs` job, on
 trial until they have passed there; not yet run when this was written). CI runs the MPEG-2 tests
 and the self-test on Linux; on its Windows runner (required, the
