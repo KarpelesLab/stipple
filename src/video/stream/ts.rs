@@ -83,19 +83,13 @@ impl TsFeed {
             },
         };
         let i = track.index();
-        let (r, fresh) = {
+        let (video, audio, sequence) = {
             let tracks = self.lock();
             let t = &tracks[i];
-            let r = remux(
-                ts,
-                want,
-                t.video.as_ref(),
-                t.audio.as_ref(),
-                t.sequence.wrapping_add(1),
-            )?;
-            let fresh = t.init.as_deref() != Some(&r.init[..]);
-            (r, fresh)
+            (t.video.clone(), t.audio, t.sequence.wrapping_add(1))
         };
+        let r = remux(ts, want, video.as_ref(), audio.as_ref(), sequence)?;
+        let fresh = self.lock()[i].init.as_deref() != Some(&r.init[..]);
         // (Not with the lock held: the backend's init forgets the last.)
         if fresh {
             backend.init(track, r.init.clone().into())?;
