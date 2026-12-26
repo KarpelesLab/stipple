@@ -54,10 +54,13 @@ only the encoded file in memory (see
   change up at its next buffer, and moves volume, pan and group changes in a
   straight line over 256 frames (about 5 ms) so nothing clicks.
   - `Audio::shared()` opens the default output once per process and hands
-    out clones; `Audio::new()` opens another.
+    out clones; `Audio::new()` opens another, and
+    `Audio::with_options(AudioOptions::default().stereo(true))` one that
+    plays in stereo whatever the device has (see [Channels](#channels)).
   - `Audio::offline(rate)` has no device: `render(&mut buf)` pulls the mix,
     to write it to a file or in tests.
-  - `rate()` is the output's sample rate (48 000 on most devices) and
+  - `rate()` is the output's sample rate (48 000 on most devices),
+    `channels()` its channels (2, or up to 8 on a surround device), and
     `backend()` names the output (`"coreaudio"`, `"wasapi"`, `"alsa"`,
     `"aaudio"`, `"webaudio"`, `"null"`).
   - `stats()` counts the frames the output pulled, its callbacks, the voices
@@ -109,7 +112,10 @@ only the encoded file in memory (see
 
 **Pan.** A mono sound pans at constant power: each side at −3 dB (0.707) in
 the centre, all on one side at the edge. A stereo sound pans as a balance:
-both sides at full in the centre, the far side fading out as it moves.
+both sides at full in the centre, the far side fading out as it moves. On
+a surround device both play in the front left and right (a mono sound
+isn't moved to the centre speaker); a stream of more channels plays them
+where they stand and isn't panned.
 
 **Rate and speed.** A sound at another rate than the output's, or at a speed
 other than 1, is converted as it plays with cubic (Catmull-Rom)
@@ -152,8 +158,17 @@ tests check the length, the pitch and the joins, not how speech and music
 sound through it (WSOLA smears transients a little at the joins, and
 echoes far from 1).
 
-**Clipping.** The mix is clamped to full scale. Many loud voices at once
-will clip; keep effect volumes below 1 when a lot plays together.
+**The limiter.** Voices add up, and where the mix would go past full scale
+(many loud voices at once, surround folded down to stereo) a limiter turns
+every channel down together rather than clipping: to full scale at the
+loudest frame, in a straight line over the millisecond before it (the
+mixer has the whole 256-frame block before it hands it over, so it looks
+that far ahead), and back up over about a tenth of a second. A mix that
+stays within full scale passes exactly as it is. An over in the first
+millisecond of a block after a quiet one comes down at once, and the
+output is clamped to full scale after it all. It still squashes a mix
+that's always too loud: keep effect volumes below 1 when a lot plays
+together.
 
 ## Sound the app decodes
 
@@ -201,10 +216,10 @@ let heard = clock.played().saturating_sub(audio.output_latency());
   and a decoder that waits for room decodes as the sound plays rather
   than ahead of it. `buffered()` is what's written and not yet taken. A
   mono stream pans as a mono sound does (−3 dB each side in the centre);
-  more than two channels are folded down to stereo as a decoded file's
-  are ([Formats](#formats)), taken in WAVE's order (L R C LFE Ls Rs Lb Rb;
-  3.0, quad, 5.0 and 6.1 for those counts). Samples that aren't numbers
-  play as silence.
+  more than two channels are taken in WAVE's order (L R C LFE Ls Rs Lb Rb;
+  3.0, quad, 5.0 and 6.1 for those counts) and play on the device's own
+  where it has them, folded down to stereo where it hasn't
+  ([Channels](#channels)). Samples that aren't numbers play as silence.
 - **The end.** `end()`, or dropping the writer, lets what's written play
   out; then the voice ends. A voice that's stopped (`Voice::stop`,
   `stop_all`) closes its writer: `is_closed()` turns true and `write`
@@ -264,30 +279,80 @@ An M4A's edit list cuts the AAC encoder's priming from the start
 (ADTS has none to say how much). Decoding a format the build can't is an
 `AudioError::Unsupported`, damaged data an `AudioError::Decode`.
 
-**More than two channels** are folded down to stereo (mono and stereo
-play as they are). Each channel goes to the left, the right or both by
-where its speaker stands, as ITU-R BS.775 folds 5.1 down: the front left
-and right as they are, the centre at −3 dB into both, each surround (side
-or back) at −3 dB into its side, the LFE dropped; a single back centre at
-−6 dB into both, the inner fronts and the wides as they are into their
-side, the height channels as the surrounds. The gains are then scaled so
-a side whose channels are all at full scale stays within it, so a 5.1
-frame's left is 0.414 L + 0.293 C + 0.293 Ls, and front-only content
-plays about 7.7 dB quieter than it would on its own. Where the channels
-stand is the decoder's word where it gives one (AAC's layout, from its
-configuration or its program config element), a WAVE file's channel mask
+**More than two channels** keep their places: streamed music (and a
+video's sound, and a stream the app writes) plays each on the device's
+speaker of the same place where it has one, and folds the rest down
+([Channels](#channels)). A `Sound` is mono or stereo, so `Sound::decode`
+folds them down to stereo as it decodes. Where the channels stand is the
+decoder's word where it gives one (AAC's layout, from its configuration
+or its program config element), a WAVE file's channel mask
 (`WAVE_FORMAT_EXTENSIBLE`), else the order the codec puts them in:
 Vorbis's for Vorbis and Opus (L C R, then the surrounds, the LFE last),
 WAVE's for the rest (L R C LFE Ls Rs Lb Rb; 3.0, quad, 5.0 and 6.1 for
-three, four, five and seven channels). Of more than eight channels in no
-layout anyone states, the first two play as the left and the right. The
-mixer and every output are stereo: a device with more speakers gets the
-stereo mix (and whatever upmix its system does), not the channels as
-they were; playing them to surround speakers is not done yet.
+three, four, five and seven channels). Up to eight are kept; more are
+folded into 7.1 as they're decoded (the heights into the ear-level
+speakers below them), and of more than eight in no layout anyone states,
+the first two play as the left and the right.
 
 Decode speed matters for streamed music in debug builds: Vorbis, MP3 and
 FLAC decode many times faster than real time; Opus only a few times faster
 in a release build, so prefer Vorbis for long music.
+
+## Channels
+
+The mixer fills as many channels as the device has, up to eight, where it
+says where they stand and a front left and right are among them: a 5.1
+receiver's six, a 7.1 one's eight. Each output asks its own way:
+
+| Output | Asks | Where it says nothing |
+|---|---|---|
+| Core Audio, macOS | the device's `kAudioDevicePropertyPreferredChannelLayout` (its channel descriptions, a channel bitmap or an MPEG layout tag), in the device's channel order; unused channels after the last known one dropped | stereo |
+| Core Audio, iOS | nothing yet (the `AVAudioSession` route's channels would have to be asked for) | stereo |
+| WASAPI | the mix format's channel mask (`WAVEFORMATEXTENSIBLE`), the stream then opened with it | stereo |
+| ALSA | `snd_pcm_query_chmaps`: the map with the most speakers known; the PCM opened with that many channels must then say it has them (`snd_pcm_get_chmap`), else it's opened again in stereo (a plugin between, `plug` into a stereo `dmix`, would mix them down its own way). Not in a static fullrust build | stereo |
+| AAudio | a stream opened without a channel count (AAudio picks the device's), its count and, from API 32, its channel mask (Android's 5.1 or 7.1 with back surrounds before); the stream is opened with them and must say it has them | stereo |
+| Web Audio | the destination's `maxChannelCount`: 6 or more plays 5.1 (L R C LFE SL SR), 4 or 5 quad, which `stipple.js` has the destination take with the "speakers" interpretation (an older `stipple.js` asks for nothing) | stereo |
+| null, offline | — | stereo |
+
+`AudioOptions::stereo` (or `STIPPLE_AUDIO=stereo` in the environment)
+keeps it to stereo whatever the device says.
+
+On a surround device a stereo sound plays in the front left and right and
+a mono one centred between them, as on a stereo device (nothing is spread
+to the other speakers); a surround stream plays each channel on the
+speaker of its place. A channel whose speaker the device hasn't goes to
+the nearest it has: a side pair into a back pair, or the other way round,
+as it is; a centre at −3 dB into the front left and right; a back centre
+at −3 dB into a back or side pair, else at −6 dB into the fronts; the
+inner fronts and the wides into their front side; a height channel at
+−3 dB into the ear-level speaker below it; a second LFE into the LFE, and
+the LFE, where there's none, dropped. On a stereo device that is ITU-R
+BS.775's fold-down of 5.1: `L + 0.707 C + 0.707 Ls` on the left.
+
+**The fold-down's level.** It isn't scaled down so that a frame of every
+channel at full scale stays within it (which would make it `0.414 L +
+0.293 C + 0.293 Ls`, and a film's front-only sound 7.7 dB quieter than a
+stereo source next to it). That's what the Web Audio specification's
+"speakers" down-mix does (`L + 0.7071 (C + SL)`, clipping left to what
+plays it), and ffmpeg's resampler for float output (it normalizes the
+matrix only where the output or its working format is integer, which
+can't go past full scale); Apple's and Windows' system down-mixes aren't
+documented as a matrix. For an app that mixes its interface's sounds with
+a video's, a film's dialogue in the centre comes out as loud as it would
+from a stereo track, and the [limiter](#the-limiter) takes the rare frame
+where every channel peaks at once. A `Sound::decode`d surround file is
+folded the same way, so its samples can go past ±1 (`to_wav` clamps).
+
+**Changing device.** The channels are the device's as the output opens.
+WASAPI keeps them when the default device changes, and the audio engine
+maps them onto the new one's by their mask (folding down where it has
+fewer); AAudio opens its stream again with them; macOS's output unit
+follows the system's default output, handing it the channels in order,
+so while that is a device without the same speakers the mix is folded
+into its first two channels, a stereo device's left and right (a
+listener on the default output says when). None of this has run on a
+surround device: it compiles for every target, and what each API's
+answer is read into is tested (`src/audio/output/layout.rs`).
 
 ## Platforms
 
@@ -530,11 +595,19 @@ thread as the browser asks for audio.
 `Audio::offline(rate)` and `render` give a mixer with no device, rendered
 on demand: the mixer's tests use it to check mixing, the pan law, group
 volumes, looping, fades, rate conversion, streaming with loop points and
-voices ending, exactly; surround folds down with BS.775's gains (5.1, 7.1,
-3.0, quad, a stated 4.0, Vorbis's order, a WAVE file's channel mask, a
-full-scale frame staying at full scale), through a WAVE file, a stream
-the app writes and ffmpeg's 4.0 AAC (whose stated layout isn't WAVE's
-quad). Streams the app writes are tested the same way:
+voices ending, exactly; surround folds down with BS.775's gains, not
+scaled (5.1, 7.1, 3.0, quad, a stated 4.0, Vorbis's order, a WAVE file's
+channel mask), through a WAVE file, a stream the app writes and ffmpeg's
+4.0 AAC (whose stated layout isn't WAVE's quad). A 5.1 offline mixer (the
+crate's own, as a 5.1 device's) plays a mono and a stereo sound in the
+fronts, 5.1 streams and music on their own channels and 7.1's back pair
+in the sides, exactly; the routes onto quad, 5.1 and 7.1 and what each
+output API's answer is read into (Core Audio's layouts, a Windows mix
+format, ALSA's channel maps, AAudio's count and mask, Web Audio's channel
+count) are checked on their own, and so is the limiter (a mix within full
+scale exactly as it was, an over brought to full scale smoothly and the
+gain back, the channels together). Streams the app writes are tested the
+same way:
 exact playback, back-pressure, the end, starting held, the clock across
 rates and pauses, flushes while playing, while held and before the first
 frame, and no step at a flush or where it ran dry larger than a 440 Hz

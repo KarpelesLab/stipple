@@ -112,13 +112,15 @@ a video with a track this build decodes opens `Audio::shared()` and plays.
 The compressed codecs are the `audio` feature's oxideav decoders
 (`oxideav-aac` 0.2 takes the bare access units MP4 and Matroska carry, its
 configuration from the track's `AudioSpecificConfig`); PCM is read here.
-Mono and stereo play as they are; more channels are folded down to
-stereo, 5.1 and 7.1 as ITU-R BS.775 has it (the centre and the surrounds
-at −3 dB into their side, the LFE dropped, scaled so it doesn't clip), by
-the layout the decoder states (AAC's), else the codec's order: Vorbis's
-for Vorbis and Opus, WAVE's for PCM, FLAC and the rest (see
-[audio.md](audio.md#formats)). The mix is stereo on every output, a
-device with more speakers included. The
+Mono and stereo play as they are. More channels (up to eight) play on
+the device's own where it has them, a 5.1 track on a 5.1 receiver as it
+is, and fold down where it hasn't: on a stereo device as ITU-R BS.775 has
+it (the centre and the surrounds at −3 dB into their side, the LFE
+dropped, not scaled down), by the layout the decoder states (AAC's), else
+the codec's order: Vorbis's for Vorbis and Opus, WAVE's for PCM, FLAC
+and the rest (see [audio.md](audio.md#channels)). A stream's sound (the
+app feeds it, [below](#streams-the-app-feeds)) is folded down to stereo
+as it's decoded. The
 rate and the channels are the decoder's, from the first frame it decodes
 when the track opens, not the container's: HE-AAC comes out at twice its
 core's rate, and HE-AAC v2 in stereo from a mono core, which is all an
@@ -149,10 +151,20 @@ heard, which each output measures as it plays or asks the system for (see
 emulator; none has been checked by ear). So:
 
 - **Pause and resume** hold and release the voice with the picture. A
-  **seek** stops it and starts another at the frame the seek shows (the
-  packet before it decoded, the samples before the frame's time dropped),
-  when playing resumes if it was paused. At **the end** what's left of
-  the sound plays out.
+  **seek** keeps the voice: what it plays fades out at once (5 ms), the
+  track is opened again at the frame the seek shows (the packet before it
+  decoded, the samples before the frame's time dropped) and handed to the
+  thread decoding it, which drops what it had decoded ahead and goes on
+  from there; the voice fades in on the first frame of it, when playing
+  resumes if it was paused. The time heard reads the frame's time at
+  once and moves on as the new sound is heard, so the picture goes on as
+  soon as it is, with no new voice to start up (no first stretch decoded
+  on the player's thread, no thread to start). What the device has queued
+  already is the old place's (the output's latency of it, the mix of
+  every voice), which is heard out: the frame a seek shows stays up that
+  long. A voice that had ended (the sound played out at the end) is
+  started anew. At **the end** what's left of the sound plays out, and
+  the thread waits for a seek until the voice ends.
 - A **loop** keeps its voice. While the video loops, the track is decoded
   pass after pass into the one voice, each pass the video's duration long
   (`Video::duration()`: the track cut there, or padded with silence to it)
@@ -875,13 +887,19 @@ Not yet:
   loopback), on any platform, and Core Audio's and WASAPI's have never
   run at all (AAudio's only on the emulator). What a Bluetooth device
   adds is in it only as far as the system counts it.
-- **A seek without a wait.** A seek stops the voice and starts another,
-  and the picture waits for the new one to be heard: the frame a seek
-  shows stays up for the output's latency longer (about 0.17 s on the
-  Android emulator, whose output is that far behind; a few tens of
-  milliseconds through ALSA). A loop keeps its voice (above).
-- **Surround output.** The mix is stereo: more than two channels are
-  folded down to two, even for a device with more speakers.
+- **A seek without the output's latency.** A seek keeps its voice
+  (above), but what the device has queued of the mix, the output's
+  latency of it, is heard out first, and the frame a seek shows stays up
+  that long (about 0.17 s on the Android emulator; a few tens of
+  milliseconds through ALSA). Dropping it would cut every voice's sound
+  for that long, and needs the stream stopped and started again on most
+  outputs (AAudio flushes only a paused stream, WASAPI resets only a
+  stopped one; ALSA's `snd_pcm_rewind` would also need the other voices
+  mixed again); not done.
+- **Surround, run.** The outputs ask their devices for their channels
+  ([audio.md](audio.md#channels)) and the mixer fills them, but nothing
+  has played on a surround device; iOS stays stereo, and a stream's sound
+  is folded down to stereo as it's decoded.
 - **The stretch, heard.** The playback rate's time-stretch is tested on
   sines (length, pitch, joins); nobody has listened to speech or music
   through it, nor compared it with a browser's.
@@ -1190,8 +1208,16 @@ against how much sound was rendered.
   little shorter, one not started yet waited for, the last heard when the
   picture is far longer.
 - `surround-pcm.mkv` and `surround-flac.mkv` (5.1 alone in Matroska, a
-  440 Hz sine at a different level in each channel) play folded down to
-  stereo with BS.775's gains, the LFE dropped.
+  440 Hz sine at a different level in each channel) keep their six
+  channels where they stand; through a 5.1 mixer each plays on its own,
+  through a stereo one they fold down with BS.775's gains, the LFE
+  dropped.
+- A seek keeps the voice: the sound from the new time heard at once
+  (a 5 ms crossfade, no silence), the time heard reading the new time at
+  once and moving on from it, held and resumed (a seek while paused), at
+  a playback rate (the stretcher started over there, the time moving on
+  at the rate), and in a looping video, whose voice still goes on into
+  its next pass without a gap after it.
 - Muted, the mix is silent and the picture follows all the same; unmuted
   and at half volume the tone's level is the track's and half of it.
 - With its mixer group paused, the picture waits and carries on with it.
@@ -1200,7 +1226,11 @@ against how much sound was rendered.
   it, an AAC track plays and the picture follows it.
 - At playback rate 2 the sound plays twice as fast at its pitch and the
   picture follows it; slowed to 0.5 around a pause it goes on from where it
-  was at half the speed, no frame shown before the sound got to it. What
+  was at half the speed, no frame shown before the sound got to it. (The
+  sound is rendered a little at a time there, as a device takes it: a
+  render that moved the clock more than 60 ms of real time past a frame
+  at once, 30 ms of the clip at 0.5, would have the player drop the frame
+  as late.) What
   the latency holds is counted at the rate it was handed over at, so the
   time heard doesn't jump at a change (`sound::Tempo`); the player's own
   clock moves on at the rate and goes on from where it is at a change

@@ -1505,10 +1505,12 @@ CPU elsewhere, and the CPU is always the fallback.
   `stipple::audio` (PCM in Matroska and MP4; with the `audio` feature AAC
   (#118: AAC-LC, HE-AAC, HE-AAC v2, at the decoder's rate and channels,
   its priming cut; also `play_music`'s M4A and ADTS), Opus, MP3 and FLAC
-  in both and Vorbis in Matroska; more than two channels folded down to
-  stereo), the picture following what the output has played of it, and a
-  loop going on in the same voice without a gap (the track decoded pass
-  after pass, each the video's duration long),
+  in both and Vorbis in Matroska; more than two channels on a surround
+  device's own, folded down to stereo on a stereo one), the picture
+  following what the output has played of it, a seek going on in the same
+  voice (its thread handed the track opened there, what it decoded ahead
+  dropped) and a loop too, without a gap (the track decoded pass after
+  pass, each the video's duration long),
   less the latency the output says (run on Linux: against an offline
   mixer in the tests, and muted through ALSA, whose latency is
   `snd_pcm_delay`'s; the web's in headless Chrome; on the API 34 Android
@@ -3883,8 +3885,12 @@ game needs on top:
   hand-written FFI: CoreAudio (`AudioUnit`) on macOS and iOS, WASAPI on
   Windows, ALSA (`libasound`, loaded at run time) on Linux, AAudio on Android,
   Web Audio on the web.
-  *`stipple::audio::Audio`: stereo `f32` at the device's rate through a render
-  callback; default output unit / RemoteIO, WASAPI shared event-driven (COM
+  *`stipple::audio::Audio`: `f32` at the device's rate through a render
+  callback, of the device's channels where it says it has more than two
+  (macOS's preferred channel layout, WASAPI's mix format mask, ALSA's
+  channel maps, AAudio's count and mask, Web Audio's `maxChannelCount`;
+  `AudioOptions::stereo` keeps two), stereo otherwise; default output
+  unit / RemoteIO, WASAPI shared event-driven (COM
   vtables by hand, reopens on device loss), ALSA `default` via
   `libasound.so.2` and AAudio `libaaudio.so` loaded through `dlsym` (reopens on
   disconnect), a `ScriptProcessorNode` in `stipple.js` pulling an exported
@@ -3902,9 +3908,11 @@ game needs on top:
   volumes and pauses, `pause_all`. Commands reach the audio thread through a
   `try_lock`ed queue; gains ramp per 256 frames. WAV built in; Ogg Vorbis,
   MP3, FLAC and Opus behind the `audio` feature. More than two channels
-  fold down to stereo as ITU-R BS.775 has it, by the layout the decoder
-  states, a WAVE file's channel mask or the codec's order (the outputs
-  stay stereo). `Audio::offline` renders
+  stand where the decoder, a WAVE file's channel mask or the codec's order
+  says, and play on the device's own (folded into the nearest where it
+  lacks one), folded down to stereo on a stereo device as ITU-R BS.775
+  has it, not scaled down; a limiter turns down what would go past full
+  scale. `Audio::offline` renders
   without a device; unit-tested exactly. A tempo (`PlayParams::tempo`,
   `Voice::set_tempo`, 0.25 to 4) plays any voice faster or slower at its
   pitch: a WSOLA time-stretch in the voice, a stream's clock counting the
