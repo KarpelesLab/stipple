@@ -6,11 +6,21 @@
 //! offline toolchain or precompiled library), the same premultiplied blending,
 //! stencil-and-cover paths at 4×4 supersampling into a scratch target, layers
 //! in pooled offscreen targets, scissor and stencil clips. Every target is a
-//! `BGRA8Unorm` color texture with a `Stencil8` one beside it.
+//! `BGRA8Unorm` color texture with a `Stencil8` one beside it, but an
+//! extended-range frame's (below).
 //!
 //! Colors are blended as the software renderer blends them, on the encoded
 //! sRGB values, and the window's layer is tagged sRGB so the window server
 //! matches them to the display as it does the CPU frames.
+//!
+//! A window that asked for HDR output, on a display that shows light past
+//! SDR white ([`Output`]), draws into `RGBA16Float` targets instead, its
+//! layer tagged extended sRGB and wanting extended dynamic range (EDR):
+//! the colors are the same encoded sRGB values, blended the same way, and
+//! only a PQ or HLG picture's highlights go past 1, tone mapped to the
+//! display's headroom (`quad_yuv_fs`), the sRGB transfer carried on past 1
+//! as extended sRGB has it. The frame is then copied into the drawable as
+//! an SDR one is, the same format on both sides.
 //!
 //! A frame is one command buffer; each change of target (a layer pushed or
 //! popped, a path's scratch pass) is a new render pass. Vertices go into
@@ -33,8 +43,8 @@ use super::atlas::{AtlasPage, Upload};
 use super::batch::{self, Cmd, TexRef};
 use super::canvas::rekey;
 use super::ops::{
-    BLEND_MODES, Clip, Factor, NO_ROUNDS, Op, Plan, ROUND_CLIPS, Resample, RoundSet, blend_factors,
-    blend_index,
+    BLEND_MODES, Clip, Factor, NO_ROUNDS, Op, Output, Plan, ROUND_CLIPS, Resample, RoundSet,
+    blend_factors, blend_index,
 };
 use super::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::geometry::{PhysicalSize, ScaleFactor};
@@ -67,6 +77,7 @@ unsafe extern "C" {}
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     static kCGColorSpaceSRGB: *const c_void;
+    static kCGColorSpaceExtendedSRGB: *const c_void;
     fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
     fn CGColorSpaceRelease(space: *mut c_void);
 }
@@ -98,6 +109,8 @@ mod external;
 const PIXEL_R8: u64 = 10;
 const PIXEL_RGBA8: u64 = 70;
 const PIXEL_BGRA8: u64 = 80;
+/// `MTLPixelFormatRGBA16Float`: an extended-range frame's targets.
+const PIXEL_RGBA16F: u64 = 115;
 const PIXEL_STENCIL8: u64 = 253;
 const USAGE_SHADER_READ: u64 = 1;
 const USAGE_RENDER_TARGET: u64 = 4;
@@ -309,6 +322,8 @@ struct Target {
     stencil: Id,
     w: i32,
     h: i32,
+    /// The color texture's pixel format.
+    format: u64,
 }
 
 impl Target {
@@ -327,6 +342,7 @@ impl Target {
                 stencil,
                 w,
                 h,
+                format,
             })
         }
     }
@@ -447,6 +463,33 @@ struct Level {
 /// never does pays nothing for them.
 type Blended = [Id; BLEND_MODES.len()];
 
+/// What a frame and its layers' color targets hold: 8-bit sRGB values
+/// (`BGRA8Unorm`), or half floats holding them with the sRGB encoding
+/// carried on past 1 (`RGBA16Float`, an extended-range frame's). The
+/// pipelines that draw colors are made for each, the extended ones the
+/// first time a frame wants them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Sdr,
+    Extended,
+}
+
+/// How many [`Format`]s.
+const FORMATS: usize = 2;
+
+impl Format {
+    fn pixel(self) -> u64 {
+        match self {
+            Format::Sdr => PIXEL_BGRA8,
+            Format::Extended => PIXEL_RGBA16F,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Which [`Blended`] pipeline.
 #[derive(Clone, Copy)]
 enum Pipe {
@@ -466,6 +509,8 @@ struct Functions {
     resolve_fs: Id,
     /// Null without the NV12 shader.
     quad_yuv_fs: Id,
+    /// The clip polygons' (stencil only).
+    flat_fs: Id,
 }
 
 impl Level {
@@ -493,6 +538,11 @@ struct Frame {
     stencil: Id,
     w: i32,
     h: i32,
+    /// What its targets hold (the frame's and its layers').
+    format: Format,
+    /// How many times SDR white the display shows, on an extended-range
+    /// frame (1 on an SDR one): what PQ and HLG pictures are tone mapped to.
+    headroom: f32,
     /// The frame target's stencil is yet to be cleared (by its first pass).
     fresh: bool,
     /// The vertex buffer being filled.
@@ -526,18 +576,24 @@ pub(crate) struct MetalExecutor {
     device: Id,
     queue: Id,
     srgb: *mut c_void,
-    /// Batched quads: boxes only, and boxes with textured quads.
-    quad_boxes: Blended,
-    quads: Blended,
+    /// Extended sRGB, an extended-range frame's layer's color space.
+    extended_srgb: *mut c_void,
+    /// Batched quads: boxes only, and boxes with textured quads; each for
+    /// every [`Format`].
+    quad_boxes: [Blended; FORMATS],
+    quads: [Blended; FORMATS],
     /// Textured quads sampling NV12 (an external image's two planes);
     /// null without the shader.
-    quads_yuv: Blended,
+    quads_yuv: [Blended; FORMATS],
     /// External images bound as textures (`external`).
     externals: external::Imports,
-    resolve: Blended,
+    resolve: [Blended; FORMATS],
     fns: Functions,
     /// Stencil-only on the frame and layers (clip polygons).
-    clip: Id,
+    clip: [Id; FORMATS],
+    /// The extended-range pipelines failed to be made: such frames are
+    /// drawn SDR.
+    no_extended: bool,
     /// Stencil-only and cover on the scratch target (paths).
     wind: Id,
     cover: Id,
@@ -588,10 +644,13 @@ impl Drop for MetalExecutor {
                 release(t.tex);
             }
             self.externals.clear();
-            for pipes in [self.quad_boxes, self.quads, self.quads_yuv, self.resolve] {
-                for obj in pipes {
+            for sets in [self.quad_boxes, self.quads, self.quads_yuv, self.resolve] {
+                for obj in sets.into_iter().flatten() {
                     release(obj);
                 }
+            }
+            for obj in self.clip {
+                release(obj);
             }
             for obj in [
                 self.fns.vs,
@@ -600,8 +659,8 @@ impl Drop for MetalExecutor {
                 self.fns.quad_fs,
                 self.fns.resolve_fs,
                 self.fns.quad_yuv_fs,
+                self.fns.flat_fs,
                 self.last,
-                self.clip,
                 self.wind,
                 self.cover,
                 self.ds_test,
@@ -616,8 +675,10 @@ impl Drop for MetalExecutor {
             ] {
                 release(obj);
             }
-            if !self.srgb.is_null() {
-                CGColorSpaceRelease(self.srgb);
+            for space in [self.srgb, self.extended_srgb] {
+                if !space.is_null() {
+                    CGColorSpaceRelease(space);
+                }
             }
         }
     }
@@ -650,11 +711,12 @@ impl MetalExecutor {
                 device,
                 queue,
                 srgb: CGColorSpaceCreateWithName(kCGColorSpaceSRGB),
-                quad_boxes: [std::ptr::null_mut(); 4],
-                quads: [std::ptr::null_mut(); 4],
-                quads_yuv: [std::ptr::null_mut(); 4],
+                extended_srgb: std::ptr::null_mut(),
+                quad_boxes: [[std::ptr::null_mut(); 4]; FORMATS],
+                quads: [[std::ptr::null_mut(); 4]; FORMATS],
+                quads_yuv: [[std::ptr::null_mut(); 4]; FORMATS],
                 externals: external::Imports::default(),
-                resolve: [std::ptr::null_mut(); 4],
+                resolve: [[std::ptr::null_mut(); 4]; FORMATS],
                 fns: Functions {
                     vs: std::ptr::null_mut(),
                     quad_vs: std::ptr::null_mut(),
@@ -662,8 +724,10 @@ impl MetalExecutor {
                     quad_fs: std::ptr::null_mut(),
                     resolve_fs: std::ptr::null_mut(),
                     quad_yuv_fs: std::ptr::null_mut(),
+                    flat_fs: std::ptr::null_mut(),
                 },
-                clip: std::ptr::null_mut(),
+                clip: [std::ptr::null_mut(); FORMATS],
+                no_extended: false,
                 wind: std::ptr::null_mut(),
                 cover: std::ptr::null_mut(),
                 ds_test: std::ptr::null_mut(),
@@ -723,16 +787,18 @@ impl MetalExecutor {
                 // Source-over's states; the other modes' when first drawn
                 // with (`MetalExecutor::pipe`).
                 let over = Some(BlendMode::Normal);
-                me.quad_boxes[0] = pipeline(dev, quad_vs, quadbox_fs, PIXEL_BGRA8, over, true)?;
-                me.quads[0] = pipeline(dev, quad_vs, quad_fs, PIXEL_BGRA8, over, true)?;
-                me.quads_yuv[0] = if quad_yuv_fs.is_null() {
+                let sdr = Format::Sdr.index();
+                me.quad_boxes[sdr][0] =
+                    pipeline(dev, quad_vs, quadbox_fs, PIXEL_BGRA8, over, true)?;
+                me.quads[sdr][0] = pipeline(dev, quad_vs, quad_fs, PIXEL_BGRA8, over, true)?;
+                me.quads_yuv[sdr][0] = if quad_yuv_fs.is_null() {
                     std::ptr::null_mut()
                 } else {
                     pipeline(dev, quad_vs, quad_yuv_fs, PIXEL_BGRA8, over, true)
                         .unwrap_or(std::ptr::null_mut())
                 };
-                me.resolve[0] = pipeline(dev, vs, resolve_fs, PIXEL_BGRA8, over, true)?;
-                me.clip = pipeline(dev, vs, flat_fs, PIXEL_BGRA8, None, false)?;
+                me.resolve[sdr][0] = pipeline(dev, vs, resolve_fs, PIXEL_BGRA8, over, true)?;
+                me.clip[sdr] = pipeline(dev, vs, flat_fs, PIXEL_BGRA8, None, false)?;
                 me.wind = pipeline(dev, vs, flat_fs, PIXEL_R8, None, false)?;
                 me.cover = pipeline(dev, vs, flat_fs, PIXEL_R8, None, true)?;
                 let always = |op| (COMPARE_ALWAYS, op);
@@ -761,7 +827,7 @@ impl MetalExecutor {
                 Ok(())
             })();
             // The blended pipelines' functions are kept (released when the
-            // executor is dropped).
+            // executor is dropped), and the clips' for the extended range's.
             me.fns = Functions {
                 vs,
                 quad_vs,
@@ -769,10 +835,9 @@ impl MetalExecutor {
                 quad_fs,
                 resolve_fs,
                 quad_yuv_fs,
+                flat_fs,
             };
-            for f in [flat_fs, lib] {
-                release(f);
-            }
+            release(lib);
             built?;
             Ok(me)
         }
@@ -1252,26 +1317,85 @@ impl MetalExecutor {
         [2.0 / w as f32, -2.0 / h as f32, -1.0, 1.0]
     }
 
-    /// The state of the blended pipeline `which` for the blend mode `mode`,
-    /// made now if this is the first draw with the mode. Should it not be
-    /// made, source-over's stands in for it from then on.
-    unsafe fn pipe(&mut self, which: Pipe, mode: BlendMode) -> Id {
+    /// The state of the blended pipeline `which` for the blend mode `mode`
+    /// drawing into `format`, made now if this is the first draw with the
+    /// mode. Should it not be made, source-over's stands in for it from then
+    /// on.
+    unsafe fn pipe(&mut self, which: Pipe, mode: BlendMode, format: Format) -> Id {
         unsafe {
             let fns = &self.fns;
-            let (pipes, vs, fs) = match which {
+            let (sets, vs, fs) = match which {
                 Pipe::QuadBoxes => (&mut self.quad_boxes, fns.quad_vs, fns.quadbox_fs),
                 Pipe::Quads => (&mut self.quads, fns.quad_vs, fns.quad_fs),
                 Pipe::QuadsYuv => (&mut self.quads_yuv, fns.quad_vs, fns.quad_yuv_fs),
                 Pipe::Resolve => (&mut self.resolve, fns.vs, fns.resolve_fs),
             };
+            let pipes = &mut sets[format.index()];
             let i = blend_index(mode);
             if pipes[i].is_null() && !pipes[0].is_null() {
-                pipes[i] = match pipeline(self.device, vs, fs, PIXEL_BGRA8, Some(mode), true) {
+                pipes[i] = match pipeline(self.device, vs, fs, format.pixel(), Some(mode), true) {
                     Ok(state) => state,
                     Err(_) => send!(Id; pipes[0], c"retain"),
                 };
             }
             pipes[i]
+        }
+    }
+
+    /// Whether frames can be drawn extended-range: the pipelines that draw
+    /// colors into `RGBA16Float` targets (source-over's; the other modes'
+    /// when first drawn with) and the extended sRGB color space, made the
+    /// first time a frame asks. Should any not be made, such frames are
+    /// drawn SDR from then on.
+    unsafe fn extended_ready(&mut self) -> bool {
+        let x = Format::Extended.index();
+        if !self.quads[x][0].is_null() {
+            return true;
+        }
+        if self.no_extended {
+            return false;
+        }
+        unsafe {
+            let (fns, over) = (&self.fns, Some(BlendMode::Normal));
+            // Boxes, quads, resolves, clips, and the YUV shader's where SDR
+            // frames have one.
+            let wanted = [
+                (fns.quad_vs, fns.quadbox_fs, over, true),
+                (fns.quad_vs, fns.quad_fs, over, true),
+                (fns.vs, fns.resolve_fs, over, true),
+                (fns.vs, fns.flat_fs, None, false),
+                (fns.quad_vs, fns.quad_yuv_fs, over, true),
+            ];
+            let count = if self.has_yuv() { 5 } else { 4 };
+            let mut made = [std::ptr::null_mut(); 5];
+            let mut all = true;
+            for (i, (vs, fs, blend, write)) in wanted.into_iter().take(count).enumerate() {
+                match pipeline(self.device, vs, fs, PIXEL_RGBA16F, blend, write) {
+                    Ok(state) => made[i] = state,
+                    Err(_) => {
+                        all = false;
+                        break;
+                    }
+                }
+            }
+            let space = if all {
+                CGColorSpaceCreateWithName(kCGColorSpaceExtendedSRGB)
+            } else {
+                std::ptr::null_mut()
+            };
+            if space.is_null() {
+                made.into_iter().for_each(|o| release(o));
+                self.no_extended = true;
+                return false;
+            }
+            let [boxes, quads, resolve, clip, yuv] = made;
+            self.quad_boxes[x][0] = boxes;
+            self.quads[x][0] = quads;
+            self.resolve[x][0] = resolve;
+            self.clip[x] = clip;
+            self.quads_yuv[x][0] = yuv;
+            self.extended_srgb = space;
+            true
         }
     }
 
@@ -1297,7 +1421,7 @@ impl MetalExecutor {
                 (Some(_), None) => Pipe::Quads,
                 _ => Pipe::QuadBoxes,
             };
-            let pipe = self.pipe(pipe, level.blend);
+            let pipe = self.pipe(pipe, level.blend, f.format);
             if count == 0 || !self.bind(f, level, pipe, self.ds_test, level.depth) {
                 return Ok(());
             }
@@ -1310,6 +1434,7 @@ impl MetalExecutor {
                 if let Some((uv, v, convert)) = chroma {
                     send!((); f.enc, c"setFragmentTexture:atIndex:", uv; Id, 1usize; usize);
                     send!((); f.enc, c"setFragmentTexture:atIndex:", v; Id, 2usize; usize);
+                    let convert = convert.at(f.headroom);
                     Self::uniforms(f, &external::yuv_uniforms(nearest, convert));
                 } else {
                     let flag: f32 = if nearest { 1.0 } else { 0.0 };
@@ -1415,7 +1540,7 @@ impl MetalExecutor {
             self.draw(f, 6);
 
             // Resolve into the level.
-            let resolve = self.pipe(Pipe::Resolve, level.blend);
+            let resolve = self.pipe(Pipe::Resolve, level.blend, f.format);
             if !self.bind(f, level, resolve, self.ds_test, level.depth) {
                 return Ok(());
             }
@@ -1469,7 +1594,7 @@ impl MetalExecutor {
                 blend: BlendMode::Normal,
                 rounds: NO_ROUNDS,
             };
-            if !self.bind(f, &full, self.clip, ds, from) {
+            if !self.bind(f, &full, self.clip[f.format.index()], ds, from) {
                 return Ok(());
             }
             let fans = fan_triangles(std::iter::once(pts));
@@ -1506,16 +1631,20 @@ impl MetalExecutor {
     unsafe fn encode(&mut self, f: &mut Frame, plan: &Plan) -> Result<(), GpuError> {
         unsafe {
             let (w, h) = (f.w, f.h);
-            if self.layers.first().is_some_and(|l| l.w != w || l.h != h) {
+            let format = f.format.pixel();
+            if self
+                .layers
+                .first()
+                .is_some_and(|l| l.w != w || l.h != h || l.format != format)
+            {
                 self.layers.clear();
             }
             self.uploads = 0;
             self.draws = 0;
-            self.externals
-                .begin(self.count, !self.quads_yuv[0].is_null());
+            self.externals.begin(self.count, self.has_yuv());
             self.sync_atlas(f, &plan.atlas)?;
             self.update_textures(f, plan);
-            if !self.quads_yuv[0].is_null() {
+            if self.has_yuv() {
                 self.sync_yuvs(f, plan);
             }
             let mut levels = vec![Level {
@@ -1558,13 +1687,11 @@ impl MetalExecutor {
                                 // No YUV shader: the picture converted on
                                 // the CPU (past the size limit it's left
                                 // out).
-                                None if self.quads_yuv[0].is_null() => {
-                                    self.texture(&image.to_pixmap())
-                                }
+                                None if !self.has_yuv() => self.texture(&image.to_pixmap()),
                                 None => None,
                             },
                             Some(TexRef::External(image)) => {
-                                let yuv = !self.quads_yuv[0].is_null();
+                                let yuv = self.has_yuv();
                                 match self.externals.get(self.device, image, self.count, yuv) {
                                     Some((t, uv)) => {
                                         chroma = uv.map(|(uv, color)| (uv, uv, color));
@@ -1641,8 +1768,7 @@ impl MetalExecutor {
                     Op::PushLayer { .. } | Op::PushResampled(_) => {
                         let index = levels.iter().filter(|l| l.layer.is_some()).count();
                         if self.layers.len() <= index {
-                            self.layers
-                                .push(Target::new(self.device, w, h, PIXEL_BGRA8)?);
+                            self.layers.push(Target::new(self.device, w, h, format)?);
                         }
                         let (opacity, resample) = match op {
                             Op::PushResampled(r) => (1.0, Some(*r)),
@@ -1685,8 +1811,16 @@ impl MetalExecutor {
         }
     }
 
-    /// A new frame drawing into `color`/`stencil`, `w`×`h`.
-    unsafe fn frame(&self, color: Id, stencil: Id, w: i32, h: i32) -> Result<Frame, GpuError> {
+    /// A new frame drawing into `color`/`stencil`, `w`×`h`, holding `format`
+    /// (SDR, or extended-range at `output`'s headroom).
+    unsafe fn frame(
+        &self,
+        (color, stencil): (Id, Id),
+        w: i32,
+        h: i32,
+        format: Format,
+        output: Output,
+    ) -> Result<Frame, GpuError> {
         unsafe {
             let cmd = send!(Id; self.queue, c"commandBuffer");
             if cmd.is_null() {
@@ -1700,6 +1834,11 @@ impl MetalExecutor {
                 stencil,
                 w,
                 h,
+                format,
+                headroom: match format {
+                    Format::Sdr => 1.0,
+                    Format::Extended => output.headroom,
+                },
                 fresh: true,
                 buf: std::ptr::null_mut(),
                 ptr: std::ptr::null_mut(),
@@ -1727,8 +1866,8 @@ impl MetalExecutor {
             let (w, h) = Self::check_size(plan)?;
             // The target no longer holds a window's frame.
             self.kept.forget();
-            let (color, stencil) = self.frame_target(w, h)?;
-            let mut f = self.frame(color, stencil, w, h)?;
+            let (color, stencil) = self.frame_target(w, h, Format::Sdr)?;
+            let mut f = self.frame((color, stencil), w, h, Format::Sdr, Output::SDR)?;
             let encoded = self.encode(&mut f, plan);
             self.finish_frame(encoded)?;
             let len = w as usize * h as usize * 4;
@@ -1772,17 +1911,33 @@ impl MetalExecutor {
         }
     }
 
-    /// The frame target, made `w`×`h` (a new one keeps no frame).
-    unsafe fn frame_target(&mut self, w: i32, h: i32) -> Result<(Id, Id), GpuError> {
+    /// The frame target, made `w`×`h` and holding `format` (a new one
+    /// keeps no frame).
+    unsafe fn frame_target(
+        &mut self,
+        w: i32,
+        h: i32,
+        format: Format,
+    ) -> Result<(Id, Id), GpuError> {
         unsafe {
-            if self.frame.as_ref().is_none_or(|t| t.w != w || t.h != h) {
+            let pixel = format.pixel();
+            if self
+                .frame
+                .as_ref()
+                .is_none_or(|t| t.w != w || t.h != h || t.format != pixel)
+            {
                 self.kept.forget();
                 self.frame = None;
-                self.frame = Some(Target::new(self.device, w, h, PIXEL_BGRA8)?);
+                self.frame = Some(Target::new(self.device, w, h, pixel)?);
             }
             let t = self.frame.as_ref().unwrap();
             Ok((t.color, t.stencil))
         }
+    }
+
+    /// Whether YUV pictures are converted by the GPU (the shader compiled).
+    fn has_yuv(&self) -> bool {
+        !self.quads_yuv[Format::Sdr.index()][0].is_null()
     }
 
     /// End a frame's bookkeeping, whether `encoded` or not.
@@ -1790,6 +1945,17 @@ impl MetalExecutor {
         self.sweep_textures();
         self.count += 1;
         encoded
+    }
+}
+
+/// Whether `layer` (a `CAMetalLayer`) wants extended dynamic range: false
+/// where it has no such property.
+unsafe fn wants_edr(layer: Id) -> bool {
+    use crate::platform::native::objc::Bool;
+    unsafe {
+        let get = sel(c"wantsExtendedDynamicRangeContent");
+        send!(Bool; layer, c"respondsToSelector:", get; Sel).is_yes()
+            && send!(Bool; layer, c"wantsExtendedDynamicRangeContent").is_yes()
     }
 }
 
@@ -1972,6 +2138,28 @@ impl Executor for MetalExecutor {
 }
 
 impl MetalExecutor {
+    /// Have `layer` show `format`'s frames: 8-bit sRGB, as the CPU's frames
+    /// are; or half floats in extended sRGB, its content wanting extended
+    /// dynamic range (macOS 10.11, iOS 16: elsewhere the layer shows them
+    /// within SDR white).
+    unsafe fn show_as(&self, layer: Id, format: Format) {
+        unsafe {
+            send!((); layer, c"setPixelFormat:", format.pixel(); u64);
+            let (space, edr) = match format {
+                Format::Sdr => (self.srgb, false),
+                Format::Extended => (self.extended_srgb, true),
+            };
+            send!((); layer, c"setColorspace:", space; *mut c_void);
+            let set = sel(c"setWantsExtendedDynamicRangeContent:");
+            let can = send!(crate::platform::native::objc::Bool; layer,
+                c"respondsToSelector:", set; Sel);
+            // An SDR layer that never wanted it is left as it was made.
+            if can.is_yes() && (edr || wants_edr(layer)) {
+                send!((); layer, c"setWantsExtendedDynamicRangeContent:", edr; bool);
+            }
+        }
+    }
+
     unsafe fn present_to(
         &mut self,
         plan: &mut Plan,
@@ -1990,12 +2178,20 @@ impl MetalExecutor {
                 self.last = std::ptr::null_mut();
             }
             let (w, h) = Self::check_size(plan)?;
-            if send!(Id; layer, c"device") != self.device {
+            // An extended-range frame where the window asked and Metal can.
+            let format = if plan.output.extended && self.extended_ready() {
+                Format::Extended
+            } else {
+                Format::Sdr
+            };
+            let fresh = send!(Id; layer, c"device") != self.device;
+            if fresh {
                 send!((); layer, c"setDevice:", self.device; Id);
-                send!((); layer, c"setPixelFormat:", PIXEL_BGRA8; u64);
                 // The frame is copied in from the kept target.
                 send!((); layer, c"setFramebufferOnly:", false; bool);
-                send!((); layer, c"setColorspace:", self.srgb; *mut c_void);
+            }
+            if fresh || send!(u64; layer, c"pixelFormat") != format.pixel() {
+                self.show_as(layer, format);
             }
             let size = CgSize {
                 w: w as f64,
@@ -2018,9 +2214,9 @@ impl MetalExecutor {
             // Into the kept target (only what changed, when it holds this
             // window's last frame), then all of it into the drawable.
             let key = layer as usize;
-            let (frame, stencil) = self.frame_target(w, h)?;
+            let (frame, stencil) = self.frame_target(w, h, format)?;
             self.kept.limit(key, plan, dirty);
-            let mut f = self.frame(frame, stencil, w, h)?;
+            let mut f = self.frame((frame, stencil), w, h, format, plan.output)?;
             let encoded = self.encode(&mut f, plan);
             if encoded.is_err() {
                 self.kept.forget();
@@ -2063,11 +2259,13 @@ mod tests {
     use crate::gpu::ops::{RasterCache, plan};
     use crate::render::{Scene, SoftwareRenderer};
 
-    /// The kept frame target's pixels, premultiplied BGRA.
+    /// The kept frame target's pixels, premultiplied BGRA (an
+    /// extended-range one's RGBA half floats, little-endian).
     unsafe fn kept_pixels(me: &MetalExecutor) -> Vec<u8> {
         unsafe {
             let t = me.frame.as_ref().unwrap();
-            let len = t.w as usize * t.h as usize * 4;
+            let bpp = if t.format == PIXEL_RGBA16F { 8 } else { 4 };
+            let len = t.w as usize * t.h as usize * bpp;
             let buf = send!(Id; me.device, c"newBufferWithLength:options:", len; usize, 0u64; u64);
             let cmd = send!(Id; me.queue, c"commandBuffer");
             let blit = send!(Id; cmd, c"blitCommandEncoder");
@@ -2080,7 +2278,7 @@ mod tests {
             send!((); blit,
                 c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
                 t.color; Id, 0usize; usize, 0usize; usize, origin; Size3, size; Size3,
-                buf; Id, 0usize; usize, t.w as usize * 4; usize, len; usize);
+                buf; Id, 0usize; usize, t.w as usize * bpp; usize, len; usize);
             send!((); blit, c"endEncoding");
             send!((); cmd, c"commit");
             send!((); cmd, c"waitUntilCompleted");
@@ -2089,6 +2287,127 @@ mod tests {
             release(buf);
             out
         }
+    }
+
+    /// The value of half float `bits`.
+    fn half(bits: u16) -> f32 {
+        let (exp, frac) = ((bits >> 10) & 0x1f, f32::from(bits & 0x3ff));
+        let v = match exp {
+            0 => frac * 2f32.powi(-24),
+            31 => f32::INFINITY,
+            e => (1.0 + frac / 1024.0) * 2f32.powi(i32::from(e) - 15),
+        };
+        if bits >> 15 == 1 { -v } else { v }
+    }
+
+    /// An 8×8 PQ picture in BT.2020 (limited range) whose every sample is
+    /// a little past PQ's nominal 1000 cd/m² peak: its tone curve's peak.
+    fn peak_picture() -> Arc<YuvImage> {
+        use crate::render::YuvFormat;
+        use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
+        let samples = |code: u16, n| -> Vec<u8> {
+            std::iter::repeat_n(code.to_le_bytes(), n)
+                .flatten()
+                .collect()
+        };
+        let planes = vec![
+            (samples(723, 64), 16),
+            (samples(512, 16), 8),
+            (samples(512, 16), 8),
+        ];
+        let size = PhysicalSize::new(8, 8);
+        let image = YuvImage::from_planes(YuvFormat::I010, size, planes).unwrap();
+        Arc::new(
+            image
+                .color_space(YuvColorSpace::Bt2020Limited)
+                .transfer(YuvTransfer::Pq)
+                .primaries(YuvPrimaries::Bt2020),
+        )
+    }
+
+    /// A window that asked for HDR output, on a display with headroom,
+    /// presents into a half-float layer in extended sRGB that wants EDR:
+    /// a PQ picture's peak comes out at the headroom (its sRGB encoding,
+    /// past 1), while the app's white and the background are what they are
+    /// in an SDR frame. The next SDR frame puts the layer back as it was
+    /// made, 8-bit sRGB, the picture's peak white.
+    #[test]
+    fn an_extended_frame_shows_a_pq_peak_at_the_headroom() {
+        use crate::geometry::{Rect, Size};
+        use crate::platform::external::hdr::srgb_encode;
+        use crate::render::Color;
+        let Ok(mut me) = MetalExecutor::new() else {
+            eprintln!("skipping: no Metal device");
+            return;
+        };
+        if !me.has_yuv() {
+            eprintln!("skipping: no YUV shader");
+            return;
+        }
+        pooled(|| {
+            let layer = unsafe { send!(Id; class(c"CAMetalLayer"), c"new") };
+            assert!(!layer.is_null());
+            let gl = GpuLayer::Metal(layer);
+            let bg = Color::rgb(0x20, 0x40, 0x60);
+            let size = PhysicalSize::new(64, 48);
+            let mut scene = Scene::new(Size::new(64.0, 48.0));
+            let white = Color::rgb(255, 255, 255);
+            scene.fill_rect(Rect::from_xywh(40.0, 8.0, 16.0, 16.0), white);
+            scene.draw_yuv_image(Rect::from_xywh(4.0, 4.0, 32.0, 32.0), &peak_picture());
+            let mut rasters = RasterCache::default();
+            let one = ScaleFactor::new(1.0);
+
+            let mut a = plan(&scene, bg, size, &mut rasters);
+            a.output = Output {
+                extended: true,
+                headroom: 4.0,
+            };
+            me.present(&mut a, &gl, one, None)
+                .expect("an extended frame");
+            unsafe {
+                send!((); me.last, c"waitUntilCompleted");
+                assert_eq!(send!(u64; layer, c"pixelFormat"), PIXEL_RGBA16F);
+                assert_eq!(send!(*mut c_void; layer, c"colorspace"), me.extended_srgb);
+                assert!(wants_edr(layer) || cfg!(target_os = "ios"));
+            }
+            let px = unsafe { kept_pixels(&me) };
+            let at = |x: usize, y: usize| -> [f32; 4] {
+                let i = (y * 64 + x) * 8;
+                std::array::from_fn(|c| {
+                    half(u16::from_le_bytes([px[i + 2 * c], px[i + 2 * c + 1]]))
+                })
+            };
+            let peak = at(20, 20);
+            let want = srgb_encode(4.0);
+            assert!(want > 1.8, "{want}");
+            for c in &peak[..3] {
+                assert!((c - want).abs() < 0.01, "the peak at 4: {peak:?}, {want}");
+            }
+            assert_eq!(peak[3], 1.0);
+            assert_eq!(at(48, 16), [1.0; 4], "the app's white is SDR white");
+            let back = at(60, 44);
+            for (c, v) in back.iter().zip([0x20u8, 0x40, 0x60, 0xff]) {
+                assert!((c - f32::from(v) / 255.0).abs() < 1e-3, "{back:?}");
+            }
+
+            // An SDR frame to the same layer: as it was made.
+            let mut b = plan(&scene, bg, size, &mut rasters);
+            me.present(&mut b, &gl, one, None).expect("an SDR frame");
+            unsafe {
+                send!((); me.last, c"waitUntilCompleted");
+                assert_eq!(send!(u64; layer, c"pixelFormat"), PIXEL_BGRA8);
+                assert_eq!(send!(*mut c_void; layer, c"colorspace"), me.srgb);
+                assert!(!wants_edr(layer));
+            }
+            let px = unsafe { kept_pixels(&me) };
+            let i = (20 * 64 + 20) * 4;
+            assert!(
+                px[i..i + 4].iter().all(|&c| c >= 254),
+                "{:?}",
+                &px[i..i + 4]
+            );
+            unsafe { release(layer) };
+        });
     }
 
     /// Presenting to a layer (one not on screen): a frame whole, then the
