@@ -671,7 +671,9 @@ bits as they go up, as every executor did before.
 A PQ or HLG picture, or one in BT.2020's primaries, then goes through the
 shader's `to_sdr` (`toSdr` in GLSL): linear light, BT.2390's EETF on the
 brightest channel from the picture's peak down to SDR white (203 cd/m²),
-BT.2020's primaries to BT.709's, clipped, sRGB-encoded; the steps and
+or on an extended-range target to the display's headroom (see
+[HDR output](#hdr-output)), BT.2020's primaries to BT.709's, clipped,
+sRGB-encoded; the steps and
 their constants are `src/platform/external/yuv/hdr.rs`'s, which the
 software renderer follows through tables, and a test checks every shader
 source carries the same constants ([video.md](video.md#hdr) has the steps).
@@ -685,8 +687,14 @@ does); beside `nearest` in Metal's and Direct3D 11's uniforms, a
 push constants are full, in the places the matrix needs no float of its
 own: the two that always hold a zero (red's weight of Cb, blue's of Cr)
 and blue's weight of Y, which is always red's (the three rows weigh Y
-alike; the shader takes red's for both). All 0, an SDR BT.709 picture,
-skips it: drawn exactly as before. The software renderer keeps the EETF
+alike; the shader takes red's for both). A fourth float is the target's
+headroom (`YuvConvert::headroom`): 1, SDR white, on every target but an
+extended-range one, where the EETF's target peak is `PQ⁻¹(headroom)`
+instead of SDR white's constant and PQ and HLG light is clipped at the
+headroom instead of 1. It rides beside the others on Metal and Direct3D
+11 (a `float4` of its own), in `u_hdr.w` on GLES, and in green's weight
+of Y (red's too) on Vulkan and the web. All 0 but the headroom, an SDR
+BT.709 picture, skips it: drawn exactly as before. The software renderer keeps the EETF
 sampled for each of the last few peaks it drew. External NV12 and P010
 images (an `IOSurface`, a `dma-buf`, a DXGI texture) carry a transfer,
 primaries and peak too (`ExternalImage::transfer`, `primaries`,
@@ -768,6 +776,29 @@ all. Frames are paced by the display link as before, and the layer is
 display-synced (`displaySyncEnabled`, macOS); `nextDrawable` blocks when
 three frames are in flight. See [Frame pacing](#frame-pacing).
 
+### HDR output
+
+A window that asked for HDR output (`App::hdr`, `WindowAttributes::hdr`),
+on a display whose EDR headroom is over 1, has its frames drawn
+extended-range: the layer becomes `RGBA16Float` in extended sRGB
+(`kCGColorSpaceExtendedSRGB`) with `wantsExtendedDynamicRangeContent`,
+and the kept frame and the layers pooled for it are `RGBA16Float` too,
+drawn by a second set of pipelines made for that format the first time a
+window wants it (source-over's; the other blend modes' when first drawn
+with, as for `BGRA8Unorm`). Those targets hold the same encoded sRGB
+values the `BGRA8Unorm` ones do and blend them the same way, so
+everything but HDR video is drawn as in an SDR frame (to half floats'
+precision, finer than 8 bits); the YUV shader, given the display's
+headroom with the frame (`Plan::output`), tone maps a PQ or HLG picture
+to it and writes its highlights past 1, the sRGB transfer carried on as
+extended sRGB has it. The frame is then copied into the drawable by the
+same blit, both sides `RGBA16Float`. An SDR frame to the layer (the
+window went to an SDR display) puts it back to `BGRA8Unorm` and sRGB; a
+layer that never wanted EDR is left as it was made. Should the
+extended-range pipelines fail to be made, such windows are drawn SDR.
+The headroom comes from the window's screen through the backend
+(`Window::headroom`); [video.md](video.md#hdr-output) has the rest.
+
 ### How fast
 
 On an Apple M5 Max (`cargo test --release --features mtl --lib --
@@ -834,6 +865,16 @@ A removed or reset device (`DXGI_ERROR_DEVICE_REMOVED` from `Present`, a
 failed `Map`, `GetDeviceRemovedReason`), or any call that fails mid-frame, is
 a lost device: that frame is drawn on the CPU and the renderer is set up
 again, once, as on Metal.
+
+There is no [HDR output](#hdr-output) yet: a window that asks for it gets
+SDR frames, the Windows backend reporting an SDR display. The YUV shader
+already takes the headroom (`u5.x`); what is missing is the output side,
+an `R16G16B16A16_FLOAT` swap chain in scRGB (linear, where the frame
+blends encoded sRGB values, so the frame would be drawn into an
+`RGBA16Float` target as on Metal and decoded into the swap chain at the
+end, scaled by the display's SDR white level), and the headroom from the
+window's `IDXGIOutput6` (video.md's *Not yet*, under
+[What plays where](video.md#what-plays-where), has the details).
 
 ## The web
 
@@ -1603,6 +1644,10 @@ Today:
 - On iOS the Metal executor runs the corpus in the simulator (locally and
   in CI's required `gpu-ios-sim`), but presenting to a window's Metal
   layer is compile-checked only, and nothing has run on an iPhone.
+- [HDR output](#hdr-output) is Metal's only, and hasn't been seen on an
+  EDR display: a test presents an extended-range frame to an off-screen
+  layer and reads its half floats back. Direct3D 11, Vulkan, GLES and the
+  web draw a window that asks for it in SDR.
 - Only frames presented to a window are redrawn in part; a frame that is
   read back (`render_once`, the native benchmark's GPU runs, a Wayland
   window that can't take `dma-buf`s) is

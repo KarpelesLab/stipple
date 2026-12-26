@@ -897,11 +897,32 @@ Not yet:
   descriptors; a stream that changes its light levels partway is taken at
   its key frames, pictures already decoded keep theirs. Dolby Vision's
   and HDR10+'s dynamic metadata aren't read. A GLES 2 context (no
-  half-float textures) draws 10-bit planes narrowed to 8 bits. The output
-  is SDR: nothing is shown on an HDR display as HDR. VideoToolbox's 10-bit
-  surfaces have been compile-checked only (CI's Macs decode the clips in
-  their tests at 8 bits), and none of it has been seen on a real HDR
-  stream yet (the tests are made-up pictures and a 64×48 clip).
+  half-float textures) draws 10-bit planes narrowed to 8 bits.
+  VideoToolbox's 10-bit surfaces have been compile-checked only (CI's
+  Macs decode the clips in their tests at 8 bits), and none of it has been
+  seen on a real HDR stream yet (the tests are made-up pictures and a
+  64×48 clip).
+- **HDR output beyond Apple's EDR, and seen.** [HDR output](#hdr-output)
+  is Metal's only (macOS, and iOS 16 and later), and it hasn't been seen
+  on an EDR display: CI's Macs have none, so the tests hold the tone curve
+  at a headroom, the option's way to the renderer, and an extended frame's
+  layer and the values in it. Elsewhere a window that asks gets SDR frames,
+  as before: its backend reports an SDR display (`Window::headroom`), and
+  every executor's YUV shader already takes a headroom (1 there).
+  Direct3D 11 would need an `R16G16B16A16_FLOAT` swap chain in scRGB
+  (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`, through
+  `IDXGISwapChain3::SetColorSpace1`) when the window's output is in HDR
+  mode (`IDXGIOutput6::GetDesc1` saying
+  `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), the frame drawn into an
+  `RGBA16Float` target as on Metal and decoded into the swap chain's
+  linear light at the end (times the SDR white level over scRGB's 80
+  cd/m², `DISPLAYCONFIG_SDR_WHITE_LEVEL`, since scRGB is linear where the
+  frame blends encoded values), the headroom being the output's
+  `MaxLuminance` over that SDR white level. Android
+  (`Window.setColorMode(COLOR_MODE_HDR)` and a half-float or 10-bit
+  surface), Wayland (the color-management protocol) and the web (CSS's
+  `dynamic-range: high`, WebGPU's `toneMapping: { mode: "extended" }` on
+  an `rgba16float` canvas) aren't done either.
 - **The output's latency, checked.** What the outputs say is subtracted
   as it is. Nobody has compared it with what is heard (ears, or a
   loopback), on any platform, and Core Audio's and WASAPI's have never
@@ -1135,7 +1156,8 @@ R′G′B′ through the same steps (`src/platform/external/yuv/hdr.rs`):
    white.
 2. Tone mapping: BT.2390's EETF, in PQ space, on the brightest of R, G and
    B (all three scaled by what it does to that one, so hue and saturation
-   hold), from the stream's peak down to SDR white. A PQ stream's peak is
+   hold), from the stream's peak down to SDR white (or, in a window showing
+   [HDR output](#hdr-output), to the display's headroom). A PQ stream's peak is
    its MaxCLL, else its mastering display's peak luminance (below), else
    a nominal 1000 cd/m²; an HLG stream's is its nominal display's 1000
    cd/m². From 1000 cd/m², light below the knee (about 88 cd/m²) is as it
@@ -1144,7 +1166,8 @@ R′G′B′ through the same steps (`src/platform/external/yuv/hdr.rs`):
    comes to 90%, from 4000 at about 40 cd/m² and 63%. A peak at or under
    SDR white leaves light as it is.
 3. BT.2020's primaries to BT.709's, in linear light (BT.2087's matrix).
-4. Gamut clipping, each channel to `0..=1`.
+4. Gamut clipping, each channel to `0..=1` (to the headroom in a window
+   showing HDR output).
 5. The sRGB transfer, which the renderers' targets hold.
 
 An SDR stream in BT.2020's primaries takes steps 3 to 5 (linearized by the
@@ -1187,6 +1210,70 @@ samples at 10 bits, else P010 `YuvImage`s) and `MediaCodec` too (P010
 `AHardwareBuffer`s), where their decoders do
 ([above](#media-foundation-and-mediacodec)); the transfer, primaries and
 peak ride on those pictures as on the others.
+
+### HDR output
+
+Every window is SDR unless it asks otherwise: an HDR stream is tone mapped
+to SDR white as above, on any display. A window can ask to show HDR video
+as HDR where its display can:
+
+```rust,no_run
+use stipple::prelude::*;
+use stipple::render::Renderer;
+
+let app = App::new((), |_: &(), cx: &mut Cx<()>| label(cx, "Hello"))
+    .renderer(Renderer::Gpu)
+    .hdr(true); // `WindowAttributes::hdr` for a window opened later
+```
+
+On a display that shows light past SDR white (Apple's extended dynamic
+range, EDR: a MacBook Pro's or an iPhone's XDR display, an HDR monitor on
+a Mac) and with the GPU renderer (Metal), the window's frames then go to
+an extended-range target, and a PQ or HLG picture is tone mapped to the
+display's headroom, how many times SDR white it shows now, rather than to
+SDR white: step 2 takes the stream's peak to `headroom × SDR white` (in
+PQ, as for SDR white), step 4 clips there, and step 5 carries the sRGB
+transfer on past 1. Below the knee, which climbs with the headroom, light
+is shown as it is: from a 1000 cd/m² peak at a headroom of 4, the knee is
+at about 730 cd/m², so SDR white is SDR white (an SDR window has it at
+78%) and the peak is four times as bright. A stream whose peak the display
+shows (600 cd/m² at a headroom of 4, 812 cd/m²) isn't compressed at all.
+HLG's reference white stays SDR white. Everything else (the app's UI,
+images, SDR video, the CPU's frames) is drawn as in an SDR window: the
+UI's white is SDR white. At a headroom of 1 the steps are exactly the SDR
+ones.
+
+On Metal (macOS and iOS 16 and later), the window's `CAMetalLayer` is
+then `RGBA16Float`, in extended sRGB (`kCGColorSpaceExtendedSRGB`), with
+`wantsExtendedDynamicRangeContent`; the frame and its layers are drawn
+into `RGBA16Float` targets that hold the same sRGB-encoded values an SDR
+frame's targets hold, blended the same way (on the encoded values, as the
+software renderer blends), so the UI comes out as it does in SDR, and only
+the YUV shader writes values past 1, which extended sRGB shows past SDR
+white. (An extended *linear* layer would have needed every color decoded
+at the end of the frame, or blending moved to linear light, which changes
+how the UI's translucent colors come out.) The frame is copied into the
+drawable as an SDR frame is.
+
+The headroom is the window's screen's: on macOS `NSScreen`'s
+`maximumPotentialExtendedDynamicRangeColorComponentValue` (whether it can
+show more than SDR white at all) and
+`maximumExtendedDynamicRangeColorComponentValue` (what it shows now:
+1 until a window on it asks for EDR, then rising with the brightness), on
+iOS `UIScreen`'s `potentialEDRHeadroom` and `currentEDRHeadroom`. It is read
+before each of the window's frames; a change redraws the frame whole, and
+asks for one more frame to read it again, until it holds still (a display
+brightening for the range it was just given). A Mac window also redraws
+when it moves to another screen and when the screens' parameters change
+(`NSApplicationDidChangeScreenParametersNotification`); on iOS a change of
+the screen's brightness redraws it. Without the option nothing is read or
+observed, and every frame is drawn as it always was.
+
+The option changes nothing on an SDR display, on the CPU renderer
+(`Renderer::Software`, or `Renderer::Auto` drawing on the CPU), on iOS
+before 16 (the layer can't want EDR there: it shows within SDR white), or
+on the other platforms yet (*HDR output beyond Apple's EDR* under
+[What plays where](#what-plays-where)'s *Not yet*).
 
 ## Checking it
 

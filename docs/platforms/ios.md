@@ -719,6 +719,12 @@ bundles a font and loads it with `Font::from_bytes`.
 - The clipboard (`UIPasteboard`) is checked both ways in CI on the simulator
   (see [Real touches from XCUITest](#real-touches-from-xcuitest)); Cmd+C/V
   from a hardware keyboard reach it, untested.
+- HDR output (`App::hdr(true)`, [video.md](../video.md#hdr-output)): on
+  iOS 16 and later, with Metal, the view's `CAMetalLayer` becomes
+  `RGBA16Float`, extended sRGB and wanting EDR on a screen whose
+  `UIScreen.potentialEDRHeadroom` is over 1, a PQ or HLG picture is tone
+  mapped to `currentEDRHeadroom`, and a change of the screen's brightness
+  redraws the frame. Compile-checked only: no iPhone has shown it yet.
 - Nothing has been tried on a physical iPhone or iPad yet: everything above
   is the simulator's.
 

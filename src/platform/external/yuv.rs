@@ -41,7 +41,10 @@ pub enum YuvColorSpace {
 /// tone mapped to the SDR range as it's drawn (BT.2390's EETF on the
 /// brightest channel, from the picture's peak luminance, a nominal 1000
 /// cd/m² where it doesn't say, to SDR white at BT.2408's 203 cd/m²:
-/// `docs/video.md` has the steps); an SDR one is drawn as its values are.
+/// `docs/video.md` has the steps), or in a window that asked for HDR
+/// output ([`WindowAttributes::hdr`](crate::platform::WindowAttributes::hdr))
+/// on a display that shows more, to what the display shows; an SDR one is
+/// drawn as its values are.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum YuvTransfer {

@@ -55,6 +55,23 @@ every other refresh.
 > [animation.md](../animation.md#where-frames-come-from)); the macOS job
 > fails below 10 frames and warns below 24.
 
+## HDR output
+
+A window that asks for HDR output (`App::hdr(true)`,
+`WindowAttributes::hdr`) and draws with Metal shows HDR video past SDR
+white on a display with extended dynamic range (EDR): a MacBook Pro's
+XDR display, a Pro Display XDR, an HDR monitor with *High Dynamic Range*
+on. Its `CAMetalLayer` is then `RGBA16Float`, extended
+sRGB, wanting EDR, and a PQ or HLG picture is tone mapped to the screen's
+headroom now (`NSScreen.maximumExtendedDynamicRangeColorComponentValue`,
+which rises with the brightness once the window asks for EDR); the rest
+of the window, and every frame on a screen whose
+`maximumPotentialExtendedDynamicRangeColorComponentValue` is 1, are drawn
+as without it. The window redraws when it moves to another screen and
+when the screens' parameters change. See
+[video.md](../video.md#hdr-output) and [gpu.md](../gpu.md#hdr-output);
+it hasn't been seen on an EDR display yet.
+
 ## Appearance
 
 `Theme::native()` reads dark mode from the `AppleInterfaceStyle` user default and

@@ -200,3 +200,8 @@ step is required. See [pointer-events.md](../pointer-events.md#testing) and
 
 - Ctrl and Windows-key shortcuts are recognised on letters and digits only, so
   punctuation shortcuts such as Ctrl+= don't reach the app yet.
+- HDR output (`App::hdr(true)`) isn't done: a window that asks for it is
+  drawn in SDR, an HDR stream tone mapped to SDR white, even with Windows'
+  HDR on. Direct3D 11's swap chain would have to be a half-float scRGB one
+  (see [gpu.md](../gpu.md#direct3d-11) and
+  [video.md](../video.md#hdr-output)).
