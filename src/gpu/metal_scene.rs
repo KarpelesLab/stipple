@@ -1537,9 +1537,13 @@ impl MetalExecutor {
                                     chroma = Some(c);
                                     Some(y)
                                 }
-                                // No YUV shader, or past the size limit:
-                                // the picture converted on the CPU.
-                                None => self.texture(&image.to_pixmap()),
+                                // No YUV shader: the picture converted on
+                                // the CPU (past the size limit it's left
+                                // out).
+                                None if self.quads_yuv[0].is_null() => {
+                                    self.texture(&image.to_pixmap())
+                                }
+                                None => None,
                             },
                             Some(TexRef::External(image)) => {
                                 let yuv = !self.quads_yuv[0].is_null();

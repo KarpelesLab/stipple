@@ -1471,9 +1471,18 @@ impl D3dExecutor {
                                     chroma = Some(c);
                                     Some(y)
                                 }
-                                // Past the size limit: the picture converted
-                                // on the CPU, if it fits.
-                                None => self.texture(&image.to_pixmap()),
+                                // Its planes' textures couldn't be made: the
+                                // picture converted on the CPU, if it fits
+                                // (past the size limit it's left out).
+                                None => {
+                                    let size = image.size();
+                                    let max = self.max as u32;
+                                    if size.width <= max && size.height <= max {
+                                        self.texture(&image.to_pixmap())
+                                    } else {
+                                        None
+                                    }
+                                }
                             },
                             Some(TexRef::External(image)) => {
                                 let dev = self.device.ptr();

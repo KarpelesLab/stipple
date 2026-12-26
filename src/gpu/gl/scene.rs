@@ -1669,15 +1669,12 @@ impl State {
                         let tex = match &q.texture {
                             None => None,
                             Some(TexRef::Image(image)) => self.image_texture(image),
-                            Some(TexRef::Yuv(image)) => match self.yuv_textures(image) {
-                                Some(planes) => {
-                                    chroma = Some(planes);
-                                    Some(planes.y)
-                                }
-                                // Past the size limit: the picture converted
-                                // on the CPU, if it fits.
-                                None => self.image_texture(&image.to_pixmap()),
-                            },
+                            // Past the size limit: left out, as a bitmap
+                            // that big is.
+                            Some(TexRef::Yuv(image)) => self.yuv_textures(image).map(|planes| {
+                                chroma = Some(planes);
+                                planes.y
+                            }),
                             Some(TexRef::Atlas(i)) => plan
                                 .atlas
                                 .get(*i)
