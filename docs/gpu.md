@@ -178,6 +178,19 @@ renderer does, and turns it into device-space draw operations:
   below 1 is drawn into an offscreen target and composited once at that
   opacity, so overlapping content inside it doesn't show through itself.
 - **Clips** are scissor rectangles when upright, stencil polygons when rotated.
+  A rounded clip (`Scene::push_round_clip`: an element with a radius that
+  clips, a picture with rounded corners) is a scissor around it plus an
+  analytic clip that every shader drawing into the frame or a layer applies:
+  the clip's center, axis, half size and radius go to the shader (a
+  uniform, push constants, a constant buffer), and what a draw covers is
+  multiplied by `clamp(0.5 - d, 0, 1)` of the pixel's signed distance `d` to
+  it, as a rounded box is shaded, so its edge is antialiased as the software
+  renderer's is. It turns and scales with a layer (evenly; stretched one way
+  it is a stencil polygon). Two are in force at once (the coverage is the
+  least of theirs, as the software renderer intersects clips); one that
+  clips nothing the others don't is left out, and a third that does is
+  drawn on the CPU with what it holds. A layer starts with none, and is
+  clipped by those around it when it is composited.
 - **Canvases** (`Element::canvas`) in a window's frames are kept as
   textures: rasterized on the CPU once, into exactly the pixels the canvas
   covers, then on each later frame only the frame's damage over it (the
@@ -568,8 +581,8 @@ The Metal executor is the GLES2 one translated: the same shaders in MSL
 source when the renderer is created (`newLibraryWithSource:`; no offline
 toolchain and no precompiled `.metallib`), the same premultiplied blending,
 paths by stencil-and-cover at 4×4 into a scratch target, layers in pooled
-offscreen targets, scissor rectangles and stencil polygons for clips, and
-images and glyphs as textures cached by identity. Every target is
+offscreen targets, scissor rectangles, stencil polygons and analytic rounded
+rectangles for clips, and images and glyphs as textures cached by identity. Every target is
 `BGRA8Unorm` with a `Stencil8` texture beside it.
 
 A frame is one command buffer; a change of target (a layer pushed or popped,
@@ -617,7 +630,8 @@ glyph of the grid rasterized and drawn again).
 The Direct3D 11 executor is the Metal one translated again: the same
 shaders in HLSL (`src/gpu/shaders/scene.hlsl`), the same premultiplied
 blending, stencil-and-cover paths at 4×4 into a scratch target, pooled layer
-targets, scissor rectangles and stencil polygons. Every target is
+targets, scissor rectangles, stencil polygons and analytic rounded clips (in
+the constant buffer's last four `float4`s). Every target is
 `B8G8R8A8_UNORM` with a `D24_UNORM_S8_UINT` buffer beside it (D3D11 has no
 stencil-only format). It runs on a hardware device when there is one and on
 WARP, the software rasterizer every Windows ships, otherwise. All of it goes
@@ -789,8 +803,8 @@ staging buffer (textures cached by the image's identity, in shared 16 MB
 memory blocks rather than an allocation each), as are the glyph atlas
 pages (whole the first time, then only what changed), every vertex of the
 frame in one host-visible buffer (the paths' and clips', then the batched
-quads'), the remaining uniforms as push constants, one descriptor set per
-texture. Render passes load and store; a pass that starts cleared clears
+quads'), the remaining uniforms as push constants (the rounded clips in
+force in the last 64 of their 128 bytes), one descriptor set per texture. Render passes load and store; a pass that starts cleared clears
 inside it; between passes one barrier makes the last pass's writes visible
 and moves images that change roles (a layer drawn, then composited) to their
 new layout. Targets are `R8G8B8A8_UNORM` (the frame, layers) and `R8_UNORM`
@@ -1216,7 +1230,10 @@ same scales and tolerance, and prints `nativegallery gpu: ok`. On Mesa's llvmpip
 difference per channel stays under 0.25 of 255, with no pixel off by more than
 64 in any of them (the tests allow a mean of 0.5 to 1 and a handful of edge
 pixels). On Metal the mean stays under 0.23, with at most one such pixel in
-the corpus. Vulkan through MoltenVK on the same Mac gives Metal's numbers to
+the corpus. The corpus has rounded clips too (`round-clip`,
+`rounded-images`, `discs`, `nested-round-clips`: a card clipping what
+overflows it, pictures with rounded corners, round avatars, and rounded
+clips nested around a plain one and three deep). Vulkan through MoltenVK on the same Mac gives Metal's numbers to
 the last digit; CI runs the corpus on Vulkan under Mesa's lavapipe. Edges can differ by a shade where the two antialias differently, an
 upright clip at a fractional pixel is rounded to the nearest pixel instead of
 blended, and glyph positions are rounded to a sixteenth of a pixel.

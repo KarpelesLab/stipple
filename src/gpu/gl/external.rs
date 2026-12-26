@@ -495,6 +495,7 @@ void main() {\n\
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);\n\
     gl_FragColor = t * cov;\n\
   }\n\
+  gl_FragColor *= clipcov();\n\
 }\n";
 
 /// What the external-texture program needs first.
@@ -515,4 +516,5 @@ void main() {\n\
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);\n\
     gl_FragColor = t * cov;\n\
   }\n\
+  gl_FragColor *= clipcov();\n\
 }\n";

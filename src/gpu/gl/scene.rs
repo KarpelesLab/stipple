@@ -35,7 +35,9 @@ use super::*;
 use crate::gpu::atlas::{AtlasPage, Upload};
 use crate::gpu::batch::{self, Cmd, QUAD_FLOATS, TexRef};
 use crate::gpu::canvas::rekey;
-use crate::gpu::ops::{Clip, Factor, Op, Plan, Resample, Sample, blend_factors};
+use crate::gpu::ops::{
+    Clip, Factor, NO_ROUNDS, Op, Plan, ROUND_CLIPS, Resample, RoundSet, Sample, blend_factors,
+};
 use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::platform::GpuLayer;
 use crate::render::BlendMode;
@@ -167,6 +169,26 @@ void main() {\n\
   gl_Position = vec4(a0.xy * u_xf.xy + u_xf.zw, 0.0, 1.0);\n\
 }\n\0";
 
+// The rounded clips in force (`crate::gpu::ops::RoundSet`): two of them,
+// `u_clip[2i]` = center, axis and `u_clip[2i + 1]` = half size, radius, on.
+// What a draw covers is multiplied by the least of their coverages, from
+// the signed distance of the pixel's center (`gl_FragCoord`: device pixels,
+// as device row 0 is GL row 0 in these targets) to each.
+const CLIP_FS: &str = "uniform vec4 u_clip[4];\n\
+float clip1(vec4 a, vec4 b, vec2 p) {\n\
+  if (b.w < 0.5) { return 1.0; }\n\
+  vec2 d = p - a.xy;\n\
+  vec2 q = abs(vec2(dot(d, a.zw), dot(d, vec2(-a.w, a.z))));\n\
+  vec2 e = q - (b.xy - vec2(b.z));\n\
+  float s = length(max(e, vec2(0.0))) + min(max(e.x, e.y), 0.0) - b.z;\n\
+  return clamp(0.5 - s, 0.0, 1.0);\n\
+}\n\
+float clipcov() {\n\
+  vec2 p = gl_FragCoord.xy;\n\
+  return min(clip1(u_clip[0], u_clip[1], p), clip1(u_clip[2], u_clip[3], p));\n\
+}\n";
+const _: () = assert!(ROUND_CLIPS == 2, "CLIP_FS tests two rounded clips");
+
 // A box: `v_p` is the device position, `v_a1` the rect, `v_a2` the color,
 // `v_a3` the radius and stroke. Coverage is the exact overlap of the pixel
 // with a sharp box (or ring), or a signed distance for rounded corners.
@@ -214,7 +236,7 @@ vec4 quadBox() {\n\
 
 // Boxes only (a batch without a texture): textured quads are left out.
 const QUADBOX_MAIN: &str = "void main() {\n\
-  gl_FragColor = v_mode < 0.5 ? quadBox() : vec4(0.0);\n\
+  gl_FragColor = (v_mode < 0.5 ? quadBox() : vec4(0.0)) * clipcov();\n\
 }\n";
 
 // Boxes and textured quads. A textured quad: `v_p` is the texture
@@ -233,6 +255,7 @@ void main() {\n\
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);\n\
     gl_FragColor = t * cov;\n\
   }\n\
+  gl_FragColor *= clipcov();\n\
 }\n";
 
 // A flat color: the stencil and cover passes, and stencil clips.
@@ -251,7 +274,7 @@ void main() {\n\
           + texture2D(u_tex, (v_aux + vec2( u_tap, -u_tap)) * u_inv).r\n\
           + texture2D(u_tex, (v_aux + vec2(-u_tap,  u_tap)) * u_inv).r\n\
           + texture2D(u_tex, (v_aux + vec2( u_tap,  u_tap)) * u_inv).r;\n\
-  gl_FragColor = u_color * (c * 0.25);\n\
+  gl_FragColor = u_color * (c * 0.25 * clipcov());\n\
 }\n";
 
 /// The path, clip and resolve programs' attributes: `(name, floats)`, packed
@@ -422,6 +445,8 @@ const TEXTURE_KEEP_FRAMES: u64 = 120;
 enum Undo {
     Scissor([i32; 4]),
     Stencil(Vec<[f32; 2]>),
+    /// The rounded clips in force before.
+    Round(RoundSet),
 }
 
 /// A render target in use: the frame or a layer.
@@ -436,6 +461,8 @@ struct Level {
     resample: Option<Resample>,
     /// How what is drawn into it is blended ([`Op::Blend`]).
     blend: BlendMode,
+    /// The rounded clips in force ([`Clip::Round`]).
+    rounds: RoundSet,
 }
 
 /// A blend factor as GL names it.
@@ -674,20 +701,20 @@ impl State {
             let quad_boxes = Program::with(
                 QUAD_VS,
                 QUAD_ATTRIBS,
-                &format!("{QUAD_BOX}{QUADBOX_MAIN}"),
-                &[],
+                &format!("{CLIP_FS}{QUAD_BOX}{QUADBOX_MAIN}"),
+                &["u_clip"],
             )?;
             let quads = Program::with(
                 QUAD_VS,
                 QUAD_ATTRIBS,
-                &format!("{QUAD_BOX}{QUAD_MAIN}"),
-                &["u_tex"],
+                &format!("{CLIP_FS}{QUAD_BOX}{QUAD_MAIN}"),
+                &["u_tex", "u_clip"],
             )?;
             let quads_yuv = Program::with(
                 QUAD_VS,
                 QUAD_ATTRIBS,
-                &format!("{QUAD_BOX}{}", external::QUAD_YUV_MAIN),
-                &["u_tex", "u_tex2", "u_m0", "u_m1", "u_m2"],
+                &format!("{CLIP_FS}{QUAD_BOX}{}", external::QUAD_YUV_MAIN),
+                &["u_tex", "u_tex2", "u_m0", "u_m1", "u_m2", "u_clip"],
             )?;
             // Android's YUV buffers, and dma-bufs a driver samples no other
             // way, are sampled through it.
@@ -696,18 +723,21 @@ impl State {
                     QUAD_VS,
                     QUAD_ATTRIBS,
                     &format!(
-                        "{}{QUAD_BOX}{}",
+                        "{}{CLIP_FS}{QUAD_BOX}{}",
                         external::OES_EXTENSION,
                         external::QUAD_EXT_MAIN
                     ),
-                    &["u_tex"],
+                    &["u_tex", "u_clip"],
                 )
                 .ok()
             } else {
                 None
             };
             let flat = Program::new(FLAT_FS, &["u_color"])?;
-            let resolve = Program::new(RESOLVE_FS, &["u_tex", "u_inv", "u_tap", "u_color"])?;
+            let resolve = Program::new(
+                &format!("{CLIP_FS}{RESOLVE_FS}"),
+                &["u_tex", "u_inv", "u_tap", "u_color", "u_clip"],
+            )?;
             let mut vbo = 0;
             glGenBuffers(1, &mut vbo);
             let (mut max_tex, mut max_rb) = (0, 0);
@@ -825,6 +855,14 @@ impl State {
         unsafe {
             glUseProgram(prog.id);
             glUniform4f(prog.loc("u_xf"), 2.0 / w as f32, 2.0 / h as f32, -1.0, -1.0);
+        }
+    }
+
+    /// Hand `prog` (in use) the rounded clips in force in `level`.
+    unsafe fn use_clips(prog: &Program, level: &Level) {
+        unsafe {
+            let n = level.rounds.len() as GLsizei;
+            glUniform4fv(prog.loc("u_clip"), n, level.rounds.as_ptr() as *const f32);
         }
     }
 
@@ -1014,6 +1052,7 @@ impl State {
                 &self.quad_boxes
             };
             Self::use_program(p, t.w, t.h);
+            Self::use_clips(p, level);
             if let Some(tex) = tex {
                 glActiveTexture(GL_TEXTURE0);
                 glBindTexture(GL_TEXTURE_2D, tex);
@@ -1048,6 +1087,7 @@ impl State {
             let t = self.target(level);
             let p = &self.quads_yuv;
             Self::use_program(p, t.w, t.h);
+            Self::use_clips(p, level);
             let filter = if nearest { GL_NEAREST } else { GL_LINEAR };
             for (unit, tex, name) in [(1, uv, "u_tex2"), (0, y, "u_tex")] {
                 glActiveTexture(GL_TEXTURE0 + unit);
@@ -1080,6 +1120,7 @@ impl State {
                 return;
             };
             Self::use_program(p, t.w, t.h);
+            Self::use_clips(p, level);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(external::GL_TEXTURE_EXTERNAL_OES, tex);
             glUniform1i(p.loc("u_tex"), 0);
@@ -1219,6 +1260,7 @@ impl State {
             let t = self.target(level);
             let r = &self.resolve;
             Self::use_program(r, t.w, t.h);
+            Self::use_clips(r, level);
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, scratch.tex);
             glUniform1i(r.loc("u_tex"), 0);
@@ -1446,6 +1488,7 @@ impl State {
                 undo: Vec::new(),
                 resample: None,
                 blend: BlendMode::Normal,
+                rounds: NO_ROUNDS,
             }];
             self.bind(&levels[0]);
             let bg = plan.background;
@@ -1556,10 +1599,16 @@ impl State {
                         self.bind(&level);
                         levels.push(level);
                     }
+                    Op::PushClip(Clip::Round(set)) => {
+                        let level = levels.last_mut().unwrap();
+                        level.undo.push(Undo::Round(level.rounds));
+                        level.rounds = *set;
+                    }
                     Op::PopClip => {
                         let mut level = levels.pop().unwrap();
                         match level.undo.pop() {
                             Some(Undo::Scissor(s)) => level.scissor = s,
+                            Some(Undo::Round(r)) => level.rounds = r,
                             Some(Undo::Stencil(pts)) => {
                                 self.stencil_polygon(&level, &pts, level.depth, GL_DECR);
                                 level.depth -= 1;
@@ -1589,6 +1638,7 @@ impl State {
                             undo: Vec::new(),
                             resample,
                             blend: BlendMode::Normal,
+                            rounds: NO_ROUNDS,
                         };
                         self.bind(&layer);
                         glStencilMask(0xff);

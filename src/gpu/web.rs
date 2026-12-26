@@ -25,6 +25,8 @@
 //! 9 quads  id nearest n verts[n*20]     (a batch; id 0: boxes only, no texture)
 //! 10 resampled layer  w h dst[4] nearest
 //! 11 external quads   source nearest n verts[n*20]
+//! 12 blend mode
+//! 13 clip   set[16]                     (rounded clips in force, see below)
 //! ```
 //!
 //! A resampled layer (`Scene::draw_offscreen`, a game's low-resolution
@@ -42,6 +44,12 @@
 //!
 //! A path or clip vertex is `x y aux_x aux_y`, a quad vertex the five
 //! `vec4`s `super::batch` describes (see the shaders in `web/gpu.js`).
+//!
+//! A rounded clip (13) replaces the rounded clips in force in the target
+//! with `set` (`ops::RoundSet`, four `vec4`s), until its pop (6) puts back
+//! the set before; every draw into the frame or a layer hands the set to
+//! its shader, which multiplies what it covers by the least of the clips'
+//! coverages. A layer starts with none.
 //!
 //! `flags` bit 0 says the frame is partial ([`Plan::limit`]): it redraws only
 //! what changed (its ops are clipped to that) over the last frame, which the
@@ -122,6 +130,8 @@ const OP_RESAMPLED: u32 = 10;
 const OP_QUADS_EXTERNAL: u32 = 11;
 /// Followed by the blend mode's number (`ops::blend_index`).
 const OP_BLEND: u32 = 12;
+/// Followed by the rounded clips in force (`ops::RoundSet`), 16 floats.
+const OP_CLIP_ROUND: u32 = 13;
 
 /// Header flag: a partial frame, drawn over the last one.
 const FLAG_PARTIAL: u32 = 1;
@@ -390,6 +400,10 @@ impl WebExecutor {
                     buf.push(OP_CLIP_POLY);
                     push_fans(&mut buf, std::iter::once(pts.as_slice()));
                 }
+                Op::PushClip(Clip::Round(set)) => {
+                    buf.push(OP_CLIP_ROUND);
+                    push_f(&mut buf, set.as_flattened());
+                }
                 Op::PopClip => buf.push(OP_POP_CLIP),
                 Op::PushLayer { opacity } => {
                     buf.push(OP_LAYER);
@@ -562,6 +576,7 @@ mod tests {
                 OP_POP_CLIP | OP_POP_LAYER => (0, 0),
                 OP_LAYER | OP_BLEND => (1, 0),
                 OP_RESAMPLED => (7, 0),
+                OP_CLIP_ROUND => (16, 0),
                 OP_QUADS | OP_QUADS_EXTERNAL => (2, QUAD_FLOATS),
                 _ => panic!("unknown op {op} at {}", p - 1),
             };
@@ -586,6 +601,8 @@ mod tests {
             super::super::corpus::clipped(),
             super::super::corpus::regions(),
             super::super::corpus::pixel_viewport(),
+            super::super::corpus::round_clip(),
+            super::super::corpus::nested_round_clips(),
         ] {
             let size = crate::geometry::PhysicalSize::new(320, 240);
             let plan = super::super::ops::plan(&scene, bg, size, &mut rasters);
@@ -596,7 +613,7 @@ mod tests {
             let count = |op: u32| ops.iter().filter(|&&o| o == op).count();
             assert_eq!(count(OP_LAYER) + count(OP_RESAMPLED), count(OP_POP_LAYER));
             assert_eq!(
-                count(OP_CLIP_RECT) + count(OP_CLIP_POLY),
+                count(OP_CLIP_RECT) + count(OP_CLIP_POLY) + count(OP_CLIP_ROUND),
                 count(OP_POP_CLIP)
             );
         }

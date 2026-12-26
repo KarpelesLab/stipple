@@ -52,6 +52,9 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
     add("nine-slices", nine_slices(), &[1.5], 2.0, 0.03);
     add("layers", layers(), &[1.0, 2.0], 0.8, 0.01);
     add("clips", clipped(), &[1.0, 2.0], 0.5, 0.005);
+    for (name, scene) in ROUNDED {
+        add(name, scene(), &[1.0, 2.0, 1.5], 1.0, 0.01);
+    }
     add("canvas", canvas(), &[1.0], 0.5, 0.005);
     add("sprite-field", sprite_field(), &[1.0, 2.0], 1.5, 0.02);
     add("pixel-viewport", pixel_viewport(), &[1.0, 2.0], 0.8, 0.01);
@@ -351,6 +354,145 @@ pub(crate) fn clipped() -> Scene {
         },
         Color::rgba(255, 255, 255, 0x90),
     );
+    s.pop_clip();
+    s.pop_clip();
+    s
+}
+
+/// A scene of the corpus, by its name.
+pub(crate) type Named = (&'static str, fn() -> Scene);
+
+/// The rounded clip cases ([`Scene::push_round_clip`]), with their names.
+pub(crate) const ROUNDED: [Named; 4] = [
+    ("round-clip", round_clip),
+    ("rounded-images", rounded_images),
+    ("discs", discs),
+    ("nested-round-clips", nested_round_clips),
+];
+
+/// A card rounded by 16 clipping what overflows it (a box, a rounded box,
+/// a path, a picture, a translucent layer), and a rounded clip turned with
+/// a translucent layer it is in.
+pub(crate) fn round_clip() -> Scene {
+    let all = Rect::from_xywh(0.0, 0.0, 160.0, 120.0);
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.push_round_clip(Rect::from_xywh(10.5, 8.25, 90.0, 70.0), 16.0);
+    s.fill_rect(all, Color::rgb(0x30, 0x60, 0x90));
+    s.fill_round_rect(
+        Rect::from_xywh(60.0, 40.0, 80.0, 60.0),
+        10.0,
+        Color::rgb(0xef, 0x68, 0x68),
+    );
+    let mut tri = SPath::new();
+    tri.move_to(Point::new(0.0, 30.0))
+        .line_to(Point::new(70.0, 0.0))
+        .line_to(Point::new(40.0, 90.0))
+        .close();
+    s.fill_path(&tri, Color::rgba(255, 255, 255, 0x90));
+    s.draw_image(Rect::from_xywh(70.0, 2.0, 48.0, 48.0), ramp());
+    s.push_layer(Affine::IDENTITY, 0.6);
+    s.fill_rect(
+        Rect::from_xywh(0.0, 56.0, 50.0, 40.0),
+        Color::rgb(0x34, 0xd3, 0x99),
+    );
+    s.pop_layer();
+    s.pop_clip();
+    s.push_layer(rotate_about(0.4, Point::new(128.0, 90.0)), 0.9);
+    s.push_round_clip(Rect::from_xywh(108.0, 72.0, 40.0, 36.0), 12.0);
+    s.fill_rect(all, Color::rgb(0xf5, 0x9e, 0x0b));
+    s.fill_rect(
+        Rect::from_xywh(100.0, 86.0, 60.0, 8.0),
+        Color::rgb(0x18, 0x40, 0x80),
+    );
+    s.pop_clip();
+    s.pop_layer();
+    s
+}
+
+/// Pictures with rounded corners ([`Scene::draw_image_source_rounded`]):
+/// a thumbnail covered by its picture, one at a fraction of a pixel, and a
+/// region of a sprite sheet (a blit on the software renderer) clipped.
+pub(crate) fn rounded_images() -> Scene {
+    use crate::render::{ImageFit, ImageOptions, ImageSource};
+    let image = ImageSource::from(ramp());
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.fill_rect(
+        Rect::from_xywh(0.0, 60.0, 160.0, 60.0),
+        Color::rgb(0x40, 0x40, 0x40),
+    );
+    let thumb = Rect::from_xywh(6.0, 6.0, 96.0, 54.0);
+    s.draw_image_source_rounded(thumb, &image, ImageFit::Cover, 8.0);
+    let small = Rect::from_xywh(108.3, 8.6, 46.0, 30.0);
+    s.draw_image_source_rounded(small, &image, ImageFit::Fill, 6.0);
+    let tile = Rect::from_xywh(10.0, 68.0, 64.0, 44.0);
+    s.push_round_clip(tile, 10.0);
+    let src = Rect::from_xywh(0.0, 0.0, 8.0, 8.0);
+    s.draw_image_region(src, tile, &ramp(), &ImageOptions::new());
+    s.pop_clip();
+    let faded = ImageOptions::new().opacity(0.7);
+    let card = Rect::from_xywh(84.0, 66.0, 70.0, 48.0);
+    s.push_round_clip(card, 14.0);
+    s.draw_image_with(card, &ramp(), &faded);
+    s.pop_clip();
+    s
+}
+
+/// Discs: square pictures rounded by half their side (round avatars, big
+/// and small, at whole and half pixels), a disc of color over boxes
+/// crossing it, and a radius larger than half the side, clamped (a pill).
+pub(crate) fn discs() -> Scene {
+    use crate::render::{ImageFit, ImageSource};
+    let image = ImageSource::from(ramp());
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    let avatar = |s: &mut Scene, r: Rect| {
+        s.draw_image_source_rounded(r, &image, ImageFit::Cover, r.width() / 2.0)
+    };
+    avatar(&mut s, Rect::from_xywh(8.0, 8.0, 40.0, 40.0));
+    avatar(&mut s, Rect::from_xywh(56.5, 12.5, 24.0, 24.0));
+    avatar(&mut s, Rect::from_xywh(90.0, 16.0, 12.0, 12.0));
+    s.push_round_clip(Rect::from_xywh(20.0, 60.0, 50.0, 50.0), 25.0);
+    s.fill_rect(
+        Rect::from_xywh(0.0, 50.0, 160.0, 70.0),
+        Color::rgb(0x60, 0x9c, 0xff),
+    );
+    s.fill_rect(Rect::from_xywh(0.0, 78.0, 160.0, 14.0), Color::WHITE);
+    s.pop_clip();
+    s.push_round_clip(Rect::from_xywh(90.0, 62.0, 60.0, 30.0), 100.0);
+    s.fill_rect(
+        Rect::from_xywh(80.0, 50.0, 80.0, 50.0),
+        Color::rgb(0x34, 0xd3, 0x99),
+    );
+    s.pop_clip();
+    s
+}
+
+/// Rounded clips nested: rounded inside a plain clip inside rounded (what
+/// shows is in all three); three rounded deep, each clipping something
+/// (more than the GPU's shaders take at once: the innermost is drawn on the
+/// CPU); and one well inside another, which then clips nothing more.
+pub(crate) fn nested_round_clips() -> Scene {
+    let all = Rect::from_xywh(0.0, 0.0, 160.0, 120.0);
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.push_round_clip(Rect::from_xywh(4.0, 4.0, 80.0, 80.0), 40.0);
+    s.fill_rect(all, Color::rgb(0x30, 0x30, 0x50));
+    s.push_clip(Rect::from_xywh(0.0, 14.0, 160.0, 56.0));
+    s.push_round_clip(Rect::from_xywh(30.0, 0.0, 70.0, 120.0), 18.0);
+    s.fill_rect(all, Color::rgb(0x60, 0x9c, 0xff));
+    s.draw_image(Rect::from_xywh(20.0, 20.0, 60.0, 60.0), ramp());
+    s.pop_clip();
+    s.pop_clip();
+    s.pop_clip();
+    s.push_round_clip(Rect::from_xywh(96.0, 4.0, 60.0, 60.0), 24.0);
+    s.push_round_clip(Rect::from_xywh(110.0, 0.0, 50.0, 50.0), 14.0);
+    s.push_round_clip(Rect::from_xywh(100.0, 20.0, 40.0, 40.0), 10.0);
+    s.fill_rect(all, Color::rgb(0xf5, 0x9e, 0x0b));
+    s.pop_clip();
+    s.pop_clip();
+    s.pop_clip();
+    s.push_round_clip(Rect::from_xywh(90.0, 70.0, 66.0, 46.0), 12.0);
+    s.fill_rect(all, Color::rgb(0x20, 0x40, 0x30));
+    s.push_round_clip(Rect::from_xywh(100.0, 78.0, 40.0, 30.0), 8.0);
+    s.fill_rect(all, Color::rgb(0xef, 0x68, 0x68));
     s.pop_clip();
     s.pop_clip();
     s

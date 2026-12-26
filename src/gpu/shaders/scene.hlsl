@@ -4,7 +4,9 @@
 //
 // One constant buffer feeds every stage: `xf` is the vertex shaders'
 // device-to-clip mapping, u1..u7 the pixel shader's own fields (packed by
-// src/gpu/d3d/abi.rs's *_constants functions).
+// src/gpu/d3d/abi.rs's *_constants functions), and `rclip` the rounded clips
+// in force for the pixel shaders that draw into the frame or a layer
+// (`CLIP_CONSTANTS` in abi.rs).
 
 cbuffer Constants : register(b0) {
     float4 xf;
@@ -15,6 +17,7 @@ cbuffer Constants : register(b0) {
     float4 u5;
     float4 u6;
     float4 u7;
+    float4 rclip[4];
 };
 
 Texture2D tex0 : register(t0);
@@ -109,10 +112,28 @@ float4 quad_box(QOut i) {
     return i.a2 * cov;
 }
 
+// The rounded clips in force (`RoundSet` in src/gpu/ops.rs): two, each
+// rclip[2i] = center, axis and rclip[2i + 1] = half size, radius, on. What is
+// drawn is multiplied by the least of their coverages, from the signed
+// distance of the pixel's center (SV_Position: device pixels) to each.
+float rclip_one(float4 a, float4 b, float2 p) {
+    if (b.w < 0.5) {
+        return 1.0;
+    }
+    float2 d = p - a.xy;
+    float2 q = abs(float2(dot(d, a.zw), dot(d, float2(-a.w, a.z))));
+    float2 e = q - (b.xy - float2(b.z, b.z));
+    float s = length(max(e, float2(0.0, 0.0))) + min(max(e.x, e.y), 0.0) - b.z;
+    return saturate(0.5 - s);
+}
+float rclip_cov(float2 p) {
+    return min(rclip_one(rclip[0], rclip[1], p), rclip_one(rclip[2], rclip[3], p));
+}
+
 // Boxes only (a batch without a texture): textured quads are left out.
 float4 quadbox_ps(QOut i) : SV_Target {
     if (i.mode < 0.5) {
-        return quad_box(i);
+        return quad_box(i) * rclip_cov(i.pos.xy);
     }
     return float4(0.0, 0.0, 0.0, 0.0);
 }
@@ -121,8 +142,9 @@ float4 quadbox_ps(QOut i) : SV_Target {
 // `a1` the distances to the edges in device pixels (for their coverage);
 // `a3` the tint times the opacity (premultiplied). u1.x = nearest.
 float4 quad_ps(QOut i) : SV_Target {
+    float clipped = rclip_cov(i.pos.xy);
     if (i.mode < 0.5) {
-        return quad_box(i);
+        return quad_box(i) * clipped;
     }
     float2 uv = clamp(i.p, i.a2.xy, i.a2.zw);
     float4 c;
@@ -136,15 +158,16 @@ float4 quad_ps(QOut i) : SV_Target {
     }
     c *= i.a3;
     float cov = saturate(min(i.a1.x, i.a1.z) + 0.5) * saturate(min(i.a1.y, i.a1.w) + 0.5);
-    return c * cov;
+    return c * (cov * clipped);
 }
 
 // `quad_ps` sampling NV12 (an external image): luma from tex0 (.r), chroma
 // from tex1 (.rg: Cb, Cr), turned into RGB by the matrix rows u2..u4 (taking
 // [y, cb, cr, 1] to r, g and b). u1.x = nearest.
 float4 quad_yuv_ps(QOut i) : SV_Target {
+    float clipped = rclip_cov(i.pos.xy);
     if (i.mode < 0.5) {
-        return quad_box(i);
+        return quad_box(i) * clipped;
     }
     float2 uv = clamp(i.p, i.a2.xy, i.a2.zw);
     float4 yuv;
@@ -158,7 +181,7 @@ float4 quad_yuv_ps(QOut i) : SV_Target {
     float4 c = float4(saturate(float3(dot(u2, yuv), dot(u3, yuv), dot(u4, yuv))), 1.0);
     c *= i.a3;
     float cov = saturate(min(i.a1.x, i.a1.z) + 0.5) * saturate(min(i.a1.y, i.a1.w) + 0.5);
-    return c * cov;
+    return c * (cov * clipped);
 }
 
 // A flat color (u1): the stencil and cover passes, and stencil clips.
@@ -176,5 +199,5 @@ float4 resolve_ps(VOut i) : SV_Target {
             + tex0.SampleLevel(smp_bilinear, (i.aux + float2( tap, -tap)) * inv, 0.0).r
             + tex0.SampleLevel(smp_bilinear, (i.aux + float2(-tap,  tap)) * inv, 0.0).r
             + tex0.SampleLevel(smp_bilinear, (i.aux + float2( tap,  tap)) * inv, 0.0).r;
-    return u1 * (c * 0.25);
+    return u1 * (c * 0.25 * rclip_cov(i.pos.xy));
 }

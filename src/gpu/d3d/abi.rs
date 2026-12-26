@@ -608,10 +608,15 @@ pub(crate) fn outcome(hr: Hresult) -> Outcome {
     }
 }
 
-/// The shaders' constants: one `cbuffer` of up to eight `float4`s, the first
+/// The shaders' constants: one `cbuffer` of twelve `float4`s, the first
 /// always the vertex shader's device-to-clip mapping (`xf`). Each pixel
-/// shader reads its own fields from the rest (see `scene.hlsl`).
-pub(crate) type Constants = [[f32; 4]; 8];
+/// shader reads its own fields from the next seven (see `scene.hlsl`), and
+/// those that draw into the frame or a layer the rounded clips in force
+/// from the last four, at [`CLIP_CONSTANTS`].
+pub(crate) type Constants = [[f32; 4]; 12];
+/// Where the rounded clips in force (`crate::gpu::ops::RoundSet`) are in
+/// the [`Constants`]: `rclip` in `scene.hlsl`.
+pub(crate) const CLIP_CONSTANTS: usize = 8;
 /// The constant buffer's size in bytes.
 pub(crate) const CONSTANTS_BYTES: usize = std::mem::size_of::<Constants>();
 
@@ -766,7 +771,12 @@ mod tests {
             assert_eq!(size_of::<SubresourceData>(), 16);
             assert_eq!(size_of::<MappedSubresource>(), 16);
         }
-        assert_eq!(CONSTANTS_BYTES, 128);
+        assert_eq!(CONSTANTS_BYTES, 192);
+        assert_eq!(
+            CLIP_CONSTANTS + std::mem::size_of::<crate::gpu::ops::RoundSet>() / 16,
+            12,
+            "the rounded clips are the last of the constants"
+        );
         assert_eq!(
             CONSTANTS_BYTES % 16,
             0,

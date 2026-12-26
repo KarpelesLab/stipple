@@ -95,6 +95,39 @@ A bitmap is scaled when drawn, so it softens at high DPI unless it was decoded
 at the higher resolution. An SVG is rasterized at the physical size of its box,
 so it stays sharp at any scale; the last raster is cached.
 
+## Rounded corners
+
+An element's `radius` rounds the picture it shows, antialiased, as it rounds
+its fill: a thumbnail on a card, a round avatar (a square with half its side
+as the radius is a disc).
+
+```rust
+// A 16:9 thumbnail with 10 px corners, and a round avatar.
+let thumb = image(&state.thumb).fit(ImageFit::Cover).width(320.0).height(180.0).radius(10.0);
+let face = image(&state.face).fit(ImageFit::Cover).width(40.0).height(40.0).radius(20.0);
+```
+
+It's the box that is rounded, as CSS's `border-radius` rounds it: a picture
+letterboxed by `ImageFit::Contain` keeps its own corners inside it, and with
+padding the picture's corners are rounded by what of the radius the padding
+leaves. A container that `clip`s its children clips them to its rounded box
+when it has a radius, so a picture, a video or a canvas in a rounded card is
+rounded with it, as are children that overflow the card:
+
+```rust
+let card = Element::layers(vec![image(&state.thumb).fit(ImageFit::Cover)])
+    .width(320.0)
+    .height(180.0)
+    .radius(10.0)
+    .clip();
+```
+
+Drawing a scene yourself, `Scene::push_round_clip(rect, radius)` clips what
+follows to a rounded box (until `pop_clip`; clips nest), and
+`Scene::draw_image_source_rounded` draws a picture with rounded corners. The
+software renderer and the GPU renderers both draw the edge antialiased (see
+[GPU rendering](gpu.md)).
+
 ## Backgrounds and nine-slices
 
 Any element can have an image behind its content, drawn over its fill and
@@ -102,7 +135,7 @@ under its border: `.background_image(...)`.
 
 - `BackgroundImage::image(source, fit)` places a bitmap or SVG in the box per
   an `ImageFit`: a painted screen behind a menu. (`ImageFit::Cover` clips what
-  overflows.)
+  overflows.) With a `radius` it is rounded with the fill.
 - A `NineSlice` is a frame drawn once and stretched to any size: the bitmap
   cut into nine by `insets` (in its pixels), the four corners drawn at their
   own size, the edges stretched along their length, the center filling what

@@ -150,6 +150,10 @@ pixels are moved; on a GPU renderer the canvas's texture moves its own (see
   with `fill_glyph_run`. `draw_decoration` draws decorations alone.
 - Laid-out text: `fill_text(text, origin, &TextPaint::new(&font, size, color))`
   and `fill_layout`, as anywhere else.
+- Clips: `push_clip(rect)` … `pop_clip()`, and `push_round_clip(rect,
+  radius)` for a box with rounded corners, antialiased (a round avatar, a
+  thumbnail); clips nest. `draw_image_source_rounded` draws an `ImageSource`
+  with its corners rounded.
 - Anything else: `push_node` takes an `oxideav-core` node.
 
 ## Blend modes

@@ -161,6 +161,18 @@ fn clips_match_the_software_renderer() {
 }
 
 #[test]
+fn rounded_clips_match_the_software_renderer() {
+    for (name, scene) in ROUNDED {
+        let scene = scene();
+        if agree(name, &scene, 1.0, 1.0, 0.01).is_none() {
+            return;
+        }
+        agree(&format!("{name}@2"), &scene, 2.0, 1.0, 0.01);
+        agree(&format!("{name}@1.5"), &scene, 1.5, 1.0, 0.01);
+    }
+}
+
+#[test]
 fn text_matches_the_software_renderer() {
     let Some(font) = Font::system_default() else {
         eprintln!("skipping: no system font found");

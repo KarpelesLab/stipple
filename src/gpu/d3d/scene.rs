@@ -35,7 +35,12 @@ use crate::gpu::atlas::{AtlasPage, Upload};
 use crate::gpu::batch::{self, Cmd, QUAD_FLOATS, TexRef};
 use crate::gpu::canvas::rekey;
 use crate::gpu::d3d_abi::*;
-use crate::gpu::ops::{BLEND_MODES, Clip, Factor, Op, Plan, Resample, blend_factors, blend_index};
+use crate::gpu::ops::{
+    BLEND_MODES, Clip, Factor, NO_ROUNDS, Op, Plan, ROUND_CLIPS, Resample, RoundSet, blend_factors,
+    blend_index,
+};
+
+const _: () = assert!(ROUND_CLIPS == 2, "scene.hlsl tests two rounded clips");
 use crate::gpu::renderer::{Api, DamageLog, Executor, GpuError};
 use crate::platform::GpuLayer;
 use crate::render::{BlendMode, Pixmap};
@@ -212,6 +217,8 @@ impl Drop for Chain {
 enum Undo {
     Scissor([i32; 4]),
     Stencil(Vec<[f32; 2]>),
+    /// The rounded clips in force before.
+    Round(RoundSet),
 }
 
 /// A render target in use: the frame or a layer.
@@ -226,6 +233,8 @@ struct Level {
     resample: Option<Resample>,
     /// How what is drawn into it is blended ([`Op::Blend`]).
     blend: BlendMode,
+    /// The rounded clips in force ([`Clip::Round`]).
+    rounds: RoundSet,
 }
 
 impl Level {
@@ -954,24 +963,32 @@ impl D3dExecutor {
     }
 
     /// Draw `verts` (`[x, y, aux_x, aux_y]` each) as triangles with the
-    /// shader constants `u` (`u[0]` the device-to-clip mapping).
-    unsafe fn submit(&mut self, verts: &[f32], u: &[[f32; 4]]) -> Result<(), GpuError> {
+    /// shader constants `u` (`u[0]` the device-to-clip mapping) and the
+    /// rounded clips `rounds`.
+    unsafe fn submit(
+        &mut self,
+        verts: &[f32],
+        u: &[[f32; 4]],
+        rounds: &RoundSet,
+    ) -> Result<(), GpuError> {
         unsafe {
             if verts.is_empty() {
                 return Ok(());
             }
             self.use_quads(false);
-            self.draw_vertices(verts, 16, u)
+            self.draw_vertices(verts, 16, u, rounds)
         }
     }
 
     /// Draw `verts` (`stride` bytes each) as triangles with the shader
-    /// constants `u`, through the bound vertex shader and layout.
+    /// constants `u` and the rounded clips in force `rounds`, through the
+    /// bound vertex shader and layout.
     unsafe fn draw_vertices(
         &mut self,
         verts: &[f32],
         stride: u32,
         u: &[[f32; 4]],
+        rounds: &RoundSet,
     ) -> Result<(), GpuError> {
         unsafe {
             let ctx = self.ctx.ptr();
@@ -1029,8 +1046,9 @@ impl D3dExecutor {
                     self.constants.ptr(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mut m),
                 "Map (constants)",
             )?;
-            let mut all: Constants = [[0.0; 4]; 8];
+            let mut all: Constants = [[0.0; 4]; 12];
             all[..u.len()].copy_from_slice(u);
+            all[CLIP_CONSTANTS..].copy_from_slice(rounds);
             std::ptr::copy_nonoverlapping(
                 all.as_ptr() as *const u8,
                 m.pData as *mut u8,
@@ -1094,13 +1112,13 @@ impl D3dExecutor {
             let xf = device_to_clip(f.w, f.h);
             let Some((uv, color)) = chroma else {
                 let u = quad_constants(xf, nearest);
-                return self.draw_vertices(verts, QUAD_STRIDE, &u);
+                return self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
             };
             let ctx = self.ctx.ptr();
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
                 (u32, u32, *const *mut c_void) -> (), 1, 1, &uv);
             let u = quad_yuv_constants(xf, nearest, color.rows());
-            let drawn = self.draw_vertices(verts, QUAD_STRIDE, &u);
+            let drawn = self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
             let none: *mut c_void = std::ptr::null_mut();
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
                 (u32, u32, *const *mut c_void) -> (), 1, 1, &none);
@@ -1178,7 +1196,7 @@ impl D3dExecutor {
             self.state(Self::prog(&self.ps_flat, &self.blend_none), ds, 0, all);
             let fans = fan_triangles(contours.iter().map(|c| c.as_slice()));
             if !fans.is_empty() {
-                self.submit(&fans, &flat_constants(xf, white))?;
+                self.submit(&fans, &flat_constants(xf, white), &NO_ROUNDS)?;
             }
 
             // Cover: full coverage wherever the winding says inside.
@@ -1194,7 +1212,7 @@ impl D3dExecutor {
                 x0, y0, 0.0, 0.0,  x1, y0, 0.0, 0.0,  x0, y1, 0.0, 0.0,
                 x0, y1, 0.0, 0.0,  x1, y0, 0.0, 0.0,  x1, y1, 0.0, 0.0,
             ];
-            self.submit(&quad, &flat_constants(xf, white))?;
+            self.submit(&quad, &flat_constants(xf, white), &NO_ROUNDS)?;
 
             // Resolve into the level.
             let blend = &self.blend_premul[blend_index(level.blend)];
@@ -1219,7 +1237,7 @@ impl D3dExecutor {
                 [1.0 / vw, 1.0 / vh],
                 if ss > 1 { fs * 0.25 } else { 0.0 },
             );
-            self.submit(&v, &u)
+            self.submit(&v, &u, &level.rounds)
         }
     }
 
@@ -1243,6 +1261,7 @@ impl D3dExecutor {
                 undo: Vec::new(),
                 resample: None,
                 blend: BlendMode::Normal,
+                rounds: NO_ROUNDS,
             };
             let ds = if dec {
                 &self.ds_clip_dec
@@ -1259,7 +1278,11 @@ impl D3dExecutor {
                 return Ok(());
             }
             let fans = fan_triangles(std::iter::once(pts));
-            self.submit(&fans, &flat_constants(device_to_clip(w, h), [0.0; 4]))
+            self.submit(
+                &fans,
+                &flat_constants(device_to_clip(w, h), [0.0; 4]),
+                &NO_ROUNDS,
+            )
         }
     }
 
@@ -1303,6 +1326,7 @@ impl D3dExecutor {
                 undo: Vec::new(),
                 resample: None,
                 blend: BlendMode::Normal,
+                rounds: NO_ROUNDS,
             }];
             let bg = plan.background;
             let a = bg.a as f32 / 255.0;
@@ -1388,10 +1412,16 @@ impl D3dExecutor {
                         level.depth += 1;
                         level.undo.push(Undo::Stencil(pts.clone()));
                     }
+                    Op::PushClip(Clip::Round(set)) => {
+                        let level = levels.last_mut().unwrap();
+                        level.undo.push(Undo::Round(level.rounds));
+                        level.rounds = *set;
+                    }
                     Op::PopClip => {
                         let level = levels.last_mut().unwrap();
                         match level.undo.pop() {
                             Some(Undo::Scissor(s)) => level.scissor = s,
+                            Some(Undo::Round(r)) => level.rounds = r,
                             Some(Undo::Stencil(pts)) => {
                                 let level = levels.last().unwrap();
                                 self.stencil_polygon(f, level, &pts, level.depth, true)?;
@@ -1424,6 +1454,7 @@ impl D3dExecutor {
                             undo: Vec::new(),
                             resample,
                             blend: BlendMode::Normal,
+                            rounds: NO_ROUNDS,
                         });
                         self.open(f, On::Layer(index), Some([0.0; 4]));
                     }

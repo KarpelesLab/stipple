@@ -9,7 +9,7 @@
 // Metal executor does natively (src/gpu/metal_scene.rs): batches of analytic
 // boxes and textured quads (images, glyphs from the atlas) each one draw
 // (src/gpu/batch.rs), paths by stencil-and-cover at 4x4 supersampling in a
-// scratch target, scissor and stencil clips, and
+// scratch target, scissor and stencil clips and analytic rounded ones, and
 // layers in offscreen targets composited at their opacity (a resampled layer,
 // a game's low-resolution frame, drawn in its own pixels and scaled into its
 // rect), and external sources (a <video>, a VideoFrame, an ImageBitmap or a
@@ -46,7 +46,14 @@
 
 const OP_PATH = 2, OP_CLIP_RECT = 4, OP_CLIP_POLY = 5,
   OP_POP_CLIP = 6, OP_LAYER = 7, OP_POP_LAYER = 8, OP_QUADS = 9,
-  OP_RESAMPLED = 10, OP_QUADS_EXTERNAL = 11, OP_BLEND = 12;
+  OP_RESAMPLED = 10, OP_QUADS_EXTERNAL = 11, OP_BLEND = 12, OP_CLIP_ROUND = 13;
+
+// The rounded clips in force in a target (src/gpu/ops.rs's RoundSet): two,
+// each two vec4s, [cx, cy, ux, uy] and [hx, hy, radius, on] in device
+// pixels. Every draw into the frame or a layer gets them in its uniforms
+// (`clip`), and multiplies what it covers by the least of their coverages.
+// A layer starts with none.
+const NO_ROUNDS = new Float32Array(16);
 
 // What a recorded draw uses: its pipeline (shader, blending, stencil state).
 // P_QUAD draws a batch of boxes and textured quads, P_QUADBOX one of boxes
@@ -106,10 +113,12 @@ const KEEP = 0, CLEAR = 1, CLEAR_STENCIL = 2;
 const FLAG_PARTIAL = 1;
 const CMD = 12;
 
-// A uniform slot: xf rect color uv clamp p0 p1 p2, one vec4 each (128 bytes),
-// at a stride of 256 bytes (WebGPU's dynamic-offset alignment).
-const SLOT_FLOATS = 32;
-const SLOT_BYTES = 128;
+// A uniform slot: xf rect color uv clamp p0 p1 p2, one vec4 each, then the
+// rounded clips in force, four vec4s (192 bytes), at a stride of 256 bytes
+// (WebGPU's dynamic-offset alignment).
+const SLOT_FLOATS = 48;
+const SLOT_BYTES = 192;
+const SLOT_CLIP = 32;
 
 // ---- Recording ----------------------------------------------------------------
 
@@ -256,6 +265,12 @@ class Recording {
     }
     return this.nslot++;
   }
+
+  // Put the rounded clips `rounds` in slot `slot`; returns the slot.
+  clip(slot, rounds) {
+    this.unis.set(rounds, slot * this.stride + SLOT_CLIP);
+    return slot;
+  }
 }
 
 const intersect = (a, b) => {
@@ -277,7 +292,8 @@ function record(u, rec, max, stride) {
   rec.reset(W, H, [f[2], f[3], f[4], f[5]], stride, partial);
   const xfFrame = [2 / W, -2 / H, -1, 1];
   // `blend`: the mode of what is drawn into the level (OP_BLEND).
-  const levels = [{ layer: T_FRAME, opacity: 1, scissor: [0, 0, W, H], depth: 0, undo: [], blend: 0 }];
+  const levels = [{ layer: T_FRAME, opacity: 1, scissor: [0, 0, W, H], depth: 0, undo: [], blend: 0,
+    rounds: NO_ROUNDS }];
   let on = null;
   const open = (target, clear, vw, vh) => {
     rec.cmd(C_OPEN, target, clear === true ? CLEAR : clear === false ? KEEP : clear, vw, vh);
@@ -302,14 +318,15 @@ function record(u, rec, max, stride) {
     const r = layer.resample;
     if (r) {
       const first = rec.resampledQuad(W, H, r);
-      const slot = rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, r.nearest]);
+      const slot = rec.clip(rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, r.nearest]),
+        parent.rounds);
       draw(P_QUAD, slot, layerTex(layer.layer), first, 6, parent.scissor, parent.depth, r.nearest,
         parent.blend);
       return;
     }
     const first = rec.layerQuad(W, H, layer.opacity);
-    draw(P_QUAD, rec.slot(xfFrame), layerTex(layer.layer), first, 6, parent.scissor, parent.depth, 0,
-      parent.blend);
+    draw(P_QUAD, rec.clip(rec.slot(xfFrame), parent.rounds), layerTex(layer.layer), first, 6,
+      parent.scissor, parent.depth, 0, parent.blend);
   };
 
   open(T_FRAME, partial ? CLEAR_STENCIL : CLEAR, W, H);
@@ -324,7 +341,8 @@ function record(u, rec, max, stride) {
         p = at + n * QUAD_FLOATS;
         if (n === 0 || !bind(level)) break;
         // p1.w: nearest (WebGPU's shader picks its sampler by it).
-        const slot = rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, nearest]);
+        const slot = rec.clip(rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, nearest]),
+          level.rounds);
         draw(id ? P_QUAD : P_QUADBOX, slot, id, rec.copyQuads(f, at, n), n, level.scissor,
           level.depth, nearest, level.blend);
         break;
@@ -335,7 +353,8 @@ function record(u, rec, max, stride) {
         p = at + n * QUAD_FLOATS;
         if (n === 0 || !bind(level)) break;
         rec.externals.add(id);
-        const slot = rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, nearest]);
+        const slot = rec.clip(rec.slot(xfFrame, null, null, null, null, null, [0, 0, 0, nearest]),
+          level.rounds);
         draw(P_QUAD_EXT, slot, extTex(id), rec.copyQuads(f, at, n), n, level.scissor,
           level.depth, nearest, level.blend);
         break;
@@ -367,7 +386,9 @@ function record(u, rec, max, stride) {
         draw(evenOdd ? P_COVER_EO : P_COVER_NZ, rec.slot(xf, null, WHITE), 0, cover, 6, all, 0);
         if (!bind(level)) break;
         // p2: the scratch's texel size (filled in at replay) and the taps.
-        const slot = rec.slot(xfFrame, null, color, null, null, null, null, [0, 0, ss > 1 ? ss * 0.25 : 0, 0]);
+        const slot = rec.clip(
+          rec.slot(xfFrame, null, color, null, null, null, null, [0, 0, ss > 1 ? ss * 0.25 : 0, 0]),
+          level.rounds);
         const first = rec.quad(x0, y0, x1, y1, (x, y) => [(x - x0) * ss, (y - y0) * ss]);
         draw(P_RESOLVE, slot, TEX_SCRATCH, first, 6, level.scissor, level.depth, 0, level.blend);
         break;
@@ -389,11 +410,19 @@ function record(u, rec, max, stride) {
         level.undo.push({ first, n });
         break;
       }
+      case OP_CLIP_ROUND: {
+        level.undo.push({ rounds: level.rounds });
+        level.rounds = f.slice(p, p + 16);
+        p += 16;
+        break;
+      }
       case OP_POP_CLIP: {
         const undo = level.undo.pop();
         if (!undo) break;
         if (undo.scissor) {
           level.scissor = undo.scissor;
+        } else if (undo.rounds) {
+          level.rounds = undo.rounds;
         } else {
           stencilPolygon(level, undo.first, undo.n, level.depth, P_CLIP_DEC);
           level.depth--;
@@ -404,7 +433,8 @@ function record(u, rec, max, stride) {
         const opacity = f[p++];
         const index = levels.length - 1;
         rec.layers = Math.max(rec.layers, index + 1);
-        levels.push({ layer: index, opacity, scissor: level.scissor, depth: 0, undo: [], blend: 0 });
+        levels.push({ layer: index, opacity, scissor: level.scissor, depth: 0, undo: [], blend: 0,
+          rounds: NO_ROUNDS });
         open(index, true, W, H);
         break;
       }
@@ -418,7 +448,7 @@ function record(u, rec, max, stride) {
         const index = levels.length - 1;
         rec.layers = Math.max(rec.layers, index + 1);
         levels.push({ layer: index, opacity: 1, scissor: [0, 0, Math.min(w, W), Math.min(h, H)],
-          depth: 0, undo: [], blend: 0, resample: { w, h, dst, nearest } });
+          depth: 0, undo: [], blend: 0, rounds: NO_ROUNDS, resample: { w, h, dst, nearest } });
         open(index, true, W, H);
         break;
       }
@@ -465,7 +495,8 @@ function fillResolve(rec, sw, sh) {
 // ---- WebGPU -------------------------------------------------------------------
 
 const WGSL = /* wgsl */ `
-struct U { xf: vec4f, rect: vec4f, color: vec4f, uv: vec4f, clampr: vec4f, p0: vec4f, p1: vec4f, p2: vec4f };
+struct U { xf: vec4f, rect: vec4f, color: vec4f, uv: vec4f, clampr: vec4f, p0: vec4f, p1: vec4f, p2: vec4f,
+  clip: array<vec4f, 4> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var t: texture_2d<f32>;
 @group(0) @binding(2) var lin: sampler;
@@ -536,9 +567,24 @@ fn quad_box(i: QOut) -> vec4f {
   return i.a2 * cov;
 }
 
+// The rounded clips in force (NO_ROUNDS above): what is drawn is multiplied
+// by the least of their coverages, from the signed distance of the pixel's
+// center (@builtin(position): device pixels) to each.
+fn clip1(a: vec4f, b: vec4f, p: vec2f) -> f32 {
+  if (b.w < 0.5) { return 1.0; }
+  let d = p - a.xy;
+  let q = abs(vec2f(dot(d, a.zw), dot(d, vec2f(-a.w, a.z))));
+  let e = q - (b.xy - vec2f(b.z));
+  let s = length(max(e, vec2f(0.0))) + min(max(e.x, e.y), 0.0) - b.z;
+  return clamp(0.5 - s, 0.0, 1.0);
+}
+fn clipcov(p: vec2f) -> f32 {
+  return min(clip1(u.clip[0], u.clip[1], p), clip1(u.clip[2], u.clip[3], p));
+}
+
 // Boxes only (a batch without a texture): textured quads are left out.
 @fragment fn quadbox_fs(i: QOut) -> @location(0) vec4f {
-  if (i.mode < 0.5) { return quad_box(i); }
+  if (i.mode < 0.5) { return quad_box(i) * clipcov(i.pos.xy); }
   return vec4f(0.0);
 }
 
@@ -551,12 +597,13 @@ fn quad_box(i: QOut) -> vec4f {
   let uv = clamp(i.p, i.a2.xy, i.a2.zw);
   let a = textureSample(t, lin, uv);
   let b = textureSample(t, near, uv);
-  if (i.mode < 0.5) { return quad_box(i); }
+  let clipped = clipcov(i.pos.xy);
+  if (i.mode < 0.5) { return quad_box(i) * clipped; }
   var c = select(a, b, u.p1.w > 0.5);
   if (i.mode < 1.5) { c = vec4f(c.rgb * c.a, c.a); }
   c = c * i.a3;
   let cov = clamp(min(i.a1.x, i.a1.z) + 0.5, 0.0, 1.0) * clamp(min(i.a1.y, i.a1.w) + 0.5, 0.0, 1.0);
-  return c * cov;
+  return c * (cov * clipped);
 }
 
 // A flat color: the stencil and cover passes, and stencil clips.
@@ -571,7 +618,7 @@ fn quad_box(i: QOut) -> vec4f {
         + textureSample(t, lin, (i.aux + vec2f(k, -k)) * inv).r
         + textureSample(t, lin, (i.aux + vec2f(-k, k)) * inv).r
         + textureSample(t, lin, (i.aux + vec2f(k, k)) * inv).r;
-  return u.color * (c * 0.25);
+  return u.color * (c * 0.25 * clipcov(i.pos.xy));
 }
 `;
 
@@ -586,10 +633,11 @@ const WGSL_EXT = WGSL.slice(0, WGSL.indexOf("// Every program shares one vertex 
   let uv = clamp(i.p, i.a2.xy, i.a2.zw);
   let a = textureSampleBaseClampToEdge(te, lin, uv);
   let b = textureSampleBaseClampToEdge(te, near, uv);
-  if (i.mode < 0.5) { return quad_box(i); }
+  let clipped = clipcov(i.pos.xy);
+  if (i.mode < 0.5) { return quad_box(i) * clipped; }
   let c = vec4f(select(a, b, u.p1.w > 0.5).rgb, 1.0) * i.a3;
   let cov = clamp(min(i.a1.x, i.a1.z) + 0.5, 0.0, 1.0) * clamp(min(i.a1.y, i.a1.w) + 0.5, 0.0, 1.0);
-  return c * cov;
+  return c * (cov * clipped);
 }
 `;
 
@@ -1008,7 +1056,8 @@ class WebGpuRenderer {
 
 const GLSL_VS = `#version 300 es
 precision highp float;
-layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr; vec4 p0; vec4 p1; vec4 p2; };
+layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr; vec4 p0; vec4 p1; vec4 p2;
+  vec4 clip[4]; };
 // The frame is drawn y-down into the canvas; offscreen targets (layers, the
 // scratch) are stored top row first, so their texture coordinates match.
 uniform float u_flip;
@@ -1025,7 +1074,8 @@ void main() {
 // The batched quads' vertex shader (WGSL's quad_vs).
 const GLSL_QUAD_VS = `#version 300 es
 precision highp float;
-layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr; vec4 p0; vec4 p1; vec4 p2; };
+layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr; vec4 p0; vec4 p1; vec4 p2;
+  vec4 clip[4]; };
 uniform float u_flip;
 layout(location = 0) in vec4 a0;
 layout(location = 1) in vec4 a1;
@@ -1050,6 +1100,8 @@ void main() {
 
 const GLSL_QUAD_HEAD = `#version 300 es
 precision highp float;
+layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr; vec4 p0; vec4 p1; vec4 p2;
+  vec4 clip[4]; };
 uniform sampler2D u_tex;
 in vec2 v_p;
 in vec4 v_a1;
@@ -1079,29 +1131,62 @@ vec4 quadBox() {
   }
   return v_a2 * cov;
 }
+// The rounded clips in force (NO_ROUNDS above), from the pixel's center in
+// device pixels: gl_FragCoord's rows run up the canvas (u_flip 1; its
+// height is 2 / |xf.y|) and down an offscreen target (u_flip -1).
+uniform float u_flip;
+float clip1(vec4 a, vec4 b, vec2 p) {
+  if (b.w < 0.5) { return 1.0; }
+  vec2 d = p - a.xy;
+  vec2 q = abs(vec2(dot(d, a.zw), dot(d, vec2(-a.w, a.z))));
+  vec2 e = q - (b.xy - vec2(b.z));
+  float s = length(max(e, vec2(0.0))) + min(max(e.x, e.y), 0.0) - b.z;
+  return clamp(0.5 - s, 0.0, 1.0);
+}
+float clipcov() {
+  vec2 p = vec2(gl_FragCoord.x, u_flip > 0.0 ? 2.0 / abs(xf.y) - gl_FragCoord.y : gl_FragCoord.y);
+  return min(clip1(clip[0], clip[1], p), clip1(clip[2], clip[3], p));
+}
 `;
 
 const GLSL_QUAD_FS = {
   quad: `
 void main() {
-  if (v_mode < 0.5) { o = quadBox(); return; }
+  if (v_mode < 0.5) { o = quadBox() * clipcov(); return; }
   vec4 c = texture(u_tex, clamp(v_p, v_a2.xy, v_a2.zw));
   if (v_mode < 1.5) { c.rgb *= c.a; }
   c *= v_a3;
   float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0) * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);
-  o = c * cov;
+  o = c * (cov * clipcov());
 }`,
   quadbox: `
-void main() { o = v_mode < 0.5 ? quadBox() : vec4(0.0); }`,
+void main() { o = v_mode < 0.5 ? quadBox() * clipcov() : vec4(0.0); }`,
 };
 
 // The fragment shaders: the WGSL ones above, in GLSL ES 3.0.
 const GLSL_FS_HEAD = `#version 300 es
 precision highp float;
-layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr; vec4 p0; vec4 p1; vec4 p2; };
+layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr; vec4 p0; vec4 p1; vec4 p2;
+  vec4 clip[4]; };
 uniform sampler2D u_tex;
 in vec2 v_aux;
 out vec4 o;
+// The rounded clips in force (NO_ROUNDS above), from the pixel's center in
+// device pixels: gl_FragCoord's rows run up the canvas (u_flip 1; its
+// height is 2 / |xf.y|) and down an offscreen target (u_flip -1).
+uniform float u_flip;
+float clip1(vec4 a, vec4 b, vec2 p) {
+  if (b.w < 0.5) { return 1.0; }
+  vec2 d = p - a.xy;
+  vec2 q = abs(vec2(dot(d, a.zw), dot(d, vec2(-a.w, a.z))));
+  vec2 e = q - (b.xy - vec2(b.z));
+  float s = length(max(e, vec2(0.0))) + min(max(e.x, e.y), 0.0) - b.z;
+  return clamp(0.5 - s, 0.0, 1.0);
+}
+float clipcov() {
+  vec2 p = vec2(gl_FragCoord.x, u_flip > 0.0 ? 2.0 / abs(xf.y) - gl_FragCoord.y : gl_FragCoord.y);
+  return min(clip1(clip[0], clip[1], p), clip1(clip[2], clip[3], p));
+}
 `;
 
 const GLSL_FS = {
@@ -1115,7 +1200,7 @@ void main() {
           + texture(u_tex, (v_aux + vec2(k, -k)) * inv).r
           + texture(u_tex, (v_aux + vec2(-k, k)) * inv).r
           + texture(u_tex, (v_aux + vec2(k, k)) * inv).r;
-  o = color * (c * 0.25);
+  o = color * (c * 0.25 * clipcov());
 }`,
 };
 

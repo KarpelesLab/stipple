@@ -1044,6 +1044,18 @@ abstraction is frozen at the end of Phase 2.
   (MoltenVK), on an M5 Max; scrolling it a line 0.23 ms (`canvas_full_*`,
   `canvas_scroll`). The software path moves the window's pixels, the GPU
   ones the canvas's texture; D3D11 and GLES compile-checked.*
+- ✅ **Rounded corners on pictures** (#122): an element's `radius` rounds
+  the picture an `image` shows and its plain background image, and an
+  element with a radius that `clip`s clips its children to its rounded box
+  (pictures, a video, a canvas, what overflows a card): `Scene::push_round_clip`
+  and `Scene::draw_image_source_rounded`. *Antialiased on the software
+  renderer (a path clip, from its coverage) and on every GPU executor (a
+  scissor around it plus the clip's signed distance in every shader that
+  draws into a target, two in force at once, a third drawn on the CPU); in
+  the GPU corpus (`round-clip`, `rounded-images`, `discs`,
+  `nested-round-clips`). See [`docs/images.md`](docs/images.md#rounded-corners).
+  Not done: a radius per corner, a rounded clip stretched one way on the GPU
+  (a stencil polygon, unantialiased).*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and

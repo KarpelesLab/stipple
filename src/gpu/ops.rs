@@ -27,8 +27,11 @@
 //! - **Layers.** A group with an opacity below 1 is an offscreen layer
 //!   ([`Op::PushLayer`] / [`Op::PopLayer`]), composited once; transforms are
 //!   applied to the geometry.
-//! - **Clips.** An upright rect clip is a scissor rectangle, any other convex
-//!   clip a stencil polygon ([`Op::PushClip`]).
+//! - **Clips.** An upright rect clip is a scissor rectangle; a rounded rect
+//!   ([`Scene::push_round_clip`]) drawn upright, turned or scaled evenly is
+//!   a scissor around it plus an analytic clip every draw's shader applies,
+//!   antialiased from its signed distance ([`Clip::Round`]); any other
+//!   convex clip is a stencil polygon ([`Op::PushClip`]).
 //! - **Blend scopes** ([`Scene::push_blend`]) are a state change
 //!   ([`Op::Blend`]) before and after what they hold: the executors' fixed
 //!   blend state, no shader of its own. A change nothing is drawn after is
@@ -37,8 +40,9 @@
 //!   frame is damaged (`gpu::canvas`); others run their paint callback into a
 //!   scene that is walked in turn.
 //! - Anything else (gradients, soft masks, raw `oxideav` image nodes, concave
-//!   clips) is rasterized on the CPU for just its own bounds and drawn as an
-//!   image: a local fallback, never the whole frame.
+//!   clips, rounded clips nested deeper than [`ROUND_CLIPS`] that all clip
+//!   something) is rasterized on the CPU for just its own bounds and drawn as
+//!   an image: a local fallback, never the whole frame.
 //!
 //! The operations are then batched (`super::batch`): runs of boxes and
 //! textured quads that share a texture become one draw call each.
@@ -268,6 +272,164 @@ pub(crate) enum Clip {
     Rect([i32; 4]),
     /// A convex polygon.
     Polygon(Vec<[f32; 2]>),
+    /// Rounded rectangles, antialiased: what follows is drawn with the
+    /// rounded clips of `set` in force (this one and those of the target it
+    /// is nested in that still clip anything), in place of the set before,
+    /// which the matching [`Op::PopClip`] puts back. Every draw into the
+    /// target multiplies its coverage by the least of theirs; a layer
+    /// starts with none ([`NO_ROUNDS`]), and is clipped by its parent's
+    /// when it is composited. The walker pushes a [`Clip::Rect`] around it
+    /// first, so the scissor keeps the draws to its box.
+    Round(RoundSet),
+}
+
+/// The rounded clips in force in a target at once, at most: every draw's
+/// shader tests each (see [`RoundSet`]). One nested deeper than that, where
+/// the clips around it all clip something, is drawn on the CPU.
+pub(crate) const ROUND_CLIPS: usize = 2;
+
+/// The rounded clips in force, as every executor's shaders take them: two
+/// `vec4`s per clip, `[cx, cy, ux, uy]` (its center, in device pixels, and
+/// the unit vector along its width) and `[hx, hy, radius, on]` (half its
+/// width and height and its corner radius, in device pixels; `on` is 1, or
+/// 0 for a slot holding none). A pixel's coverage is the least of the
+/// clips', each `clamp(0.5 - d, 0, 1)` of the signed distance `d` from the
+/// pixel's center to its edge (as [`Op::Box`] shades a rounded box):
+///
+/// ```text
+/// q = rotate(p - c, u);  e = abs(q) - (h - r);
+/// d = length(max(e, 0)) + min(max(e.x, e.y), 0) - r
+/// ```
+pub(crate) type RoundSet = [[f32; 4]; 2 * ROUND_CLIPS];
+
+/// No rounded clip.
+pub(crate) const NO_ROUNDS: RoundSet = [[0.0; 4]; 2 * ROUND_CLIPS];
+
+/// A rounded rectangle clip in device pixels: the box centered at `center`
+/// with half extents `half` along the unit vector `axis` and its
+/// perpendicular, its corners rounded by `radius`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RoundClip {
+    pub center: [f32; 2],
+    pub axis: [f32; 2],
+    pub half: [f32; 2],
+    pub radius: f32,
+}
+
+impl RoundClip {
+    /// The rounded rect `rect` (`[x0, y0, x1, y1]`) with `radius`, drawn
+    /// through `t`: `None` unless `t` keeps its shape (moves, turns,
+    /// mirrors and scales it evenly) and it has an area.
+    pub(crate) fn new(rect: [f32; 4], radius: f32, t: &Transform2D) -> Option<RoundClip> {
+        let (sx, sy) = (t.a.hypot(t.b), t.c.hypot(t.d));
+        let s = sx.max(sy);
+        if !(s.is_finite() && s > 0.0)
+            || (sx - sy).abs() > 1e-4 * s
+            || (t.a * t.c + t.b * t.d).abs() > 1e-4 * s * s
+        {
+            return None;
+        }
+        let (w, h) = (rect[2] - rect[0], rect[3] - rect[1]);
+        if !(w > 0.0 && h > 0.0) {
+            return None;
+        }
+        let c = t.apply(oxideav_core::Point {
+            x: (rect[0] + rect[2]) / 2.0,
+            y: (rect[1] + rect[3]) / 2.0,
+        });
+        let half = [w / 2.0 * sx, h / 2.0 * sx];
+        Some(RoundClip {
+            center: [c.x, c.y],
+            axis: [t.a / sx, t.b / sx],
+            half,
+            radius: (radius * sx).clamp(0.0, half[0].min(half[1])),
+        })
+    }
+
+    /// The signed distance from `p` to its edge (negative inside), as the
+    /// shaders compute it.
+    pub(crate) fn distance(&self, p: [f32; 2]) -> f32 {
+        let (dx, dy) = (p[0] - self.center[0], p[1] - self.center[1]);
+        let [ux, uy] = self.axis;
+        let q = [(dx * ux + dy * uy).abs(), (dy * ux - dx * uy).abs()];
+        let r = self.radius;
+        let e = [q[0] - (self.half[0] - r), q[1] - (self.half[1] - r)];
+        e[0].max(0.0).hypot(e[1].max(0.0)) + e[0].max(e[1]).min(0.0) - r
+    }
+
+    /// Its coverage of the pixel whose center is `p`.
+    #[cfg(test)]
+    pub(crate) fn coverage(&self, p: [f32; 2]) -> f32 {
+        (0.5 - self.distance(p)).clamp(0.0, 1.0)
+    }
+
+    /// The corners of its box grown by `pad` on each side.
+    fn corners(&self, pad: f32) -> [[f32; 2]; 4] {
+        let [ux, uy] = self.axis;
+        let (hx, hy) = (self.half[0] + pad, self.half[1] + pad);
+        [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(sx, sy)| {
+            [
+                self.center[0] + sx * hx * ux - sy * hy * uy,
+                self.center[1] + sx * hx * uy + sy * hy * ux,
+            ]
+        })
+    }
+
+    /// The device box it can cover any of.
+    pub(crate) fn bounds(&self) -> Bounds {
+        let mut b = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for [x, y] in self.corners(0.5) {
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        b
+    }
+
+    /// Whether it covers wholly every pixel `inner` covers any of: nested
+    /// in `inner`, or around it, it clips nothing `inner` doesn't.
+    fn holds(&self, inner: &RoundClip) -> bool {
+        // Its fully covered part is convex, and `inner` lies within its
+        // box grown by the half pixel of its edge.
+        inner.corners(0.5).iter().all(|&p| self.distance(p) <= -0.5)
+    }
+
+    fn same(&self, other: &RoundClip) -> bool {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        (0..2).all(|i| near(self.center[i], other.center[i]) && near(self.half[i], other.half[i]))
+            && near(self.radius, other.radius)
+            && (near(self.axis[0], other.axis[0]) && near(self.axis[1], other.axis[1])
+                || near(self.axis[0], -other.axis[0]) && near(self.axis[1], -other.axis[1]))
+    }
+}
+
+/// The [`RoundSet`] of the rounded clips `clips` (all in force at once):
+/// those that clip something the others don't, or `None` if that's more
+/// than [`ROUND_CLIPS`].
+pub(crate) fn round_set(clips: &[RoundClip]) -> Option<RoundSet> {
+    let kept: Vec<&RoundClip> = clips
+        .iter()
+        .enumerate()
+        .filter(|&(i, c)| {
+            !clips
+                .iter()
+                .enumerate()
+                .any(|(j, o)| j != i && (c.holds(o) || (j > i && c.same(o))))
+        })
+        .map(|(_, c)| c)
+        .collect();
+    if kept.len() > ROUND_CLIPS {
+        return None;
+    }
+    let mut set = NO_ROUNDS;
+    for (i, c) in kept.into_iter().enumerate() {
+        set[2 * i] = [c.center[0], c.center[1], c.axis[0], c.axis[1]];
+        set[2 * i + 1] = [c.half[0], c.half[1], c.radius, 1.0];
+    }
+    Some(set)
 }
 
 /// A lowered frame.
@@ -551,6 +713,7 @@ pub(crate) fn plan_with(
             target,
             blend: BlendMode::Normal,
             blend_before: BlendMode::Normal,
+            clips: Vec::new(),
         };
         scene.with_root(|nodes, deferred| walker.nodes(deferred, nodes, &root));
         if let Some((f, c)) = frame {
@@ -586,11 +749,15 @@ struct Walker<'a> {
     /// in again if that op is taken back ([`Walker::set_blend`]). Only
     /// read while that op is the last one.
     blend_before: BlendMode,
+    /// The clips pushed on the target being drawn into, innermost last:
+    /// each [`Op::PushClip`], with the rounded clip it put in force.
+    clips: Vec<Option<RoundClip>>,
 }
 
 /// What [`Walker::clip`] did with a group's clip.
 enum ClipOutcome {
-    Pushed,
+    /// This many [`Op::PushClip`]s, to pop with [`Walker::unclip`].
+    Pushed(usize),
     /// Nothing inside it can show.
     Empty,
     /// Not a shape the backend clips to.
@@ -1019,24 +1186,26 @@ impl Walker<'_> {
             return;
         }
         let layer = g.opacity < 1.0;
-        if layer {
+        // A layer is a target of its own, with no clip yet.
+        let outer_clips = if layer {
             self.ops.push(Op::PushLayer { opacity: g.opacity });
-        }
+            Some(std::mem::take(&mut self.clips))
+        } else {
+            None
+        };
         let clipped = match &g.clip {
-            None => false,
+            None => 0,
             Some(clip) => match self.clip(clip, &local) {
-                ClipOutcome::Pushed => true,
-                ClipOutcome::Empty => {
-                    if layer {
+                ClipOutcome::Pushed(n) => n,
+                outcome => {
+                    if let Some(clips) = outer_clips {
                         self.ops.pop();
+                        self.clips = clips;
+                    }
+                    if matches!(outcome, ClipOutcome::Unsupported) {
+                        self.fallback(&Node::Group(g.clone()), t);
                     }
                     return;
-                }
-                ClipOutcome::Unsupported => {
-                    if layer {
-                        self.ops.pop();
-                    }
-                    return self.fallback(&Node::Group(g.clone()), t);
                 }
             },
         };
@@ -1048,15 +1217,65 @@ impl Walker<'_> {
         }
         self.nodes(deferred, &g.children, &local);
         self.blend = outer;
-        if clipped {
-            self.ops.push(Op::PopClip);
-        }
-        if layer {
+        self.unclip(clipped);
+        if let Some(clips) = outer_clips {
             self.ops.push(Op::PopLayer);
+            self.clips = clips;
         }
     }
 
+    /// Pop the last `n` clips pushed on the target.
+    fn unclip(&mut self, n: usize) {
+        for _ in 0..n {
+            self.clips.pop();
+            self.ops.push(Op::PopClip);
+        }
+    }
+
+    /// Push `clip` (through `t`) on the target, as [`Op::PushClip`]s:
+    /// a scissor, a rounded clip with a scissor around it, or a stencil
+    /// polygon.
     fn clip(&mut self, clip: &Path, t: &Transform2D) -> ClipOutcome {
+        if let Some((rect, radius)) = as_round_rect(clip)
+            && let Some(round) = RoundClip::new(rect, radius, t)
+        {
+            return self.round_clip(round);
+        }
+        let outcome = self.plain_clip(clip, t);
+        if let ClipOutcome::Pushed(n) = outcome {
+            self.clips.extend(std::iter::repeat_n(None, n));
+        }
+        outcome
+    }
+
+    /// Push the rounded clip `round`: a scissor around it, then the set of
+    /// rounded clips in force with it ([`Clip::Round`]); unsupported when
+    /// that's more than the shaders take.
+    fn round_clip(&mut self, round: RoundClip) -> ClipOutcome {
+        let mut all: Vec<RoundClip> = self.clips.iter().flatten().copied().collect();
+        all.push(round);
+        let Some(set) = round_set(&all) else {
+            return ClipOutcome::Unsupported;
+        };
+        let b = round.bounds();
+        let px = [
+            b[0].floor() as i32,
+            b[1].floor() as i32,
+            b[2].ceil() as i32,
+            b[3].ceil() as i32,
+        ];
+        if px[2] <= px[0] || px[3] <= px[1] {
+            return ClipOutcome::Empty;
+        }
+        self.ops.push(Op::PushClip(Clip::Rect(px)));
+        self.ops.push(Op::PushClip(Clip::Round(set)));
+        self.clips.push(None);
+        self.clips.push(Some(round));
+        ClipOutcome::Pushed(2)
+    }
+
+    /// [`clip`](Self::clip) for a clip that is not a rounded rect.
+    fn plain_clip(&mut self, clip: &Path, t: &Transform2D) -> ClipOutcome {
         if upright(t)
             && let Some(r) = as_rect(clip)
         {
@@ -1071,7 +1290,7 @@ impl Walker<'_> {
                 return ClipOutcome::Empty;
             }
             self.ops.push(Op::PushClip(Clip::Rect(px)));
-            return ClipOutcome::Pushed;
+            return ClipOutcome::Pushed(1);
         }
         let contours = flatten_path(&clip.commands, t);
         let [contour] = contours.as_slice() else {
@@ -1089,7 +1308,7 @@ impl Walker<'_> {
             return ClipOutcome::Unsupported;
         }
         self.ops.push(Op::PushClip(Clip::Polygon(pts)));
-        ClipOutcome::Pushed
+        ClipOutcome::Pushed(1)
     }
 
     /// A cache-keyed group (a glyph): rasterized once per key, color,
@@ -1376,11 +1595,13 @@ impl Walker<'_> {
         let target = std::mem::replace(&mut self.target, [0.0, 0.0, w, h]);
         let canvases = self.canvases.take();
         let blend = std::mem::replace(&mut self.blend, BlendMode::Normal);
+        let clips = std::mem::take(&mut self.clips);
         o.content
             .with_root(|nodes, deferred| self.nodes(deferred, nodes, &root));
         self.target = target;
         self.canvases = canvases;
         self.blend = blend;
+        self.clips = clips;
         self.ops.push(Op::PopLayer);
     }
 
@@ -1450,16 +1671,14 @@ impl Walker<'_> {
         let scene = lower::paint_canvas(bounds, paint, scale, dirty);
         let clip = rect_path(bounds);
         let clipped = match self.clip(&clip, local) {
-            ClipOutcome::Pushed => true,
+            ClipOutcome::Pushed(n) => n,
             ClipOutcome::Empty => return,
-            ClipOutcome::Unsupported => false,
+            ClipOutcome::Unsupported => 0,
         };
         let shift = Transform2D::translate(bounds.origin.x as f32, bounds.origin.y as f32);
         let inner = local.compose(&shift);
         scene.with_root(|nodes, deferred| self.nodes(deferred, nodes, &inner));
-        if clipped {
-            self.ops.push(Op::PopClip);
-        }
+        self.unclip(clipped);
     }
 }
 
@@ -1971,6 +2190,165 @@ mod tests {
             matches!(&ops[0], Op::PushClip(Clip::Polygon(p)) if p.len() == 4),
             "{ops:?}"
         );
+    }
+
+    /// The rounded clip sets pushed, in order.
+    fn round_sets(ops: &[Op]) -> Vec<RoundSet> {
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::PushClip(Clip::Round(set)) => Some(*set),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How many clips of `set` are on.
+    fn on(set: &RoundSet) -> usize {
+        set.iter()
+            .skip(1)
+            .step_by(2)
+            .filter(|b| b[3] == 1.0)
+            .count()
+    }
+
+    #[test]
+    fn a_rounded_clip_is_a_scissor_around_it_and_a_round_set() {
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(10.0, 10.0, 50.0, 40.0), 8.0);
+        s.fill_rect(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+        s.pop_clip();
+        let ops = lower(&s, &mut RasterCache::default());
+        // Its box, with the half pixel of its antialiased edge.
+        assert!(
+            matches!(&ops[0], Op::PushClip(Clip::Rect([9, 9, 61, 51]))),
+            "{ops:?}"
+        );
+        let mut want = NO_ROUNDS;
+        want[0] = [35.0, 30.0, 1.0, 0.0];
+        want[1] = [25.0, 20.0, 8.0, 1.0];
+        assert!(matches!(&ops[1], Op::PushClip(Clip::Round(set)) if *set == want));
+        assert!(matches!(ops[2], Op::Box { .. }));
+        assert!(matches!(ops[3..], [Op::PopClip, Op::PopClip]), "{ops:?}");
+    }
+
+    #[test]
+    fn a_rounded_clip_turns_and_scales_with_what_it_is_in() {
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_layer(
+            Affine::scale(2.0, 2.0).then(rotate_about(0.5, Point::new(50.0, 50.0))),
+            1.0,
+        );
+        s.push_round_clip(Rect::from_xywh(10.0, 10.0, 20.0, 10.0), 4.0);
+        s.fill_rect(Rect::from_xywh(0.0, 0.0, 50.0, 50.0), Color::WHITE);
+        s.pop_clip();
+        s.pop_layer();
+        let ops = lower(&s, &mut RasterCache::default());
+        let [set] = round_sets(&ops)[..] else {
+            panic!("{ops:?}");
+        };
+        let [a, b] = [set[0], set[1]];
+        assert!((a[2] - 0.5f32.cos()).abs() < 1e-4 && (a[3] - 0.5f32.sin()).abs() < 1e-4);
+        assert!(
+            (b[0] - 20.0).abs() < 1e-3 && (b[1] - 10.0).abs() < 1e-3,
+            "{b:?}"
+        );
+        assert!((b[2] - 8.0).abs() < 1e-3, "the radius scales too: {b:?}");
+        // Stretched one way only, it is no longer a rounded rect with round
+        // corners: a stencil polygon, as any convex clip.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_layer(Affine::scale(2.0, 1.0), 1.0);
+        s.push_round_clip(Rect::from_xywh(10.0, 10.0, 20.0, 10.0), 4.0);
+        s.fill_rect(Rect::from_xywh(0.0, 0.0, 50.0, 50.0), Color::WHITE);
+        s.pop_clip();
+        s.pop_layer();
+        let ops = lower(&s, &mut RasterCache::default());
+        assert!(round_sets(&ops).is_empty());
+        assert!(matches!(&ops[0], Op::PushClip(Clip::Polygon(_))), "{ops:?}");
+    }
+
+    #[test]
+    fn nested_rounded_clips_keep_the_ones_that_clip() {
+        let fill =
+            |s: &mut Scene| s.fill_rect(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+        // Straddling: both clip something.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(0.0, 0.0, 60.0, 60.0), 20.0);
+        s.push_round_clip(Rect::from_xywh(30.0, 30.0, 60.0, 60.0), 20.0);
+        fill(&mut s);
+        s.pop_clip();
+        s.pop_clip();
+        let sets = round_sets(&lower(&s, &mut RasterCache::default()));
+        assert_eq!(sets.iter().map(on).collect::<Vec<_>>(), [1, 2]);
+        // One well inside the other: the outer clips nothing more.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), 10.0);
+        s.push_round_clip(Rect::from_xywh(20.0, 20.0, 40.0, 40.0), 8.0);
+        fill(&mut s);
+        s.pop_clip();
+        s.pop_clip();
+        let sets = round_sets(&lower(&s, &mut RasterCache::default()));
+        assert_eq!(sets.iter().map(on).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(sets[1][1], [20.0, 20.0, 8.0, 1.0], "the inner one");
+        // The same box twice: once.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(10.0, 10.0, 40.0, 40.0), 8.0);
+        s.push_round_clip(Rect::from_xywh(10.0, 10.0, 40.0, 40.0), 8.0);
+        fill(&mut s);
+        s.pop_clip();
+        s.pop_clip();
+        let sets = round_sets(&lower(&s, &mut RasterCache::default()));
+        assert_eq!(sets.iter().map(on).collect::<Vec<_>>(), [1, 1]);
+    }
+
+    #[test]
+    fn a_rounded_clip_past_what_the_shaders_take_is_drawn_on_the_cpu() {
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(0.0, 0.0, 60.0, 60.0), 20.0);
+        s.push_round_clip(Rect::from_xywh(20.0, 0.0, 60.0, 60.0), 20.0);
+        s.push_round_clip(Rect::from_xywh(10.0, 20.0, 60.0, 60.0), 20.0);
+        s.fill_rect(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+        s.pop_clip();
+        s.pop_clip();
+        s.pop_clip();
+        let ops = lower(&s, &mut RasterCache::default());
+        assert_eq!(round_sets(&ops).iter().map(on).collect::<Vec<_>>(), [1, 2]);
+        // The innermost group, clipped on the CPU, inside the other two.
+        let image = ops.iter().position(|op| matches!(op, Op::Image { .. }));
+        assert!(image.is_some_and(|i| i == 4), "{ops:?}");
+        assert!(!ops.iter().any(|op| matches!(op, Op::Box { .. })));
+    }
+
+    #[test]
+    fn a_layer_starts_without_the_rounded_clips_around_it() {
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(0.0, 0.0, 60.0, 60.0), 20.0);
+        s.push_layer(Affine::IDENTITY, 0.5);
+        s.push_round_clip(Rect::from_xywh(30.0, 30.0, 60.0, 60.0), 20.0);
+        s.fill_rect(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+        s.pop_clip();
+        s.pop_layer();
+        s.fill_rect(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), Color::WHITE);
+        s.pop_clip();
+        let ops = lower(&s, &mut RasterCache::default());
+        let sets = round_sets(&ops);
+        // The layer's own clip alone: the outer one clips its composite.
+        assert_eq!(sets.iter().map(on).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(sets[1][0][0], 60.0, "the inner clip's center");
+    }
+
+    #[test]
+    fn a_rounded_clips_coverage_is_its_signed_distance() {
+        let c = RoundClip::new([0.0, 0.0, 40.0, 20.0], 10.0, &Transform2D::identity()).unwrap();
+        assert_eq!(c.coverage([20.0, 10.0]), 1.0, "the middle");
+        assert_eq!(c.coverage([20.0, 0.0]), 0.5, "on the top edge");
+        assert_eq!(c.coverage([20.0, -1.0]), 0.0, "a pixel above");
+        // The corner's arc, around (10, 10): its corner pixel is outside.
+        assert_eq!(c.coverage([0.5, 0.5]), 0.0);
+        let on_arc = 10.0 - 10.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((c.coverage([on_arc, on_arc]) - 0.5).abs() < 1e-4);
+        // A radius past half the side is clamped: a disc's ends.
+        let pill = RoundClip::new([0.0, 0.0, 40.0, 20.0], 50.0, &Transform2D::identity());
+        assert_eq!(pill.unwrap().radius, 10.0);
     }
 
     #[test]

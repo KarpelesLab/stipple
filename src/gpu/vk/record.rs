@@ -5,7 +5,8 @@
 //!
 //! It is the Metal executor's `encode` (`metal_scene.rs`) without the API:
 //! the same clip bookkeeping (scissor rectangles intersected, stencil polygons
-//! counted up and down), layers in pooled offscreen targets cleared when
+//! counted up and down, the rounded clips in force handed to every draw's
+//! shader in its push constants), layers in pooled offscreen targets cleared when
 //! pushed and composited into their parent when popped, and paths by
 //! stencil-and-cover into a supersampled scratch target, resolved into the
 //! level. The executor then only turns each [`Cmd`] into Vulkan commands.
@@ -17,7 +18,7 @@
 //! one of them.
 
 use crate::gpu::batch::{self, QUAD_FLOATS, TexRef};
-use crate::gpu::ops::{Clip, Op, Plan, Premul, Resample};
+use crate::gpu::ops::{Clip, NO_ROUNDS, Op, Plan, Premul, ROUND_CLIPS, Resample, RoundSet};
 use crate::render::{BlendMode, Pixmap};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -115,8 +116,10 @@ pub(crate) enum Texture {
 
 /// Push constants: `xf` (device pixels to clip space) for the vertex shader
 /// in the first four floats, then the fragment shader's values at the
-/// offsets the shaders in `src/gpu/shaders/` declare.
-pub(crate) const PUSH_FLOATS: usize = 26;
+/// offsets the shaders in `src/gpu/shaders/` declare, and the rounded clips
+/// in force at [`CLIPS`] for the shaders that draw into the frame or a
+/// layer.
+pub(crate) const PUSH_FLOATS: usize = 32;
 /// The size of the push-constant range, in bytes.
 pub(crate) const PUSH_BYTES: u32 = (PUSH_FLOATS * 4) as u32;
 
@@ -128,6 +131,11 @@ pub(crate) const RESOLVE_INV: usize = 8;
 pub(crate) const RESOLVE_TAP: usize = 10;
 /// `quad_yuv.frag`'s matrix: three `vec4` rows (`YuvColorSpace::rows`).
 pub(crate) const YUV_MATRIX: usize = 4;
+/// The rounded clips in force (`crate::gpu::ops::RoundSet`, four `vec4`s),
+/// read by `quad.frag`, `quadbox.frag`, `quad_yuv.frag` and
+/// `resolve.frag`.
+pub(crate) const CLIPS: usize = 16;
+const _: () = assert!(CLIPS + 8 * ROUND_CLIPS <= PUSH_FLOATS && YUV_MATRIX + 12 <= CLIPS);
 
 pub(crate) type Push = [f32; PUSH_FLOATS];
 
@@ -224,6 +232,8 @@ pub(crate) fn grow(want: (i32, i32), have: (i32, i32), max: i32) -> (i32, i32) {
 enum Undo {
     Scissor([i32; 4]),
     Stencil(Vec<[f32; 2]>),
+    /// The rounded clips in force before.
+    Round(RoundSet),
 }
 
 /// A target in use: the frame or a layer.
@@ -237,11 +247,19 @@ struct Level {
     resample: Option<Resample>,
     /// How what is drawn into it is blended ([`Op::Blend`]).
     blend: BlendMode,
+    /// The rounded clips in force ([`Clip::Round`]).
+    rounds: RoundSet,
 }
 
 impl Level {
     fn target(&self) -> Target {
         self.layer.map_or(Target::Frame, Target::Layer)
+    }
+
+    /// `p` with the rounded clips in force in it.
+    fn clipped(&self, mut p: Push) -> Push {
+        p[CLIPS..CLIPS + 8 * ROUND_CLIPS].copy_from_slice(self.rounds.as_flattened());
+        p
     }
 }
 
@@ -376,7 +394,7 @@ impl Recorder {
             reference: level.depth,
             first,
             count,
-            push: Self::push(xf(self.w, self.h)),
+            push: level.clipped(Self::push(xf(self.w, self.h))),
             texture,
             blend: level.blend,
         }));
@@ -460,7 +478,7 @@ impl Recorder {
             st(x1, y1),
         ]
         .concat();
-        let mut p = Self::push(xf(self.w, self.h));
+        let mut p = level.clipped(Self::push(xf(self.w, self.h)));
         p[RESOLVE_COLOR..RESOLVE_COLOR + 4].copy_from_slice(&color);
         p[RESOLVE_INV] = 1.0 / vw;
         p[RESOLVE_INV + 1] = 1.0 / vh;
@@ -487,6 +505,7 @@ impl Recorder {
             undo: Vec::new(),
             resample: None,
             blend: BlendMode::Normal,
+            rounds: NO_ROUNDS,
         };
         if !self.bind(&full) {
             return;
@@ -523,6 +542,7 @@ impl Recorder {
             undo: Vec::new(),
             resample: None,
             blend: BlendMode::Normal,
+            rounds: NO_ROUNDS,
         }];
         let bg = plan.background;
         let a = bg.a as f32 / 255.0;
@@ -605,10 +625,16 @@ impl Recorder {
                     level.undo.push(Undo::Stencil(pts.clone()));
                     levels.push(level);
                 }
+                Op::PushClip(Clip::Round(set)) => {
+                    let level = levels.last_mut().unwrap();
+                    level.undo.push(Undo::Round(level.rounds));
+                    level.rounds = *set;
+                }
                 Op::PopClip => {
                     let mut level = levels.pop().unwrap();
                     match level.undo.pop() {
                         Some(Undo::Scissor(s)) => level.scissor = s,
+                        Some(Undo::Round(r)) => level.rounds = r,
                         Some(Undo::Stencil(pts)) => {
                             self.stencil_polygon(&level, &pts, level.depth, Pipe::ClipDec);
                             level.depth -= 1;
@@ -636,6 +662,7 @@ impl Recorder {
                         undo: Vec::new(),
                         resample,
                         blend: BlendMode::Normal,
+                        rounds: NO_ROUNDS,
                     });
                     self.pass(Target::Layer(index), Some([0.0; 4]));
                 }
@@ -1040,6 +1067,37 @@ mod tests {
     }
 
     #[test]
+    fn rounded_clips_go_to_the_draws_in_their_push_constants() {
+        let mut set = NO_ROUNDS;
+        set[0] = [30.0, 20.0, 1.0, 0.0];
+        set[1] = [20.0, 10.0, 5.0, 1.0];
+        let r = record(
+            &plan(vec![
+                Op::PushClip(Clip::Round(set)),
+                a_box(),
+                Op::Path {
+                    contours: vec![vec![[0.0, 0.0], [50.0, 0.0], [0.0, 50.0]]],
+                    even_odd: false,
+                    color: [1.0; 4],
+                    bbox: [0, 0, 50, 50],
+                },
+                Op::PopClip,
+                a_box(),
+            ]),
+            (256, 256),
+            4096,
+        );
+        let clips = |d: &Draw| d.push[CLIPS..CLIPS + 16].to_vec();
+        let d = draws(&r);
+        let colors: Vec<_> = d.iter().filter(|d| d.pipe.blends()).collect();
+        assert_eq!(colors.len(), 3, "{d:?}");
+        assert_eq!(clips(colors[0]), set.as_flattened(), "the box");
+        assert_eq!(colors[1].pipe, Pipe::Resolve);
+        assert_eq!(clips(colors[1]), set.as_flattened(), "the path's resolve");
+        assert_eq!(clips(colors[2]), NO_ROUNDS.as_flattened(), "after the pop");
+    }
+
+    #[test]
     fn images_are_listed_once_and_sampled_as_asked() {
         let a = image(16, 16);
         let b = image(8, 4);
@@ -1097,7 +1155,7 @@ mod tests {
 
     #[test]
     fn push_constant_offsets_fit_the_range() {
-        for i in [RESOLVE_TAP, FLAT_COLOR + 3] {
+        for i in [RESOLVE_TAP, FLAT_COLOR + 3, CLIPS + 15] {
             assert!(i < PUSH_FLOATS);
         }
         // Vulkan guarantees 128 bytes of push constants.

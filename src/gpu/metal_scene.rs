@@ -32,7 +32,10 @@
 use super::atlas::{AtlasPage, Upload};
 use super::batch::{self, Cmd, TexRef};
 use super::canvas::rekey;
-use super::ops::{BLEND_MODES, Clip, Factor, Op, Plan, Resample, blend_factors, blend_index};
+use super::ops::{
+    BLEND_MODES, Clip, Factor, NO_ROUNDS, Op, Plan, ROUND_CLIPS, Resample, RoundSet, blend_factors,
+    blend_index,
+};
 use super::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::geometry::{PhysicalSize, ScaleFactor};
 use crate::platform::GpuLayer;
@@ -229,17 +232,37 @@ static float4 quad_box(QOut in) {
     return in.a2 * cov;
 }
 
+// The rounded clips in force (`RoundSet` in `ops.rs`), at fragment buffer
+// 1: two, `c[2i]` = center, axis and `c[2i + 1]` = half size, radius, on.
+// What is drawn is multiplied by the least of their coverages, from the
+// signed distance of the pixel's center (`[[position]]`: device pixels) to
+// each.
+struct Clips { float4 c[4]; };
+static float clip1(float4 a, float4 b, float2 p) {
+    if (b.w < 0.5) { return 1.0; }
+    float2 d = p - a.xy;
+    float2 q = abs(float2(dot(d, a.zw), dot(d, float2(-a.w, a.z))));
+    float2 e = q - (b.xy - float2(b.z));
+    float s = length(max(e, float2(0.0))) + min(max(e.x, e.y), 0.0) - b.z;
+    return clamp(0.5 - s, 0.0, 1.0);
+}
+static float clipcov(constant Clips& k, float2 p) {
+    return min(clip1(k.c[0], k.c[1], p), clip1(k.c[2], k.c[3], p));
+}
+
 // Boxes only (a batch without a texture): textured quads are left out.
-fragment float4 quadbox_fs(QOut in [[stage_in]]) {
-    return in.mode < 0.5 ? quad_box(in) : float4(0.0);
+fragment float4 quadbox_fs(QOut in [[stage_in]], constant Clips& k [[buffer(1)]]) {
+    return in.mode < 0.5 ? quad_box(in) * clipcov(k, in.pos.xy) : float4(0.0);
 }
 
 // Boxes and textured quads: `p` is the texture coordinate, kept within
 // `a2`; `a1` the distances to the edges in device pixels (for their
 // coverage); `a3` the tint times the opacity (premultiplied).
 fragment float4 quad_fs(QOut in [[stage_in]], texture2d<float> t [[texture(0)]],
-                        constant float& nearest [[buffer(0)]]) {
-    if (in.mode < 0.5) { return quad_box(in); }
+                        constant float& nearest [[buffer(0)]],
+                        constant Clips& k [[buffer(1)]]) {
+    float clipped = clipcov(k, in.pos.xy);
+    if (in.mode < 0.5) { return quad_box(in) * clipped; }
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     constexpr sampler near(filter::nearest, address::clamp_to_edge);
     float2 uv = clamp(in.p, in.a2.xy, in.a2.zw);
@@ -248,7 +271,7 @@ fragment float4 quad_fs(QOut in [[stage_in]], texture2d<float> t [[texture(0)]],
     c *= in.a3;
     float cov = clamp(min(in.a1.x, in.a1.z) + 0.5, 0.0, 1.0)
               * clamp(min(in.a1.y, in.a1.w) + 0.5, 0.0, 1.0);
-    return c * cov;
+    return c * (cov * clipped);
 }
 
 // A flat color: the stencil and cover passes, and stencil clips.
@@ -258,15 +281,17 @@ fragment float4 flat_fs(constant float4& color [[buffer(0)]]) { return color; }
 // texels; four bilinear taps average the pixel's ss×ss block.
 struct ResolveU { float4 color; float2 inv; float tap; };
 fragment float4 resolve_fs(VOut in [[stage_in]], texture2d<float> t [[texture(0)]],
-                           constant ResolveU& u [[buffer(0)]]) {
+                           constant ResolveU& u [[buffer(0)]],
+                           constant Clips& k [[buffer(1)]]) {
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     float c = t.sample(lin, (in.aux + float2(-u.tap, -u.tap)) * u.inv).r
             + t.sample(lin, (in.aux + float2( u.tap, -u.tap)) * u.inv).r
             + t.sample(lin, (in.aux + float2(-u.tap,  u.tap)) * u.inv).r
             + t.sample(lin, (in.aux + float2( u.tap,  u.tap)) * u.inv).r;
-    return u.color * (c * 0.25);
+    return u.color * (c * 0.25 * clipcov(k, in.pos.xy));
 }
 "#;
+const _: () = assert!(ROUND_CLIPS == 2, "the MSL tests two rounded clips");
 
 #[repr(C)]
 struct ResolveU {
@@ -375,6 +400,8 @@ struct AtlasTex {
 enum Undo {
     Scissor([i32; 4]),
     Stencil(Vec<[f32; 2]>),
+    /// The rounded clips in force before.
+    Round(RoundSet),
 }
 
 /// A render target in use: the frame or a layer.
@@ -389,6 +416,8 @@ struct Level {
     resample: Option<Resample>,
     /// How what is drawn into it is blended ([`Op::Blend`]).
     blend: BlendMode,
+    /// The rounded clips in force ([`Clip::Round`]).
+    rounds: RoundSet,
 }
 
 /// A pipeline that draws colors into the frame or a layer: one state per
@@ -1019,6 +1048,15 @@ impl MetalExecutor {
         }
     }
 
+    /// Hand the fragment shader the rounded clips in force in `level`.
+    unsafe fn clips(f: &Frame, level: &Level) {
+        unsafe {
+            send!((); f.enc, c"setFragmentBytes:length:atIndex:",
+                level.rounds.as_ptr() as *const c_void; *const c_void,
+                std::mem::size_of::<RoundSet>(); usize, 1usize; usize);
+        }
+    }
+
     unsafe fn draw(&mut self, f: &Frame, count: usize) {
         self.draws += 1;
         unsafe {
@@ -1084,6 +1122,7 @@ impl MetalExecutor {
             let n = batch::QUAD_FLOATS;
             let verts = &quads[first as usize * n..(first + count) as usize * n];
             self.vertices(f, verts, Self::xf(f.w, f.h))?;
+            Self::clips(f, level);
             if let Some(tex) = tex {
                 send!((); f.enc, c"setFragmentTexture:atIndex:", tex; Id, 0usize; usize);
                 if let Some((uv, color)) = chroma {
@@ -1219,6 +1258,7 @@ impl MetalExecutor {
                     _pad: 0.0,
                 },
             );
+            Self::clips(f, level);
             self.draw(f, 6);
             Ok(())
         }
@@ -1244,6 +1284,7 @@ impl MetalExecutor {
                 undo: Vec::new(),
                 resample: None,
                 blend: BlendMode::Normal,
+                rounds: NO_ROUNDS,
             };
             if !self.bind(f, &full, self.clip, ds, from) {
                 return Ok(());
@@ -1299,6 +1340,7 @@ impl MetalExecutor {
                 undo: Vec::new(),
                 resample: None,
                 blend: BlendMode::Normal,
+                rounds: NO_ROUNDS,
             }];
             let bg = plan.background;
             let a = bg.a as f32 / 255.0;
@@ -1373,10 +1415,16 @@ impl MetalExecutor {
                         level.depth += 1;
                         level.undo.push(Undo::Stencil(pts.clone()));
                     }
+                    Op::PushClip(Clip::Round(set)) => {
+                        let level = levels.last_mut().unwrap();
+                        level.undo.push(Undo::Round(level.rounds));
+                        level.rounds = *set;
+                    }
                     Op::PopClip => {
                         let level = levels.last_mut().unwrap();
                         match level.undo.pop() {
                             Some(Undo::Scissor(s)) => level.scissor = s,
+                            Some(Undo::Round(r)) => level.rounds = r,
                             Some(Undo::Stencil(pts)) => {
                                 self.stencil_polygon(
                                     f,
@@ -1413,6 +1461,7 @@ impl MetalExecutor {
                             undo: Vec::new(),
                             resample,
                             blend: BlendMode::Normal,
+                            rounds: NO_ROUNDS,
                         });
                         self.open(f, On::Layer(index), Some([0.0; 4]));
                     }

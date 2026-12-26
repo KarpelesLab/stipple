@@ -230,6 +230,7 @@ unsafe extern "C" {
     fn glUniform1f(location: GLint, v0: f32);
     fn glUniform2f(location: GLint, v0: f32, v1: f32);
     fn glUniform4f(location: GLint, v0: f32, v1: f32, v2: f32, v3: f32);
+    fn glUniform4fv(location: GLint, count: GLsizei, value: *const f32);
     fn glDrawArrays(mode: GLenum, first: GLint, count: GLsizei);
     fn glReadPixels(
         x: GLint,

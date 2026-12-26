@@ -115,16 +115,20 @@ mod tests {
         assert_eq!(reflect(QUAD_VERT).push, bytes(&[XF]));
         assert!(reflect(QUAD_VERT).bindings.is_empty());
         let r = reflect(QUAD_FRAG);
-        assert!(r.push.is_empty());
+        assert_eq!(r.push, bytes(&[CLIPS]));
         assert_eq!(r.bindings, vec![(0, 0)]);
         let r = reflect(QUADBOX_FRAG);
-        assert!(r.push.is_empty() && r.bindings.is_empty());
+        assert_eq!(r.push, bytes(&[CLIPS]));
+        assert!(r.bindings.is_empty());
     }
 
     #[test]
     fn the_yuv_shader_reads_two_planes_and_the_matrix() {
         let r = reflect(QUAD_YUV_FRAG);
-        assert_eq!(r.push, bytes(&[YUV_MATRIX, YUV_MATRIX + 4, YUV_MATRIX + 8]));
+        assert_eq!(
+            r.push,
+            bytes(&[YUV_MATRIX, YUV_MATRIX + 4, YUV_MATRIX + 8, CLIPS])
+        );
         let mut b = r.bindings;
         b.sort();
         assert_eq!(b, vec![(0, 0), (0, 1)]);
@@ -134,7 +138,10 @@ mod tests {
     fn the_flat_and_resolve_shaders_match_too() {
         assert_eq!(reflect(FLAT_FRAG).push, bytes(&[FLAT_COLOR]));
         let r = reflect(RESOLVE_FRAG);
-        assert_eq!(r.push, bytes(&[RESOLVE_COLOR, RESOLVE_INV, RESOLVE_TAP]));
+        assert_eq!(
+            r.push,
+            bytes(&[RESOLVE_COLOR, RESOLVE_INV, RESOLVE_TAP, CLIPS])
+        );
         assert_eq!(r.bindings, vec![(0, 0)]);
     }
 
@@ -146,10 +153,20 @@ mod tests {
             FLAT_FRAG,
             RESOLVE_FRAG,
             QUAD_YUV_FRAG,
+            QUAD_FRAG,
+            QUADBOX_FRAG,
         ] {
             let r = reflect(spv);
-            // The last member is at most a vec4 (16 bytes).
-            assert!(r.push.iter().all(|&o| o + 4 <= PUSH_BYTES));
+            // The last member is at most a vec4 (16 bytes), or the clips'
+            // four.
+            let end = |o: u32| {
+                if o == CLIPS as u32 * 4 {
+                    o + 64
+                } else {
+                    o + 16
+                }
+            };
+            assert!(r.push.iter().all(|&o| end(o) <= PUSH_BYTES), "{:?}", r.push);
         }
     }
 }
