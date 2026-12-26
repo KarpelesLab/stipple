@@ -158,7 +158,9 @@ tests check the length, the pitch and the joins, not how speech and music
 sound through it (WSOLA smears transients a little at the joins, and
 echoes far from 1).
 
-**The limiter.** Voices add up, and where the mix would go past full scale
+### The limiter
+
+Voices add up, and where the mix would go past full scale
 (many loud voices at once, surround folded down to stereo) a limiter turns
 every channel down together rather than clipping: to full scale at the
 loudest frame, in a straight line over the millisecond before it (the
