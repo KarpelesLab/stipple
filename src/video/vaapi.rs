@@ -8,7 +8,9 @@
 //! brings that decoder.
 //!
 //! Each picture is read back from its surface once (`vaGetImage`, NV12 or
-//! P010) and handed over as those planes, converted as they're drawn (by
+//! P010) and handed over as those planes, in the color the container
+//! signals (its matrix and range, and an HDR stream's transfer and
+//! primaries: tone mapped as it's drawn), converted as they're drawn (by
 //! the GPU renderers in their shaders). Exporting the surface
 //! itself as a `dma-buf` (`vaExportSurfaceHandle`) would skip that copy,
 //! but the bridge reuses a picture's surface as soon as the next one is
@@ -79,6 +81,9 @@ pub(super) struct VaDecoder {
     /// A software decoder takes the stream over if this one refuses it: a
     /// picture the bridge can't decode is an error rather than skipped.
     strict: bool,
+    /// The container's color signal (the bridge doesn't say the
+    /// bitstream's): the pictures' matrix, range, transfer and primaries.
+    signal: oxideav_core::ColorSignal,
 }
 
 // The display and session are libva handles used by one thread at a time
@@ -178,6 +183,7 @@ impl VaDecoder {
             last: Duration::ZERO,
             out: Vec::new(),
             strict,
+            signal: params.color_signal,
         };
         me.open()?;
         Ok(me)
@@ -266,7 +272,7 @@ impl VaDecoder {
             // The planes read back are the frame's (P010: each sample's 10
             // bits at the top of 16), converted as it's drawn.
             let size = PhysicalSize::new(w as u32, h as u32);
-            let color = nv12::default_color(size.height);
+            let color = nv12::signaled_color(self.signal, size.height);
             let format = if pic.deep {
                 crate::render::YuvFormat::P010
             } else {

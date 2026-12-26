@@ -1,10 +1,12 @@
 //! Decoded 4:2:0 pictures in memory (a software decoder's planes, a
 //! platform decoder's NV12 read back or locked) as images: YUV pictures
 //! ([`YuvImage`]) the renderers convert as they draw them, the GPU ones in
-//! their shaders, the software one once per frame.
+//! their shaders, the software one once per frame; with the stream's
+//! transfer and primaries, an HDR one tone mapped as it's drawn.
 
 use crate::geometry::PhysicalSize;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::YuvColor;
+use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
 use crate::render::{ExternalImage, YuvFormat, YuvImage};
 use std::ffi::CStr;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use std::sync::Arc;
 /// The color space a stream that doesn't say is taken to be in: BT.601 up
 /// to 576 lines, BT.709 above, limited range (as nearly every video is).
 #[cfg_attr(
-    not(any(target_os = "windows", target_os = "android", target_os = "linux")),
+    not(any(target_os = "windows", target_os = "android")),
     allow(dead_code)
 )]
 pub(super) fn default_color(height: u32) -> YuvColorSpace {
@@ -20,6 +22,95 @@ pub(super) fn default_color(height: u32) -> YuvColorSpace {
         YuvColorSpace::Bt709Limited
     } else {
         YuvColorSpace::Bt601Limited
+    }
+}
+
+/// A stream's transfer and primaries from its H.273 code points: PQ (16)
+/// and HLG (18), any other SDR; BT.2020's primaries (9), BT.709's for
+/// BT.709's, BT.601's and the older ones (1, 4 to 8), and for any other
+/// (unspecified, or ones the renderers don't map) BT.2020's where the
+/// stream is HDR (it always is in them) and BT.709's where it isn't, as
+/// it was drawn before.
+pub(super) fn transfer_and_primaries(transfer: u8, primaries: u8) -> (YuvTransfer, YuvPrimaries) {
+    let transfer = YuvTransfer::from_h273(transfer);
+    let primaries = match primaries {
+        9 => YuvPrimaries::Bt2020,
+        1 | 4..=8 => YuvPrimaries::Bt709,
+        _ if transfer != YuvTransfer::Sdr => YuvPrimaries::Bt2020,
+        _ => YuvPrimaries::Bt709,
+    };
+    (transfer, primaries)
+}
+
+/// The color of a `height`-line picture of a stream whose container
+/// signals `signal`: its matrix (BT.709, BT.601 or BT.2020; else
+/// [`default_color`]'s) and range, its transfer and primaries
+/// ([`transfer_and_primaries`]).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn signaled_color(signal: oxideav_core::ColorSignal, height: u32) -> YuvColor {
+    use YuvColorSpace::*;
+    let full = signal.range == oxideav_core::ColorRange::Full;
+    let (limited, full_range) = match signal.matrix.code_point() {
+        1 => (Bt709Limited, Bt709Full),
+        5 | 6 => (Bt601Limited, Bt601Full),
+        9 | 10 => (Bt2020Limited, Bt2020Full),
+        _ if height > 576 => (Bt709Limited, Bt709Full),
+        _ => (Bt601Limited, Bt601Full),
+    };
+    let (transfer, primaries) =
+        transfer_and_primaries(signal.transfer.code_point(), signal.primaries.code_point());
+    YuvColor {
+        space: if full { full_range } else { limited },
+        transfer,
+        primaries,
+    }
+}
+
+/// The color an Android decoder's output format says (`MediaFormat`'s
+/// `color-standard`, `color-range` and `color-transfer`, read by `get`),
+/// what it leaves out as in `color`.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) fn media_format_color(get: impl Fn(&CStr) -> Option<i32>, color: YuvColor) -> YuvColor {
+    use YuvColorSpace::*;
+    let (standard, range) = (get(c"color-standard"), get(c"color-range"));
+    let transfer = get(c"color-transfer");
+    if standard.is_none() && range.is_none() && transfer.is_none() {
+        return color;
+    }
+    // COLOR_RANGE_FULL 1, LIMITED 2.
+    let full = range.map_or(color.space.full_range(), |r| r == 1);
+    // COLOR_STANDARD_BT709 1, BT601_PAL 2, BT601_NTSC 4, BT2020 6: as an
+    // H.273 matrix (else the one it had).
+    let matrix = match (standard, color.space) {
+        (Some(1), _) | (None, Bt709Limited | Bt709Full) => 1,
+        (Some(6), _) | (None, Bt2020Limited | Bt2020Full) => 9,
+        _ => 6,
+    };
+    let space = match (matrix, full) {
+        (1, false) => Bt709Limited,
+        (1, true) => Bt709Full,
+        (9, false) => Bt2020Limited,
+        (9, true) => Bt2020Full,
+        (_, false) => Bt601Limited,
+        (_, true) => Bt601Full,
+    };
+    // COLOR_TRANSFER_ST2084 6, HLG 7.
+    let (transfer, primaries) = transfer_and_primaries(
+        match transfer {
+            Some(6) => 16,
+            Some(7) => 18,
+            _ => 2,
+        },
+        match standard {
+            Some(6) => 9,
+            Some(1 | 2 | 4) => 1,
+            _ => 2,
+        },
+    );
+    YuvColor {
+        space,
+        transfer,
+        primaries,
     }
 }
 
@@ -47,21 +138,26 @@ pub(super) fn fits(format: YuvFormat, size: PhysicalSize, planes: &[(&[u8], usiz
 }
 
 /// A `size` picture in `format` made of `planes` (each its bytes and the
-/// bytes from a row to the next), taken as they are, without a copy; `None`
+/// bytes from a row to the next), taken as they are, without a copy, in
+/// `color` (a color space, or that with a transfer and primaries); `None`
 /// if they don't hold it ([`fits`]).
 pub(super) fn from_planes(
     format: YuvFormat,
     size: PhysicalSize,
     planes: Vec<(Vec<u8>, usize)>,
-    color: YuvColorSpace,
+    color: impl Into<YuvColor>,
 ) -> Option<Arc<ExternalImage>> {
     let refs: Vec<(&[u8], usize)> = planes.iter().map(|(d, s)| (d.as_slice(), *s)).collect();
     if !fits(format, size, &refs) {
         return None;
     }
+    let color = color.into();
     let image = YuvImage::from_planes(format, size, planes).ok()?;
     Some(Arc::new(ExternalImage::from_yuv(Arc::new(
-        image.color_space(color),
+        image
+            .color_space(color.space)
+            .transfer(color.transfer)
+            .primaries(color.primaries),
     ))))
 }
 
@@ -76,7 +172,7 @@ pub(super) fn image(
     size: PhysicalSize,
     (y, ys): (&[u8], usize),
     (uv, uvs): (&[u8], usize),
-    color: YuvColorSpace,
+    color: impl Into<YuvColor>,
 ) -> Option<Arc<ExternalImage>> {
     let format = YuvFormat::Nv12;
     let lent = [(y, ys), (uv, uvs)];
@@ -382,6 +478,71 @@ mod tests {
             &[(&[0; 8], 4), (&[0; 2], 2), (&[0; 2], 2)]
         ));
         assert!(!fits(YuvFormat::I420, PhysicalSize::new(0, 2), &[]));
+    }
+
+    /// The streams' color signals: H.273's code points as the renderers
+    /// take them, a container's (a stream that says nothing by its height,
+    /// as before), and an Android decoder's output format's keys.
+    #[test]
+    fn signals_say_the_transfer_and_primaries() {
+        use YuvColorSpace::*;
+        use YuvPrimaries::*;
+        use YuvTransfer::*;
+        use oxideav_core::ColorSignal;
+        assert_eq!(transfer_and_primaries(16, 9), (Pq, Bt2020));
+        assert_eq!(
+            transfer_and_primaries(18, 2),
+            (Hlg, Bt2020),
+            "HDR: BT.2020's"
+        );
+        assert_eq!(transfer_and_primaries(16, 6), (Pq, Bt709));
+        assert_eq!(transfer_and_primaries(14, 9), (Sdr, Bt2020));
+        assert_eq!(transfer_and_primaries(1, 2), (Sdr, Bt709), "SDR: as before");
+        let color = |space, transfer, primaries| YuvColor {
+            space,
+            transfer,
+            primaries,
+        };
+        let hdr10 = ColorSignal::from_code_points(9, 16, 9, false);
+        assert_eq!(
+            signaled_color(hdr10, 2160),
+            color(Bt2020Limited, Pq, Bt2020)
+        );
+        for h in [480, 1080] {
+            let none = signaled_color(ColorSignal::default(), h);
+            assert_eq!(none, default_color(h).into(), "{h} lines");
+        }
+        let full = ColorSignal::from_code_points(1, 1, 1, true);
+        assert_eq!(signaled_color(full, 720), color(Bt709Full, Sdr, Bt709));
+
+        fn keys<'a>(list: &'a [(&CStr, i32)]) -> impl Fn(&CStr) -> Option<i32> + Copy + 'a {
+            move |k| list.iter().find(|(n, _)| *n == k).map(|(_, v)| *v)
+        }
+        let sdr = YuvColor::from(Bt709Limited);
+        assert_eq!(media_format_color(keys(&[]), sdr), sdr, "nothing said");
+        let hlg = [
+            (c"color-standard", 6),
+            (c"color-range", 2),
+            (c"color-transfer", 7),
+        ];
+        assert_eq!(
+            media_format_color(keys(&hlg), sdr),
+            color(Bt2020Limited, Hlg, Bt2020)
+        );
+        let pq = [(c"color-standard", 6), (c"color-transfer", 6)];
+        assert_eq!(
+            media_format_color(keys(&pq), sdr),
+            color(Bt2020Limited, Pq, Bt2020)
+        );
+        let sd = [
+            (c"color-standard", 4),
+            (c"color-range", 1),
+            (c"color-transfer", 3),
+        ];
+        assert_eq!(media_format_color(keys(&sd), sdr), Bt601Full.into());
+        // A range alone keeps the matrix it had.
+        let full = [(c"color-range", 1)];
+        assert_eq!(media_format_color(keys(&full), sdr), Bt709Full.into());
     }
 
     #[test]

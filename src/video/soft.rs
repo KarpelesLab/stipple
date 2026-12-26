@@ -4,9 +4,11 @@
 //! features of those names. Their frames come out in presentation order as
 //! planar Y'CbCr (8 to 12 bits, 4:2:0, 4:2:2 or 4:4:4). Those the renderers
 //! take as they are (8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020) are
-//! handed over as YUV pictures, their planes moved out of the frame, and
-//! converted as they're drawn (by the GPU renderers in their shaders); the
-//! others are converted here to RGBA and handed over as pixels.
+//! handed over as YUV pictures, their planes moved out of the frame, with
+//! the stream's transfer and primaries (a PQ or HLG one tone mapped as it's
+//! drawn), and converted as they're drawn (by the GPU renderers in their
+//! shaders); the others are converted here to RGBA and handed over as
+//! pixels.
 //!
 //! H.264, HEVC, AV1 and VP9 frames carry their packet's time and are described
 //! by the decoder (`Decoder::output_params`: the visible size, the layout,
@@ -17,6 +19,7 @@ use super::VideoError;
 use super::nv12;
 use super::player::{Coded, Decoded, FrameDecoder, context, decode_err};
 use crate::geometry::PhysicalSize;
+use crate::platform::external::YuvColor;
 use crate::render::external::YuvColorSpace;
 use crate::render::{ExternalImage, Pixmap, YuvFormat};
 use oxideav_core::{
@@ -188,6 +191,9 @@ struct Shape {
     /// H.273 matrix coefficients, and full range or not.
     matrix: u8,
     full: bool,
+    /// H.273 transfer characteristics and colour primaries.
+    transfer: u8,
+    primaries: u8,
 }
 
 impl Shape {
@@ -210,6 +216,8 @@ impl Shape {
             format,
             matrix: signal.matrix.code_point(),
             full,
+            transfer: signal.transfer.code_point(),
+            primaries: signal.primaries.code_point(),
         }
     }
 }
@@ -347,9 +355,9 @@ fn to_image(mut v: VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
 /// The frame's planes as a YUV picture the renderers convert, moved out of
 /// it (not copied): 8- and 10-bit 4:2:0, planar or NV12 (what
 /// [`YuvFormat::from_pixel_format`] takes; an undescribed frame's planes
-/// saying they're 8-bit 4:2:0), in a matrix [`color_space`] has. `None`,
-/// the frame as it was, for any other layout or matrix, or planes that
-/// don't hold the picture.
+/// saying they're 8-bit 4:2:0), in a matrix [`color_space`] has, with the
+/// stream's transfer and primaries. `None`, the frame as it was, for any
+/// other layout or matrix, or planes that don't hold the picture.
 fn to_yuv(v: &mut VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
     let planes = v.image_planes();
     let format = match shape.format {
@@ -365,7 +373,13 @@ fn to_yuv(v: &mut VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
             (w, y.data.len().checked_div(y.stride)?)
         }
     };
-    let color = color_space(shape.matrix, shape.full, h)?;
+    let space = color_space(shape.matrix, shape.full, h)?;
+    let (transfer, primaries) = nv12::transfer_and_primaries(shape.transfer, shape.primaries);
+    let color = YuvColor {
+        space,
+        transfer,
+        primaries,
+    };
     let size = PhysicalSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?);
     let lent: Vec<(&[u8], usize)> = planes
         .iter()
@@ -575,6 +589,8 @@ mod tests {
             format: Some(format),
             matrix,
             full,
+            transfer: 2,
+            primaries: 2,
         }
     }
 
@@ -717,6 +733,62 @@ mod tests {
         assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt601Limited);
     }
 
+    /// A stream's transfer and primaries ride on its pictures: PQ and HLG
+    /// (an HDR stream's primaries, unsaid, taken as BT.2020's), a wide
+    /// gamut SDR stream's BT.2020, and an SDR one's BT.709 as before; from
+    /// the decoder's description, the container's signal filling in what it
+    /// leaves open.
+    #[test]
+    fn hdr_streams_say_their_transfer_and_primaries() {
+        use crate::render::external::{YuvPrimaries, YuvTransfer};
+        use oxideav_core::CodecId;
+        let ten = |v: u16, n: usize| v.to_le_bytes().repeat(n);
+        let frame10 = || {
+            frame(vec![
+                plane(4, ten(940, 4)),
+                plane(2, ten(512, 1)),
+                plane(2, ten(512, 1)),
+            ])
+        };
+        for (transfer, primaries, want) in [
+            (16u8, 9u8, (YuvTransfer::Pq, YuvPrimaries::Bt2020)),
+            (18, 2, (YuvTransfer::Hlg, YuvPrimaries::Bt2020)),
+            (16, 1, (YuvTransfer::Pq, YuvPrimaries::Bt709)),
+            (14, 9, (YuvTransfer::Sdr, YuvPrimaries::Bt2020)),
+            (1, 1, (YuvTransfer::Sdr, YuvPrimaries::Bt709)),
+            (2, 2, (YuvTransfer::Sdr, YuvPrimaries::Bt709)),
+        ] {
+            let mut s = shape(PixelFormat::Yuv420P10Le, (2, 2), 9, false);
+            (s.transfer, s.primaries) = (transfer, primaries);
+            let image = to_image(frame10(), &s).unwrap();
+            let yuv = image.yuv_image().unwrap();
+            let got = (yuv.yuv_transfer(), yuv.yuv_primaries());
+            assert_eq!(got, want, "transfer {transfer}, primaries {primaries}");
+            assert_eq!(
+                image.yuv_transfer(),
+                want.0,
+                "the frame's image says so too"
+            );
+        }
+        // The decoder says PQ; the container, BT.2020's primaries.
+        let mut p = CodecParameters::video(CodecId::new("hevc"));
+        p.width = Some(2);
+        p.height = Some(2);
+        p.pixel_format = Some(PixelFormat::Yuv420P10Le);
+        p.color_signal = ColorSignal::from_code_points(2, 16, 9, false);
+        let s = Shape::of(Some(&p), ColorSignal::from_code_points(9, 2, 2, false));
+        let yuv = to_image(frame10(), &s)
+            .unwrap()
+            .yuv_image()
+            .unwrap()
+            .clone();
+        assert_eq!(yuv.yuv_transfer(), YuvTransfer::Pq);
+        assert_eq!(yuv.yuv_primaries(), YuvPrimaries::Bt2020);
+        assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt2020Limited);
+        // PQ's 940 is 10000 cd/m2: tone mapped, white.
+        assert_eq!(yuv.to_pixmap().pixel(1, 1), Some([255, 255, 255, 255]));
+    }
+
     /// 4:2:2, 4:4:4, 12 bits, gray, the matrices the renderers don't have
     /// and planes that don't hold a whole 4:2:0 picture are converted here
     /// to RGBA, as before.
@@ -777,6 +849,61 @@ mod tests {
         SoftwareRenderer::new()
             .background(Color::BLACK)
             .render(scene, ScaleFactor::IDENTITY)
+    }
+
+    /// A 10-bit HDR10 clip (HEVC Main 10, PQ, BT.2020, tagged in its VUI
+    /// and its `colr`) decoded here: every frame an I010 picture in
+    /// BT.2020's limited range, PQ and BT.2020's primaries, which the
+    /// software renderer draws tone mapped: 100 cd/m² as the sRGB of its
+    /// light over SDR white (203 cd/m²), 203 cd/m² through the tone curve
+    /// (78% of white), 1000 cd/m² white.
+    ///
+    /// Made with ffmpeg 9 and x265 from `gray.yuv`, three 64×48 frames of
+    /// 10-bit limited-range grays 509, 573 and 723 (PQ's 100, 203 and 1000
+    /// cd/m²) in stripes 24, 24 and 16 wide, chroma neutral:
+    ///
+    /// ```text
+    /// ffmpeg -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
+    ///   -color_range tv -f rawvideo -pix_fmt yuv420p10le -s 64x48 -r 10 -i gray.yuv \
+    ///   -c:v libx265 -profile:v main10 -pix_fmt yuv420p10le -x265-params \
+    ///   qp=4:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited \
+    ///   -tag:v hvc1 -movflags +write_colr gray-pq-hevc10.mp4
+    /// ```
+    #[cfg(feature = "hevc")]
+    #[test]
+    fn a_ten_bit_pq_clip_arrives_as_hdr_and_is_tone_mapped() {
+        use super::super::Source;
+        use super::super::player::Stream;
+        use crate::render::external::{YuvPrimaries, YuvTransfer};
+        let clip: &[u8] = include_bytes!("testdata/gray-pq-hevc10.mp4");
+        let mut s = Stream::open(Source::Bytes(clip.into()), false).unwrap();
+        assert_eq!(s.decoder_name(), "software");
+        let srgb = |l: f64| ((1.055 * l.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8;
+        let stripes = [(12, srgb(100.0 / 203.0)), (36, srgb(0.7835)), (56, 255)];
+        let mut frames = 0;
+        while let Some(f) = s.next().unwrap() {
+            let yuv = f
+                .image
+                .yuv_image()
+                .unwrap_or_else(|| panic!("frame {frames} is {:?}, not YUV", f.image));
+            assert_eq!(yuv.format(), YuvFormat::I010);
+            assert_eq!(yuv.size(), PhysicalSize::new(64, 48));
+            assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt2020Limited);
+            assert_eq!(yuv.yuv_transfer(), YuvTransfer::Pq);
+            assert_eq!(yuv.yuv_primaries(), YuvPrimaries::Bt2020);
+            let px = on_cpu(&f.image);
+            for (x, want) in stripes {
+                let p = px.pixel(x, 24).unwrap();
+                for c in 0..3 {
+                    assert!(
+                        p[c].abs_diff(want) <= 3,
+                        "frame {frames} at {x}: {p:?} vs {want}"
+                    );
+                }
+            }
+            frames += 1;
+        }
+        assert_eq!(frames, 3);
     }
 
     /// The committed clips decoded here: every frame a YUV picture (I420

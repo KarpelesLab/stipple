@@ -156,6 +156,15 @@ struct Lib {
     metal_key: usize,
     matrix_key: usize,
     matrix_709: usize,
+    /// The attachments an HDR or wide-gamut picture says itself by: the
+    /// BT.2020 matrix, PQ and HLG, BT.2020's primaries (0 where the
+    /// system hasn't the symbol).
+    matrix_2020: usize,
+    transfer_key: usize,
+    transfer_pq: usize,
+    transfer_hlg: usize,
+    primaries_key: usize,
+    primaries_2020: usize,
     /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`.
     atoms_key: usize,
 }
@@ -195,6 +204,12 @@ fn lib() -> Option<&'static Lib> {
                 *p as usize
             }};
         }
+        macro_rules! optional_k {
+            ($h:expr, $name:literal) => {{
+                let p = symbol($h, $name) as *const Ref;
+                if p.is_null() { 0 } else { *p as usize }
+            }};
+        }
         Some(Lib {
             create_h264: f!(cm, c"CMVideoFormatDescriptionCreateFromH264ParameterSets"),
             create_hevc: f!(cm, c"CMVideoFormatDescriptionCreateFromHEVCParameterSets"),
@@ -216,6 +231,12 @@ fn lib() -> Option<&'static Lib> {
             metal_key: k!(cv, c"kCVPixelBufferMetalCompatibilityKey"),
             matrix_key: k!(cv, c"kCVImageBufferYCbCrMatrixKey"),
             matrix_709: k!(cv, c"kCVImageBufferYCbCrMatrix_ITU_R_709_2"),
+            matrix_2020: optional_k!(cv, c"kCVImageBufferYCbCrMatrix_ITU_R_2020"),
+            transfer_key: optional_k!(cv, c"kCVImageBufferTransferFunctionKey"),
+            transfer_pq: optional_k!(cv, c"kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ"),
+            transfer_hlg: optional_k!(cv, c"kCVImageBufferTransferFunction_ITU_R_2100_HLG"),
+            primaries_key: optional_k!(cv, c"kCVImageBufferColorPrimariesKey"),
+            primaries_2020: optional_k!(cv, c"kCVImageBufferColorPrimaries_ITU_R_2020"),
             atoms_key: k!(
                 cm,
                 c"kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms"
@@ -560,16 +581,41 @@ unsafe extern "C" fn on_output(
         let Ok(image) = ExternalImage::io_surface(surface) else {
             return;
         };
-        let matrix = (lib.attachment)(buffer, lib.matrix_key as Ref, std::ptr::null_mut());
-        let bt709 = !matrix.is_null() && CFEqual(matrix, lib.matrix_709 as CfRef) != 0;
-        CFRetain(buffer);
-        let held = buffer as usize;
-        let image = image.on_release(move || CFRelease(held as *const c_void));
-        if bt709 {
+        // Whether attachment `key` is `value`.
+        let is = |key: usize, value: usize| {
+            if key == 0 || value == 0 {
+                return false;
+            }
+            let v = (lib.attachment)(buffer, key as Ref, std::ptr::null_mut());
+            !v.is_null() && CFEqual(v, value as CfRef) != 0
+        };
+        // As H.273 code points: PQ 16, HLG 18, BT.2020's primaries 9.
+        let transfer = if is(lib.transfer_key, lib.transfer_pq) {
+            16
+        } else if is(lib.transfer_key, lib.transfer_hlg) {
+            18
+        } else {
+            2
+        };
+        let primaries = if is(lib.primaries_key, lib.primaries_2020) {
+            9
+        } else {
+            2
+        };
+        let (transfer, primaries) = super::nv12::transfer_and_primaries(transfer, primaries);
+        let image = if is(lib.matrix_key, lib.matrix_709) {
             image.color_space(YuvColorSpace::Bt709Limited)
+        } else if is(lib.matrix_key, lib.matrix_2020) {
+            image.color_space(YuvColorSpace::Bt2020Limited)
         } else {
             image
-        }
+        };
+        CFRetain(buffer);
+        let held = buffer as usize;
+        image
+            .transfer(transfer)
+            .primaries(primaries)
+            .on_release(move || CFRelease(held as *const c_void))
     };
     out.frames.push(Decoded {
         time,

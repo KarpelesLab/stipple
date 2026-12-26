@@ -33,7 +33,7 @@ use super::nv12::{self, Chroma, Layout};
 use super::player::{Coded, Decoded, FrameDecoder};
 use super::records;
 use crate::geometry::PhysicalSize;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::YuvColor;
 use crate::render::{ExternalFormat, ExternalImage};
 use oxideav_core::CodecParameters;
 use std::collections::VecDeque;
@@ -221,7 +221,8 @@ pub(super) struct CodecDecoder {
     /// The parameter sets go in-band before the next packet (a seek's).
     need_sets: bool,
     layout: Layout,
-    color: YuvColorSpace,
+    /// The output's matrix and range, transfer and primaries.
+    color: YuvColor,
     /// The times of pictures rendered into the reader, not acquired yet.
     rendered: VecDeque<Duration>,
     /// The decoder gave its last picture.
@@ -290,7 +291,7 @@ impl CodecDecoder {
             csd,
             need_sets: false,
             layout: Layout::new(w as usize, h as usize),
-            color: nv12::default_color(h),
+            color: nv12::default_color(h).into(),
             rendered: VecDeque::new(),
             ended: false,
             out: Vec::new(),
@@ -394,10 +395,12 @@ impl CodecDecoder {
                     unsafe {
                         let format = lib.output_format(self.codec);
                         if !format.is_null() {
-                            self.layout.read(|k| {
+                            let get = |k: &CStr| {
                                 let mut v = 0;
                                 lib.get_i32(format, k.as_ptr(), &mut v).then_some(v)
-                            });
+                            };
+                            self.layout.read(get);
+                            self.color = nv12::media_format_color(get, self.color);
                             lib.format_delete(format);
                         }
                     }
@@ -514,14 +517,20 @@ impl CodecDecoder {
                     right: w,
                     bottom: h,
                 };
-            if whole && crate::platform::external::imported_natively(ExternalFormat::Yuv420) {
+            // An HDR or wide-gamut picture is copied into a YUV picture,
+            // which is tone mapped as it's drawn (sampled as an external
+            // texture, the driver converts it as SDR).
+            if whole
+                && self.color.plain()
+                && crate::platform::external::imported_natively(ExternalFormat::Yuv420)
+            {
                 let mut buffer: P = std::ptr::null_mut();
                 if rl.hardware_buffer(image, &mut buffer) == 0
                     && !buffer.is_null()
                     && let Ok(external) = ExternalImage::hardware_buffer(buffer)
                 {
                     let (keep, held) = (reader.clone(), image as usize);
-                    return Some(Arc::new(external.color_space(self.color).on_release(
+                    return Some(Arc::new(external.color_space(self.color.space).on_release(
                         move || {
                             keep.lib.image_delete(held as P);
                             drop(keep);

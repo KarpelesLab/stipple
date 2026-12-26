@@ -39,6 +39,7 @@ use super::player::{Coded, Decoded, FrameDecoder};
 use super::records::{av1_config_obus, av1_unit};
 use super::{VideoError, nv12};
 use crate::geometry::PhysicalSize;
+use crate::platform::external::YuvColor;
 use crate::render::external::YuvColorSpace;
 use crate::render::{ExternalFormat, ExternalImage};
 use oxideav_core::CodecParameters;
@@ -172,6 +173,18 @@ const MF_MT_VIDEO_NOMINAL_RANGE: Guid = Guid(
     0x4071,
     [0x8D, 0xAF, 0x32, 0x5E, 0xDF, 0x5C, 0xAB, 0x11],
 );
+const MF_MT_TRANSFER_FUNCTION: Guid = Guid(
+    0x5FB0_FCE9,
+    0xBE5C,
+    0x4935,
+    [0xA8, 0x11, 0xEC, 0x83, 0x8F, 0x8E, 0xED, 0x93],
+);
+const MF_MT_VIDEO_PRIMARIES: Guid = Guid(
+    0xDBFB_E4D7,
+    0x0740,
+    0x4EE0,
+    [0x81, 0x92, 0x85, 0x0A, 0xB0, 0xE2, 0x19, 0x35],
+);
 const MF_SA_D3D11_AWARE: Guid = Guid(
     0x206B_4FC8,
     0xFCF9,
@@ -200,6 +213,14 @@ const MF_E_NOTACCEPTING: Hresult = 0xC00D_36B5_u32 as i32;
 const MF_E_NO_MORE_TYPES: Hresult = 0xC00D_36B9_u32 as i32;
 /// `MFVideoTransferMatrix_BT709`.
 const MATRIX_BT709: u32 = 1;
+/// `MFVideoTransferMatrix_BT2020_10` and `_12`.
+const MATRIX_BT2020: [u32; 2] = [4, 5];
+/// `MFVideoTransFunc_2084` (PQ) and `MFVideoTransFunc_HLG`.
+const TRANSFER_PQ: u32 = 15;
+const TRANSFER_HLG: u32 = 16;
+/// `MFVideoPrimaries_BT709` and `MFVideoPrimaries_BT2020`.
+const PRIMARIES_BT709: u32 = 2;
+const PRIMARIES_BT2020: u32 = 9;
 /// `MFNominalRange_0_255`.
 const RANGE_FULL: u32 = 1;
 
@@ -607,7 +628,7 @@ impl D3d {
         &self,
         tex: Com,
         size: PhysicalSize,
-        color: YuvColorSpace,
+        color: YuvColor,
     ) -> Option<Arc<ExternalImage>> {
         unsafe {
             let res = tex.cast(&IID_IDXGI_RESOURCE)?;
@@ -624,7 +645,9 @@ impl D3d {
             let held = tex.into_raw() as usize;
             Some(Arc::new(
                 image
-                    .color_space(color)
+                    .color_space(color.space)
+                    .transfer(color.transfer)
+                    .primaries(color.primaries)
                     .on_release(move || release(held as P)),
             ))
         }
@@ -659,7 +682,8 @@ pub(super) struct MfDecoder {
     /// The picture's visible part.
     visible: PhysicalSize,
     container: PhysicalSize,
-    color: YuvColorSpace,
+    /// The output's matrix and range, transfer and primaries.
+    color: YuvColor,
     /// The device decoding (DXVA), whose textures the frames are.
     d3d: Option<D3d>,
     _manager: Option<Com>,
@@ -747,7 +771,7 @@ impl MfDecoder {
             stride: container.width,
             visible: container,
             container,
-            color: nv12::default_color(container.height),
+            color: nv12::default_color(container.height).into(),
             d3d: None,
             _manager: None,
             upload: None,
@@ -924,17 +948,40 @@ impl MfDecoder {
                 self.visible = PhysicalSize::new(area.cx as u32, area.cy as u32);
             }
             let (mut matrix, mut range) = (0u32, 0u32);
+            let (mut transfer, mut primaries) = (0u32, 0u32);
             com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_YUV_MATRIX, &mut matrix);
             com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_VIDEO_NOMINAL_RANGE, &mut range);
+            com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_TRANSFER_FUNCTION, &mut transfer);
+            com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_VIDEO_PRIMARIES, &mut primaries);
             let bt709 = match matrix {
                 0 => self.visible.height > 576,
                 m => m == MATRIX_BT709,
             };
-            self.color = match (bt709, range == RANGE_FULL) {
-                (true, false) => YuvColorSpace::Bt709Limited,
-                (true, true) => YuvColorSpace::Bt709Full,
-                (false, false) => YuvColorSpace::Bt601Limited,
-                (false, true) => YuvColorSpace::Bt601Full,
+            let space = match (MATRIX_BT2020.contains(&matrix), bt709, range == RANGE_FULL) {
+                (true, _, false) => YuvColorSpace::Bt2020Limited,
+                (true, _, true) => YuvColorSpace::Bt2020Full,
+                (false, true, false) => YuvColorSpace::Bt709Limited,
+                (false, true, true) => YuvColorSpace::Bt709Full,
+                (false, false, false) => YuvColorSpace::Bt601Limited,
+                (false, false, true) => YuvColorSpace::Bt601Full,
+            };
+            // As H.273 code points: PQ 16, HLG 18; BT.709 1, BT.2020 9
+            // (unknown: 2, unspecified).
+            let transfer = match transfer {
+                TRANSFER_PQ => 16,
+                TRANSFER_HLG => 18,
+                _ => 2,
+            };
+            let primaries = match primaries {
+                PRIMARIES_BT709 => 1,
+                PRIMARIES_BT2020 => 9,
+                _ => 2,
+            };
+            let (transfer, primaries) = nv12::transfer_and_primaries(transfer, primaries);
+            self.color = YuvColor {
+                space,
+                transfer,
+                primaries,
             };
         }
     }
