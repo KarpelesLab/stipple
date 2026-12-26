@@ -139,6 +139,7 @@ const UIA_TreeItemControlTypeId: i32 = 50024;
 const UIA_DataGridControlTypeId: i32 = 50028;
 const UIA_DataItemControlTypeId: i32 = 50029;
 const UIA_HeaderItemControlTypeId: i32 = 50035;
+const UIA_CustomControlTypeId: i32 = 50025;
 const UIA_MenuControlTypeId: i32 = 50009;
 const UIA_MenuBarControlTypeId: i32 = 50010;
 const UIA_MenuItemControlTypeId: i32 = 50011;
@@ -490,7 +491,8 @@ fn control_type(role: A11yRole) -> i32 {
         A11yRole::ListItem => UIA_ListItemControlTypeId,
         A11yRole::Table => UIA_DataGridControlTypeId,
         A11yRole::Row => UIA_DataItemControlTypeId,
-        // A grid cell is exposed as text inside its data item.
+        // A grid cell is exposed as text inside its data item (one holding
+        // controls as a custom element, see `UiaTree::build_in`).
         A11yRole::Cell => UIA_TextControlTypeId,
         A11yRole::ColumnHeader => UIA_HeaderItemControlTypeId,
         A11yRole::Tree => UIA_TreeControlTypeId,
@@ -1420,6 +1422,11 @@ impl UiaTree {
                     // A plain scroll container is a pane (with the Scroll pattern).
                     control_type: if n.role == A11yRole::Group && n.scroll.is_some() {
                         UIA_PaneControlTypeId
+                    } else if n.role == A11yRole::Cell && !n.children.is_empty() {
+                        // A cell holding controls of its own (its children)
+                        // isn't text: a custom element around them, as a
+                        // WPF data grid's cell is.
+                        UIA_CustomControlTypeId
                     } else {
                         control_type(n.role)
                     },
