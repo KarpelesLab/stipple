@@ -21,7 +21,9 @@
 //! its offscreen target as for a read-back and then copied into the acquired
 //! swapchain image (`vkCmdBlitImage`, or a copy when the formats match) on the
 //! GPU: one pass more than drawing into the swapchain image, but one set of
-//! pipelines and one code path for both.
+//! pipelines and one code path for both. An extended-range frame (HDR
+//! output, `hdr`) is drawn the same way into `R16G16B16A16_SFLOAT` targets
+//! and copied into a half-float swapchain image in extended sRGB.
 //!
 //! One frame is in flight: a frame waits for the one before it, so every
 //! buffer and target can be reused.
@@ -34,6 +36,8 @@ mod external;
 mod ahb;
 // Swapchains of transparent windows.
 mod alpha;
+// Extended-range frames (HDR output).
+mod hdr;
 // YUV pictures in memory, a sampled image per plane.
 mod yuv;
 
@@ -71,6 +75,9 @@ const VK_KHR_XCB_SURFACE: &CStr = c"VK_KHR_xcb_surface";
 const VK_KHR_ANDROID_SURFACE: &CStr = c"VK_KHR_android_surface";
 const VK_EXT_METAL_SURFACE: &CStr = c"VK_EXT_metal_surface";
 const VK_KHR_SWAPCHAIN: &CStr = c"VK_KHR_swapchain";
+// Swapchains in other color spaces than sRGB: extended sRGB, for HDR
+// output.
+const VK_EXT_SWAPCHAIN_COLORSPACE: &CStr = c"VK_EXT_swapchain_colorspace";
 const VK_KHR_INCREMENTAL_PRESENT: &CStr = c"VK_KHR_incremental_present";
 const VK_GOOGLE_DISPLAY_TIMING: &CStr = c"VK_GOOGLE_display_timing";
 // Drivers that implement Vulkan over another API (MoltenVK) are listed only
@@ -158,6 +165,8 @@ struct Surface2 {
     framebuffer: VkFramebuffer,
     w: i32,
     h: i32,
+    /// The color image's format.
+    format: u32,
 }
 
 /// A cached image texture.
@@ -209,6 +218,13 @@ struct Swap {
     alpha: bool,
     /// Whether its presents go anywhere, from how long they block.
     stall: PresentStall,
+    /// What its images hold (see `super::hdr`).
+    kind: super::hdr::Kind,
+    /// Its frames are extended-range: it is made in extended sRGB where
+    /// the surface offers it.
+    extended: bool,
+    /// The surface offers no extended sRGB: its frames are drawn SDR.
+    no_extended: bool,
 }
 
 /// The Vulkan executor: instance, device, pipelines, targets and caches.
@@ -233,7 +249,27 @@ pub(crate) struct VkExecutor {
     /// `VK_GOOGLE_display_timing` is on: a swapchain says its display's
     /// refresh.
     has_display_timing: bool,
+    /// `VK_EXT_swapchain_colorspace` is on: swapchains can be in extended
+    /// sRGB.
+    has_colorspace: bool,
     color_pass: VkRenderPass,
+    /// An extended-range frame's targets' render pass (`hdr`), once made.
+    hdr_pass: VkRenderPass,
+    /// The pipelines drawing into an extended-range frame's targets, as
+    /// `pipes` for SDR ones.
+    hdr_pipes: HashMap<(Pipe, BlendMode), VkPipeline>,
+    /// Hardware buffers' own pipelines (`ahb`) for extended-range targets,
+    /// by the SDR one.
+    hdr_own: HashMap<VkPipeline, VkPipeline>,
+    /// Extended-range frames couldn't be set up: they are drawn SDR.
+    no_hdr: bool,
+    /// The frame being drawn is extended-range.
+    extended: bool,
+    /// How many times SDR white it shows (1 on an SDR one): what a PQ or
+    /// HLG picture's highlights go to.
+    headroom: f32,
+    /// The last pass into a linear extended sRGB swapchain (`hdr`).
+    decode: Option<hdr::Decode>,
     scratch_pass: VkRenderPass,
     set_layout: VkDescriptorSetLayout,
     layout: VkPipelineLayout,
@@ -372,6 +408,10 @@ impl VkExecutor {
                 exts.push(VK_KHR_SURFACE.as_ptr());
                 exts.push(surface_ext.as_ptr());
             }
+            let colorspace = surfaces && has(VK_EXT_SWAPCHAIN_COLORSPACE);
+            if colorspace {
+                exts.push(VK_EXT_SWAPCHAIN_COLORSPACE.as_ptr());
+            }
             // What importing a `dma-buf` (`external`) or a hardware buffer
             // (`ahb`) builds on.
             if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -429,7 +469,7 @@ impl VkExecutor {
             // Without its entry points there's nothing to destroy the
             // instance with: a one-off leak on a broken loader.
             let vk = Fns::load(gipa, instance)?;
-            Self::on_instance(vk, instance, surfaces, api)
+            Self::on_instance(vk, instance, (surfaces, colorspace), api)
         }
     }
 
@@ -437,7 +477,7 @@ impl VkExecutor {
     unsafe fn on_instance(
         vk: Fns,
         instance: VkInstance,
-        surfaces: bool,
+        (surfaces, colorspace): (bool, bool),
         api: u32,
     ) -> Result<Self, String> {
         unsafe {
@@ -498,6 +538,7 @@ impl VkExecutor {
                 dexts.push(VK_KHR_INCREMENTAL_PRESENT.as_ptr());
             }
             let has_display_timing = has_swapchain && dev_has(VK_GOOGLE_DISPLAY_TIMING);
+            let has_colorspace = has_swapchain && colorspace;
             if has_display_timing {
                 dexts.push(VK_GOOGLE_DISPLAY_TIMING.as_ptr());
             }
@@ -626,7 +667,15 @@ impl VkExecutor {
                 has_swapchain,
                 has_incremental,
                 has_display_timing,
+                has_colorspace,
                 color_pass: NULL,
+                hdr_pass: NULL,
+                hdr_pipes: HashMap::new(),
+                hdr_own: HashMap::new(),
+                no_hdr: false,
+                extended: false,
+                headroom: 1.0,
+                decode: None,
                 scratch_pass: NULL,
                 set_layout: NULL,
                 layout: NULL,
@@ -929,17 +978,24 @@ impl VkExecutor {
         }
     }
 
-    /// The variant of `pipe` (one that blends) for the blend mode `mode`:
-    /// the same shaders with another blend state. Made when a frame first
-    /// draws with the mode, so a program that never does pays nothing for
-    /// it at start.
-    unsafe fn blend_variant(&self, pipe: Pipe, mode: BlendMode) -> Result<VkPipeline, GpuError> {
+    /// The variant of `pipe` for the blend mode `mode` (the same shaders
+    /// with another blend state), drawing into an extended-range frame's
+    /// targets with `extended`. Made when a frame first draws with the
+    /// mode (or extended-range), so a program that never does pays nothing
+    /// for it at start.
+    unsafe fn variant(
+        &self,
+        pipe: Pipe,
+        mode: BlendMode,
+        extended: bool,
+    ) -> Result<VkPipeline, GpuError> {
         unsafe {
             let (vs, fs) = match pipe {
                 Pipe::Quads => (shaders::QUAD_VERT, shaders::QUAD_FRAG),
                 Pipe::QuadsYuv => (shaders::QUAD_VERT, shaders::QUAD_YUV_FRAG),
                 Pipe::QuadBoxes => (shaders::QUAD_VERT, shaders::QUADBOX_FRAG),
-                _ => (shaders::SCENE_VERT, shaders::RESOLVE_FRAG),
+                Pipe::Resolve => (shaders::SCENE_VERT, shaders::RESOLVE_FRAG),
+                _ => (shaders::SCENE_VERT, shaders::FLAT_FRAG),
             };
             let n = std::ptr::null();
             let vs = self.shader(vs)?;
@@ -950,16 +1006,23 @@ impl VkExecutor {
                     return Err(e);
                 }
             };
-            let made = self.pipeline(pipe, mode, vs, fs, self.layout);
+            let pass = if pipe.on_scratch() {
+                self.scratch_pass
+            } else if extended {
+                self.hdr_pass
+            } else {
+                self.color_pass
+            };
+            let made = self.pipeline_in(pipe, mode, (vs, fs), self.layout, pass);
             (self.vk.vkDestroyShaderModule)(self.device, vs, n);
             (self.vk.vkDestroyShaderModule)(self.device, fs, n);
             made
         }
     }
 
-    /// The pipeline for `pipe` on `layout`, blending with `mode`: its
-    /// blend, color writes and stencil state, with the viewport, scissor
-    /// and stencil reference set per draw.
+    /// The pipeline for `pipe` on `layout`, blending with `mode`, into an
+    /// SDR frame's targets (or the scratch): see
+    /// [`pipeline_in`](Self::pipeline_in).
     unsafe fn pipeline(
         &self,
         pipe: Pipe,
@@ -967,6 +1030,26 @@ impl VkExecutor {
         vs: VkShaderModule,
         fs: VkShaderModule,
         layout: VkPipelineLayout,
+    ) -> Result<VkPipeline, GpuError> {
+        let pass = if pipe.on_scratch() {
+            self.scratch_pass
+        } else {
+            self.color_pass
+        };
+        unsafe { self.pipeline_in(pipe, mode, (vs, fs), layout, pass) }
+    }
+
+    /// The pipeline for `pipe` with the shaders `vs` and `fs` on `layout`,
+    /// blending with `mode`, in the render pass `pass`: its blend, color
+    /// writes and stencil state, with the viewport, scissor and stencil
+    /// reference set per draw.
+    unsafe fn pipeline_in(
+        &self,
+        pipe: Pipe,
+        mode: BlendMode,
+        (vs, fs): (VkShaderModule, VkShaderModule),
+        layout: VkPipelineLayout,
+        pass: VkRenderPass,
     ) -> Result<VkPipeline, GpuError> {
         unsafe {
             let face = |compare, pass, compare_mask, write_mask| VkStencilOpState {
@@ -1164,11 +1247,7 @@ impl VkExecutor {
                 pColorBlendState: &cb,
                 pDynamicState: &dy,
                 layout,
-                renderPass: if pipe.on_scratch() {
-                    self.scratch_pass
-                } else {
-                    self.color_pass
-                },
+                renderPass: pass,
                 subpass: 0,
                 basePipelineHandle: NULL,
                 basePipelineIndex: -1,
@@ -1388,11 +1467,7 @@ impl VkExecutor {
                 sType: ST_FRAMEBUFFER_CREATE_INFO,
                 pNext: std::ptr::null(),
                 flags: 0,
-                renderPass: if format == FORMAT_R8_UNORM {
-                    self.scratch_pass
-                } else {
-                    self.color_pass
-                },
+                renderPass: self.pass_for(format),
                 attachmentCount: 2,
                 pAttachments: views.as_ptr(),
                 width: w as u32,
@@ -1414,6 +1489,7 @@ impl VkExecutor {
                 framebuffer,
                 w,
                 h,
+                format,
             })
         }
     }
@@ -1572,6 +1648,16 @@ impl VkExecutor {
         }
     }
 
+    /// The format of the frame's and its layers' color targets: half floats
+    /// on an extended-range frame, 8-bit values on an SDR one.
+    fn color_format(&self) -> u32 {
+        if self.extended {
+            FORMAT_R16G16B16A16_SFLOAT
+        } else {
+            FORMAT_R8G8B8A8_UNORM
+        }
+    }
+
     fn surface_of(&mut self, t: Target) -> &mut Surface2 {
         match t {
             Target::Frame => self.frame.as_mut().unwrap(),
@@ -1603,7 +1689,20 @@ impl VkExecutor {
     unsafe fn encode(&mut self, plan: &Plan) -> Result<(), GpuError> {
         unsafe {
             let (w, h) = self.check_size(plan)?;
-            if self.frame.as_ref().is_none_or(|t| (t.w, t.h) != (w, h)) {
+            // An extended-range frame's targets hold half floats (the
+            // caller made sure they can be drawn).
+            self.extended = plan.output.extended && self.hdr_pass != NULL;
+            self.headroom = if self.extended {
+                plan.output.headroom
+            } else {
+                1.0
+            };
+            let format = self.color_format();
+            if self
+                .frame
+                .as_ref()
+                .is_none_or(|t| (t.w, t.h) != (w, h) || t.format != format)
+            {
                 if let Some(old) = self.frame.take() {
                     self.free_surface(old);
                 }
@@ -1611,7 +1710,7 @@ impl VkExecutor {
                     self.free_surface(old);
                 }
                 self.kept.forget();
-                self.frame = Some(self.surface(FORMAT_R8G8B8A8_UNORM, w, h)?);
+                self.frame = Some(self.surface(format, w, h)?);
             }
             // Record; on a scratch too small, grow it and record again.
             let have = self.scratch.as_ref().map_or((0, 0), |s| (s.w, s.h));
@@ -1625,7 +1724,7 @@ impl VkExecutor {
                 rec = record::record(plan, size, self.max_size);
             }
             while self.layers.len() < rec.layers {
-                let l = self.surface(FORMAT_R8G8B8A8_UNORM, w, h)?;
+                let l = self.surface(format, w, h)?;
                 self.layers.push(l);
             }
 
@@ -2188,6 +2287,8 @@ impl VkExecutor {
                             LAYOUT_DEPTH_STENCIL_ATTACHMENT,
                         );
                         let (fb, w, h) = (surface.framebuffer, surface.w, surface.h);
+                        let format = surface.format;
+                        let pass = self.pass_for(format);
                         self.barrier(&barriers);
 
                         let area = VkRect2D {
@@ -2200,11 +2301,7 @@ impl VkExecutor {
                         let bi = VkRenderPassBeginInfo {
                             sType: ST_RENDER_PASS_BEGIN_INFO,
                             pNext: std::ptr::null(),
-                            renderPass: if *target == Target::Scratch {
-                                self.scratch_pass
-                            } else {
-                                self.color_pass
-                            },
+                            renderPass: pass,
                             framebuffer: fb,
                             renderArea: area,
                             clearValueCount: 0,
@@ -2302,7 +2399,8 @@ impl VkExecutor {
                 && pipe == Pipe::Quads
             {
                 pipe = Pipe::QuadsYuv;
-                record::push_yuv(&mut push, convert);
+                // A PQ or HLG picture's highlights at the frame's headroom.
+                record::push_yuv(&mut push, convert.at(self.headroom));
             }
             // A hardware buffer's quads, through its conversion's pipeline
             // and layout.
@@ -2310,21 +2408,44 @@ impl VkExecutor {
             if let Some((own, own_layout)) = set.and_then(|s| s.own)
                 && pipe == Pipe::Quads
             {
+                let own = if self.extended {
+                    match self.extended_own(own, own_layout) {
+                        Some(p) => p,
+                        None => return,
+                    }
+                } else {
+                    own
+                };
                 (self.vk.vkCmdBindPipeline)(cmd, BIND_POINT_GRAPHICS, own);
                 *bound = None;
                 layout = own_layout;
             } else if *bound != Some((pipe, d.blend)) {
                 // Only the pipelines that blend have the other modes', made
-                // when first drawn with.
+                // when first drawn with (an extended-range frame's apart).
                 let key = (pipe, d.blend);
+                let extended = self.extended;
+                let pipes = if extended {
+                    &self.hdr_pipes
+                } else {
+                    &self.pipes
+                };
                 if pipe.blends()
-                    && !self.pipes.contains_key(&key)
-                    && let Ok(made) = self.blend_variant(pipe, d.blend)
+                    && !pipes.contains_key(&key)
+                    && let Ok(made) = self.variant(pipe, d.blend, extended)
                 {
-                    self.pipes.insert(key, made);
+                    if extended {
+                        self.hdr_pipes.insert(key, made);
+                    } else {
+                        self.pipes.insert(key, made);
+                    }
                 }
-                let normal = self.pipes.get(&(pipe, BlendMode::Normal));
-                let Some(&pipeline) = self.pipes.get(&key).or(normal) else {
+                let pipes = if extended {
+                    &self.hdr_pipes
+                } else {
+                    &self.pipes
+                };
+                let normal = pipes.get(&(pipe, BlendMode::Normal));
+                let Some(&pipeline) = pipes.get(&key).or(normal) else {
                     return;
                 };
                 (self.vk.vkCmdBindPipeline)(cmd, BIND_POINT_GRAPHICS, pipeline);
@@ -2677,16 +2798,24 @@ impl VkExecutor {
             formats_of(self.phys, swap.surface, &mut n, formats.as_mut_ptr());
             formats.truncate(n as usize);
             // A UNORM format: the frame's encoded values copied as they are
-            // (an sRGB one would encode them again).
-            let format = [FORMAT_B8G8R8A8_UNORM, FORMAT_R8G8B8A8_UNORM]
-                .into_iter()
-                .find(|f| {
-                    formats
-                        .iter()
-                        .any(|s| s.format == *f && s.colorSpace == COLOR_SPACE_SRGB_NONLINEAR)
-                })
+            // (an sRGB one would encode them again); for extended-range
+            // frames, half floats in extended sRGB where the surface has
+            // them (see `super::hdr`).
+            let want = swap.extended && !swap.no_extended;
+            let (format, space, kind) = super::hdr::pick(&formats, want)
                 .ok_or_else(|| GpuError::Unavailable("no 8-bit UNORM swapchain format".into()))?;
-            if format != FORMAT_R8G8B8A8_UNORM {
+            if want && !kind.extended() {
+                swap.no_extended = true;
+                swap.extended = false;
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!(
+                        "stipple: the window's Vulkan surface offers no extended sRGB; \
+                         HDR output is drawn SDR"
+                    )
+                });
+            }
+            if format == FORMAT_B8G8R8A8_UNORM {
                 let mut p = VkFormatProperties::default();
                 (vk.vkGetPhysicalDeviceFormatProperties)(self.phys, format, &mut p);
                 if p.optimalTilingFeatures & FEATURE_BLIT_DST == 0 {
@@ -2714,7 +2843,7 @@ impl VkExecutor {
                 surface: swap.surface,
                 minImageCount: images,
                 imageFormat: format,
-                imageColorSpace: COLOR_SPACE_SRGB_NONLINEAR,
+                imageColorSpace: space,
                 imageExtent: extent,
                 imageArrayLayers: 1,
                 imageUsage: USAGE_TRANSFER_DST,
@@ -2763,6 +2892,7 @@ impl VkExecutor {
             swap.images = imgs;
             swap.extent = extent;
             swap.format = format;
+            swap.kind = kind;
             swap.stale = false;
             swap.presents = 0;
             self.report_refresh(sc);
@@ -2879,10 +3009,26 @@ impl VkExecutor {
                         presents: 0,
                         alpha,
                         stall: PresentStall::default(),
+                        kind: super::hdr::Kind::Sdr,
+                        extended: false,
+                        no_extended: false,
                     },
                 );
             }
             let mut swap = self.swaps.remove(&key).unwrap();
+            // Extended-range where the window asked for it, the instance
+            // has extended sRGB, the surface offers it (`build_swapchain`
+            // finds out) and such frames can be drawn; a change of it makes
+            // the swapchain again.
+            let extended = plan.output.extended
+                && super::hdr::may_extend(layer)
+                && self.has_colorspace
+                && !swap.no_extended
+                && self.extended_ready();
+            if swap.extended != extended {
+                swap.extended = extended;
+                swap.stale |= swap.swapchain != NULL;
+            }
             let r = self.present_swap(plan, key, &mut swap, want, offset, dirty);
             if r.is_err() {
                 self.kept.forget();
@@ -2974,13 +3120,21 @@ impl VkExecutor {
             let target = swap.images[index as usize];
             let done = swap.done[index as usize];
 
+            // Drawn SDR where the swapchain isn't an extended-range one.
+            if !swap.kind.extended() {
+                plan.output = crate::gpu::ops::Output::SDR;
+            }
+            let format = if plan.output.extended {
+                FORMAT_R16G16B16A16_SFLOAT
+            } else {
+                FORMAT_R8G8B8A8_UNORM
+            };
             // Into the frame target: only what changed, when it holds this
             // window's last frame (it's all copied into the image below).
-            if self
-                .frame
-                .as_ref()
-                .is_some_and(|t| (t.w as u32, t.h as u32) == (plan.size.width, plan.size.height))
-            {
+            if self.frame.as_ref().is_some_and(|t| {
+                (t.w as u32, t.h as u32) == (plan.size.width, plan.size.height)
+                    && t.format == format
+            }) {
                 self.kept.limit(key, plan, dirty);
             }
             let encoded = self.encode(plan);
@@ -2988,6 +3142,20 @@ impl VkExecutor {
                 self.end_frame();
                 encoded?;
             }
+            // Into a linear extended sRGB image, the frame decoded first.
+            let (pw, ph) = (plan.size.width as i32, plan.size.height as i32);
+            let linear = swap.kind == super::hdr::Kind::ExtendedLinear;
+            let source = if linear {
+                match self.decode_frame(pw, ph) {
+                    Ok(image) => image,
+                    Err(e) => {
+                        self.end_frame();
+                        return Err(e);
+                    }
+                }
+            } else {
+                self.frame.as_ref().unwrap().color.image
+            };
             // Into the swapchain image: the background where the frame
             // doesn't reach, then the frame.
             let mut barrier = VkImageMemoryBarrier {
@@ -3004,20 +3172,23 @@ impl VkExecutor {
             };
             self.barrier(std::slice::from_ref(&barrier));
             let (ew, eh) = (swap.extent.width as i32, swap.extent.height as i32);
-            let (pw, ph) = (plan.size.width as i32, plan.size.height as i32);
             let (ox, oy) = (offset.0.clamp(0, ew), offset.1.clamp(0, eh));
             let (cw, ch) = ((ew - ox).min(pw), (eh - oy).min(ph));
             if (ox, oy) != (0, 0) || (cw, ch) != (ew, eh) {
                 // Around the frame: the window's margin color (Android), or
                 // the background.
+                // (Decoded for a linear extended sRGB image.)
                 let bg = margin.unwrap_or(plan.background);
                 let a = bg.a as f32 / 255.0;
-                let clear = VkClearValue::color([
-                    bg.r as f32 / 255.0 * a,
-                    bg.g as f32 / 255.0 * a,
-                    bg.b as f32 / 255.0 * a,
-                    a,
-                ]);
+                let c = |v: u8| {
+                    let e = v as f32 / 255.0;
+                    if linear {
+                        crate::platform::external::hdr::srgb_decode(e)
+                    } else {
+                        e
+                    }
+                };
+                let clear = VkClearValue::color([c(bg.r) * a, c(bg.g) * a, c(bg.b) * a, a]);
                 let range = subresource(ASPECT_COLOR);
                 (self.vk.vkCmdClearColorImage)(
                     self.cmd,
@@ -3030,8 +3201,8 @@ impl VkExecutor {
                 self.barrier(&[]);
             }
             if cw > 0 && ch > 0 {
-                let frame = self.frame.as_ref().unwrap().color.image;
-                if swap.format == FORMAT_R8G8B8A8_UNORM {
+                let frame = source;
+                if swap.format == format {
                     let region = VkImageCopy {
                         srcSubresource: layers(ASPECT_COLOR),
                         srcOffset: VkOffset3D::default(),
@@ -3206,8 +3377,11 @@ impl Executor for VkExecutor {
         _scale: ScaleFactor,
         dirty: Option<[i32; 4]>,
     ) -> Result<(), GpuError> {
+        // (A Wayland window's frames are SDR: see `docs/video.md`, *HDR
+        // output*.)
         #[cfg(target_os = "linux")]
         if let Some((surface, sink)) = crate::gpu::dmabuf_present::sink_of(layer) {
+            plan.output = crate::gpu::ops::Output::SDR;
             return unsafe { self.present_dmabuf(plan, surface, sink, dirty) };
         }
         unsafe { self.present_to(plan, layer, dirty) }
@@ -3261,6 +3435,7 @@ impl Drop for VkExecutor {
             }
             (self.vk.vkDeviceWaitIdle)(d);
             self.free_imports();
+            self.free_extended();
             for (_, swap) in std::mem::take(&mut self.swaps) {
                 self.drop_swap(swap);
             }

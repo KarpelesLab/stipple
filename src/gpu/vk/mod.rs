@@ -33,6 +33,15 @@ mod exec;
     )
 ))]
 mod ahb;
+// Which swapchain a window's frames go to (tested on every host).
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "android", target_os = "macos"),
+        feature = "vk"
+    )
+))]
+mod hdr;
 // Also built for the tests, which check its structs against the C headers.
 #[cfg(any(
     test,

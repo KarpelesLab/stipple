@@ -112,6 +112,7 @@ pub(crate) const FORMAT_R16_SFLOAT: u32 = 76;
 pub(crate) const FORMAT_R16G16_SFLOAT: u32 = 83;
 pub(crate) const FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub(crate) const FORMAT_B8G8R8A8_UNORM: u32 = 44;
+pub(crate) const FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
 pub(crate) const FORMAT_R32G32B32A32_SFLOAT: u32 = 109;
 pub(crate) const FORMAT_S8_UINT: u32 = 127;
 pub(crate) const FORMAT_D16_UNORM_S8_UINT: u32 = 128;
@@ -215,6 +216,9 @@ pub(crate) const DESCRIPTOR_COMBINED_IMAGE_SAMPLER: u32 = 1;
 // WSI
 pub(crate) const PRESENT_MODE_FIFO: u32 = 2;
 pub(crate) const COLOR_SPACE_SRGB_NONLINEAR: u32 = 0;
+/// `VK_EXT_swapchain_colorspace`'s extended sRGB, linear and encoded.
+pub(crate) const COLOR_SPACE_EXTENDED_SRGB_LINEAR: u32 = 1_000_104_002;
+pub(crate) const COLOR_SPACE_EXTENDED_SRGB_NONLINEAR: u32 = 1_000_104_014;
 pub(crate) const COMPOSITE_OPAQUE: u32 = 0x1;
 pub(crate) const COMPOSITE_PRE_MULTIPLIED: u32 = 0x2;
 pub(crate) const COMPOSITE_POST_MULTIPLIED: u32 = 0x4;

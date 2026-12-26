@@ -14,6 +14,8 @@ pub(crate) const QUADBOX_FRAG: &[u8] = include_bytes!("../shaders/quadbox.frag.s
 pub(crate) const FLAT_FRAG: &[u8] = include_bytes!("../shaders/flat.frag.spv");
 pub(crate) const RESOLVE_FRAG: &[u8] = include_bytes!("../shaders/resolve.frag.spv");
 pub(crate) const QUAD_YUV_FRAG: &[u8] = include_bytes!("../shaders/quad_yuv.frag.spv");
+/// The last pass into a linear extended sRGB swapchain (`exec/hdr.rs`).
+pub(crate) const DECODE_FRAG: &[u8] = include_bytes!("../shaders/decode.frag.spv");
 
 /// A SPIR-V module as the 32-bit words `vkCreateShaderModule` takes
 /// (`include_bytes!` only promises byte alignment).
@@ -144,6 +146,15 @@ mod tests {
             r.push,
             bytes(&[RESOLVE_COLOR, RESOLVE_INV, RESOLVE_TAP, CLIPS])
         );
+        assert_eq!(r.bindings, vec![(0, 0)]);
+    }
+
+    /// The decode reads the frame through the set's first binding and no
+    /// push constant (`scene.vert` takes its `xf`).
+    #[test]
+    fn the_decode_shader_reads_the_frame_alone() {
+        let r = reflect(DECODE_FRAG);
+        assert!(r.push.is_empty(), "{:?}", r.push);
         assert_eq!(r.bindings, vec![(0, 0)]);
     }
 
