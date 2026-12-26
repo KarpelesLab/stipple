@@ -199,6 +199,20 @@ a [single instance](../os-integration.md#one-instance-reopening-and-the-dock)
 hands to the running one. See
 [os-integration.md](../os-integration.md#urls-that-open-the-app).
 
+## The keyboard
+
+Keys come from the X server's core keyboard mapping on X11 and from the
+compositor's xkb keymap on Wayland, at the level the modifiers and locks
+select: Shift, Caps Lock for letters, and on the keypad Num Lock, so the
+keypad types digits with Num Lock on and, with it off, gives the navigation
+keys it is marked with as the main block's (`KP_Prior` is PageUp, `KP_Home`
+Home, `KP_Begin` `KeyCode::Clear`, which edits nothing). Num Lock is Mod2
+on X11; on Wayland it is whichever modifier the keymap's `modifier_map`
+binds it to. Home and End move to a line's start and end, PageUp and
+PageDown move the caret a page in a text area and scroll a page elsewhere;
+see [keyboard.md](../keyboard.md#the-keypad) and
+[text-editing.md](../text-editing.md#keyboard-shortcuts).
+
 ## Packaging and D-Bus activation
 
 `cargo stipple linux` stages the app under a prefix with its `.desktop`
@@ -212,10 +226,10 @@ GApplication.
 
 ## Known gaps
 
-- Typed text comes from a simple reading of the keymap: Shift (and Caps Lock, on
-  Wayland) pick the second level, but AltGr levels aren't applied yet. Dead keys
-  and compose sequences work, from the locale's Compose file (see
-  [ime.md](../ime.md)).
+- On Wayland, typed text comes from a simple reading of the keymap: Shift and
+  Caps Lock pick the second level, as Num Lock does on the keypad, but AltGr
+  levels aren't applied yet (on X11 they are). Dead keys and compose
+  sequences work, from the locale's Compose file (see [ime.md](../ime.md)).
 - Input methods (fcitx5, IBus) are wired up on Wayland through `text-input-v3`
   (not yet tried with a real IME in CI), but not yet on X11.
 - On Wayland, CI turns a wheel and types modified keys under sway (a

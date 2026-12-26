@@ -39,7 +39,7 @@ The handler gets each press, including repeats, and each release as a
 | Field | What it is |
 |---|---|
 | `state` | `Pressed` or `Released`. |
-| `logical` | The key under the current layout. It is either a named key (`Enter`, `F5`, `PageUp`, `Shift`, `Control`, `Alt`, `Meta`, `AltGraph`, `CapsLock`…) or `Char(c)`. `c` is the character with Shift applied as held, but without Ctrl, Alt or AltGr: `Char('a')`, `Char('A')` with Shift, and `Char('1')` for keypad 1 with Num Lock on. This is the identity `Event::Key` and `Shortcut`s use. |
+| `logical` | The key under the current layout. It is either a named key (`Enter`, `F5`, `PageUp`, `Shift`, `Control`, `Alt`, `Meta`, `AltGraph`, `CapsLock`…) or `Char(c)`. `c` is the character with Shift applied as held, but without Ctrl, Alt or AltGr: `Char('a')`, `Char('A')` with Shift, and `Char('1')` for keypad 1 with Num Lock on. With Num Lock off the keypad's keys are the navigation keys they are marked with (`End` for keypad 1, `PageUp` for 9, `Clear` for 5; see [The keypad](#the-keypad)). This is the identity `Event::Key` and `Shortcut`s use. |
 | `physical` | The key's position, whatever the layout. It is a USB HID usage, and `.name()` gives the W3C `code` (`"KeyA"`, `"Numpad1"`, `"ShiftRight"`). On AZERTY, the key with `physical.name() == Some("KeyA")` types `q`. |
 | `location` | `Standard`, `Left` or `Right` (modifiers), or `Numpad`. Keypad keys can be told apart from the main block, which DECKPAM application keypad mode needs. |
 | `modifiers` | Shift, Ctrl, Alt and the logo key, as elsewhere. |
@@ -151,7 +151,8 @@ an app make the same choice itself.
 
 - **X11.** The physical key is the keycode minus 8 (the evdev code, under
   every XKB keymap). The text comes from the core keyboard mapping, at the
-  level Shift, Caps Lock, Num Lock and AltGr select. Sides are tracked from
+  level Shift, Caps Lock, Num Lock and AltGr select, and the key's
+  `Event::Key` or `Event::Text` from the same level. Sides are tracked from
   the modifier keys' own events. A Stipple client that initializes XKB also
   selects `XkbNewKeyboardNotify` and `XkbMapNotify` events to keep refreshing
   its keymap. `STIPPLE_X11_NO_XKB_REPEAT=1` leaves XKB off.
@@ -160,7 +161,8 @@ an app make the same choice itself.
   keyboard such as `wtype`'s numbers its own keycodes in the order it first
   types the keys, so there the physical key is unidentified
   (`PhysicalKey::UNIDENTIFIED`) rather than wrong. The logical key and the
-  text come from the keymap's symbols (Shift and Caps Lock levels). Sides are
+  text come from the keymap's symbols (Shift and Caps Lock levels, and Num
+  Lock's on the keypad). Sides are
   tracked from the modifier keys' own events.
 - **Windows.** The physical key comes from the scan code and the extended-key
   flag. Sides come from `GetKeyState(VK_LSHIFT…)`. The text comes from
@@ -185,6 +187,26 @@ an app make the same choice itself.
   from the meta state. The text comes from `KeyCharacterMap` over JNI.
 - **iOS.** The physical key is `UIKey.keyCode` (a HID usage). A press the app
   uses doesn't go on to UIKit's text system.
+
+## The keypad
+
+With Num Lock on, the keypad's digits and point type; with it off, its keys
+are the navigation keys they are marked with, and arrive as the main
+block's: `Event::Key` and a raw key's `logical` say `PageUp` for its 9,
+`PageDown` for 3, `Home` for 7, `End` for 1, the arrows for 8, 2, 4 and 6,
+`Insert` for 0 and `Delete` for its point, while the physical key stays
+the keypad's (`Numpad9`) and `location` is `Numpad`. Its 5 is
+`KeyCode::Clear`, which edits nothing. Shift with a keypad key picks the
+other one, as the platforms do.
+
+| Platform | Num Lock off gives |
+|---|---|
+| X11 | the keypad's navigation keysyms (`KP_Prior`, `KP_Home`, `KP_Begin`…), the level the key event's modifier state selects (Num Lock is Mod2) |
+| Wayland | the same keysyms, by the modifier the keymap binds Num Lock to (Mod2 unless its `modifier_map` says otherwise); without a keymap, the keypad's evdev codes by Mod2 |
+| Windows | the main block's virtual keys (`VK_PRIOR`, `VK_HOME`…, without the extended-key flag, which only the physical key reads) and `VK_CLEAR` |
+| Android | `KEYCODE_NUMPAD_0`…`9` and `_DOT` without `META_NUM_LOCK_ON`, which Stipple maps as the generic key character map's fallbacks do (its 5 being Clear rather than D-pad center) |
+| Web | `KeyboardEvent.key` `"PageUp"` (and so on, `"Clear"` for its 5) with the `code` `"Numpad9"` |
+| macOS, iOS | nothing to map: an Apple keyboard's keypad has no Num Lock |
 
 ## Media keys
 
@@ -257,7 +279,21 @@ Unit tests cover:
   `text_view`, on either host; and each backend's PageUp/PageDown key
   (`VK_PRIOR`/`VK_NEXT`, the `Prior`/`Next` keysyms, macOS key codes 116
   and 121, the HID usages iOS reports, `KEYCODE_PAGE_UP`/`DOWN`, the W3C
-  key names).
+  key names);
+- a text area scrolling its own lines: an Apple host's PageUp/PageDown
+  and Home/End scrolling them and leaving the caret, then the form around
+  the area once they can't move, typing bringing the caret back, and the
+  wheel over a long area scrolling its lines and over a short one the form;
+  elsewhere a page down moving the caret with its line scrolled into view;
+- Home/End both ways (the line's ends against scrolling to the text's,
+  Shift selecting to there), with each modifier;
+- an open select's list paging its highlight with PageUp/PageDown, the
+  form behind it staying, searchable or not, on either host;
+- the keypad with Num Lock off on each backend: the keypad's keysyms and
+  X11's level choice by Num Lock, Wayland's keymap with Num Lock on Mod2 or
+  elsewhere, by value and without a keymap, Windows' virtual keys beside
+  the keypad's physical key, Android's `KEYCODE_NUMPAD_*` by meta state,
+  and the web's `key` with a `Numpad` code.
 
 In CI, on X11, `xdotool` types F-keys, Ctrl+letters, Tab, Shift+Tab, Escape
 and Page Up into `examples/rawkeys`, and holds a key. The job checks what
@@ -268,6 +304,13 @@ same with F5, Ctrl+D and Tab, and holds a key past the repeat delay. The job
 checks the logical keys and modifiers (wtype's keycodes aren't positions, so
 the physical keys are unidentified there), that `repeat_info` arrived, and one
 press, then repeats, then one release for the held key.
+
+In headless Chrome (`.github/scripts/web-wheel-keys.py`, on trial until
+it has passed), the physical PageUp and PageDown page a text area of 25
+lines (Shift selecting a page; the keypad's 9 with Num Lock off too) and
+scroll tabledemo's table a page; in a Mac's browser PageDown scrolls the
+area's lines and leaves the caret, Home and End scroll to its ends,
+Option+PageDown moves the caret and Shift+End selects to the end.
 
 Windows, macOS and the web get keys with their modifiers held as a keyboard
 gives them, into `rawkeys` and into `clipboarddemo`'s field, whose every

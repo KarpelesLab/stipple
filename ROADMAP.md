@@ -192,12 +192,21 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   E, F, B, N, P, D, H, K, and V a page down, `KeyInput::PageDown`, as many
   lines as the field shows), PageUp/PageDown scrolling and leaving the
   caret (`KeyInput::ScrollPageUp`/`ScrollPageDown`) and Option with them
-  moving it; elsewhere Ctrl by word, Ctrl+A selects all, Ctrl+Home/End to
-  the text's ends, PageUp/PageDown move the caret a page. In an element
-  that edits no text (a list, a table, a tree, a log, a button in a form)
-  PageUp/PageDown scroll a page on every host. Unit-tested both ways through
-  the App; in a Mac's browser on CI (`web-wheel-keys.py`, the paragraph and
-  Ctrl+V page keys on trial; the physical PageUp/PageDown not there yet).
+  moving it, Home/End scrolling to the text's ends and leaving the caret
+  (`KeyInput::ScrollToStart`/`ScrollToEnd`, Cocoa's
+  `scrollToBeginningOfDocument:`) and Shift with them selecting to there;
+  elsewhere Ctrl by word, Ctrl+A selects all, Ctrl+Home/End to the text's
+  ends, Home/End to the line's, PageUp/PageDown move the caret a page. A
+  text area scrolls its own lines (the wheel, a finger, its bar, the caret
+  kept in view), which the scrolling keys move first, then the form around
+  it. In an element that edits no text (a list, a table, a tree, a log, a
+  button in a form) PageUp/PageDown scroll a page on every host; in an open
+  select they page its list's highlight. The keypad with Num Lock off gives
+  the navigation keys on X11, Wayland, Windows, Android and the web (its 5
+  `KeyCode::Clear`). Unit-tested both ways through the App; in a Mac's
+  browser on CI (`web-wheel-keys.py`, the paragraph and Ctrl+V page keys,
+  and the physical PageUp/PageDown and Home/End in a text area and a table,
+  on trial).
   See [`docs/text-editing.md`](docs/text-editing.md#keyboard-shortcuts).
 - ✅ **Multi-line text rendering**: `Font::measure` and `Scene::fill_text` split
   on `\n` — measure returns the widest line's width and line-height × line count

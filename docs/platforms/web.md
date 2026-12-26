@@ -221,7 +221,8 @@ native macOS build does:
   Option+Up/Down go to a paragraph's start and end (then the previous and
   next one's), Cmd+Left/Right go to the line's start and end, Cmd+Up/Down
   to the text's, PageUp/PageDown scroll a page and leave the caret while
-  Option+PageUp/PageDown move it,
+  Option+PageUp/PageDown move it, Home/End scroll to the text's start and
+  end and leave the caret (Shift with them selects to there),
   Cmd+Backspace deletes to the line's start, Cmd+Shift+Z redoes, and Ctrl+Y
   isn't redo (the page leaves it, and Cmd+Y, Chrome's history, to the
   browser);

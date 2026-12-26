@@ -165,7 +165,10 @@ Ctrl/Cmd shortcuts and Option+Backspace arrive as key events through
 conventions as on macOS: `Shortcut::cmd` is Command (menus label it ⌘),
 Cmd+A selects all, Option+arrows move by word, Cmd+arrows go to the line's
 and the text's ends, Page Up/Down scroll a page past the caret (Option
-with them moves it), and Control and a letter is Cocoa's text binding
+with them moves it), Home/End scroll to the text's start and end and leave
+the caret (Shift with them selects to there), as UIKit's text views don't
+take them as the line's ends either, and Control and a letter is Cocoa's
+text binding
 (Ctrl+A and E to the line's ends, K deletes to its end…; see
 [text-editing.md](../text-editing.md#keyboard-shortcuts)). A key Stipple
 takes doesn't go on to UIKit, so UIKit's own bindings don't run as well.

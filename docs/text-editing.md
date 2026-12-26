@@ -138,8 +138,9 @@ bindings (AppKit's `StandardKeyBinding.dict`).
 | Action | Windows and Linux | macOS, iOS, a browser on an Apple host |
 |---|---|---|
 | Move by character (a grapheme cluster: an emoji sequence or an accented letter is one) / line | Arrow keys | Arrow keys, or Ctrl+F / Ctrl+B and Ctrl+N / Ctrl+P |
-| Start / end of line | Home / End | Home / End, Cmd+Left / Cmd+Right, or Ctrl+A / Ctrl+E |
+| Start / end of line | Home / End | Cmd+Left / Cmd+Right, or Ctrl+A / Ctrl+E |
 | Start / end of the text | Ctrl+Home / Ctrl+End | Cmd+Up / Cmd+Down, or Ctrl+Home / Ctrl+End |
+| Scroll to the start / end of the text, leaving the caret | — | Home / End (Shift selects to there) |
 | Start / end of the paragraph, then the previous / next one's | — | Option+Up / Option+Down |
 | Up / down a page (as many lines as the field shows) | PageUp / PageDown | Option+PageUp / Option+PageDown, or Ctrl+V down |
 | Scroll a page, leaving the caret | — | PageUp / PageDown |
@@ -155,12 +156,12 @@ bindings (AppKit's `StandardKeyBinding.dict`).
 
 On Windows and Linux, Ctrl and the other letters are left to the app (a
 find, a new document), and Alt+Up and Alt+Down move a line as Up and Down
-do. With Ctrl or Cmd (the logo key) held, PageUp and PageDown are the
-app's on every host (a tab's switch, say). An element that edits no text
-(a list, a slider, a log) takes the text's start and end as Home and End,
-and a paragraph's as Up and Down. Ctrl+F and Ctrl+B move left and right on
-screen, as the arrows do, rather than Cocoa's backward and forward through
-the text, which differ in right-to-left text.
+do. With Ctrl or Cmd (the logo key) held, PageUp and PageDown are the app's
+on every host (a tab's switch, say). An element that edits no text (a list,
+a slider, a log) takes the text's start and end (and an Apple host's Home
+and End) as Home and End, and a paragraph's as Up and Down. Ctrl+F and
+Ctrl+B move left and right on screen, as the arrows do, rather than Cocoa's
+backward and forward through the text, which differ in right-to-left text.
 
 A paragraph is the text between line breaks: a line of a text area, which
 may wrap. Option+Up goes to the start of the caret's paragraph, or, there
@@ -176,26 +177,51 @@ Option+Down, PageDown and Ctrl+V to its end. Up and Down, and so a page,
 move by the text's lines, not by wrapped rows.
 
 On an Apple host PageUp and PageDown alone scroll and leave the caret where
-it is, as Cocoa's `scrollPageUp:` and `scrollPageDown:` do: the scroll
-container around the field (or one the focused element holds, as a rich
-editor might) moves a page, its height less a little so a line stays in
-view, and the caret is brought back into view only when it moves. Shift
-with them selects a page, as Cocoa's `pageUpAndModifySelection:` does.
+it is, as Cocoa's `scrollPageUp:` and `scrollPageDown:` do: a text area's
+own lines move a page, their height less a little so a line stays in view,
+and the caret is brought back into view only when it moves. When they
+can't move that way (the text fits, or is at its end), the innermost
+scroll container around the field that can takes the page (a form around
+a field). Shift with them selects a page, as Cocoa's
+`pageUpAndModifySelection:` does.
+
+Home and End there scroll to the text's start and end and leave the caret,
+as Cocoa's `scrollToBeginningOfDocument:` and `scrollToEndOfDocument:` do
+in AppKit's text views (with Option or Cmd too): a text area's lines go to
+their top or end, else the container around the field. Shift+Home and
+Shift+End select to the text's start and end
+(`moveToBeginningOfDocumentAndModifySelection:`), and Ctrl+Home and
+Ctrl+End move the caret there. A single-line field moves no caret for
+them, as AppKit's doesn't. iOS with a hardware keyboard, and a browser on
+an iPhone or iPad, follow the Mac: UIKit's text views don't take Home and
+End as the line's ends (users report they move no caret in Notes or
+Pages), and since iOS 17 a scroll view takes them to its top and bottom.
+Off an Apple host Home and End stay the line's ends.
+
+A text area's text longer than the area scrolls inside it, under its frame:
+the wheel or a trackpad over it, a finger, its scroll bar and these keys
+scroll it, and the caret is kept in view whenever it moves (its lines
+scroll first, then the containers around the area). While the text fits,
+the wheel and a finger over the area scroll what is around it.
 
 In an element that edits no text, PageUp and PageDown, with Shift or not,
 scroll a page on every host: the scroll container the element is or holds
 (a list's rows, a table's, a tree's, a `text_view`'s lines, scrolled
-without moving the list's selection), else the innermost one around it (a
-form around a focused button). The element gets the key too, as
-`KeyInput::PageUp` or `PageDown`; one that pages itself takes the key in
-`Element::on_raw_key` instead, which keeps it from the App.
+without moving the list's selection), else, when that can't move that way,
+the innermost one around it that can (a form around a focused button). The
+element gets the key too, as `KeyInput::PageUp` or `PageDown`; one that
+pages itself takes the key in `Element::on_raw_key` instead, which keeps it
+from the App. A select whose list is open pages the list: PageDown and
+PageUp move the highlighted option by as many as the list shows, less one,
+to the last or the first, and the form behind it stays.
 
 An element's own `on_key` handler gets the new ones as
 `KeyInput::DocumentStart` and `DocumentEnd` (with Shift,
 `SelectDocumentStart` and `SelectDocumentEnd`), `ParagraphStart` and
 `ParagraphEnd` (`SelectParagraphStart`, `SelectParagraphEnd`), `PageDown`
 and `PageUp` (`SelectPageDown`, `SelectPageUp`), `ScrollPageDown` and
-`ScrollPageUp` (an Apple host's PageDown and PageUp in text), and
+`ScrollPageUp` (an Apple host's PageDown and PageUp in text),
+`ScrollToStart` and `ScrollToEnd` (its Home and End in text), and
 `DeleteToLineStart` and `DeleteToLineEnd`.
 
 Left and Right move the caret visually, so in right-to-left text Left moves

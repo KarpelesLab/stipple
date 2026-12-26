@@ -235,9 +235,13 @@ text's; Cmd+Backspace deletes to the line's start; and Control and a letter
 is Cocoa's binding for it: Ctrl+A and E to the line's ends, F and B a
 character, N and P a line, V a page down (Cmd+V pastes), D deletes forward,
 H back and K to the line's end (with Shift, the motions select);
-PageUp/PageDown scroll a page and leave the caret (`scrollPageUp:`),
+PageUp/PageDown scroll a page and leave the caret (`scrollPageUp:`): a
+text area's own lines, else the scroll container around the field;
 Option+PageUp/PageDown move the caret a page (`pageUp:`) and
-Shift+PageUp/PageDown select one. See
+Shift+PageUp/PageDown select one; Home/End scroll to the text's start and
+end and leave the caret (`scrollToBeginningOfDocument:`), Shift+Home/End
+select to there (`moveToBeginningOfDocumentAndModifySelection:`) and
+Ctrl+Home/End move the caret there. See
 [text-editing.md](../text-editing.md#keyboard-shortcuts). Control and
 Command keys skip `interpretKeyEvents:` (they are shortcuts, unless a
 composition is under way), and the view's own `keyDown:` does nothing, so
