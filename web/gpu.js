@@ -38,13 +38,26 @@
 // copied into the canvas's. Without a last frame to draw over, `frame`
 // answers 4 and the module draws the next one whole.
 //
+// HDR output (an app that asked, `App::hdr`): `gpu_headroom` says how far
+// past SDR white the canvas shows light, SDR unless WebGPU's canvas takes
+// extended tone mapping (`extends`) and the display matches
+// `(dynamic-range: high)`. Then an extended-range frame (its header says)
+// is drawn into rgba16float targets, the canvas configured rgba16float with
+// `toneMapping: { mode: "extended" }`: the colors are the same encoded sRGB
+// values as an SDR frame's, and a PQ or HLG picture's highlights go past 1,
+// to the headroom its op carries, which the canvas (sRGB, extended) shows
+// past SDR white. The headroom is the screen's where the page may read it
+// (`ScreenDetailed.headroom`, once the window-management permission was
+// granted: never asked for here), else twice SDR white.
+//
 //   const host = gpuHost({ memory, claim, current, redraw, log, source, onUpload });
 //   imports.stipple = { ...host.imports, ... };
 //
 // `claim(fresh)` returns the canvas to take a GPU context on (stipple.js gives
 // a fresh one if the 2D context has it, or `fresh` asks for one), `current()` the canvas the app is
 // shown in now, `redraw()` asks the app for a whole frame (the GPU came up,
-// asynchronously), `memory()` is the module's memory, `source(id)` the
+// asynchronously, or the display's dynamic range changed), `memory()` is
+// the module's memory, `source(id)` the
 // external source the page registered as `id` (stipple.js's
 // `externalSource`), `onUpload()` hears each texture upload (stats).
 
@@ -120,8 +133,10 @@ const C_OPEN = 1, C_DRAW = 2;
 // How a C_OPEN starts its target: keeping it, cleared, or keeping its colors
 // with the stencil cleared (a partial frame's first pass).
 const KEEP = 0, CLEAR = 1, CLEAR_STENCIL = 2;
-// The op buffer's header flags.
-const FLAG_PARTIAL = 1;
+// The op buffer's header flags: a partial frame, an extended-range one (HDR
+// output: drawn into rgba16float targets, the canvas configured rgba16float
+// with extended tone mapping, see `extends`).
+const FLAG_PARTIAL = 1, FLAG_EXTENDED = 2;
 const CMD = 14;
 
 // A uniform slot: xf rect color uv clamp p0 p1 p2, one vec4 each, then the
@@ -833,26 +848,39 @@ async function createWebGpu(claim, log, fallback) {
         stencilFront: front, stencilBack: back, stencilReadMask: read, stencilWriteMask: writeMask },
     });
   const test = face("equal", "keep");
-  const pipes = [];
-  // The blended ones: `variant(p, mode)` makes pipeline `p` for a blend
-  // mode. Source-over's now; another mode's the first time a frame draws
-  // with it (WebGpuRenderer.frame), so a page that never does builds none.
-  const blended = {
-    [P_QUAD]: (blend) => pipeline("quad_fs", plT, format, { blend, front: test, vertex: quads }),
-    [P_QUADBOX]: (blend) => pipeline("quadbox_fs", plU, format, { blend, front: test, vertex: quads }),
-    [P_RESOLVE]: (blend) => pipeline("resolve_fs", plT, format, { blend, front: test }),
-    [P_QUAD_EXT]: (blend) => pipeline("quad_ext_fs", plE, format, { blend, front: test, vertex: quads, mod: moduleExt }),
-    [P_QUAD_YUV]: (blend) => pipeline("quad_yuv_fs", plY, format, { blend, front: test, vertex: quads }),
+  const SCRATCH_PIPES = [P_WIND_NZ, P_WIND_EO, P_COVER_NZ, P_COVER_EO];
+  // The pipelines drawing into the frame and layers, targets of format
+  // `target` (the canvas's, or rgba16float for an extended-range frame),
+  // and into the path scratch (those of `base`, a set made before, if any).
+  const makePipes = (target, base) => {
+    const pipes = [];
+    // The blended ones: `variant(p, mode)` makes pipeline `p` for a blend
+    // mode. Source-over's now; another mode's the first time a frame draws
+    // with it (WebGpuRenderer.frame), so a page that never does builds none.
+    const blended = {
+      [P_QUAD]: (blend) => pipeline("quad_fs", plT, target, { blend, front: test, vertex: quads }),
+      [P_QUADBOX]: (blend) => pipeline("quadbox_fs", plU, target, { blend, front: test, vertex: quads }),
+      [P_RESOLVE]: (blend) => pipeline("resolve_fs", plT, target, { blend, front: test }),
+      [P_QUAD_EXT]: (blend) => pipeline("quad_ext_fs", plE, target, { blend, front: test, vertex: quads, mod: moduleExt }),
+      [P_QUAD_YUV]: (blend) => pipeline("quad_yuv_fs", plY, target, { blend, front: test, vertex: quads }),
+    };
+    pipes.variant = (p, mode) => blended[p](GPU_BLEND[mode]);
+    for (const p of [P_QUAD, P_QUADBOX, P_RESOLVE, P_QUAD_EXT, P_QUAD_YUV]) pipes[p] = pipes.variant(p, 0);
+    pipes[P_CLIP_INC] = pipeline("flat_fs", plU, target, { write: false, front: face("equal", "increment-clamp"), writeMask: 0xff });
+    pipes[P_CLIP_DEC] = pipeline("flat_fs", plU, target, { write: false, front: face("equal", "decrement-clamp"), writeMask: 0xff });
+    if (base) {
+      for (const p of SCRATCH_PIPES) pipes[p] = base[p];
+      return pipes;
+    }
+    pipes[P_WIND_NZ] = pipeline("flat_fs", plU, "r8unorm", { write: false,
+      front: face("always", "increment-wrap"), back: face("always", "decrement-wrap"), writeMask: 0xff });
+    pipes[P_WIND_EO] = pipeline("flat_fs", plU, "r8unorm", { write: false, front: face("always", "invert"), writeMask: 0xff });
+    pipes[P_COVER_NZ] = pipeline("flat_fs", plU, "r8unorm", { front: face("not-equal", "keep") });
+    pipes[P_COVER_EO] = pipeline("flat_fs", plU, "r8unorm", { front: face("not-equal", "keep"), read: 1 });
+    return pipes;
   };
-  pipes.variant = (p, mode) => blended[p](GPU_BLEND[mode]);
-  for (const p of [P_QUAD, P_QUADBOX, P_RESOLVE, P_QUAD_EXT, P_QUAD_YUV]) pipes[p] = pipes.variant(p, 0);
-  pipes[P_CLIP_INC] = pipeline("flat_fs", plU, format, { write: false, front: face("equal", "increment-clamp"), writeMask: 0xff });
-  pipes[P_CLIP_DEC] = pipeline("flat_fs", plU, format, { write: false, front: face("equal", "decrement-clamp"), writeMask: 0xff });
-  pipes[P_WIND_NZ] = pipeline("flat_fs", plU, "r8unorm", { write: false,
-    front: face("always", "increment-wrap"), back: face("always", "decrement-wrap"), writeMask: 0xff });
-  pipes[P_WIND_EO] = pipeline("flat_fs", plU, "r8unorm", { write: false, front: face("always", "invert"), writeMask: 0xff });
-  pipes[P_COVER_NZ] = pipeline("flat_fs", plU, "r8unorm", { front: face("not-equal", "keep") });
-  pipes[P_COVER_EO] = pipeline("flat_fs", plU, "r8unorm", { front: face("not-equal", "keep"), read: 1 });
+  const pipes = makePipes(format);
+  pipes.make = makePipes;
   const error = await device.popErrorScope();
   if (error) {
     log(`stipple: WebGPU couldn't build its pipelines: ${error.message}`);
@@ -913,6 +941,13 @@ class WebGpuRenderer {
     this.ctx = ctx;
     this.format = format;
     this.pipes = pipes;
+    // The pipelines by the format of the targets they draw into: the
+    // canvas's, and rgba16float once an extended-range frame is drawn.
+    this.pipeSets = new Map([[format, pipes]]);
+    // What the canvas is configured with now, and whether it shows an
+    // extended range at all (undefined until `extends` finds out).
+    this.shown = format;
+    this.extended = undefined;
     this.layoutU = layoutU;
     this.layoutT = layoutT;
     this.layoutE = layoutE;
@@ -1060,7 +1095,7 @@ class WebGpuRenderer {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const stencil = this.device.createTexture({ size: [w, h], format: "stencil8",
       usage: GPUTextureUsage.RENDER_ATTACHMENT });
-    return { tex, view: tex.createView(), stencil, sview: stencil.createView(), w, h, bg: null, gen: -1 };
+    return { tex, view: tex.createView(), stencil, sview: stencil.createView(), w, h, format, bg: null, gen: -1 };
   }
 
   bindGroup(t) {
@@ -1099,6 +1134,37 @@ class WebGpuRenderer {
     }
   }
 
+  // Configure the canvas for frames of `format`, with extended tone mapping
+  // (light past SDR white shown as such) when `extended`.
+  configure(format, extended) {
+    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST;
+    this.ctx.configure({ device: this.device, format, alphaMode: "premultiplied", usage,
+      ...(extended ? { toneMapping: { mode: "extended" } } : {}) });
+    this.shown = format;
+  }
+
+  // Whether the canvas shows an extended range (HDR output): configured
+  // rgba16float with extended tone mapping, which a browser without it
+  // takes as standard (getConfiguration then says so, or there's none to
+  // ask, and it's taken as not). Found out the first time it's asked, the
+  // canvas configured as it was again.
+  extends() {
+    if (this.extended === undefined) {
+      let ok = false;
+      try {
+        this.configure("rgba16float", true);
+        ok = this.ctx.getConfiguration?.()?.toneMapping?.mode === "extended";
+      } catch (_) {
+        ok = false;
+      }
+      try {
+        this.configure(this.format, false);
+      } catch (_) { /* as it was */ }
+      this.extended = ok;
+    }
+    return this.extended;
+  }
+
   // Draw the op buffer `u` into the canvas: 0 shown, 1 lost, 3 can't.
   frame(u) {
     if (this.lost) return 1;
@@ -1108,23 +1174,34 @@ class WebGpuRenderer {
     const rec = this.rec;
     record(u, rec, this.max, this.stride);
     const dev = this.device;
+    // An extended-range frame (where the canvas shows one): its targets and
+    // the canvas in rgba16float, the canvas tone mapped extended.
+    const ext = (u[6] & FLAG_EXTENDED) !== 0 && this.extends();
+    const format = ext ? "rgba16float" : this.format;
+    if (this.shown !== format) this.configure(format, ext);
+    let pipes = this.pipeSets.get(format);
+    if (!pipes) {
+      pipes = this.pipes.make(format, this.pipes);
+      this.pipeSets.set(format, pipes);
+    }
     const ft = this.frameTex;
-    if (rec.partial && !(ft && ft.w === W && ft.h === H)) return 4;
+    if (rec.partial && !(ft && ft.w === W && ft.h === H && ft.format === format)) return 4;
     if (this.canvas.width !== W || this.canvas.height !== H) {
       this.canvas.width = W;
       this.canvas.height = H;
     }
-    if (!ft || ft.w !== W || ft.h !== H) {
+    if (!ft || ft.w !== W || ft.h !== H || ft.format !== format) {
       ft?.tex.destroy();
-      const tex = dev.createTexture({ size: [W, H], format: this.format,
+      const tex = dev.createTexture({ size: [W, H], format,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-      this.frameTex = { tex, view: tex.createView(), w: W, h: H };
+      this.frameTex = { tex, view: tex.createView(), w: W, h: H, format };
     }
-    if (this.layers[0] && (this.layers[0].w !== W || this.layers[0].h !== H)) {
+    const l0 = this.layers[0];
+    if (l0 && (l0.w !== W || l0.h !== H || l0.format !== format)) {
       for (const l of this.layers) { l.tex.destroy(); l.stencil.destroy(); }
       this.layers = [];
     }
-    while (this.layers.length < rec.layers) this.layers.push(this.target(W, H, this.format));
+    while (this.layers.length < rec.layers) this.layers.push(this.target(W, H, format));
     if (rec.scratchW > 0 && (!this.scratch || this.scratch.w < rec.scratchW || this.scratch.h < rec.scratchH)) {
       const sw = grow(rec.scratchW, this.scratch?.w ?? 0, this.max);
       const sh = grow(rec.scratchH, this.scratch?.h ?? 0, this.max);
@@ -1196,7 +1273,7 @@ class WebGpuRenderer {
       const mode = BLENDED[p] ? c[o + 11] >> 1 : 0;
       const key = p + BLEND_PIPE * mode;
       if (key !== pipe) {
-        pass.setPipeline(this.pipes[key] ??= this.pipes.variant(p, mode));
+        pass.setPipeline(pipes[key] ??= pipes.variant(p, mode));
         pipe = key;
       }
       pass.setBindGroup(0, group, [slot * rec.stride * 4]);
@@ -1930,6 +2007,11 @@ async function createRenderer(claim, want, log) {
 
 const API_CODE = { webgpu: 1, webgl2: 2 };
 
+// What gpu_headroom says (src/gpu/web.rs's headroom_of): a canvas that shows
+// no more than SDR white, one that shows more by an amount the page doesn't
+// know; else the screen's headroom, a base-2 logarithm.
+const SDR_CANVAS = -2, UNKNOWN_HEADROOM = -1;
+
 // The module's gpu_* imports over a canvas (see the top of this file).
 export function gpuHost({ memory, claim, current, redraw, log = console.log, onFrame, onRelease,
   source = () => null, onUpload }) {
@@ -1939,6 +2021,43 @@ export function gpuHost({ memory, claim, current, redraw, log = console.log, onF
   // Where the last frame's op buffer is in the module's memory (the module
   // keeps it until the next frame), for a snapshot.
   let last = null;
+  // HDR output (gpu_headroom): the `(dynamic-range: high)` query (false
+  // where there's none), and the screen's HDR headroom (ScreenDetailed's
+  // `headroom`, a base-2 logarithm) where the page may read it without
+  // asking: behind the window-management permission, read only once it
+  // was granted, never asked for. Watched from the first time the module
+  // asks (an app that asked for HDR output), a change asking for a frame.
+  let range = null;
+  let screenLog2 = null;
+  const readScreen = async () => {
+    try {
+      const status = await navigator.permissions?.query({ name: "window-management" });
+      if (status?.state !== "granted" || !window.getScreenDetails) return;
+      const details = await window.getScreenDetails();
+      let on = null;
+      const follow = () => {
+        const s = details.currentScreen;
+        if (s !== on) {
+          on?.removeEventListener?.("headroomchange", follow);
+          s?.addEventListener?.("headroomchange", follow);
+          on = s;
+        }
+        const h = s?.headroom;
+        screenLog2 = typeof h === "number" && h >= 0 ? h : null;
+        redraw();
+      };
+      details.addEventListener?.("currentscreenchange", follow);
+      follow();
+    } catch (_) {
+      // Not to be had: the assumed headroom.
+    }
+  };
+  const watchRange = () => {
+    if (range !== null) return;
+    range = window.matchMedia?.("(dynamic-range: high)") ?? false;
+    range?.addEventListener?.("change", () => redraw());
+    readScreen();
+  };
   const lastWords = () => last && new Uint32Array(memory().buffer, last[0], last[1]);
 
   const start = (want) => {
@@ -2038,6 +2157,15 @@ export function gpuHost({ memory, claim, current, redraw, log = console.log, onF
     },
     gpu_release() {
       onRelease?.();
+    },
+    // How far past SDR white the canvas shows light: only WebGPU with
+    // extended tone mapping, on a display matching `(dynamic-range: high)`,
+    // shows more (WebGL2 has no shipped way to).
+    gpu_headroom() {
+      watchRange();
+      if (state !== "ready" || !gpu || gpu.lost || gpu.api !== "webgpu") return SDR_CANVAS;
+      if (!range?.matches || !gpu.extends()) return SDR_CANVAS;
+      return screenLog2 ?? UNKNOWN_HEADROOM;
     },
   };
 

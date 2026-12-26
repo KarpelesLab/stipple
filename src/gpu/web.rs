@@ -72,6 +72,14 @@
 //! of its own, copied into the canvas's each frame). A page that can't keep
 //! it (it has no last frame of that size) answers 4, and the frame is drawn
 //! whole next time.
+//!
+//! Bit 1 says the frame is extended-range (HDR output: the app asked, and
+//! the page said the canvas shows light past SDR white, see [`headroom`]):
+//! WebGPU draws it into `rgba16float` targets, the canvas configured
+//! `rgba16float` with `toneMapping: { mode: "extended" }`, holding the
+//! colors as an SDR frame's do, the sRGB encoding carried on past 1 for a
+//! PQ or HLG picture's highlights, which its YUV quads (14) take to the
+//! headroom they carry.
 
 use super::atlas::{AtlasPage, Upload};
 use super::batch::{Cmd, QUAD_FLOATS, TexRef};
@@ -116,6 +124,9 @@ mod js {
         /// The app draws on the CPU again: the page gives the canvas back to
         /// the 2D context on the next CPU frame.
         pub fn gpu_release();
+        /// How far past SDR white the canvas shows light (see
+        /// [`headroom_of`](super::headroom_of)).
+        pub fn gpu_headroom() -> f64;
     }
 }
 
@@ -144,6 +155,9 @@ mod js {
         3
     }
     pub unsafe fn gpu_release() {}
+    pub unsafe fn gpu_headroom() -> f64 {
+        super::SDR_CANVAS
+    }
 }
 
 /// Free a texture not drawn for this many frames.
@@ -169,6 +183,54 @@ const OP_QUADS_YUV: u32 = 14;
 
 /// Header flag: a partial frame, drawn over the last one.
 const FLAG_PARTIAL: u32 = 1;
+/// Header flag: an extended-range frame (HDR output).
+const FLAG_EXTENDED: u32 = 2;
+
+/// What the page says of a canvas that shows no more than SDR white (see
+/// [`headroom_of`]).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+const SDR_CANVAS: f64 = -2.0;
+/// What it says of one that shows more, by an amount it doesn't know.
+const UNKNOWN_HEADROOM: f64 = -1.0;
+/// The headroom taken for a canvas that shows light past SDR white by an
+/// amount the page doesn't know: twice SDR white, which every display that
+/// matches `(dynamic-range: high)` shows.
+pub(crate) const ASSUMED_HEADROOM: f32 = 2.0;
+/// The most headroom taken, whatever the page says.
+const MAX_HEADROOM: f32 = 64.0;
+
+/// The headroom of the canvas from what the page says (`gpu_headroom`):
+/// [`SDR_CANVAS`] (or any other negative number, or not a number) where the
+/// renderer can't show an extended range (WebGL2, a browser without
+/// WebGPU's extended tone mapping) or the display doesn't match
+/// `(dynamic-range: high)`; [`UNKNOWN_HEADROOM`] where both can but the
+/// page doesn't know by how much, taken as [`ASSUMED_HEADROOM`] now and at
+/// most; else the screen's HDR headroom as `ScreenDetailed.headroom`
+/// gives it (a base-2 logarithm of its peak over SDR white): that now, and
+/// at most no less than the assumed one (it is 0 while nothing on the
+/// screen asks for more, and the frame is to be extended-range to ask).
+pub(crate) fn headroom_of(said: f64) -> crate::platform::Headroom {
+    use crate::platform::Headroom;
+    if said == UNKNOWN_HEADROOM {
+        return Headroom {
+            potential: ASSUMED_HEADROOM,
+            current: ASSUMED_HEADROOM,
+        };
+    }
+    if said.is_nan() || said < 0.0 {
+        return Headroom::SDR;
+    }
+    let now = (2f64.powf(said) as f32).clamp(1.0, MAX_HEADROOM);
+    Headroom {
+        potential: now.max(ASSUMED_HEADROOM),
+        current: now,
+    }
+}
+
+/// The canvas's headroom, as the page says it now (see [`headroom_of`]).
+pub(crate) fn headroom() -> crate::platform::Headroom {
+    headroom_of(unsafe { js::gpu_headroom() })
+}
 
 struct Texture {
     image: Weak<Pixmap>,
@@ -453,11 +515,17 @@ impl WebExecutor {
                 a,
             ],
         );
-        buf.push(if plan.partial.is_some() {
+        let partial = if plan.partial.is_some() {
             FLAG_PARTIAL
         } else {
             0
-        });
+        };
+        let extended = if plan.output.extended {
+            FLAG_EXTENDED
+        } else {
+            0
+        };
+        buf.push(partial | extended);
         self.uploads = 0;
         // The page draws a source it holds straight from it.
         crate::platform::external::note_native(&[crate::render::ExternalFormat::Rgbx8]);
@@ -484,7 +552,9 @@ impl WebExecutor {
                         buf.extend([ids[0], ids[1], *ids.get(2).unwrap_or(&ids[1])]);
                         buf.push(u32::from(q.nearest));
                         let scale = if y.deep() { HALF_CODE_SCALE } else { 1.0 };
-                        let convert = y.yuv_color().convert(scale);
+                        // A PQ or HLG picture's highlights at the frame's
+                        // headroom (1 on an SDR one).
+                        let convert = y.yuv_color().convert(scale).at(plan.output.headroom);
                         push_f(&mut buf, &convert.rows);
                         push_f(&mut buf, &convert.hdr);
                         push_f(&mut buf, &[convert.headroom]);
@@ -895,6 +965,78 @@ mod tests {
         assert_eq!(f(24..27), [1.0, 1.0, peak], "PQ, BT.2020, 600 cd/m²");
         assert_eq!(f(27..28), [1.0], "an SDR canvas's headroom");
         assert!((0.69..0.70).contains(&peak), "{peak}");
+    }
+
+    /// An extended-range frame says so in its header, and its YUV quads
+    /// carry its headroom.
+    #[test]
+    fn an_extended_frame_is_flagged_and_its_pictures_carry_the_headroom() {
+        use crate::render::external::{YuvColorSpace, YuvTransfer};
+        use crate::render::{YuvFormat, YuvImage};
+        let mut ex = executor();
+        let mut rasters = super::super::ops::RasterCache::default();
+        let bg = crate::render::Color::rgb(1, 2, 3);
+        let image = Arc::new(
+            YuvImage::new(YuvFormat::P010, crate::geometry::PhysicalSize::new(9, 7))
+                .color_space(YuvColorSpace::Bt2020Limited)
+                .transfer(YuvTransfer::Pq),
+        );
+        let mut scene = crate::render::Scene::new(crate::geometry::Size::new(64.0, 48.0));
+        scene.draw_yuv_image(
+            crate::geometry::Rect::from_xywh(4.0, 4.0, 36.0, 28.0),
+            &image,
+        );
+        let size = crate::geometry::PhysicalSize::new(64, 48);
+        let mut plan = super::super::ops::plan(&scene, bg, size, &mut rasters);
+        ex.encode(&plan);
+        assert_eq!(ex.buf[6], 0, "an SDR frame");
+        let headroom = crate::platform::Headroom {
+            potential: 4.0,
+            current: 3.0,
+        };
+        plan.output = super::super::ops::Output::of(true, headroom);
+        ex.encode(&plan);
+        assert_eq!(ex.buf[6], FLAG_EXTENDED);
+        assert_eq!(walk(&ex.buf), [OP_QUADS_YUV]);
+        assert_eq!(f32::from_bits(ex.buf[27]), 3.0, "the headroom now");
+    }
+
+    /// What the page says of the canvas, as a headroom: SDR where it can't
+    /// show more, the assumed one where it can by an amount it doesn't
+    /// know, else the screen's (a base-2 logarithm) now, and at most no
+    /// less than the assumed one.
+    #[test]
+    fn the_page_says_the_headroom() {
+        use crate::platform::Headroom;
+        assert_eq!(headroom_of(SDR_CANVAS), Headroom::SDR);
+        assert_eq!(headroom_of(-0.5), Headroom::SDR);
+        assert_eq!(headroom_of(f64::NAN), Headroom::SDR);
+        assert_eq!(
+            headroom_of(UNKNOWN_HEADROOM),
+            Headroom {
+                potential: ASSUMED_HEADROOM,
+                current: ASSUMED_HEADROOM
+            }
+        );
+        assert_eq!(
+            headroom_of(2.0),
+            Headroom {
+                potential: 4.0,
+                current: 4.0
+            }
+        );
+        assert_eq!(
+            headroom_of(0.0),
+            Headroom {
+                potential: ASSUMED_HEADROOM,
+                current: 1.0
+            },
+            "nothing past SDR white yet: extended, at 1"
+        );
+        assert_eq!(headroom_of(40.0).current, MAX_HEADROOM);
+        // Off the web the stand-in says SDR.
+        assert_eq!(headroom(), Headroom::SDR);
+        assert!(super::super::ops::Output::of(true, headroom_of(0.0)).extended);
     }
 
     /// A frame drawn at a resolution of its own (a game's) is a resampled

@@ -72,8 +72,9 @@
 //! `stipple_keyboard_inset(px)`.
 //!
 //! With the `gpu` feature the module also imports `gpu_init`, `gpu_texture`,
-//! `gpu_free`, `gpu_frame` and `gpu_release`, which `web/gpu.js` provides (see
-//! `src/gpu/web.rs`): the window's GPU layer is the canvas itself.
+//! `gpu_free`, `gpu_frame`, `gpu_release` and `gpu_headroom`, which
+//! `web/gpu.js` provides (see `src/gpu/web.rs`): the window's GPU layer is
+//! the canvas itself.
 //!
 //! Waking and timers: [`wake`](crate::platform::wake) and the frame clock call
 //! back into `rearm`, which asks the page for one timer at the earliest
@@ -422,6 +423,17 @@ impl Window for WebWindow {
     fn drop_gpu_layer(&self) {
         #[cfg(feature = "gpu")]
         crate::gpu::web::release();
+    }
+
+    /// What the page says of the canvas (`gpu_headroom`, see
+    /// [`gpu::web::headroom_of`](crate::gpu::web::headroom_of)): SDR
+    /// unless WebGPU shows it in an extended range on a display that
+    /// matches `(dynamic-range: high)`. The page watches that query (and
+    /// the screen's headroom, where it may read it) once asked, and asks
+    /// for a frame when it changes.
+    #[cfg(feature = "gpu")]
+    fn headroom(&self) -> crate::platform::Headroom {
+        crate::gpu::web::headroom()
     }
 
     fn clipboard(&self) -> Option<String> {
