@@ -392,22 +392,26 @@ impl Layout {
     /// `image_data` is its `image-data` buffer (empty if it has none).
     pub(super) fn read(&mut self, get: impl Fn(&CStr) -> Option<i32>, image_data: &[u8]) {
         let pos = |k: &CStr| get(k).filter(|&v| v >= 0).map(|v| v as usize);
+        if let Some(c) = get(c"color-format") {
+            self.planar = c == COLOR_FORMAT_PLANAR;
+            self.deep = c == COLOR_FORMAT_YUVP010;
+        }
+        // Bytes a luma sample.
+        let n = if self.deep { 2 } else { 1 };
         let (w, h) = (pos(c"width"), pos(c"height"));
         if let (Some(w), Some(h)) = (w, h) {
             self.width = w;
             self.height = h;
-            self.stride = w;
+            self.stride = w * n;
             self.slice_height = h;
         }
+        // P010's stride is in bytes, or, less than a row's bytes, in
+        // samples (the buffer's whole width, before its crop).
         if let Some(s) = pos(c"stride").filter(|&s| s >= self.width) {
-            self.stride = s;
+            self.stride = if s < self.width * n { s * n } else { s };
         }
         if let Some(s) = pos(c"slice-height").filter(|&s| s >= self.height) {
             self.slice_height = s;
-        }
-        if let Some(c) = get(c"color-format") {
-            self.planar = c == COLOR_FORMAT_PLANAR;
-            self.deep = c == COLOR_FORMAT_YUVP010;
         }
         if let (Some(l), Some(t), Some(r), Some(b)) = (
             pos(c"crop-left"),
@@ -429,19 +433,14 @@ impl Layout {
     }
 
     /// Each plane's place in a buffer: as `image-data` says, else at the
-    /// stride and slice height, planar or Cb, Cr pairs (P010's two bytes a
-    /// sample: its stride is in bytes, or in samples where it's less than a
-    /// row's bytes).
+    /// stride (bytes) and slice height, planar or Cb, Cr pairs (P010's two
+    /// bytes a sample).
     pub(super) fn planes(&self) -> [PlaneInfo; 3] {
         if let Some(planes) = self.image {
             return planes;
         }
         if self.deep {
-            let rs = if self.stride >= self.width * 2 {
-                self.stride
-            } else {
-                self.stride * 2
-            };
+            let rs = self.stride;
             let chroma = |offset| PlaneInfo {
                 offset,
                 row_stride: rs,
@@ -1104,14 +1103,14 @@ mod tests {
         let luma = p010(&(0..12).map(|c| 64 + c).collect::<Vec<_>>());
         let chroma = p010(&[500, 600, 510, 610, 520, 620]);
         let data = [luma.clone(), chroma.clone()].concat();
-        let keys = |stride| {
+        let keys = |stride, left| {
             [
                 (c"width", 6),
                 (c"height", 2),
                 (c"stride", stride),
                 (c"slice-height", 2),
                 (c"color-format", COLOR_FORMAT_YUVP010),
-                (c"crop-left", 2),
+                (c"crop-left", left),
                 (c"crop-top", 0),
                 (c"crop-right", 5),
                 (c"crop-bottom", 1),
@@ -1124,7 +1123,7 @@ mod tests {
         };
         for stride in [12, 6] {
             let mut l = Layout::new(6, 2);
-            let k = keys(stride);
+            let k = keys(stride, 2);
             l.read(|n| k.iter().find(|(m, _)| *m == n).map(|(_, v)| *v), &[]);
             assert!(l.deep, "stride {stride}");
             assert_eq!(
@@ -1139,6 +1138,15 @@ mod tests {
             assert_eq!(planes[0], [&luma[4..12], &luma[16..24]].concat());
             assert_eq!(planes[1], chroma[4..]);
         }
+        // A crop narrower than half the buffer (2 of 6): its stride in
+        // samples is still taken as the buffer's.
+        let mut l = Layout::new(6, 2);
+        let k = keys(6, 4);
+        l.read(|n| k.iter().find(|(m, _)| *m == n).map(|(_, v)| *v), &[]);
+        assert_eq!(l.planes()[0], plane(0, 12, 2));
+        let (_, planes) = raw_planes(&l.picture(&data, YuvColorSpace::Bt709Limited).unwrap());
+        assert_eq!(planes[0], [&luma[8..12], &luma[20..24]].concat());
+        assert_eq!(planes[1], chroma[8..]);
         // The same as a MediaImage2: 10 bits in 16, Cb and Cr interleaved.
         let image_data = media_image2([(0, 2, 12), (24, 4, 12), (26, 4, 12)], [1, 2, 2], (10, 16));
         let mut l = Layout::new(6, 2);

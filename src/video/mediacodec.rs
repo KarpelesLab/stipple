@@ -721,6 +721,17 @@ impl CodecDecoder {
         }
     }
 
+    /// The error for a decoder that couldn't be opened again
+    /// ([`recover`](Self::recover)), if it couldn't.
+    fn closed(&self) -> Result<(), VideoError> {
+        if self.codec.is_null() {
+            return Err(VideoError::Decode(
+                "MediaCodec: the decoder couldn't be opened again".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Keep `data` (a packet's, at `pts`) while a P010 reader is on trial.
     fn keep(&mut self, data: &[u8], pts: Duration) {
         if let Some(kept) = &mut self.trial {
@@ -807,6 +818,7 @@ impl CodecDecoder {
 
 impl FrameDecoder for CodecDecoder {
     fn send(&mut self, packet: Coded<'_>) -> Result<(), VideoError> {
+        self.closed()?;
         let data = if self.len_size > 0 {
             let sets: &[Vec<u8>] = if self.need_sets { &self.sets } else { &[] };
             annex_b(packet.data, self.len_size, sets)
@@ -833,6 +845,7 @@ impl FrameDecoder for CodecDecoder {
     }
 
     fn flush(&mut self) -> Result<(), VideoError> {
+        self.closed()?;
         // Again, should a P010 reader have given nothing: into the
         // decoder opened again, which has the stream's packets.
         for _ in 0..2 {
@@ -860,6 +873,7 @@ impl FrameDecoder for CodecDecoder {
     }
 
     fn reset(&mut self) -> Result<(), VideoError> {
+        self.closed()?;
         unsafe {
             let st = self.lib.flush(self.codec);
             if st != 0 {
