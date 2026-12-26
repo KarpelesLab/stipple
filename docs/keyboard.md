@@ -245,11 +245,19 @@ Unit tests cover:
   Ctrl+Home/End to the text's ends, Option+Up/Down by paragraph against
   Alt+Up/Down a line, Cocoa's Control bindings such as Ctrl+A to the
   line's start against Ctrl+A selecting all and Ctrl+V a page down against
-  Ctrl+V pasting, a lone Option leaving the drawn menu bar alone against
+  Ctrl+V pasting, PageUp/PageDown scrolling past the caret against moving
+  it a page, a lone Option leaving the drawn menu bar alone against
   Alt focusing it), as an Apple host (macOS, iOS, a Mac's browser) and as
   anywhere else, through the App in a field, a text area of several
-  paragraphs (a page being the lines it shows), the rich editor and a
-  slider, and what the web page leaves to the browser on each.
+  paragraphs (a page being the lines it shows), a text area in a scroll
+  container, the rich editor and a slider, and what the web page leaves to
+  the browser on each;
+- PageUp/PageDown in an element that edits no text scrolling a page: a
+  button's scroll container, a list's rows (its selection staying) and a
+  `text_view`, on either host; and each backend's PageUp/PageDown key
+  (`VK_PRIOR`/`VK_NEXT`, the `Prior`/`Next` keysyms, macOS key codes 116
+  and 121, the HID usages iOS reports, `KEYCODE_PAGE_UP`/`DOWN`, the W3C
+  key names).
 
 In CI, on X11, `xdotool` types F-keys, Ctrl+letters, Tab, Shift+Tab, Escape
 and Page Up into `examples/rawkeys`, and holds a key. The job checks what

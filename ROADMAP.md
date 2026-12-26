@@ -190,10 +190,15 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   Option+Up/Down by paragraph (`KeyInput::ParagraphStart`/`ParagraphEnd`),
   Cmd+arrows to the line's and the text's ends, Control letters (Ctrl+A,
   E, F, B, N, P, D, H, K, and V a page down, `KeyInput::PageDown`, as many
-  lines as the field shows); elsewhere Ctrl by word, Ctrl+A selects all,
-  Ctrl+Home/End to the text's ends. Unit-tested both ways through the App;
-  in a Mac's browser on CI (`web-wheel-keys.py`, the paragraph and page
-  keys on trial). See [`docs/text-editing.md`](docs/text-editing.md#keyboard-shortcuts).
+  lines as the field shows), PageUp/PageDown scrolling and leaving the
+  caret (`KeyInput::ScrollPageUp`/`ScrollPageDown`) and Option with them
+  moving it; elsewhere Ctrl by word, Ctrl+A selects all, Ctrl+Home/End to
+  the text's ends, PageUp/PageDown move the caret a page. In an element
+  that edits no text (a list, a table, a tree, a log, a button in a form)
+  PageUp/PageDown scroll a page on every host. Unit-tested both ways through
+  the App; in a Mac's browser on CI (`web-wheel-keys.py`, the paragraph and
+  Ctrl+V page keys on trial; the physical PageUp/PageDown not there yet).
+  See [`docs/text-editing.md`](docs/text-editing.md#keyboard-shortcuts).
 - ✅ **Multi-line text rendering**: `Font::measure` and `Scene::fill_text` split
   on `\n` — measure returns the widest line's width and line-height × line count
   (a trailing newline adds an empty line), and `fill_text` places each line
