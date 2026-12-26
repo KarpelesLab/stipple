@@ -327,14 +327,14 @@ fn wav_round_trips_in_every_plain_encoding() {
     assert_eq!((back.channels(), back.rate(), back.frames()), (2, RATE, 32));
     // More than two channels fold down to stereo: four, in no layout a
     // mask states, as quad (L R Ls Rs), the surrounds at -3 dB into their
-    // side, scaled by 1 + 1/√2 so it doesn't clip.
+    // side, unscaled (the mixer's limiter takes what would go over).
     let quad: Vec<f32> = (0..16).map(|i| i as f32 / 16.0).collect();
     let s = Sound::decode(&wav(&quad, 4, RATE, 3, 32)).unwrap();
     assert_eq!(s.channels(), 2);
     let h = std::f32::consts::FRAC_1_SQRT_2;
     let want: Vec<f32> = quad
         .chunks(4)
-        .flat_map(|f| [(f[0] + h * f[2]) / (1.0 + h), (f[1] + h * f[3]) / (1.0 + h)])
+        .flat_map(|f| [f[0] + h * f[2], f[1] + h * f[3]])
         .collect();
     assert_eq!(s.samples().len(), want.len());
     for (a, b) in s.samples().iter().zip(&want) {
