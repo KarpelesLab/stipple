@@ -96,6 +96,32 @@ fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
     }
 }
 
+/// Wait for `ok`, saying `why()` (what the video was doing) if it doesn't
+/// come.
+fn wait_or(what: &str, mut ok: impl FnMut() -> bool, why: impl Fn() -> String) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "timed out waiting for {what}: {}",
+            why()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// What a video is doing, and what it asked for: for a failure's message.
+fn state(video: &Video, asked: &Mutex<Vec<(StreamTrack, Duration)>>) -> String {
+    format!(
+        "status {:?}, position {:?}, playing {}, buffered {:?}, asked {:?}",
+        video.status(),
+        video.position(),
+        video.is_playing(),
+        video.buffered_ranges(),
+        asked.lock().unwrap()
+    )
+}
+
 /// Wait for `ok` of a video, failing at once if the video does.
 fn reached(video: &Video, what: &str, mut ok: impl FnMut() -> bool) {
     wait_until(what, || {
@@ -293,6 +319,22 @@ fn spans_needs_and_the_timeline() {
     assert_eq!(wanted(&spans, t(1000), t(3000), None), None);
     assert_eq!(wanted(&spans, t(7000), t(3000), None), Some(t(7000)));
     assert_eq!(wanted(&spans, t(1000), t(10_000), Some(t(6000))), None);
+    // A position not fed near the end is asked for (a seek to 0.85 s of a
+    // second); none at or past the end.
+    assert_eq!(
+        wanted(&[s(100, 500)], t(850), t(10_000), Some(t(1000))),
+        Some(t(850))
+    );
+    assert_eq!(
+        wanted(&[s(100, 500)], t(1000), t(10_000), Some(t(1000))),
+        None
+    );
+    // However far `ahead` is, when playback waits (`ask_now`): the end of
+    // what's fed.
+    assert_eq!(
+        wanted(&[s(100, 500)], t(200), i64::MAX, Some(t(1000))),
+        Some(t(500))
+    );
     // The first segment of a discontinuity places it; the next go by their
     // own times; one 10 s off where the app says goes where it says.
     let mut tl = Timeline::default();
@@ -358,22 +400,31 @@ fn a_stream_waits_for_data_and_asks_for_it() {
     feed.video()
         .segment(c.segments[0].0, c.segments[0].1.clone())
         .unwrap();
-    // It plays what's fed (up to 0.4 s; the decoder holds back the last
-    // reference frame until the next segment's), asks for what follows as
-    // it nears the end, and waits there.
+    // It plays what's fed (up to 0.4 s at most: the decoder holds back the
+    // last reference frame, and may hold a B-frame or two, until the next
+    // segment's), asks for what follows (its reader is at the end of what's
+    // fed, however far the position is from there), and waits there.
     reached(&video, "buffering", || {
         video.status() == VideoStatus::Buffering
     });
     assert!(video.is_playing());
-    assert!(video.position() >= ms(300) && video.position() < ms(500));
-    assert_eq!(video.buffered(), ms(500));
+    let at = video.position();
     assert!(
-        asked
-            .lock()
-            .unwrap()
-            .contains(&(StreamTrack::Video, ms(500))),
-        "{:?}",
-        asked.lock().unwrap()
+        at >= ms(100) && at < ms(500),
+        "waiting at {at:?}; shown {:?}; {}",
+        times(&shown.lock().unwrap()),
+        state(&video, &asked)
+    );
+    assert_eq!(video.buffered(), ms(500));
+    wait_or(
+        "what follows asked for",
+        || {
+            asked
+                .lock()
+                .unwrap()
+                .contains(&(StreamTrack::Video, ms(500)))
+        },
+        || state(&video, &asked),
     );
     // Fed on: it plays to the end.
     for (at, bytes) in &c.segments[1..] {
@@ -412,12 +463,17 @@ fn a_seek_where_nothing_is_fed_asks_for_it_and_lands_when_it_comes() {
     });
     assert_eq!(video.position(), ms(850));
     assert!(!video.is_playing());
-    wait_until("the seek's segment asked for", || {
-        asked
-            .lock()
-            .unwrap()
-            .contains(&(StreamTrack::Video, ms(850)))
-    });
+    // (Within 200 ms of the end, there's still a segment to ask for.)
+    wait_or(
+        "the seek's segment asked for",
+        || {
+            asked
+                .lock()
+                .unwrap()
+                .contains(&(StreamTrack::Video, ms(850)))
+        },
+        || state(&video, &asked),
+    );
     // The segment that holds it: the seek lands, paused.
     feed.video()
         .segment(c.segments[2].0, c.segments[2].1.clone())
@@ -748,13 +804,23 @@ fn a_separate_sound_that_runs_out_holds_the_picture() {
         "{:?}",
         rig.video.position()
     );
-    wait_until("more sound asked for", || {
-        asked
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(t, from)| *t == StreamTrack::Audio && *from >= ms(500))
-    });
+    wait_or(
+        "more sound asked for",
+        || {
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(t, from)| *t == StreamTrack::Audio && *from >= ms(500))
+        },
+        || {
+            format!(
+                "{}; sound {:?}",
+                state(&rig.video, &asked),
+                rig.video.sound()
+            )
+        },
+    );
     // (What rendered while it waited was silence: the sound carries on
     // from where it ran out.)
     rig.start(ms(508));
@@ -808,9 +874,16 @@ fn another_sound_rendition_goes_on_without_a_gap() {
         assert!(peak > 0.1, "silent around {:.3} s", 0.4 + n as f64 / 400.0);
     }
     assert_pitch(part(&out, 0.5, 0.75), 880.0, "after the switch");
-    reached(&rig.video, "the frame at 0.8 s", || {
-        rig.video.position() == ms(800)
-    });
+    // 0.8 s from 0.1 s: the frame at 0.9 s is the last due.
+    let none = Mutex::new(Vec::new());
+    wait_or(
+        "the frame at 0.9 s",
+        || rig.video.position() == ms(900),
+        || {
+            let shown: Vec<_> = rig.shown.lock().unwrap().iter().map(|f| f.0).collect();
+            format!("{}; shown {shown:?}", state(&rig.video, &none))
+        },
+    );
     rig.assert_never_ahead();
 }
 

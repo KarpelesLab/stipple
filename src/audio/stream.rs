@@ -39,6 +39,10 @@ pub(crate) struct Ring {
     ended: AtomicBool,
     /// The consumer is gone: the producer should stop.
     closed: AtomicBool,
+    /// The producer has more to write now (a video stream's sound thread,
+    /// which says so): an offline render in the crate's tests waits for it
+    /// rather than racing it, as it does for music's decoder.
+    producing: AtomicBool,
     /// What the consumer played, for a [`StreamClock`]: four values the
     /// audio thread writes together, under a sequence number that's odd
     /// while it writes (the reader tries again), so nobody locks.
@@ -213,6 +217,7 @@ impl Ring {
             tail: AtomicUsize::new(0),
             ended: AtomicBool::new(false),
             closed: AtomicBool::new(false),
+            producing: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             played: AtomicU64::new(0),
             played_before: AtomicU64::new(0),
@@ -391,6 +396,16 @@ impl Ring {
 
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    /// The producer has more to write now, or hasn't (see `producing`).
+    pub(crate) fn set_producing(&self, on: bool) {
+        self.producing.store(on, Ordering::Release);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_producing(&self) -> bool {
+        self.producing.load(Ordering::Acquire)
     }
 
     /// Tell the producer to stop: the voice is over.

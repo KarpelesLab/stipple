@@ -365,6 +365,23 @@ impl Store {
         }
     }
 
+    /// Ask the app now for what `track` is missing at `at` (playback waits
+    /// for it): the end of what's fed there, or `at` itself, whatever
+    /// [`StreamOptions::ahead`] says.
+    fn ask_now(&self, track: StreamTrack, at: i64) {
+        let from = {
+            let st = self.lock();
+            let i = track.index();
+            if i == 1 && !self.sound_expected(&st) {
+                return;
+            }
+            wanted(&st.tracks[i].spans(), at, i64::MAX, self.end_of(&st, i))
+        };
+        if let Some(from) = from {
+            self.asking.ask(track, from);
+        }
+    }
+
     /// Let go of what ended more than [`StreamOptions::behind`] before `at`.
     fn evict(&self, at: i64) {
         let cut = at.saturating_sub(ns(self.options.behind));
@@ -888,5 +905,30 @@ impl Frames for FedVideo {
         let at = ns(at);
         self.store.evict(at);
         self.store.ask_around(at);
+    }
+
+    fn ask_now(&mut self, at: Duration, sound: Option<Duration>) {
+        let at = ns(at);
+        let resume = resume(&self.store.options);
+        // Whether a track isn't fed far enough from `from` to go on.
+        let short = |i: usize, from: i64| {
+            let st = self.store.lock();
+            let to = from.saturating_add(resume);
+            let to = self.store.end_of(&st, i).map_or(to, |e| to.min(e));
+            !covered(&st.tracks[i].spans(), from, to)
+        };
+        // The picture: its reader at the end of what's fed (the decoder may
+        // hold a frame back until the next segment's come, however much is
+        // fed before the position), or the position not fed far enough.
+        let stuck = self.placed && !self.reader.can_pull(&self.store);
+        if stuck || short(0, at) {
+            self.store.ask_now(StreamTrack::Video, at);
+        }
+        // The sound: from where it is (it may have run ahead of the
+        // picture), when that isn't fed far enough.
+        let heard = sound.map_or(at, |t| ns(t).max(at));
+        if short(1, heard) {
+            self.store.ask_now(StreamTrack::Audio, heard);
+        }
     }
 }

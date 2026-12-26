@@ -130,6 +130,7 @@ impl SoundOut for FedSound {
             .tempo(self.tempo.rate())
             .paused(!running);
         let (voice, mut writer) = audio.play_stream(feeder.rate, 2, params);
+        writer.set_producing(true);
         let clock = writer.clock();
         let link = Arc::new(Link {
             stop: AtomicBool::new(false),
@@ -461,6 +462,7 @@ impl Feeder {
             match self.reader.pull(store) {
                 Pull::Packet(seg, i) => {
                     link.starved.store(false, Ordering::Release);
+                    writer.set_producing(true);
                     if self.decode(&seg, i, &mut chunks).is_err() {
                         // A rendition whose decoder won't open: its
                         // packets are skipped, silent.
@@ -470,6 +472,7 @@ impl Feeder {
                 }
                 Pull::Wait => {
                     link.starved.store(true, Ordering::Release);
+                    writer.set_producing(false);
                     let st = store.lock();
                     if !link.stop.load(Ordering::Acquire) {
                         drop(store.changed.wait_timeout(st, POLL));

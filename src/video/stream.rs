@@ -189,8 +189,10 @@ impl VideoFeed {
 
     /// Hear where data is needed, replacing the last callback: `track`
     /// needs what starts at (or holds) `from`, because playback is nearer
-    /// the end of what was fed than [`StreamOptions::ahead`], or a seek
-    /// landed where nothing was fed. Each place is asked for once (a fetch
+    /// the end of what was fed than [`StreamOptions::ahead`], a seek
+    /// landed where nothing was fed, or playback waits for it
+    /// ([`VideoStatus::Buffering`](super::VideoStatus::Buffering): asked
+    /// at once, however far `ahead` is). Each place is asked for once (a fetch
     /// that fails is the app's to try again); nothing at or past the end is
     /// asked for.
     ///
@@ -337,13 +339,16 @@ pub(crate) fn covered(spans: &[Span], at: i64, to: i64) -> bool {
 }
 
 /// Where a track needs data from, playback being at `position`: there,
-/// when nothing fed holds it; the end of what holds it, when that's nearer
-/// than `ahead`. Nothing at or past `end`, the stream's.
+/// when nothing fed holds it (and it's before `end`, the stream's); the
+/// end of what holds it, when that's nearer than `ahead` and not within
+/// [`JOIN`] of `end` (a last segment that ends a little short of the
+/// playlist's duration leaves nothing to ask for).
 pub(crate) fn wanted(spans: &[Span], position: i64, ahead: i64, end: Option<i64>) -> Option<i64> {
-    let before_end = |t: i64| end.is_none_or(|e| t < e.saturating_sub(JOIN));
     match run_end(spans, position) {
-        None => before_end(position).then_some(position.max(0)),
-        Some(e) => (e.saturating_sub(position) < ahead && before_end(e)).then_some(e),
+        None => end.is_none_or(|e| position < e).then_some(position.max(0)),
+        Some(e) => (e.saturating_sub(position) < ahead
+            && end.is_none_or(|end| e < end.saturating_sub(JOIN)))
+        .then_some(e),
     }
 }
 

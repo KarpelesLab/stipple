@@ -159,6 +159,15 @@ impl StreamWriter {
     /// Dropping the writer does the same.
     pub fn end(self) {}
 
+    /// Say whether more is being written now (a video stream's sound
+    /// thread: decoding, or waiting for segments): an offline render in
+    /// the crate's tests waits for what's coming rather than racing the
+    /// writer.
+    #[cfg_attr(not(feature = "video"), allow(dead_code))]
+    pub(crate) fn set_producing(&self, on: bool) {
+        self.ring.set_producing(on);
+    }
+
     /// The stream's clock: how much of it the output has played.
     pub fn clock(&self) -> StreamClock {
         StreamClock::new(self.ring.clone(), self.rate)
@@ -239,6 +248,21 @@ impl FedConsumer {
     /// first after a flush, or silence (and fades) while the writer is
     /// behind.
     pub(crate) fn pull(&mut self, underruns: &AtomicU64) -> Pulled {
+        // In the crate's tests, an offline render waits for a writer that
+        // says it's writing (a video stream's sound thread) instead of
+        // racing it, however loaded the runner. An app's writer never says
+        // so: its underruns are what they are.
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        {
+            let waited = std::time::Instant::now();
+            while self.ring.len_frames() == 0
+                && !self.ring.is_ended()
+                && self.ring.is_producing()
+                && waited.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+        }
         let mut jumped = false;
         let fresh = match self.ring.take() {
             Some((at, frame)) => {

@@ -271,6 +271,10 @@ pub(super) trait Frames: Send {
     /// Playback stands at `at`: a stream asks the app for what will be
     /// needed, and lets go of what's long played.
     fn look_ahead(&mut self, _at: Duration) {}
+    /// Playback waits for data at `at` (the sound at `sound`, where it
+    /// plays): a stream asks now for what each track it waits for is
+    /// missing, however far ahead the app is otherwise asked.
+    fn ask_now(&mut self, _at: Duration, _sound: Option<Duration>) {}
 }
 
 /// The sound the picture follows: a file's audio track, or a stream's.
@@ -863,6 +867,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 }
             } else {
                 // Held, picture and sound, until the app has fed enough.
+                let heard_at = sound.as_ref().and_then(|s| s.now());
                 if let Some(s) = &mut sound {
                     s.set_running(false);
                 }
@@ -870,6 +875,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 heard = None;
                 set_waiting();
                 stream.look_ahead(last_time);
+                stream.ask_now(last_time, heard_at);
                 wait(Some(BUFFER_POLL));
                 continue;
             }

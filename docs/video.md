@@ -357,7 +357,11 @@ feed.on_need(move |track, from| {
   audio track, if they have one. `on_need(track, from)` hears what's
   needed: when playback is nearer the end of what's fed than
   `StreamOptions::ahead` (10 s by default), from that end; when a seek lands
-  where nothing is fed, from there. Each place is asked for once (a failed
+  where nothing is fed, from there; and while playback waits for data
+  (`Buffering`), at once whatever `ahead` says, for what each track it
+  waits for is missing: from the end of what's fed where the picture's
+  decoder has run out (it may hold a frame back until the next segment's
+  come), from where the sound has run out. Each place is asked for once (a failed
   fetch is the app's to try again), nothing at or past the end, and only
   once the callback is set: the first segment is the app's to feed. `end()`
   says the last segment is in (playback ends where the segments end; the
@@ -987,7 +991,40 @@ where nothing was fed, a network stall waited through. The `visual-site`
 job opens `videostream` in headless Chrome and checks its `<video>`'s
 `MediaSource` is fed from the start, has the stream's duration, plays past
 1.5 s and on from a seek to 12.3 s (`.github/scripts/video-stream-web.py`).
-None of it has run yet, here or on CI, when this was written.
+
+CI's first run of them (the `video` feature, then the codecs and AAC) had
+the segments in order, a segment fed over others, the base offset, a
+rendition switch of the picture's decoder, the codec names, the separate
+PCM sound, the timeline's unit test, the refused input and a rendition of
+another codec pass, and five fail; what was changed for each, not run
+again when this was written:
+
+- a seek to 0.85 s of a 1 s stream wasn't asked for: nothing within 200 ms
+  of the end was, the slack meant for a last segment that ends a little
+  short of the duration. A position not fed is now asked for up to the
+  end.
+- the picture waiting short of where the test said (at least 0.3 s; the
+  message didn't say where). Its decoder may hold a frame or two back
+  until the next segment's come, so the position can be short of the end
+  of what's fed by more than `ahead`, and then what follows was never
+  asked for. Playback that waits now asks at once for what each track it
+  waits for is missing (from where the picture's reader ran out, from
+  where the sound did), and the test takes any position before the end of
+  what's fed, saying which frames were shown.
+- the separate sound run out with more never asked for (why isn't known
+  for sure: the asking went by the picture's position only, which the
+  sound may have run ahead of): now it's asked at once, from where the
+  sound is.
+- a rendition switch of the sound waiting for the frame at 0.8 s after
+  0.8 s of sound from 0.1 s: the frame due then is the one at 0.9 s.
+- the separate AAC sound mostly silent at the start: an offline render in
+  the tests outran the thread decoding it (AAC decodes slowly in a debug
+  build), and the voice played silence where nothing was written yet. As
+  music's decoder already is, the stream sound's thread is now waited for
+  by an offline render while it says it has more to write.
+
+The failure messages now say the status, the position, what's fed and
+what was asked for.
 
 ```sh
 cargo test --features video video::stream_tests -- --ignored
