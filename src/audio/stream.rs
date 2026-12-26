@@ -42,6 +42,7 @@ pub(crate) struct Ring {
     /// The producer has more to write now (a video stream's sound thread,
     /// which says so): an offline render in the crate's tests waits for it
     /// rather than racing it, as it does for music's decoder.
+    #[cfg_attr(any(target_arch = "wasm32", not(feature = "video")), allow(dead_code))]
     producing: AtomicBool,
     /// What the consumer played, for a [`StreamClock`]: four values the
     /// audio thread writes together, under a sequence number that's odd
@@ -399,11 +400,12 @@ impl Ring {
     }
 
     /// The producer has more to write now, or hasn't (see `producing`).
+    #[cfg_attr(any(target_arch = "wasm32", not(feature = "video")), allow(dead_code))]
     pub(crate) fn set_producing(&self, on: bool) {
         self.producing.store(on, Ordering::Release);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn is_producing(&self) -> bool {
         self.producing.load(Ordering::Acquire)
     }

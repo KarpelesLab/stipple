@@ -163,7 +163,7 @@ impl StreamWriter {
     /// thread: decoding, or waiting for segments): an offline render in
     /// the crate's tests waits for what's coming rather than racing the
     /// writer.
-    #[cfg_attr(not(feature = "video"), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", not(feature = "video")), allow(dead_code))]
     pub(crate) fn set_producing(&self, on: bool) {
         self.ring.set_producing(on);
     }
