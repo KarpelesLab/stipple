@@ -128,6 +128,137 @@ follows to a rounded box (until `pop_clip`; clips nest), and
 software renderer and the GPU renderers both draw the edge antialiased (see
 [GPU rendering](gpu.md)).
 
+## Pictures that arrive later
+
+A feed's thumbnails come from the network as it scrolls. `remote_image`
+shows what an `ImageLoader` has for a key (the app's own string, a URL
+say): a placeholder while the bytes are on their way, the picture fading
+in when they arrive, an error look when they can't be had. The network
+stays the app's: the loader asks the app's code for each key's bytes.
+
+```rust
+use stipple::prelude::*;
+use stipple::widgets::{ListState, VirtualList, virtual_list};
+
+struct Feed {
+    list: ListState,
+    videos: Vec<Video>,
+    thumbs: ImageLoader,
+}
+
+let feed = Feed {
+    // ...
+    // Run on the loader's threads, never on the UI thread.
+    thumbs: ImageLoader::new(|url: &str| http_get(url)),
+};
+
+// In the view: a virtual_list builds the rows in view, each with its thumbnail.
+let spec = VirtualList::fixed(s.videos.len(), 106.0).plain(true);
+virtual_list(cx, &s.list, |s| &mut s.list, spec, |cx, r| {
+    let video = &s.videos[r.index];
+    let thumb = remote_image(&s.thumbs, &video.thumbnail_url)
+        .fit(ImageFit::Cover)
+        .width(160.0)
+        .height(90.0)
+        .radius(8.0)
+        .view(cx);
+    row(vec![thumb, label(cx, &video.title)]).gap(12.0).padding(Insets::uniform(8.0))
+})
+```
+
+Keep the loader in the app's state; it's a cheap handle, so clone it into
+handlers and threads. Its threads end when its last clone is dropped.
+
+### Getting the bytes
+
+- `ImageLoader::new(fetch)`: a blocking closure, given the key, returning
+  the bytes or an error (any `Display`). It runs on the loader's own
+  threads, as many as loads may run at once (`concurrent_loads`, 4 by
+  default), started as they're needed: any blocking HTTP client, a file, a
+  database.
+- `ImageLoader::from_requests(start)`: the app starts each load itself and
+  answers the `ImageRequest` later, from any thread, with
+  `request.finish(result)`: an asynchronous client, or on the web the
+  browser's `fetch`. With the `tokio` feature:
+
+  ```rust
+  let thumbs = ImageLoader::from_requests(move |request: ImageRequest| {
+      let client = client.clone();
+      stipple::core::runtime().spawn(async move {
+          let result = client.get(request.key()).await; // the app's own client
+          request.finish(result);
+      });
+  });
+  ```
+
+  A load counts against `concurrent_loads` until it's answered. A request
+  dropped unanswered fails its picture (or, if it was cancelled, forgets
+  it).
+- **On the web** there are no threads: the loads run on the page's thread,
+  through the app's event loop (each load, and each decode, in a turn of
+  its own, as `AppHandle::update` runs work). A `new` loader's closure would
+  stop the page while it waits, so use `from_requests` there, answered from
+  the `fetch`'s callback.
+
+### Decoding at the size shown
+
+The bytes are decoded off the UI thread (on the web, on the page's), at
+the size the picture is shown at, in physical pixels: give the size in the
+spec (`width`, `height`), not on the element `view` returns. A JPEG is
+decoded at a half, a quarter or an eighth of its size when that's still
+enough, through its decoder's DCT scaling (the full-size picture is never
+made); then any format is averaged down to the size, weighted by alpha.
+Never larger than the file's. A picture shown larger later (a detail page
+after the feed) is decoded again, the smaller one shown meanwhile.
+
+### What shows
+
+| While | Shows |
+|---|---|
+| its bytes are on their way | the placeholder: the theme's faint fill, or `.placeholder(...)` a color, a picture of the app's (an `Arc<Pixmap>`: a generic thumbnail, a tiny blurred preview), an element (a spinner, an icon: centered if it has a size, else filling the box), or `Placeholder::none()` (the element's own fill, or nothing) |
+| it arrives | the picture, fading in over the placeholder over 200 ms (`ImageLoader::fade`). A picture already loaded shows at once (a row scrolled back in), and every one does under [reduced motion](animation.md#reduced-motion) |
+| it can't be had | `.error(...)` (the same kinds as a placeholder), or by default the placeholder with a broken-picture mark. With `.retry_on_tap()` a tap on it loads it again (off by default, so a card the picture is in keeps its taps) |
+
+The fit, size and radius apply in every state: a rounded placeholder turns
+into a rounded picture. `ImageLoader::state(key)` says where a picture is
+(`NotLoaded`, `Loading`, `Ready(pixmap)`, `Failed(message)`); `retry(key)`
+and `retry_failed()` ask again for failures, which are otherwise
+remembered rather than fetched again each frame; `remove(key)` and
+`clear()` forget; `stats()` tells what the loader holds and does
+(`LoaderStats`: pictures and their bytes, loads queued, under way, failed
+and cancelled).
+
+### Scrolling
+
+Loads run a few at a time, the pictures shown most recently first: the
+rows on screen now before the ones a fling went past. When a build of the
+view ends, the queued loads of the pictures it didn't show are dropped (a
+row that scrolled out of a `virtual_list` before its turn costs no fetch)
+and are queued again if they come back. A load under way isn't stopped: a
+blocking fetch runs to its end and its picture is kept, so scrolling back
+shows it at once; `ImageRequest::is_cancelled` tells an app's own load
+that nothing shows its picture any more, and it may stop.
+
+The loader learns what's shown from the views that build its pictures, so
+a picture in a [memoized](performance.md#memoized-subtrees-cxmemo) part of the view (`Cx::memo`)
+isn't seen as shown while the part is reused: don't memoize them.
+
+### The cache
+
+Decoded pictures are kept up to `cache_bytes` (64 MB by default; a picture
+costs 4 bytes a pixel at the size it was decoded at), the least recently
+shown let go of first and never one on screen, so a thumbnail that
+scrolls back in shows at once. `encoded_cache_bytes(n)` (none by default)
+keeps the fetched bytes too, in a budget of their own, so a picture let go
+of decodes again without a fetch. A disk cache, and the HTTP caching
+rules, are the app's client's.
+
+`examples/imagefeed` is a feed of a thousand cards whose thumbnails come
+from a pretend server (drawn and encoded on request after a delay, one in
+seventeen failing the first time); `imagefeed --selftest` runs it
+off-screen, with no network: placeholders, then the pictures, a retry, and
+a fast scroll whose passed-over loads are dropped.
+
 ## Backgrounds and nine-slices
 
 Any element can have an image behind its content, drawn over its fill and
@@ -209,7 +340,9 @@ So decode what the screen shows, at the size it's shown at, and let the rest
 go: an image is freed when the last `Arc` to it is dropped, which a game does
 as it leaves a scene. Loading the next scene's art with
 `AppHandle::load_asset` decodes it on a worker thread, behind a loading
-screen.
+screen. Pictures fetched as the view needs them are decoded at the size
+they're shown at, and their cache is bounded in bytes: see
+[Pictures that arrive later](#pictures-that-arrive-later).
 
 ## Limits
 
@@ -217,3 +350,7 @@ screen.
   texture cached by its `Arc`, so keeping the `Arc` also saves the upload. See
   [gpu.md](gpu.md).
 - Animated GIF / APNG / WebP show their first frame.
+- A JPEG's EXIF orientation isn't applied (by `Pixmap::decode` nor by a
+  remote image).
+- A remote image's cache counts the decoded pictures, not the textures the
+  GPU path makes of them.

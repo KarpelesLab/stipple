@@ -1071,6 +1071,29 @@ abstraction is frozen at the end of Phase 2.
   `nested-round-clips`). See [`docs/images.md`](docs/images.md#rounded-corners).
   Not done: a radius per corner, a rounded clip stretched one way on the GPU
   (a stencil polygon, unantialiased).*
+- ✅ **Pictures that arrive later** (#120): `remote_image(&loader, key)`
+  shows what an `ImageLoader` has for the app's key (a thumbnail's URL): a
+  placeholder (the theme's, or a color, picture or element of the app's),
+  the picture fading in when it arrives (200 ms; at once under reduced
+  motion or when it was already loaded), an error look a tap can retry.
+  The bytes are the app's to get: a blocking closure run on the loader's
+  few threads, or a load the app answers later through an `ImageRequest`
+  (an async client; the browser's `fetch` on the web, where everything runs
+  on the page's event loop). Decoded off the UI thread at the size shown (a
+  JPEG through `oxideav-mjpeg`'s DCT scaling, then averaged down), again
+  when shown larger. Four loads at a time, the most recently shown first;
+  when a build ends, the queued loads it didn't show are dropped, so a
+  fling down a `virtual_list` fetches only what it stops at (a load under
+  way runs on, and is kept). Decoded pictures cached up to 64 MB, least
+  recently shown first and never one on screen; encoded bytes optionally
+  in a budget of their own. See [`docs/images.md`](docs/images.md#pictures-that-arrive-later).
+  *Tests (`src/widgets/remote_image/tests.rs`): the transitions, eviction,
+  cancellation and order, the request form, decoding at size, and
+  software-rendered frames (placeholder, picture, fade, a tap retrying);
+  `examples/imagefeed --selftest` off-screen, with a pretend server. Not
+  done: prefetching beyond the list's overscan, a load under way stopped
+  for a blocking fetch, a closed window's last build still counting as on
+  screen, EXIF orientation.*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and

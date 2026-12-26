@@ -1128,7 +1128,7 @@ they: use `open_file_contents` and `save_file_contents` there.
 - [Gamepads](gamepads.md): connected pads, buttons and axes on a standard layout, rumble, and Linux device permissions
 - [Input methods, dead keys and compose](ime.md): CJK IMEs, preedit, and Compose files
 - [The native theme](native-theme.md): `Theme::native()` and OS-drawn controls
-- [Images and SVG](images.md): the `image` and `svg` widgets, formats, and oxideav interop
+- [Images and SVG](images.md): the `image` and `svg` widgets, formats, oxideav interop, and pictures that arrive later (`remote_image`, `ImageLoader`)
 - [Windows and cursors](windows-and-cursors.md): several windows opened and closed at run time, titles, position, size and state, size limits, maximize, fullscreen, the icon, and cursor shapes
 - [Closing, quitting, focus and attention](window-lifecycle.md): asking before a window closes or the app quits, window focus, attention requests, the bell, Wayland title bars, and mobile apps going to the background
 - [The camera and permissions](camera.md): `stipple::camera`'s live preview, frames on a capture thread, torch, zoom, focus and lenses; asking for the camera, microphone, notifications, photos and location
