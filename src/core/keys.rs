@@ -207,6 +207,31 @@ pub(crate) fn captured_tab_input(shift: bool) -> Option<KeyInput> {
     (!shift).then(|| KeyInput::Text("\t".into()))
 }
 
+thread_local! {
+    /// How many lines a page is in the focused text, while a page key is
+    /// handled (0: not measured).
+    static PAGE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many lines down [`KeyInput::PageDown`] moves the caret in the text
+/// it is handled in: as many as the focused field shows, which the App
+/// measures before it hands the key on (a key handler gets only the app
+/// state and the key, as a tap handler reads the pointer from
+/// [`pointer()`](crate::core::pointer)); one when nothing measured it (an
+/// [`EditBuffer`](crate::widgets::EditBuffer) driven directly).
+pub(crate) fn page_lines() -> usize {
+    PAGE_LINES.with(|p| p.get()).max(1)
+}
+
+/// Run `f` with [`page_lines`] answering `lines`, as while the App hands
+/// a page key to a field that shows that many.
+pub(crate) fn with_page_lines<R>(lines: usize, f: impl FnOnce() -> R) -> R {
+    let before = PAGE_LINES.with(|p| p.replace(lines));
+    let out = f();
+    PAGE_LINES.with(|p| p.set(before));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

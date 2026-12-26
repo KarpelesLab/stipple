@@ -168,7 +168,8 @@ agent, `navigator.platform` and client hints), where Cmd+T is `rawkeys`'
 menu shortcut and Ctrl+T reaches its element, Cmd+D runs `menudemo`'s Add
 Item and Ctrl+D doesn't, a lone Option leaves its menu bar alone, Cmd+A, C and V, Option+Left, Cmd+Right and Ctrl+A and E edit
 `clipboarddemo`'s field, and Cmd+Up and Down, Ctrl+A, E and K edit
-`textarea`'s lines. See
+`textarea`'s lines (and, on trial, Option+Up and Down move by paragraph
+and Ctrl+V pages down there). See
 [pointer-events.md](../pointer-events.md#testing) and
 [keyboard.md](../keyboard.md#testing). Standard-library Python, like
 `check.py`; run it on a built site with
@@ -217,15 +218,18 @@ native macOS build does:
   (`Shortcut::matches` and `label` answer for the host); Ctrl+T is another
   key, which reaches the app as itself;
 - Option+Left/Right move by word and Option+Backspace/Delete delete one,
-  Cmd+Left/Right go to the line's start and end, Cmd+Up/Down to the text's,
+  Option+Up/Down go to a paragraph's start and end (then the previous and
+  next one's), Cmd+Left/Right go to the line's start and end, Cmd+Up/Down
+  to the text's,
   Cmd+Backspace deletes to the line's start, Cmd+Shift+Z redoes, and Ctrl+Y
   isn't redo (the page leaves it, and Cmd+Y, Chrome's history, to the
   browser);
 - Cmd+A selects all, and Control and a letter is Cocoa's text binding, as in
   a Mac's own text fields: Ctrl+A and E go to the line's start and end, F and
   B a character forward and back, N and P a line down and up, D deletes
-  forward, H back and K to the line's end (with Shift, the motions select).
-  The page keeps those keys from the browser;
+  forward, H back, K to the line's end and V a page down (with Shift, the
+  motions select; Cmd+V pastes). The page keeps those keys from the
+  browser;
 - the rich editor's Cmd+B, I and U format; Ctrl+B goes back a character;
 - Option alone doesn't reach for a drawn menu bar, and Option and a letter
   opens no menu: Option types characters on a Mac;

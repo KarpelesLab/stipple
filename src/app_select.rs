@@ -387,6 +387,9 @@ impl<S: 'static> Pane<S> {
             | KeyInput::SelectEnd
             | KeyInput::SelectDocumentStart
             | KeyInput::SelectDocumentEnd
+            | KeyInput::SelectParagraphStart
+            | KeyInput::SelectParagraphEnd
+            | KeyInput::SelectPageDown
             | KeyInput::SelectWordLeft
             | KeyInput::SelectWordRight
             | KeyInput::SelectWord

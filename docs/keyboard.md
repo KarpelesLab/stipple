@@ -242,12 +242,14 @@ Unit tests cover:
   custom element;
 - the host's conventions both ways (Command or Ctrl for menu shortcuts and
   their labels, Option or Ctrl for words, Cmd+Left/Right, Cmd+Up/Down and
-  Ctrl+Home/End to the text's ends, Cocoa's Control bindings such as
-  Ctrl+A to the line's start against Ctrl+A selecting all, a lone Option
-  leaving the drawn menu bar alone against Alt focusing it), as an Apple
-  host (macOS, iOS, a Mac's browser) and as anywhere else, through the App
-  in a field, a text area, the rich editor and a slider, and what the web
-  page leaves to the browser on each.
+  Ctrl+Home/End to the text's ends, Option+Up/Down by paragraph against
+  Alt+Up/Down a line, Cocoa's Control bindings such as Ctrl+A to the
+  line's start against Ctrl+A selecting all and Ctrl+V a page down against
+  Ctrl+V pasting, a lone Option leaving the drawn menu bar alone against
+  Alt focusing it), as an Apple host (macOS, iOS, a Mac's browser) and as
+  anywhere else, through the App in a field, a text area of several
+  paragraphs (a page being the lines it shows), the rich editor and a
+  slider, and what the web page leaves to the browser on each.
 
 In CI, on X11, `xdotool` types F-keys, Ctrl+letters, Tab, Shift+Tab, Escape
 and Page Up into `examples/rawkeys`, and holds a key. The job checks what
@@ -279,8 +281,11 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   doesn't, and a lone Option or Option+F leaves its menu bar alone; Cmd+A, Cmd+C and Cmd+V edit the field, Option+Left moves back a
   word, Cmd+Right to the end, and Ctrl+A and Ctrl+E to the line's ends; in
   `textarea`, Cmd+Up and Cmd+Down go to the text's ends and Ctrl+K
-  deletes to the line's end, joining the next line there. What the app
-  shows is read from the ARIA overlay.
+  deletes to the line's end, joining the next line there, and (on trial)
+  Option+Up and Option+Down go to a paragraph's start and end, then the
+  previous and next one's, Shift+Option+Up selects so, Ctrl+V pages down
+  and Ctrl+Shift+V selects a page. What the app shows is read from the
+  ARIA overlay.
   [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
 - **Windows** (required): `SendInput` keys with their scan codes: the left
   Control, Ctrl+D, Shift+A with its text, Tab and Shift+Tab with the left

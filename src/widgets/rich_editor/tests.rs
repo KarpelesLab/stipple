@@ -1385,3 +1385,34 @@ fn the_texts_ends_and_deleting_to_a_lines_ends() {
     ed.apply(&KeyInput::Undo);
     assert_eq!(ed.plain_text(), "first\nitem");
 }
+
+/// By paragraph (Option+Up and Option+Down on an Apple host): a block's
+/// start or end, then the previous one's or the next one's, Shift
+/// selecting; and a page down (Ctrl+V there), as many lines as the App
+/// measured the editor showing.
+#[test]
+fn moving_by_paragraph_and_by_page() {
+    // "Title" 0..5, "body text" 6..15, "end" 16..19.
+    let mut ed = RichEditor::from_markdown("# Title\n\nbody text\n\nend");
+    assert_eq!(ed.plain_text(), "Title\nbody text\nend");
+    ed.select(10, 10);
+    for want in [6, 0, 0] {
+        ed.apply(&KeyInput::ParagraphStart);
+        assert_eq!(ed.caret(), want);
+    }
+    for want in [5, 15, 19] {
+        ed.apply(&KeyInput::ParagraphEnd);
+        assert_eq!(ed.caret(), want);
+    }
+    ed.apply(&KeyInput::SelectParagraphStart);
+    assert_eq!(ed.selection(), Some((16, 19)));
+    ed.apply(&KeyInput::SelectParagraphStart);
+    assert_eq!(ed.selection(), Some((6, 19)));
+    // A page of two lines: from the title to "end"; unmeasured, a line.
+    ed.select(0, 0);
+    crate::core::keys::with_page_lines(2, || ed.apply(&KeyInput::PageDown));
+    assert_eq!(ed.caret(), 16);
+    ed.select(0, 0);
+    ed.apply(&KeyInput::SelectPageDown);
+    assert_eq!(ed.selection(), Some((0, 6)));
+}

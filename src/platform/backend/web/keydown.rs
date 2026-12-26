@@ -18,14 +18,19 @@ pub(crate) struct KeyDown {
 /// What a `keydown` of `code` with `modifiers` does, in a browser on an
 /// Apple host (`apple`: a Mac, iPhone or iPad) or another. `None` for
 /// Ctrl/Cmd+V, which the `paste` event that follows delivers, with the
-/// text.
+/// text; but on an Apple host Ctrl+V is Cocoa's page down, no paste, and
+/// the app's.
 pub(crate) fn key_down(code: KeyCode, modifiers: Modifiers, apple: bool) -> Option<KeyDown> {
     let command = modifiers.ctrl || modifiers.meta;
     let shortcut = match code {
         KeyCode::Char(c) if command => Some(c.to_ascii_lowercase()),
         _ => None,
     };
-    if shortcut == Some('v') {
+    // Cocoa's Control bindings, which an Apple host's text editing follows
+    // (Ctrl+A and E to the line's ends, K deletes to its end, V a page
+    // down…).
+    let cocoa = apple && modifiers.ctrl && !(modifiers.meta || modifiers.alt);
+    if shortcut == Some('v') && !cocoa {
         return None;
     }
     // AltGr arrives as Ctrl+Alt on Windows, and types text. A Mac has no
@@ -36,9 +41,6 @@ pub(crate) fn key_down(code: KeyCode, modifiers: Modifiers, apple: bool) -> Opti
         KeyCode::Space if !command => Some(" ".to_string()),
         _ => None,
     };
-    // Cocoa's Control bindings, which an Apple host's text editing follows
-    // (Ctrl+A and E to the line's ends, K deletes to its end…).
-    let cocoa = apple && modifiers.ctrl && !(modifiers.meta || modifiers.alt);
     let prevent = match shortcut {
         // Text the app types (AltGr's) mustn't type into the page's
         // textarea as well, whose `input` event would type it again.
@@ -50,7 +52,7 @@ pub(crate) fn key_down(code: KeyCode, modifiers: Modifiers, apple: bool) -> Opti
         Some(c) => {
             matches!(c, 'a' | 'z')
                 || (c == 'y' && !apple)
-                || (cocoa && matches!(c, 'b' | 'd' | 'e' | 'f' | 'h' | 'k' | 'n' | 'p'))
+                || (cocoa && matches!(c, 'b' | 'd' | 'e' | 'f' | 'h' | 'k' | 'n' | 'p' | 'v'))
         }
         None => !matches!(
             code,
@@ -106,7 +108,10 @@ mod tests {
                 assert_eq!(down('Z', m | Modifiers::SHIFT, apple), kept(None));
                 assert_eq!(down('c', m, apple), left(None));
                 assert_eq!(down('x', m, apple), left(None));
-                assert_eq!(down('v', m, apple), None);
+                // (A Mac's Ctrl+V is no paste: see below.)
+                if !(apple && m == ctrl) {
+                    assert_eq!(down('v', m, apple), None);
+                }
                 // A menu shortcut doesn't type, and the browser keeps its own
                 // (a new tab, a reload).
                 assert_eq!(down('t', m, apple), left(None));
@@ -122,7 +127,7 @@ mod tests {
     #[test]
     fn cocoas_control_keys_are_the_apps_on_apple_hosts_only() {
         let ctrl = Modifiers::CTRL;
-        for c in ['a', 'b', 'd', 'e', 'f', 'h', 'k', 'n', 'p'] {
+        for c in ['a', 'b', 'd', 'e', 'f', 'h', 'k', 'n', 'p', 'v'] {
             assert_eq!(down(c, ctrl, true), kept(None), "Ctrl+{c} on a Mac");
             assert_eq!(
                 down(c.to_ascii_uppercase(), ctrl | Modifiers::SHIFT, true),
@@ -137,6 +142,12 @@ mod tests {
         }
         // Control and a letter Cocoa doesn't bind stays the browser's.
         assert_eq!(down('t', ctrl, true), left(None));
+        // Ctrl+V pages down on a Mac, and no paste event follows it there
+        // (Cmd+V pastes); elsewhere the paste event delivers it.
+        assert_eq!(down('v', ctrl, false), None);
+        assert_eq!(down('V', ctrl | Modifiers::SHIFT, false), None);
+        assert_eq!(down('v', Modifiers::META, true), None);
+        assert_eq!(down('v', ctrl | Modifiers::ALT, true), None);
     }
 
     #[test]

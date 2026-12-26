@@ -418,7 +418,8 @@ pub enum KeyInput {
     Copy,
     /// Cut the selection to the clipboard (Ctrl/Cmd+X).
     Cut,
-    /// Paste the clipboard at the caret, replacing the selection (Ctrl/Cmd+V).
+    /// Paste the clipboard at the caret, replacing the selection (Ctrl+V;
+    /// Cmd+V on an Apple host, where Ctrl+V is [`PageDown`](KeyInput::PageDown)).
     Paste,
     /// Move the caret to the previous word start (Ctrl+Left; Alt+Left on macOS).
     WordLeft,
@@ -448,6 +449,32 @@ pub enum KeyInput {
     /// Extend the selection to the end of the text (with Shift). An element
     /// that doesn't edit text gets [`SelectEnd`](KeyInput::SelectEnd).
     SelectDocumentEnd,
+    /// Move the caret to the start of its paragraph (the text between line
+    /// breaks), or, already there, to the previous paragraph's start
+    /// (Option+Up on an Apple host, Cocoa's `moveBackward:` then
+    /// `moveToBeginningOfParagraph:`). A single-line field's paragraph is
+    /// the whole field. An element that doesn't edit text gets
+    /// [`Up`](KeyInput::Up), as the key was before.
+    ParagraphStart,
+    /// Move the caret to the end of its paragraph, or, already there, to the
+    /// next paragraph's end (Option+Down on an Apple host). An element that
+    /// doesn't edit text gets [`Down`](KeyInput::Down).
+    ParagraphEnd,
+    /// Extend the selection to the start of the paragraph, then the
+    /// previous one's (with Shift). An element that doesn't edit text gets
+    /// [`SelectUp`](KeyInput::SelectUp).
+    SelectParagraphStart,
+    /// Extend the selection to the end of the paragraph, then the next
+    /// one's (with Shift). An element that doesn't edit text gets
+    /// [`SelectDown`](KeyInput::SelectDown).
+    SelectParagraphEnd,
+    /// Move the caret down a page: as many lines as the focused field shows,
+    /// to the text's end from its last page (Ctrl+V on an Apple host,
+    /// Cocoa's `pageDown:`; elsewhere Ctrl+V pastes). In a single-line
+    /// field, to its end.
+    PageDown,
+    /// Extend the selection down a page (with Shift).
+    SelectPageDown,
     /// Delete the selection, or from the caret to the end of its line; at
     /// the line's end, the line break (Ctrl+K on macOS, Cocoa's
     /// `deleteToEndOfParagraph:`).

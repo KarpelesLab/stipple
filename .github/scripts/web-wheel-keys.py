@@ -66,7 +66,11 @@ conventions:
 - mac-textarea: in a text area of two lines, Cmd+Up goes to the text's
   start and Cmd+Down to its end; Ctrl+A and Ctrl+E to a line's ends; Ctrl+K
   deletes to the line's end, and at its end joins the next line;
-  Cmd+Shift+Up selects back to the start.
+  Cmd+Shift+Up selects back to the start. Then, in three lines (on trial):
+  Option+Up goes to a paragraph's start, then the previous one's,
+  Option+Down to its end, then the next one's, Shift+Option+Up selects so;
+  Ctrl+V pages down (to the end, a page being more than three lines) and
+  Ctrl+Shift+V selects a page, where off a Mac Ctrl+V pastes.
 
 Screenshots go to OUT (default visual_output). Exits non-zero, printing
 ::error:: lines, when a check fails; a check on trial prints its ::error::
@@ -830,6 +834,45 @@ def mac_textarea(page, out, c):
     time.sleep(0.3)
     c.check("mac cmd-shift-up", area() == "zv", f"Cmd+Down, Left, Cmd+Shift+Up, z: {area()!r}")
     page.snap("web-mac-textarea", out)
+    # Option+Up to a paragraph's start, then the previous one's; Option+Down
+    # to its end, then the next one's; with Shift, selecting (Cocoa's
+    # moveBackward: then moveToBeginningOfParagraph:, and so on). Off a Mac
+    # Alt+Up is a plain Up. On trial until CI has run them.
+    page.key("ArrowDown", "meta")
+    page.key("Enter")
+    page.type("pq")
+    page.key("Enter")
+    page.type("rs")
+    page.key("ArrowLeft")
+    page.key("ArrowUp", "alt")
+    page.key("ArrowUp", "alt")
+    page.type("1")
+    time.sleep(0.3)
+    c.check("mac option-up", area() == "zv\n1pq\nrs",
+            f"zv, pq, rs, Left, Option+Up twice, 1: {area()!r}", trial=True)
+    page.key("ArrowDown", "alt")
+    page.key("ArrowDown", "alt")
+    page.type("2")
+    time.sleep(0.3)
+    c.check("mac option-down", area() == "zv\n1pq\nrs2", f"Option+Down twice, 2: {area()!r}", trial=True)
+    page.key("ArrowUp", "alt", "shift")
+    page.type("3")
+    time.sleep(0.3)
+    c.check("mac option-shift-up", area() == "zv\n1pq\n3", f"Shift+Option+Up, 3: {area()!r}", trial=True)
+    # Ctrl+V is a page down there (Cocoa's pageDown:), no paste: a page of
+    # the 200 px area is more than its three lines, so from the start it
+    # reaches the end. Ctrl+Shift+V selects that far.
+    page.key("ArrowUp", "meta")
+    page.key("v", "ctrl")
+    page.type("4")
+    time.sleep(0.3)
+    c.check("mac ctrl-v", area() == "zv\n1pq\n34", f"Cmd+Up, Ctrl+V, 4: {area()!r}", trial=True)
+    page.key("ArrowUp", "meta")
+    page.key("V", "ctrl", "shift")
+    page.type("5")
+    time.sleep(0.3)
+    c.check("mac ctrl-shift-v", area() == "5", f"Cmd+Up, Ctrl+Shift+V, 5: {area()!r}", trial=True)
+    page.snap("web-mac-textarea-paragraphs", out)
 
 
 TESTS = {

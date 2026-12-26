@@ -140,25 +140,42 @@ bindings (AppKit's `StandardKeyBinding.dict`).
 | Move by character (a grapheme cluster: an emoji sequence or an accented letter is one) / line | Arrow keys | Arrow keys, or Ctrl+F / Ctrl+B and Ctrl+N / Ctrl+P |
 | Start / end of line | Home / End | Home / End, Cmd+Left / Cmd+Right, or Ctrl+A / Ctrl+E |
 | Start / end of the text | Ctrl+Home / Ctrl+End | Cmd+Up / Cmd+Down, or Ctrl+Home / Ctrl+End |
+| Start / end of the paragraph, then the previous / next one's | — | Option+Up / Option+Down |
+| Down a page (as many lines as the field shows) | — | Ctrl+V |
 | Move by word | Ctrl+Left / Ctrl+Right | Option+Left / Option+Right |
 | Extend the selection | Shift + any of the above | Shift + any of the above |
 | Delete the character before / after the caret | Backspace / Delete | Backspace / Delete, or Ctrl+H / Ctrl+D |
 | Delete the word before / after the caret | Ctrl+Backspace / Ctrl+Delete | Option+Backspace / Option+Delete |
 | Delete to the line's start / end (at its start or end, the line break) | — | Cmd+Backspace / Ctrl+K |
 | Select all | Ctrl+A | Cmd+A |
-| Copy / cut / paste | Ctrl+C / Ctrl+X / Ctrl+V | Cmd+C / Cmd+X / Cmd+V |
+| Copy / cut / paste | Ctrl+C / Ctrl+X / Ctrl+V | Cmd+C / Cmd+X / Cmd+V (Ctrl+V pages down) |
 | Undo | Ctrl+Z | Cmd+Z |
 | Redo | Ctrl+Y or Ctrl+Shift+Z | Cmd+Shift+Z |
 
 On Windows and Linux, Ctrl and the other letters are left to the app (a
-find, a new document). An element that edits no text (a list, a slider, a
-log) takes the text's start and end as Home and End. Ctrl+F and Ctrl+B
-move left and right on screen, as the arrows do, rather than Cocoa's
-backward and forward through the text, which differ in right-to-left
-text. An element's own `on_key` handler gets the new ones as
+find, a new document), and Alt+Up and Alt+Down move a line as Up and Down
+do. An element that edits no text (a list, a slider, a log) takes the
+text's start and end as Home and End, and a paragraph's as Up and Down.
+Ctrl+F and Ctrl+B move left and right on screen, as the arrows do, rather
+than Cocoa's backward and forward through the text, which differ in
+right-to-left text.
+
+A paragraph is the text between line breaks: a line of a text area, which
+may wrap. Option+Up goes to the start of the caret's paragraph, or, there
+already, to the previous one's, as Cocoa's `moveBackward:` then
+`moveToBeginningOfParagraph:` do; a selection goes to its own start's
+paragraph start. Ctrl+V (Cocoa's `pageDown:`; Cmd+V pastes) moves the
+caret down as many lines as the field shows (the App measures that, its
+height over a line's), and from the last page to the text's end. In a
+single-line field, a paragraph and a page are the whole field: Option+Up
+goes to its start, Option+Down and Ctrl+V to its end. Up and Down, and so
+a page, move by the text's lines, not by wrapped rows.
+
+An element's own `on_key` handler gets the new ones as
 `KeyInput::DocumentStart` and `DocumentEnd` (with Shift,
-`SelectDocumentStart` and `SelectDocumentEnd`), `DeleteToLineStart` and
-`DeleteToLineEnd`.
+`SelectDocumentStart` and `SelectDocumentEnd`), `ParagraphStart` and
+`ParagraphEnd` (`SelectParagraphStart`, `SelectParagraphEnd`), `PageDown`
+(`SelectPageDown`), `DeleteToLineStart` and `DeleteToLineEnd`.
 
 Left and Right move the caret visually, so in right-to-left text Left moves
 forward through the text; word movement, Home and End follow the text's logical

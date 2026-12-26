@@ -465,9 +465,25 @@ pub fn text_field<S: 'static>(
             field(s).buffer.select_all();
             false
         }
-        _ => field(s).apply(k),
+        _ => field(s).apply(&single_line(k)),
     });
     field_pointer(cx, el, field)
+}
+
+/// Key `k` as a single-line field takes it: its paragraph and its page are
+/// the whole field, so a key moving to a paragraph's start goes to its start
+/// and one moving to a paragraph's end or down a page to its end (Cocoa's
+/// field editor does the same with Option+Up and Down and Ctrl+V); the
+/// rest as they are.
+pub(crate) fn single_line(k: &KeyInput) -> std::borrow::Cow<'_, KeyInput> {
+    use std::borrow::Cow;
+    Cow::Owned(match k {
+        KeyInput::ParagraphStart => KeyInput::DocumentStart,
+        KeyInput::ParagraphEnd | KeyInput::PageDown => KeyInput::DocumentEnd,
+        KeyInput::SelectParagraphStart => KeyInput::SelectDocumentStart,
+        KeyInput::SelectParagraphEnd | KeyInput::SelectPageDown => KeyInput::SelectDocumentEnd,
+        other => return Cow::Borrowed(other),
+    })
 }
 
 /// What a [`keyed_text_field`]'s key handler did with a key.
@@ -510,7 +526,8 @@ pub(crate) fn keyed_text_field<S: 'static>(
 }
 
 /// A single-line field's own handling of key `k` on `input`: a triple-click
-/// selects all of it, Enter submits, the rest edits.
+/// selects all of it, Enter submits, the rest edits, a paragraph and a page
+/// being the whole field ([`single_line`]).
 pub(crate) fn line_key(input: &mut TextInput, k: &KeyInput) -> FieldKey {
     match k {
         KeyInput::SelectLine => {
@@ -518,7 +535,7 @@ pub(crate) fn line_key(input: &mut TextInput, k: &KeyInput) -> FieldKey {
             FieldKey::Kept
         }
         KeyInput::Enter => FieldKey::Submit,
-        _ if input.apply(k) => FieldKey::Changed,
+        _ if input.apply(&single_line(k)) => FieldKey::Changed,
         _ => FieldKey::Kept,
     }
 }
@@ -959,6 +976,198 @@ mod tests {
         assert_eq!((t.text(), t.buffer().caret()), ("ab\ncd", 0));
         t.apply(&KeyInput::SelectDocumentEnd);
         assert_eq!(t.buffer().selection(), Some((0, 5)));
+    }
+
+    /// By paragraph, in "one two", "three" and "four five": to the
+    /// paragraph's start or end, then the previous one's or the next one's,
+    /// staying at the text's ends; with Shift, the selection grows so; a
+    /// selection moved without Shift goes to its own paragraph's edge.
+    #[test]
+    fn the_caret_moves_by_paragraph() {
+        let mut t = TextInput::from_text("one two\nthree\nfour five");
+        let caret = |t: &TextInput| t.buffer().caret();
+        // From "four fi|ve" up: 14, 8, 0, and 0 again.
+        t.apply(&KeyInput::Left);
+        t.apply(&KeyInput::Left);
+        for want in [14, 8, 0, 0] {
+            t.apply(&KeyInput::ParagraphStart);
+            assert_eq!(caret(&t), want);
+        }
+        // Down: "one two"'s end, "three"'s, "four five"'s, and there again.
+        for want in [7, 13, 23, 23] {
+            t.apply(&KeyInput::ParagraphEnd);
+            assert_eq!(caret(&t), want);
+        }
+        // With Shift, from the end: back over "four five", then "three".
+        t.apply(&KeyInput::SelectParagraphStart);
+        assert_eq!(t.buffer().selection(), Some((14, 23)));
+        t.apply(&KeyInput::SelectParagraphStart);
+        assert_eq!(t.buffer().selection(), Some((8, 23)));
+        // Without Shift, from that selection: its start's paragraph start
+        // (it is already there: no further), then its end's paragraph end.
+        t.apply(&KeyInput::ParagraphStart);
+        assert_eq!((caret(&t), t.buffer().selection()), (8, None));
+        t.apply(&KeyInput::SelectParagraphEnd);
+        assert_eq!(t.buffer().selection(), Some((8, 13)));
+        t.apply(&KeyInput::SelectParagraphEnd);
+        assert_eq!(t.buffer().selection(), Some((8, 23)));
+        t.apply(&KeyInput::ParagraphEnd);
+        assert_eq!((caret(&t), t.buffer().selection()), (23, None));
+        // A read-only field moves the same.
+        t.set_read_only(true);
+        assert!(!t.apply(&KeyInput::ParagraphStart));
+        assert_eq!(caret(&t), 14);
+    }
+
+    /// A page down moves as many lines as the App measured the field
+    /// showing (one when nothing measured it), to the text's end from the
+    /// last line; with Shift, it selects.
+    #[test]
+    fn a_page_down_moves_the_lines_a_page_shows() {
+        let text: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
+        let mut t = TextInput::from_text(text.join("\n"));
+        t.apply(&KeyInput::DocumentStart);
+        crate::core::keys::with_page_lines(4, || t.apply(&KeyInput::PageDown));
+        assert_eq!(t.buffer().caret(), 12, "line 4");
+        crate::core::keys::with_page_lines(4, || t.apply(&KeyInput::SelectPageDown));
+        assert_eq!(t.buffer().selection(), Some((12, 24)));
+        // Unmeasured: a line.
+        t.apply(&KeyInput::PageDown);
+        assert_eq!((t.buffer().caret(), t.buffer().selection()), (27, None));
+        // Past the last line: the text's end.
+        crate::core::keys::with_page_lines(4, || t.apply(&KeyInput::PageDown));
+        assert_eq!(t.buffer().caret(), t.text().len());
+    }
+
+    /// Option+Up and Option+Down on an Apple host, in a text area of three
+    /// paragraphs: by paragraph, Shift selecting; in a field, its ends; on
+    /// a slider (which edits no text), Up and Down. Elsewhere Alt+Up and
+    /// Alt+Down move a line, as Up and Down do.
+    #[test]
+    fn option_arrows_move_by_paragraph_in_a_text_area() {
+        use crate::platform::{KeyCode, Modifiers};
+        let (alt, shift) = (Modifiers::ALT, Modifiers::SHIFT);
+        let (up, down) = (KeyCode::ArrowUp, KeyCode::ArrowDown);
+        crate::platform::with_apple_keys(true, || {
+            let mut app = keys_app();
+            app.render_once();
+            // The field: Option+Up to its start, Option+Down to its end.
+            app.focus_next();
+            app.type_text("bc");
+            assert!(app.press_key_code(up, alt));
+            app.type_text("a");
+            assert!(app.press_key_code(down, alt));
+            app.type_text("d");
+            assert_eq!(app.state().field.text(), "abcd");
+            // The area: "one two", "three", "four five".
+            app.focus_next();
+            app.type_text("one two");
+            app.press_key(KeyInput::Enter);
+            app.type_text("three");
+            app.press_key(KeyInput::Enter);
+            app.type_text("four five");
+            let caret = |app: &App<Keys>| app.state().area.buffer().caret();
+            app.press_key(KeyInput::Left);
+            app.press_key(KeyInput::Left);
+            for want in [14, 8, 0] {
+                assert!(app.press_key_code(up, alt));
+                assert_eq!(caret(&app), want, "Option+Up");
+            }
+            for want in [7, 13, 23] {
+                assert!(app.press_key_code(down, alt));
+                assert_eq!(caret(&app), want, "Option+Down");
+            }
+            // Shift+Option+Up twice selects "three" and "four five", which
+            // typing replaces.
+            app.press_key_code(up, alt | shift);
+            app.press_key_code(up, alt | shift);
+            app.type_text("X");
+            assert_eq!(app.state().area.text(), "one two\nX");
+            // From the start, Shift+Option+Down selects "one two".
+            app.press_key_code(up, Modifiers::META);
+            app.press_key_code(down, alt | shift);
+            app.type_text("Y");
+            assert_eq!(app.state().area.text(), "Y\nX");
+            // The slider: Option+Up is Up.
+            app.focus_next();
+            assert!(app.press_key_code(up, alt));
+            assert!((app.state().level - 0.05).abs() < 1e-9);
+        });
+        crate::platform::with_apple_keys(false, || {
+            let mut app = keys_app();
+            app.render_once();
+            app.focus_next();
+            app.focus_next();
+            app.type_text("ab");
+            app.press_key(KeyInput::Enter);
+            app.type_text("cd");
+            assert!(app.press_key_code(up, alt));
+            app.type_text("Z");
+            assert_eq!(app.state().area.text(), "abZ\ncd");
+        });
+    }
+
+    /// Ctrl+V on an Apple host (Cocoa's page down), in a text area of 60
+    /// lines: down as many lines as the area shows, page after page, to
+    /// the text's end; Ctrl+Shift+V selects a page. In a field, to its
+    /// end. Elsewhere Ctrl+V pastes.
+    #[test]
+    fn ctrl_v_pages_down_on_apple_hosts() {
+        use crate::platform::{KeyCode, Modifiers};
+        let ctrl = Modifiers::CTRL;
+        let v = KeyCode::Char('v');
+        crate::platform::with_apple_keys(true, || {
+            let mut app = keys_app();
+            app.render_once();
+            // The field: from its start to its end, then selecting it all.
+            app.focus_next();
+            app.type_text("abc");
+            app.press_key_code(KeyCode::Char('a'), ctrl);
+            assert!(app.press_key_code(v, ctrl));
+            app.type_text("d");
+            assert_eq!(app.state().field.text(), "abcd");
+            app.press_key_code(KeyCode::Char('a'), ctrl);
+            assert!(app.press_key_code(KeyCode::Char('V'), ctrl | Modifiers::SHIFT));
+            app.type_text("x");
+            assert_eq!(app.state().field.text(), "x");
+            // The area: 60 lines of three characters ("l07"), so line k
+            // starts at 4k.
+            app.focus_next();
+            let text: Vec<String> = (0..60).map(|i| format!("l{i:02}")).collect();
+            app.state_mut().area.set_text(text.join("\n"));
+            app.render_once();
+            app.press_key_code(KeyCode::ArrowUp, Modifiers::META);
+            // A page is as many lines as the 120 px area shows.
+            let lines = app.panes[0].page_lines(&app.theme, None);
+            assert!(
+                (3..=10).contains(&lines),
+                "a page of the area: {lines} lines"
+            );
+            let caret = |app: &App<Keys>| app.state().area.buffer().caret();
+            assert!(app.press_key_code(v, ctrl));
+            assert_eq!(caret(&app), 4 * lines, "a page down");
+            assert!(app.press_key_code(v, ctrl));
+            assert_eq!(caret(&app), 8 * lines, "another");
+            assert!(app.press_key_code(KeyCode::Char('V'), ctrl | Modifiers::SHIFT));
+            assert_eq!(
+                app.state().area.buffer().selection(),
+                Some((8 * lines, 12 * lines)),
+                "a page selected"
+            );
+            for _ in 0..25 {
+                app.press_key_code(v, ctrl);
+            }
+            assert_eq!(caret(&app), app.state().area.text().len(), "the end");
+            assert_eq!(app.state().area.buffer().selection(), None);
+        });
+        crate::platform::with_apple_keys(false, || {
+            let mut app = keys_app();
+            app.render_once();
+            app.focus_next();
+            crate::core::set_clipboard_text("pasted");
+            assert!(app.press_key_code(v, ctrl));
+            assert_eq!(app.state().field.text(), "pasted");
+        });
     }
 
     #[test]

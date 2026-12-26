@@ -2671,6 +2671,37 @@ impl<S: 'static> Pane<S> {
         self.send_key(state, theme, font, input)
     }
 
+    /// How many lines a page is in the focused element ([`KeyInput::PageDown`]):
+    /// as many as it shows of its text, its height less the inset above its
+    /// text (taken again below) over a line's height, at least one; a
+    /// single-line field shows one. An element with no caret of Stipple's
+    /// (an editor of its own) is taken to show its height in lines of the
+    /// theme's text.
+    fn page_lines(&self, theme: &Theme, font: Option<&Font>) -> usize {
+        let (Some(tree), Some(id)) = (self.tree.as_ref(), self.focused) else {
+            return 1;
+        };
+        let caret = crate::core::focused_caret(tree, Some(id), font);
+        let (line, shown) = match (caret, crate::core::entry_leaf(tree, id)) {
+            (Some((caret, field, _)), Some(leaf)) => {
+                let inset = (leaf.text_rect().min_y() - field.min_y()).max(0.0);
+                (caret.height(), field.height() - 2.0 * inset)
+            }
+            _ => match crate::core::find_focus(tree, id) {
+                Some(node) => (
+                    font.map_or(theme.font_size, |f| f.line_height(theme.font_size)),
+                    node.bounds.height(),
+                ),
+                None => return 1,
+            },
+        };
+        if line > 0.0 && shown > 0.0 {
+            ((shown / line + 1e-6).floor() as usize).max(1)
+        } else {
+            1
+        }
+    }
+
     fn send_key(
         &mut self,
         state: &mut S,
@@ -2684,7 +2715,7 @@ impl<S: 'static> Pane<S> {
             return true;
         }
         let Some(id) = self.focused else {
-            return self.enter_spatial(&input);
+            return self.enter_spatial(&document_as_line(input));
         };
         // Ctrl+Home and its kin go to the ends of text that edits; any
         // other element takes them as Home and End.
@@ -2704,6 +2735,9 @@ impl<S: 'static> Pane<S> {
                 | KeyInput::End
                 | KeyInput::DocumentStart
                 | KeyInput::DocumentEnd
+                | KeyInput::ParagraphStart
+                | KeyInput::ParagraphEnd
+                | KeyInput::PageDown
                 | KeyInput::Enter
         ) || crate::core::tab_focus::activates(&input)
         {
@@ -2735,7 +2769,15 @@ impl<S: 'static> Pane<S> {
             }
             return ran;
         }
-        let ran = self.handlers.dispatch_key(id, &input, state);
+        // A page is as many lines as the focused text shows, which only
+        // the layout knows: measured here for the field's key handler.
+        let lines = match input {
+            KeyInput::PageDown | KeyInput::SelectPageDown => self.page_lines(theme, font),
+            _ => 0,
+        };
+        let ran = crate::core::keys::with_page_lines(lines, || {
+            self.handlers.dispatch_key(id, &input, state)
+        });
         if ran {
             self.dirty = true;
         }
@@ -5459,9 +5501,9 @@ fn menu_key_of(code: KeyCode, rtl: bool) -> Option<crate::widgets::menus::MenuKe
 /// and end. The rest follows the host (see [`map_key_for`]): on Windows and
 /// Linux, Ctrl+A selects all and Ctrl moves and deletes by word; on an Apple
 /// host (macOS, iOS, a browser on a Mac, iPhone or iPad), Cmd+A selects all,
-/// Option moves and deletes by word, Cmd+arrows go to the line's and the
-/// text's ends, and Control takes Cocoa's text bindings (Ctrl+A, E, F, B, N,
-/// P, D, H and K).
+/// Option moves and deletes by word, Option+Up and Down by paragraph,
+/// Cmd+arrows go to the line's and the text's ends, and Control takes
+/// Cocoa's text bindings (Ctrl+A, E, F, B, N, P, D, H, K and V).
 fn map_key(code: KeyCode, modifiers: Modifiers) -> Option<KeyInput> {
     map_key_for(code, modifiers, crate::platform::apple_keys())
 }
@@ -5469,10 +5511,12 @@ fn map_key(code: KeyCode, modifiers: Modifiers) -> Option<KeyInput> {
 /// [`map_key`] with the platform convention explicit, so both can be tested.
 /// On an Apple host (`mac`) the word modifier is Alt (Option);
 /// Cmd+Left/Right (and Ctrl+Left/Right) are Home and End, Cmd+Up/Down the
-/// text's start and end, Cmd+Backspace deletes to the line's start; Cmd+A
-/// selects all, while Control and a letter is Cocoa's binding for it
-/// ([`cocoa_control`]). Elsewhere the word modifier is Ctrl, and Ctrl+A (or
-/// the logo key and A) selects all.
+/// text's start and end, Option+Up/Down a paragraph's (Cocoa's
+/// `moveBackward:` and `moveToBeginningOfParagraph:`, `moveForward:` and
+/// `moveToEndOfParagraph:`), Cmd+Backspace deletes to the line's start;
+/// Cmd+A selects all, while Control and a letter is Cocoa's binding for it
+/// ([`cocoa_control`]). Elsewhere the word modifier is Ctrl, Ctrl+A (or the
+/// logo key and A) selects all, and Alt+Up/Down are Up and Down.
 fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInput> {
     let shift = modifiers.shift;
     let command = modifiers.ctrl || modifiers.meta;
@@ -5490,6 +5534,8 @@ fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInpu
     let line = mac && (modifiers.meta || modifiers.ctrl);
     // To the text's ends: Cmd+Up/Down on an Apple host.
     let doc = mac && modifiers.meta;
+    // To a paragraph's ends, then the next one's: Option+Up/Down there.
+    let paragraph = mac && modifiers.alt && !(modifiers.meta || modifiers.ctrl);
     // Ctrl+A goes to the line's start on an Apple host (above).
     let select_all = if mac { modifiers.meta } else { command };
     Some(match code {
@@ -5501,6 +5547,10 @@ fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInpu
         KeyCode::ArrowUp if doc => KeyInput::DocumentStart,
         KeyCode::ArrowDown if doc && shift => KeyInput::SelectDocumentEnd,
         KeyCode::ArrowDown if doc => KeyInput::DocumentEnd,
+        KeyCode::ArrowUp if paragraph && shift => KeyInput::SelectParagraphStart,
+        KeyCode::ArrowUp if paragraph => KeyInput::ParagraphStart,
+        KeyCode::ArrowDown if paragraph && shift => KeyInput::SelectParagraphEnd,
+        KeyCode::ArrowDown if paragraph => KeyInput::ParagraphEnd,
         KeyCode::Home if modifiers.ctrl && shift => KeyInput::SelectDocumentStart,
         KeyCode::Home if modifiers.ctrl => KeyInput::DocumentStart,
         KeyCode::End if modifiers.ctrl && shift => KeyInput::SelectDocumentEnd,
@@ -5544,9 +5594,10 @@ fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInpu
 /// for Control and the letter `c` (`shift`: with Shift, which selects) on an
 /// Apple host: Ctrl+A and E to the start and end of the line
 /// (`moveToBeginningOfParagraph:`, `moveToEndOfParagraph:`), F and B a
-/// character forward and back, N and P a line down and up, D deletes forward,
-/// H back, and K to the line's end (`deleteToEndOfParagraph:`). `None` for
-/// the others (Ctrl+C, V, Z, which stay the clipboard's and undo's).
+/// character forward and back, N and P a line down and up, V a page down
+/// (`pageDown:`; Cmd+V pastes there), D deletes forward, H back, and K to
+/// the line's end (`deleteToEndOfParagraph:`). `None` for the others
+/// (Ctrl+C, X, Z, which stay the clipboard's and undo's).
 fn cocoa_control(c: char, shift: bool) -> Option<KeyInput> {
     Some(match (c, shift) {
         ('a', false) => KeyInput::Home,
@@ -5561,6 +5612,8 @@ fn cocoa_control(c: char, shift: bool) -> Option<KeyInput> {
         ('n', true) => KeyInput::SelectDown,
         ('p', false) => KeyInput::Up,
         ('p', true) => KeyInput::SelectUp,
+        ('v', false) => KeyInput::PageDown,
+        ('v', true) => KeyInput::SelectPageDown,
         ('d', false) => KeyInput::Delete,
         ('h', false) => KeyInput::Backspace,
         ('k', false) => KeyInput::DeleteToLineEnd,
@@ -5570,13 +5623,19 @@ fn cocoa_control(c: char, shift: bool) -> Option<KeyInput> {
 
 /// What an element that doesn't edit text gets for a key that moves to the
 /// text's start or end: Home or End (a list's first or last row, a log's
-/// top or end), with Shift its selecting kin.
+/// top or end), with Shift its selecting kin; and for one that moves by
+/// paragraph (Option+Up and Down on an Apple host), Up and Down, as the keys
+/// were before they moved by paragraph.
 fn document_as_line(input: KeyInput) -> KeyInput {
     match input {
         KeyInput::DocumentStart => KeyInput::Home,
         KeyInput::DocumentEnd => KeyInput::End,
         KeyInput::SelectDocumentStart => KeyInput::SelectHome,
         KeyInput::SelectDocumentEnd => KeyInput::SelectEnd,
+        KeyInput::ParagraphStart => KeyInput::Up,
+        KeyInput::ParagraphEnd => KeyInput::Down,
+        KeyInput::SelectParagraphStart => KeyInput::SelectUp,
+        KeyInput::SelectParagraphEnd => KeyInput::SelectDown,
         other => other,
     }
 }
@@ -6648,10 +6707,18 @@ mod tests {
         for c in ['e', 'f', 'b', 'n', 'p', 'd', 'h', 'k'] {
             assert_eq!(key(c, cmd, true), None, "Cmd+{c}");
         }
-        // The clipboard and undo stay on Control as well as Command.
+        // Copying and undoing stay on Control as well as Command.
         assert_eq!(key('c', ctrl, true), Some(KeyInput::Copy));
-        assert_eq!(key('v', ctrl, true), Some(KeyInput::Paste));
         assert_eq!(key('z', ctrl, true), Some(KeyInput::Undo));
+        // Ctrl+V pages down on a Mac (Cocoa's pageDown:; with Shift,
+        // selecting), where Cmd+V pastes; elsewhere it pastes, with Shift
+        // too.
+        assert_eq!(key('v', ctrl, true), Some(KeyInput::PageDown));
+        assert_eq!(key('V', ctrl_shift, true), Some(KeyInput::SelectPageDown));
+        assert_eq!(key('v', ctrl_shift, true), Some(KeyInput::SelectPageDown));
+        assert_eq!(key('v', cmd, true), Some(KeyInput::Paste));
+        assert_eq!(key('v', ctrl, false), Some(KeyInput::Paste));
+        assert_eq!(key('V', ctrl_shift, false), Some(KeyInput::Paste));
         // Control and Option with a letter is no binding of Cocoa's.
         assert_eq!(key('e', mods(false, true, true, false), true), None);
         // Through the host's answer, as the App asks.
@@ -6717,6 +6784,80 @@ mod tests {
         assert_eq!(pc(KeyCode::Backspace, cmd), Some(KeyInput::Backspace));
         // Ctrl+Up isn't the text's start on a Mac (Cocoa scrolls a page).
         assert_eq!(mac(KeyCode::ArrowUp, ctrl), Some(KeyInput::Up));
+    }
+
+    /// Option+Up and Option+Down move by paragraph on an Apple host
+    /// (Cocoa's moveBackward: then moveToBeginningOfParagraph:, and
+    /// moveForward: then moveToEndOfParagraph:), with Shift selecting;
+    /// elsewhere Alt+Up and Alt+Down are Up and Down, as they were. With
+    /// Command as well, Cmd's ends of the text win; with Control, no
+    /// paragraph.
+    #[test]
+    fn option_arrows_move_by_paragraph_on_apple_hosts_only() {
+        let alt = mods(false, false, true, false);
+        let alt_shift = mods(true, false, true, false);
+        let mac = |code, md| map_key_for(code, md, true);
+        let pc = |code, md| map_key_for(code, md, false);
+        assert_eq!(mac(KeyCode::ArrowUp, alt), Some(KeyInput::ParagraphStart));
+        assert_eq!(mac(KeyCode::ArrowDown, alt), Some(KeyInput::ParagraphEnd));
+        assert_eq!(
+            mac(KeyCode::ArrowUp, alt_shift),
+            Some(KeyInput::SelectParagraphStart)
+        );
+        assert_eq!(
+            mac(KeyCode::ArrowDown, alt_shift),
+            Some(KeyInput::SelectParagraphEnd)
+        );
+        assert_eq!(pc(KeyCode::ArrowUp, alt), Some(KeyInput::Up));
+        assert_eq!(pc(KeyCode::ArrowDown, alt), Some(KeyInput::Down));
+        assert_eq!(pc(KeyCode::ArrowUp, alt_shift), Some(KeyInput::SelectUp));
+        assert_eq!(
+            pc(KeyCode::ArrowDown, alt_shift),
+            Some(KeyInput::SelectDown)
+        );
+        // Cmd+Option+Up is Cmd+Up's; Ctrl+Option+Up a plain Up.
+        assert_eq!(
+            mac(KeyCode::ArrowUp, mods(false, false, true, true)),
+            Some(KeyInput::DocumentStart)
+        );
+        assert_eq!(
+            mac(KeyCode::ArrowUp, mods(false, true, true, false)),
+            Some(KeyInput::Up)
+        );
+        // Option+Left stays a word.
+        assert_eq!(mac(KeyCode::ArrowLeft, alt), Some(KeyInput::WordLeft));
+        // Through the host's answer, as the App asks.
+        use crate::platform::with_apple_keys;
+        with_apple_keys(true, || {
+            assert_eq!(
+                map_key(KeyCode::ArrowDown, alt),
+                Some(KeyInput::ParagraphEnd)
+            );
+            let ctrl = mods(false, true, false, false);
+            assert_eq!(map_key(KeyCode::Char('v'), ctrl), Some(KeyInput::PageDown));
+        });
+        with_apple_keys(false, || {
+            assert_eq!(map_key(KeyCode::ArrowDown, alt), Some(KeyInput::Down));
+            let ctrl = mods(false, true, false, false);
+            assert_eq!(map_key(KeyCode::Char('v'), ctrl), Some(KeyInput::Paste));
+        });
+    }
+
+    /// What an element that edits no text gets for the paragraph keys: Up
+    /// and Down (with Shift, their selecting kin), as Option+Up and Down
+    /// were before they moved by paragraph; a page down stays one.
+    #[test]
+    fn paragraph_keys_are_up_and_down_off_text() {
+        for (input, off) in [
+            (KeyInput::ParagraphStart, KeyInput::Up),
+            (KeyInput::ParagraphEnd, KeyInput::Down),
+            (KeyInput::SelectParagraphStart, KeyInput::SelectUp),
+            (KeyInput::SelectParagraphEnd, KeyInput::SelectDown),
+            (KeyInput::PageDown, KeyInput::PageDown),
+            (KeyInput::DocumentStart, KeyInput::Home),
+        ] {
+            assert_eq!(document_as_line(input.clone()), off, "{input:?}");
+        }
     }
 
     /// A 200×200 window filled by a scroll container of 20 buttons, each 50

@@ -117,9 +117,11 @@ impl PasswordField {
     /// Apply a key to the field, as it does while focused. Copying and
     /// cutting do nothing (the text never reaches the clipboard), nor do undo
     /// and redo; word motions go to the ends, since words would tell where
-    /// the password has spaces; composition (preedit) is ignored, as the
-    /// field takes no input method.
+    /// the password has spaces, as do a paragraph's and a page's (the field
+    /// is one line); composition (preedit) is ignored, as the field takes no
+    /// input method.
     pub fn apply(&mut self, input: &KeyInput) {
+        let input = &*super::text_input::single_line(input);
         let b = &mut self.buffer;
         match input {
             KeyInput::Copy

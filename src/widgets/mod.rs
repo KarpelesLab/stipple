@@ -1217,6 +1217,87 @@ impl EditBuffer {
         self.extend(|b| b.caret = b.text.len());
     }
 
+    /// Move the caret to the start of its paragraph (its line: the text
+    /// between line breaks), or, already there, to the previous paragraph's
+    /// start, clearing the selection (Option+Up on an Apple host, as
+    /// Cocoa's `moveBackward:` then `moveToBeginningOfParagraph:`). A
+    /// selection goes to the start of the paragraph its start is in, as the
+    /// first collapses it there.
+    pub fn paragraph_start(&mut self) {
+        self.caret = match self.selection() {
+            Some((start, _)) => self.line_start(start),
+            None => self.paragraph_back(self.caret),
+        };
+        self.anchor = None;
+        self.seal();
+    }
+
+    /// Move the caret to the end of its paragraph, or, already there, to
+    /// the next paragraph's end, clearing the selection (Option+Down on an
+    /// Apple host). A selection goes to the end of the paragraph its end is
+    /// in.
+    pub fn paragraph_end(&mut self) {
+        self.caret = match self.selection() {
+            Some((_, end)) => self.line_end(end),
+            None => self.paragraph_forward(self.caret),
+        };
+        self.anchor = None;
+        self.seal();
+    }
+
+    /// Extend the selection to the start of the paragraph, then the
+    /// previous one's (Shift+Option+Up on an Apple host).
+    pub fn select_paragraph_start(&mut self) {
+        self.extend(|b| b.caret = b.paragraph_back(b.caret));
+    }
+
+    /// Extend the selection to the end of the paragraph, then the next
+    /// one's (Shift+Option+Down on an Apple host).
+    pub fn select_paragraph_end(&mut self) {
+        self.extend(|b| b.caret = b.paragraph_forward(b.caret));
+    }
+
+    /// Move the caret down `lines` lines (at least one; from the last line,
+    /// to the text's end), clearing the selection: a page down, `lines`
+    /// being as many as the field shows (Ctrl+V on an Apple host, as
+    /// Cocoa's `pageDown:`).
+    pub fn page_down(&mut self, lines: usize) {
+        self.caret = self.lines_down(self.caret, lines);
+        self.anchor = None;
+        self.seal();
+    }
+
+    /// Extend the selection down `lines` lines (Ctrl+Shift+V on an Apple
+    /// host).
+    pub fn select_page_down(&mut self, lines: usize) {
+        self.extend(|b| b.caret = b.lines_down(b.caret, lines));
+    }
+
+    /// The start of the paragraph holding byte `i`, or the previous one's
+    /// if `i` is that start already (or the text's start).
+    fn paragraph_back(&self, i: usize) -> usize {
+        match self.line_start(i) {
+            // `i - 1` is the line break ending the previous paragraph.
+            start if start == i && i > 0 => self.line_start(i - 1),
+            start => start,
+        }
+    }
+
+    /// The end of the paragraph holding byte `i`, or the next one's if `i`
+    /// is that end already (or the text's end).
+    fn paragraph_forward(&self, i: usize) -> usize {
+        match self.line_end(i) {
+            // `i` is the line break ending this paragraph.
+            end if end == i && i < self.text.len() => self.line_end(i + 1),
+            end => end,
+        }
+    }
+
+    /// The caret position `lines` lines (at least one) below byte `i`.
+    fn lines_down(&self, i: usize, lines: usize) -> usize {
+        (0..lines.max(1)).fold(i, |at, _| self.caret_down(at))
+    }
+
     /// Delete the selection, or from the caret to the end of its line; at
     /// the line's end, the line break, joining the next line (Ctrl+K on
     /// macOS, as Cocoa's `deleteToEndOfParagraph:`).
@@ -1401,6 +1482,13 @@ impl EditBuffer {
             KeyInput::DocumentEnd => self.document_end(),
             KeyInput::SelectDocumentStart => self.select_document_start(),
             KeyInput::SelectDocumentEnd => self.select_document_end(),
+            KeyInput::ParagraphStart => self.paragraph_start(),
+            KeyInput::ParagraphEnd => self.paragraph_end(),
+            KeyInput::SelectParagraphStart => self.select_paragraph_start(),
+            KeyInput::SelectParagraphEnd => self.select_paragraph_end(),
+            // As many lines as the field shows, as the App measured it.
+            KeyInput::PageDown => self.page_down(crate::core::keys::page_lines()),
+            KeyInput::SelectPageDown => self.select_page_down(crate::core::keys::page_lines()),
             KeyInput::DeleteToLineEnd => self.delete_to_line_end(),
             KeyInput::DeleteToLineStart => self.delete_to_line_start(),
             KeyInput::SelectWord => self.select_word(),

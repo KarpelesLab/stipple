@@ -185,6 +185,15 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   draws a themed translucent highlight behind the selected glyphs, and the
   reconciler treats a selection change as damage. **CI-verified** on X11
   (`docs/screenshots/stipple-x11-selection.png`).
+- ✅ **The host's editing keys**: on an Apple host (macOS, iOS, a browser on
+  a Mac, iPhone or iPad) Cocoa's bindings: Cmd+A, Option by word and
+  Option+Up/Down by paragraph (`KeyInput::ParagraphStart`/`ParagraphEnd`),
+  Cmd+arrows to the line's and the text's ends, Control letters (Ctrl+A,
+  E, F, B, N, P, D, H, K, and V a page down, `KeyInput::PageDown`, as many
+  lines as the field shows); elsewhere Ctrl by word, Ctrl+A selects all,
+  Ctrl+Home/End to the text's ends. Unit-tested both ways through the App;
+  in a Mac's browser on CI (`web-wheel-keys.py`, the paragraph and page
+  keys on trial). See [`docs/text-editing.md`](docs/text-editing.md#keyboard-shortcuts).
 - ✅ **Multi-line text rendering**: `Font::measure` and `Scene::fill_text` split
   on `\n` — measure returns the widest line's width and line-height × line count
   (a trailing newline adds an empty line), and `fill_text` places each line

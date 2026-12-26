@@ -771,6 +771,12 @@ impl RichEditor {
             | KeyInput::DocumentEnd
             | KeyInput::SelectDocumentStart
             | KeyInput::SelectDocumentEnd
+            | KeyInput::ParagraphStart
+            | KeyInput::ParagraphEnd
+            | KeyInput::SelectParagraphStart
+            | KeyInput::SelectParagraphEnd
+            | KeyInput::PageDown
+            | KeyInput::SelectPageDown
             | KeyInput::SelectAll
             | KeyInput::WordLeft
             | KeyInput::WordRight
