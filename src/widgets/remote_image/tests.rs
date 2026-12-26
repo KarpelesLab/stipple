@@ -175,6 +175,16 @@ fn a_load_runs_off_the_ui_thread_then_fades_in() {
     crate::anim::set_reduced_motion(None);
 }
 
+/// A loader lives in app state that may cross threads, and a request goes
+/// to whatever thread the app's load answers on.
+#[test]
+fn loaders_and_requests_cross_threads() {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<ImageLoader>();
+    send_sync::<ImageRequest>();
+    send_sync::<ImageState>();
+}
+
 #[test]
 fn fetches_run_on_the_loaders_threads() {
     let (tx, rx) = mpsc::channel::<Option<String>>();

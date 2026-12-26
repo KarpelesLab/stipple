@@ -183,7 +183,10 @@ impl ImageLoader {
     /// let thumbs = ImageLoader::from_requests(|request: ImageRequest| {
     ///     let url = request.key().to_owned();
     ///     // The app's own asynchronous fetch, calling back when it's done.
-    ///     fetch_async(&url, Box::new(move |result| request.finish(result)));
+    ///     fetch_async(
+    ///         &url,
+    ///         Box::new(move |result: Result<Vec<u8>, String>| request.finish(result)),
+    ///     );
     /// });
     /// # drop(thumbs);
     /// ```
