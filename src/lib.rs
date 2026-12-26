@@ -1141,11 +1141,11 @@ impl<S: 'static> App<S> {
     }
 
     /// Show HDR video as HDR in the primary window where the display can:
-    /// on a display that shows light past SDR white (EDR on macOS and iOS),
-    /// with the GPU renderer, PQ and HLG pictures are tone mapped to what
-    /// the display shows rather than to SDR white, and everything else is
-    /// drawn as it is on an SDR display. See [`WindowAttributes::hdr`] and
-    /// `docs/video.md`, *HDR output*.
+    /// on a display that shows light past SDR white (EDR on macOS and iOS,
+    /// HDR on Windows), with the GPU renderer, PQ and HLG pictures are tone
+    /// mapped to what the display shows rather than to SDR white, and
+    /// everything else is drawn as it is on an SDR display. See
+    /// [`WindowAttributes::hdr`] and `docs/video.md`, *HDR output*.
     ///
     /// ```
     /// use stipple::prelude::*;

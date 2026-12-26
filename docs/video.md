@@ -902,23 +902,16 @@ Not yet:
   Macs decode the clips in their tests at 8 bits), and none of it has been
   seen on a real HDR stream yet (the tests are made-up pictures and a
   64×48 clip).
-- **HDR output beyond Apple's EDR, and seen.** [HDR output](#hdr-output)
-  is Metal's only (macOS, and iOS 16 and later), and it hasn't been seen
-  on an EDR display: CI's Macs have none, so the tests hold the tone curve
-  at a headroom, the option's way to the renderer, and an extended frame's
-  layer and the values in it. Elsewhere a window that asks gets SDR frames,
-  as before: its backend reports an SDR display (`Window::headroom`), and
-  every executor's YUV shader already takes a headroom (1 there).
-  Direct3D 11 would need an `R16G16B16A16_FLOAT` swap chain in scRGB
-  (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`, through
-  `IDXGISwapChain3::SetColorSpace1`) when the window's output is in HDR
-  mode (`IDXGIOutput6::GetDesc1` saying
-  `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), the frame drawn into an
-  `RGBA16Float` target as on Metal and decoded into the swap chain's
-  linear light at the end (times the SDR white level over scRGB's 80
-  cd/m², `DISPLAYCONFIG_SDR_WHITE_LEVEL`, since scRGB is linear where the
-  frame blends encoded values), the headroom being the output's
-  `MaxLuminance` over that SDR white level. Android
+- **HDR output beyond Apple's EDR and Windows, and seen.**
+  [HDR output](#hdr-output) is Metal's (macOS, and iOS 16 and later) and
+  Direct3D 11's (Windows), and it hasn't been seen on an HDR display:
+  CI's Macs and Windows runners have none, so the tests hold the tone
+  curve at a headroom, the option's way to the renderer, an extended Metal
+  frame's layer and the values in it, a Direct3D 11 frame decoded into
+  scRGB on WARP off screen, and the headroom worked out from made-up DXGI
+  output descriptions. Elsewhere a window that asks gets SDR frames, as
+  before: its backend reports an SDR display (`Window::headroom`), and
+  every executor's YUV shader already takes a headroom (1 there). Android
   (`Window.setColorMode(COLOR_MODE_HDR)` and a half-float or 10-bit
   surface), Wayland (the color-management protocol) and the web (CSS's
   `dynamic-range: high`, WebGPU's `toneMapping: { mode: "extended" }` on
@@ -1228,8 +1221,9 @@ let app = App::new((), |_: &(), cx: &mut Cx<()>| label(cx, "Hello"))
 
 On a display that shows light past SDR white (Apple's extended dynamic
 range, EDR: a MacBook Pro's or an iPhone's XDR display, an HDR monitor on
-a Mac) and with the GPU renderer (Metal), the window's frames then go to
-an extended-range target, and a PQ or HLG picture is tone mapped to the
+a Mac; on Windows, a display with HDR turned on) and with the GPU
+renderer (Metal, Direct3D 11), the window's frames then go to an
+extended-range target, and a PQ or HLG picture is tone mapped to the
 display's headroom, how many times SDR white it shows now, rather than to
 SDR white: step 2 takes the stream's peak to `headroom × SDR white` (in
 PQ, as for SDR white), step 4 clips there, and step 5 carries the sRGB
@@ -1255,6 +1249,22 @@ at the end of the frame, or blending moved to linear light, which changes
 how the UI's translucent colors come out.) The frame is copied into the
 drawable as an SDR frame is.
 
+On Direct3D 11 (Windows 10 and later), the window's swap chain is then
+`R16G16B16A16_FLOAT` in scRGB (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`):
+linear light in BT.709's primaries, 1 being 80 cd/m², which is what
+Windows composes HDR in. The frame is drawn as on Metal, into a
+half-float target the swap chain keeps (and half-float layers), holding
+the same encoded sRGB values; a last pass decodes it into the swap
+chain's buffer, the sRGB curve carried on past 1, times the display's
+SDR white level (`DISPLAYCONFIG_SDR_WHITE_LEVEL`, set by Settings' *SDR
+content brightness*) over 80 cd/m². So the UI shows at the brightness the
+user gave SDR content, as an SDR window's does on that display, and a
+picture's highlights at up to the headroom times that. An SDR frame (the
+window went to a display without HDR) puts the swap chain back to
+`B8G8R8A8_UNORM` in sRGB; should the swap chain refuse half floats or
+scRGB, the window is drawn SDR from then on
+([gpu.md](gpu.md#hdr-output-in-scrgb)).
+
 The headroom is the window's screen's: on macOS `NSScreen`'s
 `maximumPotentialExtendedDynamicRangeColorComponentValue` (whether it can
 show more than SDR white at all) and
@@ -1271,9 +1281,24 @@ when it moves to another screen and when the screens' parameters change
 the screen's brightness redraws it. Without the option nothing is read or
 observed, and every frame is drawn as it always was.
 
+On Windows the headroom is the window's monitor's DXGI output's: in HDR
+mode (`IDXGIOutput6::GetDesc1` saying it sends
+`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), the display's peak
+(`MaxLuminance`, as the display says it) over the SDR white level (80
+cd/m² where that can't be read, before Windows 10 1709), what it shows
+both at most and now (Windows doesn't move it with the brightness); SDR
+outside HDR mode, or where the peak isn't past SDR white. At an SDR white
+of 200 cd/m², a 1000 cd/m² display has a headroom of 5. What a monitor
+shows is read once, and again when the displays change (`WM_DISPLAYCHANGE`,
+HDR turned on or off among them; `WM_SETTINGCHANGE`; or the DXGI factory
+it was read through no longer current, `IDXGIFactory1::IsCurrent`, asked
+before each frame); the window redraws then, and when it moves to another
+monitor (`WM_WINDOWPOSCHANGED`, `WM_DPICHANGED`).
+
 The option changes nothing on an SDR display, on the CPU renderer
 (`Renderer::Software`, or `Renderer::Auto` drawing on the CPU), on iOS
-before 16 (the layer can't want EDR there: it shows within SDR white), or
+before 16 (the layer can't want EDR there: it shows within SDR white), on
+Windows before 10 1703 (no `IDXGIOutput6`: every display reads as SDR), or
 on the other platforms yet (*HDR output beyond Apple's EDR* under
 [What plays where](#what-plays-where)'s *Not yet*).
 

@@ -286,7 +286,7 @@ What the GPU still holds is per backend:
 | Metal | the executor's frame target, copied whole into each drawable (a `CAMetalLayer`'s drawables don't keep their contents, and it has no partial present) | whole |
 | Vulkan | the executor's frame target, copied whole into the acquired image | with `VK_KHR_incremental_present` where the driver has it: the changed rectangle |
 | GLES on EGL | the executor's frame target, drawn whole into the window surface | with `eglSwapBuffersWithDamageKHR`/`EXT` where EGL has it: the changed rectangle |
-| Direct3D 11 | the swap chain's own buffers (flip-sequential keeps them): buffer 0 holds the frame before last, so the change of the last two frames is redrawn | `IDXGISwapChain1::Present1` with the redrawn rectangle as the dirty rectangle |
+| Direct3D 11 | the swap chain's own buffers (flip-sequential keeps them): buffer 0 holds the frame before last, so the change of the last two frames is redrawn; in [scRGB](#hdr-output-in-scrgb), a half-float target the swap chain keeps holds the last frame, redrawn where it changed, and the buffer is decoded again where the last two frames changed | `IDXGISwapChain1::Present1` with the redrawn (or decoded) rectangle as the dirty rectangle |
 | WebGPU | a texture of the renderer's own (the canvas's is new each frame), copied into the canvas's | whole |
 | WebGL2 | the canvas's drawing buffer, `preserveDrawingBuffer: true` | whole |
 
@@ -866,15 +866,40 @@ failed `Map`, `GetDeviceRemovedReason`), or any call that fails mid-frame, is
 a lost device: that frame is drawn on the CPU and the renderer is set up
 again, once, as on Metal.
 
-There is no [HDR output](#hdr-output) yet: a window that asks for it gets
-SDR frames, the Windows backend reporting an SDR display. The YUV shader
-already takes the headroom (`u5.x`); what is missing is the output side,
-an `R16G16B16A16_FLOAT` swap chain in scRGB (linear, where the frame
-blends encoded sRGB values, so the frame would be drawn into an
-`RGBA16Float` target as on Metal and decoded into the swap chain at the
-end, scaled by the display's SDR white level), and the headroom from the
-window's `IDXGIOutput6` (video.md's *Not yet*, under
-[What plays where](video.md#what-plays-where), has the details).
+### HDR output in scRGB
+
+A window that asked for HDR output (`App::hdr`, `WindowAttributes::hdr`),
+on an output in HDR mode whose display shows more than SDR white, has its
+frames shown in scRGB: its swap chain's buffers become
+`R16G16B16A16_FLOAT` (`ResizeBuffers` with the new format; flip-model
+swap chains, which every window's is, take half floats) in
+`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` (`IDXGISwapChain3::SetColorSpace1`,
+where `CheckColorSpaceSupport` says it presents it): linear light in
+BT.709's primaries, 1 being 80 cd/m². The frame isn't drawn straight into
+them, as the renderer blends encoded sRGB values: it is drawn into a
+`R16G16B16A16_FLOAT` target the swap chain keeps, and into layers of that
+format, holding the same encoded values an SDR frame's targets hold
+(Metal's extended frame, [HDR output](#hdr-output)), the YUV shader
+tone mapping a PQ or HLG picture to the display's headroom (`u5.x`) and
+writing its highlights past 1. A last pass (`scrgb_ps`, a quad over what
+changed) then decodes that target into the buffer: unpremultiplied, the
+sRGB curve carried on past 1, times SDR white in scRGB (the display's
+`DISPLAYCONFIG_SDR_WHITE_LEVEL`, thousandths of 80 cd/m², which Settings'
+*SDR content brightness* sets), premultiplied again. The UI's white thus
+lands where Windows puts an SDR window's white, and a picture's peak at
+the headroom times that.
+
+Partial redraws keep working: the kept target holds the window's last
+frame, so it redraws only what changed since; the buffer, two frames old
+as an SDR one is, is decoded again where either of the last two frames
+changed (all of it when the SDR white level moved), and `Present1` says
+only that. The headroom (`plan.output`) and the SDR white come from the
+window's monitor through the backend ([video.md](video.md#hdr-output)).
+An SDR frame to the window (its monitor left HDR mode, it moved to one
+without) puts the buffers back to `B8G8R8A8_UNORM` in sRGB and drops the
+kept target. The decoding shader is compiled the first time a window
+wants it; should it not compile, or the swap chain refuse half floats or
+scRGB, such windows are drawn SDR from then on, as on Metal.
 
 ## The web
 
@@ -1644,10 +1669,13 @@ Today:
 - On iOS the Metal executor runs the corpus in the simulator (locally and
   in CI's required `gpu-ios-sim`), but presenting to a window's Metal
   layer is compile-checked only, and nothing has run on an iPhone.
-- [HDR output](#hdr-output) is Metal's only, and hasn't been seen on an
-  EDR display: a test presents an extended-range frame to an off-screen
-  layer and reads its half floats back. Direct3D 11, Vulkan, GLES and the
-  web draw a window that asks for it in SDR.
+- [HDR output](#hdr-output) is Metal's and Direct3D 11's, and hasn't
+  been seen on an HDR display: a test presents an extended-range frame to
+  an off-screen Metal layer and reads its half floats back, and one on
+  WARP draws an scRGB frame off screen and reads back what the decode
+  wrote; Direct3D 11's switch of a window's swap chain to half floats in
+  scRGB has run nowhere. Vulkan, GLES and the web draw a window that asks
+  for it in SDR.
 - Only frames presented to a window are redrawn in part; a frame that is
   read back (`render_once`, the native benchmark's GPU runs, a Wayland
   window that can't take `dma-buf`s) is

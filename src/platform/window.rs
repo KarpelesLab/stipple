@@ -377,14 +377,15 @@ pub struct WindowAttributes {
     /// `transparent`.
     pub blur: bool,
     /// Show HDR video as HDR where the display can: while the window's
-    /// display shows light past SDR white (EDR on macOS and iOS), its GPU
-    /// frames go to an extended-range target and PQ and HLG pictures
-    /// ([`YuvTransfer`](crate::render::external::YuvTransfer)) are tone
-    /// mapped to the display's headroom rather than to SDR white. The rest
-    /// of the frame, SDR pictures and everything the app draws, shows as it
-    /// does on an SDR display. `false` by default. It takes the GPU
-    /// renderer on macOS or iOS (Metal) and changes nothing elsewhere, on an
-    /// SDR display, or on the CPU; see `docs/video.md`, *HDR output*.
+    /// display shows light past SDR white (EDR on macOS and iOS, HDR on
+    /// Windows), its GPU frames go to an extended-range target and PQ and
+    /// HLG pictures ([`YuvTransfer`](crate::render::external::YuvTransfer))
+    /// are tone mapped to the display's headroom rather than to SDR white.
+    /// The rest of the frame, SDR pictures and everything the app draws,
+    /// shows as it does on an SDR display. `false` by default. It takes the
+    /// GPU renderer on macOS or iOS (Metal) or Windows (Direct3D 11) and
+    /// changes nothing elsewhere, on an SDR display, or on the CPU; see
+    /// `docs/video.md`, *HDR output*.
     pub hdr: bool,
     /// Bring the window back where the user left it, under this key (see
     /// [`App::remember_window`](crate::App::remember_window)): the App

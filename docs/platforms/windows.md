@@ -200,8 +200,13 @@ step is required. See [pointer-events.md](../pointer-events.md#testing) and
 
 - Ctrl and Windows-key shortcuts are recognised on letters and digits only, so
   punctuation shortcuts such as Ctrl+= don't reach the app yet.
-- HDR output (`App::hdr(true)`) isn't done: a window that asks for it is
-  drawn in SDR, an HDR stream tone mapped to SDR white, even with Windows'
-  HDR on. Direct3D 11's swap chain would have to be a half-float scRGB one
-  (see [gpu.md](../gpu.md#direct3d-11) and
-  [video.md](../video.md#hdr-output)).
+- HDR output (`App::hdr(true)`, with Direct3D 11) hasn't been seen on an
+  HDR display: CI's runners have none. The tests hold the decode into
+  scRGB on WARP (off screen: the app's white at the SDR white level, a PQ
+  picture's peak at the headroom times it), and the headroom and the
+  swap chain's format worked out from made-up output descriptions; a
+  window's swap chain switching to half floats, `IDXGIOutput6` and the
+  SDR white level have run nowhere, and whether moving *SDR content
+  brightness* tells a window (`WM_DISPLAYCHANGE` or `WM_SETTINGCHANGE`)
+  hasn't been seen. See [gpu.md](../gpu.md#hdr-output-in-scrgb) and
+  [video.md](../video.md#hdr-output).

@@ -1162,13 +1162,15 @@ abstraction is frozen at the end of Phase 2.
   views, else P010 `YuvImage`s; `MediaCodec`'s copied from its buffers,
   an SDR stream's `YCBCR_P010` hardware buffers while GLES or Vulkan
   import them), compile-checked only (no 10-bit decoder on CI). HDR output
-  on Apple's EDR (`App::hdr`): a window that asks draws with Metal into an
-  `RGBA16Float`, extended sRGB layer wanting EDR, a PQ or HLG picture tone
-  mapped to the screen's headroom (`NSScreen`'s, iOS 16's `UIScreen`'s) and
-  the rest as in SDR ([`docs/video.md`](docs/video.md#hdr-output)), not seen
-  on an EDR display yet. Not done: Dolby Vision's and HDR10+'s dynamic
-  metadata, HDR output elsewhere (Direct3D 11's scRGB swap chain, Android,
-  Wayland, the web).*
+  on Apple's EDR and Windows' HDR (`App::hdr`): a window that asks draws
+  with Metal into an `RGBA16Float`, extended sRGB layer wanting EDR, or
+  with Direct3D 11 into a half-float scRGB swap chain (the frame decoded
+  into it at the SDR white level), a PQ or HLG picture tone mapped to the
+  display's headroom (`NSScreen`'s, iOS 16's `UIScreen`'s, the DXGI
+  output's peak over its SDR white level) and the rest as in SDR
+  ([`docs/video.md`](docs/video.md#hdr-output)), not seen on an HDR display
+  yet. Not done: Dolby Vision's and HDR10+'s dynamic metadata, HDR output
+  elsewhere (Android, Wayland, the web).*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and
