@@ -1,11 +1,15 @@
 //! H.264, HEVC, AV1 and VP9 through VideoToolbox (macOS, iOS), the media
 //! engine's hardware decoder: a `VTDecompressionSession` asked for NV12
 //! (`420v`) `CVPixelBuffer`s backed by an `IOSurface` and Metal-compatible,
-//! each decoded buffer handed over as an [`ExternalImage`] of its surface
+//! or for a stream of more than 8 bits (HDR10, HLG, Main 10) their 10-bit
+//! form (`x420`, or `xf20` for a full-range stream: P010's layout), each
+//! decoded buffer handed over as an [`ExternalImage`] of its surface
 //! (retained until the image goes, so the session's pool doesn't reuse it
-//! while it's drawn). Metal binds the surface's planes as textures and
-//! converts them in its shader: no pixel is copied from the decoder to the
-//! screen. The software renderer locks the surface and converts it.
+//! while it's drawn). Metal binds the surface's planes as textures (16-bit
+//! ones for `x420`) and converts them in its shader, an HDR picture tone
+//! mapped from its 10-bit samples: no pixel is copied from the decoder to
+//! the screen. The software renderer locks the surface and converts it, at
+//! 10 bits too.
 //!
 //! H.264 and HEVC take their parameter sets from the `avcC`/`hvcC` record;
 //! AV1 and VP9 their `av1C`/`vpcC` record, as the format description's
@@ -105,6 +109,10 @@ unsafe extern "C" {
 
 /// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`.
 const FORMAT_420V: i32 = i32::from_be_bytes(*b"420v");
+/// `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` and `FullRange`:
+/// NV12's layout at 10 bits, each sample in a 16-bit word's high bits.
+const FORMAT_X420: i32 = i32::from_be_bytes(*b"x420");
+const FORMAT_XF20: i32 = i32::from_be_bytes(*b"xf20");
 const CF_NUMBER_SINT32: isize = 3;
 /// `kCFStringEncodingUTF8`.
 const UTF8: u32 = 0x0800_0100;
@@ -399,14 +407,24 @@ impl VtDecoder {
         let output: Box<Mutex<Output>> = Box::default();
         let null = std::ptr::null_mut();
         let session = unsafe {
-            let attrs = destination_attributes(lib);
             let record = CallbackRecord {
                 callback: on_output,
                 refcon: &*output as *const Mutex<Output> as Ref,
             };
-            let mut session: Ref = null;
-            let st = (lib.session_create)(null, format, null, attrs, &record, &mut session);
-            CFRelease(attrs);
+            let create = |pixels: i32| {
+                let attrs = destination_attributes(lib, pixels);
+                let mut session: Ref = null;
+                let st = (lib.session_create)(null, format, null, attrs, &record, &mut session);
+                CFRelease(attrs);
+                (st, session)
+            };
+            // A stream of more than 8 bits at 10; where the decoder won't
+            // give that, at 8 as any other.
+            let pixels = output_format(params);
+            let (mut st, mut session) = create(pixels);
+            if pixels != FORMAT_420V && (st != 0 || session.is_null()) {
+                (st, session) = create(FORMAT_420V);
+            }
             if st != 0 || session.is_null() {
                 CFRelease(format);
                 // -12906 kVTCouldNotFindVideoDecoderErr, -12911
@@ -509,12 +527,27 @@ unsafe fn parameter_set_format(
     Ok(format)
 }
 
-/// The session's output: NV12 in the video range, in an `IOSurface`
-/// Metal can bind.
-unsafe fn destination_attributes(lib: &Lib) -> Ref {
+/// The pixel format the session is asked for: for a stream of more than 8
+/// bits (what its pixel format or its configuration record says,
+/// [`records::bit_depth`]) the 10-bit biplanar one, `x420` (`xf20` where
+/// the stream says it's full range), so an HDR stream is drawn from its 10
+/// bits; else NV12 in the video range (`420v`), as it always was.
+fn output_format(params: &CodecParameters) -> i32 {
+    if records::bit_depth(params) <= 8 {
+        FORMAT_420V
+    } else if params.color_signal.range == oxideav_core::ColorRange::Full {
+        FORMAT_XF20
+    } else {
+        FORMAT_X420
+    }
+}
+
+/// The session's output: `pixels` (a Core Video pixel format: NV12 or its
+/// 10-bit form), in an `IOSurface` Metal can bind.
+unsafe fn destination_attributes(lib: &Lib, pixels: i32) -> Ref {
     unsafe {
         let null = std::ptr::null();
-        let format = CFNumberCreate(null, CF_NUMBER_SINT32, &FORMAT_420V as *const i32 as _);
+        let format = CFNumberCreate(null, CF_NUMBER_SINT32, &pixels as *const i32 as _);
         let empty = CFDictionaryCreate(
             null,
             std::ptr::null(),
@@ -603,10 +636,21 @@ unsafe extern "C" fn on_output(
             2
         };
         let (transfer, primaries) = super::nv12::transfer_and_primaries(transfer, primaries);
+        // The range is the pixel format's (`420v` and `x420` the video
+        // range, `xf20` the full one).
+        let full = image.yuv_color_space().full_range();
         let image = if is(lib.matrix_key, lib.matrix_709) {
-            image.color_space(YuvColorSpace::Bt709Limited)
+            image.color_space(if full {
+                YuvColorSpace::Bt709Full
+            } else {
+                YuvColorSpace::Bt709Limited
+            })
         } else if is(lib.matrix_key, lib.matrix_2020) {
-            image.color_space(YuvColorSpace::Bt2020Limited)
+            image.color_space(if full {
+                YuvColorSpace::Bt2020Full
+            } else {
+                YuvColorSpace::Bt2020Limited
+            })
         } else {
             image
         };
@@ -753,6 +797,61 @@ impl Drop for VtDecoder {
                 CFRelease(self.session);
                 CFRelease(self.format);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxideav_core::{CodecId, ColorRange, PixelFormat};
+
+    /// A stream of more than 8 bits is asked for at 10 (`x420`, or `xf20`
+    /// where it says it's full range); an 8-bit one, or one that says
+    /// nothing, as NV12 in the video range.
+    #[test]
+    fn a_ten_bit_stream_is_asked_for_at_ten_bits() {
+        let params = |codec: &str, extradata: Vec<u8>, format, range| {
+            let mut p = CodecParameters::video(CodecId::new(codec));
+            p.extradata = extradata;
+            p.pixel_format = format;
+            p.color_signal.range = range;
+            p
+        };
+        let code = |c: i32| String::from_utf8_lossy(&c.to_be_bytes()).into_owned();
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[17] = 0xF8 | 2;
+        let limited = ColorRange::Limited;
+        for (p, want) in [
+            (params("hevc", hvcc.clone(), None, limited), "x420"),
+            (params("hevc", hvcc, None, ColorRange::Full), "xf20"),
+            (params("av1", vec![0x81, 0, 0x40, 0], None, limited), "x420"),
+            (
+                params("vp9", vec![], Some(PixelFormat::Yuv420P10Le), limited),
+                "x420",
+            ),
+            (
+                params("hevc", vec![], Some(PixelFormat::Yuv420P12Le), limited),
+                "x420",
+            ),
+            (
+                params("h264", vec![], Some(PixelFormat::Yuv420P), limited),
+                "420v",
+            ),
+            (
+                params("av1", vec![0x81, 0, 0x0c, 0], None, ColorRange::Full),
+                "420v",
+            ),
+            (params("hevc", vec![], None, limited), "420v"),
+        ] {
+            assert_eq!(
+                code(output_format(&p)),
+                want,
+                "{} {:?}",
+                p.codec_id.as_str(),
+                p.pixel_format
+            );
         }
     }
 }

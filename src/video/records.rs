@@ -149,6 +149,72 @@ pub(super) fn vpcc(params: &CodecParameters) -> Vec<u8> {
     ]
 }
 
+/// The bits a sample of a stream's luma has (8, 10 or 12), as far as what
+/// the container gives says: its pixel format where the demuxer says it,
+/// else its configuration record (`hvcC`'s `bitDepthLumaMinus8`, `av1C`'s
+/// `high_bitdepth` and `twelve_bit`, `vpcC`'s bit depth, an `avcC`'s High
+/// profile extension); 8 where nothing says otherwise.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", test)),
+    allow(dead_code)
+)]
+pub(super) fn bit_depth(params: &CodecParameters) -> u8 {
+    use PixelFormat as F;
+    match params.pixel_format {
+        Some(
+            F::Yuv420P10Le
+            | F::Yuv422P10Le
+            | F::Yuv444P10Le
+            | F::Yuv440P10Le
+            | F::Gray10Le
+            | F::Gbrp10Le,
+        ) => return 10,
+        Some(
+            F::Yuv420P12Le
+            | F::Yuv422P12Le
+            | F::Yuv444P12Le
+            | F::Yuv440P12Le
+            | F::Gray12Le
+            | F::Gbrp12Le,
+        ) => return 12,
+        Some(_) => return 8,
+        None => {}
+    }
+    let x = &params.extradata;
+    let depth = match params.codec_id.as_str() {
+        // configurationVersion 1, then 16 bytes before the luma's depth.
+        "hevc" | "h265" if x.len() >= 23 && x[0] == 1 => Some((x[17] & 7) + 8),
+        "av1" => av1c(x).map(|r| match (r[2] & 0x40 != 0, r[2] & 0x20 != 0) {
+            (true, true) => 12,
+            (true, false) => 10,
+            _ => 8,
+        }),
+        "vp9" => vpcc(params).get(6).map(|b| b >> 4),
+        "h264" => avcc_depth(x),
+        _ => None,
+    };
+    depth.filter(|d| matches!(d, 8..=12)).unwrap_or(8)
+}
+
+/// The luma's depth an `avcC` record's High profile extension says (after
+/// its parameter sets: the chroma format, then `bit_depth_luma_minus8`).
+fn avcc_depth(r: &[u8]) -> Option<u8> {
+    if r.first() != Some(&1) || !matches!(r.get(1)?, 100 | 110 | 122 | 144) {
+        return None;
+    }
+    let mut at = 5;
+    // The SPSs (a count in five bits), then the PPSs (in eight).
+    for mask in [0x1F, 0xFF] {
+        let n = r.get(at)? & mask;
+        at += 1;
+        for _ in 0..n {
+            let len = usize::from(u16::from_be_bytes([*r.get(at)?, *r.get(at + 1)?]));
+            at += 2 + len;
+        }
+    }
+    Some((r.get(at + 1)? & 7) + 8)
+}
+
 /// The lowest VP9 level (as `vpcC` writes it: 10 for 1, 41 for 4.1) whose
 /// pictures are `samples` luma samples or more, at its higher rate.
 fn vp9_level(samples: u64) -> u8 {
@@ -183,6 +249,44 @@ mod tests {
         // Bare OBUs are no record, and are the OBUs.
         assert_eq!(av1c(&[0x0a, 0x0b]), None);
         assert_eq!(av1_config_obus(&[0x0a, 0x0b]), &[0x0a, 0x0b]);
+    }
+
+    /// A stream's depth: its pixel format, else its record's; 8 where
+    /// neither says.
+    #[test]
+    fn a_streams_bit_depth_comes_from_its_format_or_its_record() {
+        let with = |codec: &str, extradata: Vec<u8>, format: Option<PixelFormat>| {
+            let mut p = CodecParameters::video(CodecId::new(codec));
+            p.extradata = extradata;
+            p.pixel_format = format;
+            bit_depth(&p)
+        };
+        assert_eq!(with("hevc", vec![], Some(PixelFormat::Yuv420P10Le)), 10);
+        assert_eq!(with("hevc", vec![], Some(PixelFormat::Yuv444P12Le)), 12);
+        assert_eq!(with("hevc", vec![], Some(PixelFormat::Yuv420P)), 8);
+        assert_eq!(with("hevc", vec![], None), 8, "nothing says: 8");
+        // hvcC: Main 10's bitDepthLumaMinus8 of 2 (its reserved bits set).
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[17] = 0xF8 | 2;
+        assert_eq!(with("hevc", hvcc.clone(), None), 10);
+        hvcc[17] = 0xF8;
+        assert_eq!(with("h265", hvcc, None), 8);
+        // av1C: high_bitdepth, and twelve_bit.
+        assert_eq!(with("av1", vec![0x81, 0x00, 0x40, 0x00], None), 10);
+        assert_eq!(with("av1", vec![0x81, 0x00, 0x60, 0x00], None), 12);
+        assert_eq!(with("av1", vec![0x81, 0x00, 0x0c, 0x00], None), 8);
+        // vpcC: profile 2, 10 bits.
+        let vpcc_record = vec![1, 0, 0, 0, 2, 31, 0xA0, 9, 16, 9, 0, 0];
+        assert_eq!(with("vp9", vpcc_record, None), 10);
+        // avcC, High 10: one SPS and one PPS, then the chroma format and
+        // bit_depth_luma_minus8 2.
+        let avcc = vec![
+            1, 110, 0, 30, 0xFF, 0xE1, 0, 2, 0x67, 0x6E, 1, 0, 1, 0x68, 0xFD, 0xFA, 0xF8,
+        ];
+        assert_eq!(with("h264", avcc, None), 10);
+        let main = vec![1, 77, 0, 30, 0xFF, 0xE1, 0, 2, 0x67, 0x4D, 1, 0, 1, 0x68];
+        assert_eq!(with("h264", main, None), 8);
     }
 
     #[test]
