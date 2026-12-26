@@ -2193,14 +2193,6 @@ pub(crate) fn drop_at(node: &LayoutNode, point: Point) -> Option<(DropId, Rect)>
     }
 }
 
-/// Find the node carrying drop target `id`, if present.
-pub(crate) fn find_drop(node: &LayoutNode, id: DropId) -> Option<&LayoutNode> {
-    if node.drop == Some(id) {
-        return Some(node);
-    }
-    node.children.iter().find_map(|c| find_drop(c, id))
-}
-
 /// Find the [`DragSourceId`] of the top-most drag source containing `point`.
 pub(crate) fn drag_source_at(node: &LayoutNode, point: Point) -> Option<DragSourceId> {
     // A transformed node is hit where it's drawn: read the point in its

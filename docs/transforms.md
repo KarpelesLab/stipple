@@ -88,8 +88,10 @@ transform and an opacity, which the rasterizer composites through an offscreen
 image when the opacity is below 1. Layers record `DrawCmd::PushLayer` /
 `PopLayer` for other backends.
 
-The hover highlight, focus ring and caret, and the drop-target highlight are
-drawn through the transforms (and opacity) of the element they belong to.
+The hover and press highlight, focus ring and caret, the drop-target
+highlight and the input method's composition underline are drawn through the
+transforms (and opacity) of the element they belong to, and inside the clips
+of the elements around it, as the element itself is.
 
 Damage follows the transform: a change inside a transformed element repaints
 the box around where it's drawn, and a change of transform or opacity
@@ -99,8 +101,8 @@ repaints the subtree where it was and where it is now.
 
 - Embedded-content viewports: the placeholder transforms, but registered
   content is blitted unscaled and unrotated at the moved top-left corner.
-- The input method's composition underline (preedit) and the caret position
-  reported to the input method don't follow a transform yet.
+- The caret position reported to the input method doesn't follow a
+  transform yet.
 - Transforms are static per build: animate them by building with new values
   each frame (see [animation.md](animation.md)); implicit transitions are
   their own roadmap item.

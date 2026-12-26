@@ -14,7 +14,7 @@
 
 use crate::core::element::{Align, BoxStyle, Element, ElementKind};
 use crate::core::runtime::{
-    ActionId, FocusId, LayoutNode, MemoMark, NodeContent, ScrollId, first_text, node_to_window,
+    ActionId, FocusId, LayoutNode, MemoMark, NodeContent, ScrollId, first_text,
 };
 use crate::geometry::{Affine, PhysicalSize, Point, Rect, Size, Vec2};
 use crate::layout::{
@@ -1292,23 +1292,16 @@ pub(crate) fn paint_focus_look(
     caret: Color,
     selection: Color,
 ) {
-    let Some((node, to_window, opacity)) = node_to_window(tree, &|n| n.focus == Some(focused))
-    else {
+    // Drawn where the node is drawn: transformed, translucent and cut by
+    // the clips around it as it is. (A live OS control draws its own focus,
+    // caret and selection: it isn't found.)
+    let Some(at) = crate::core::highlight::Drawn::find(tree, &|n| n.focus == Some(focused)) else {
         return;
     };
-    // A live OS control draws its own focus, caret and selection.
-    if node.native_live.is_some() {
-        return;
-    }
-    // Drawn where the node is drawn, if it's transformed or translucent.
-    let layer = !to_window.is_identity() || opacity < 1.0;
-    if layer {
-        scene.push_layer(to_window, opacity);
-    }
-    paint_focus_node(node, scene, font, (ring, look, visible), caret, selection);
-    if layer {
-        scene.pop_layer();
-    }
+    let node = at.node();
+    at.over(scene, |scene| {
+        paint_focus_node(node, scene, font, (ring, look, visible), caret, selection);
+    });
 }
 
 /// [`paint_focus`] for the focused `node`, in its layout coordinates.
@@ -1539,35 +1532,33 @@ fn text_leaves<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
 
 /// Overlay a `highlight` (typically translucent) on the hovered tappable
 /// element, matching its corner radius. No-op if `hovered` isn't in the tree.
+/// It is drawn where the element is drawn: transformed and translucent as
+/// it is, and cut by the clips around it (a row scrolled partly out of its
+/// list lights only where it shows, not the header above).
 pub(crate) fn paint_hover(
     tree: &LayoutNode,
     hovered: ActionId,
     scene: &mut Scene,
     highlight: Color,
 ) {
-    if let Some((node, to_window, opacity)) = node_to_window(tree, &|n| n.action == Some(hovered)) {
-        // A labeled control lights up its box, not its label.
-        let node = indicator_of(node).unwrap_or(node);
-        // An OS-drawn control shows hover itself (see `mark_native_states`),
-        // and a skinned one with its frames: a rectangle over a shaped frame
-        // would show its corners.
-        if node.native.is_some() || node.background.is_some() || opacity <= 0.0 {
-            return;
-        }
-        // Drawn where the node is drawn, if it's transformed or translucent.
-        let layer = !to_window.is_identity() || opacity < 1.0;
-        if layer {
-            scene.push_layer(to_window, opacity);
-        }
+    let Some(at) = crate::core::highlight::Drawn::find(tree, &|n| n.action == Some(hovered)) else {
+        return;
+    };
+    // A labeled control lights up its box, not its label.
+    let node = indicator_of(at.node()).unwrap_or(at.node());
+    // An OS-drawn control shows hover itself (see `mark_native_states`),
+    // and a skinned one with its frames: a rectangle over a shaped frame
+    // would show its corners.
+    if node.native.is_some() || node.background.is_some() {
+        return;
+    }
+    at.over(scene, |scene| {
         if node.decoration.radius > 0.0 {
             scene.fill_round_rect(node.bounds, node.decoration.radius, highlight);
         } else {
             scene.fill_rect(node.bounds, highlight);
         }
-        if layer {
-            scene.pop_layer();
-        }
-    }
+    });
 }
 
 /// The [indicator](crate::core::Element) of labeled control `node` (its

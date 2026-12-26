@@ -35,7 +35,9 @@ the one the drag is over. A target the app doesn't style itself gets a
 highlight (the theme's hover overlay and a focus-colored border) while an
 acceptable drag is over it. It fades in when the drag enters and out when it
 leaves or drops, with the target's drag-over `level` (below), and switches
-at once under reduced motion.
+at once under reduced motion. It is drawn where the target is, cut by the
+clips around it: a target scrolled partly out of its list is lit only where
+it shows.
 
 ## Animating a drop zone
 

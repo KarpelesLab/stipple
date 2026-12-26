@@ -5,11 +5,19 @@
 //! toward its target with a [`Tween`], keyed by [`ActionId`], and reports when
 //! everything has settled so the app stops asking for frames. Under reduced
 //! motion the highlights switch without fading.
+//!
+//! The highlight, like everything else the app draws over an element in a
+//! pass of its own after the tree (the focus ring and caret, a drop target's
+//! highlight, the composition underline), is drawn [`Drawn::over`] the
+//! element: where and as the element itself is drawn, cut by the clips
+//! around it.
 
 use std::time::Duration;
 
 use crate::anim::{Easing, Tween};
-use crate::core::runtime::ActionId;
+use crate::core::runtime::{ActionId, LayoutNode};
+use crate::geometry::Affine;
+use crate::render::Scene;
 
 /// How long the hover highlight takes to fade in or out.
 pub const HOVER_FADE: Duration = Duration::from_millis(120);
@@ -169,6 +177,85 @@ impl Highlights {
     }
 }
 
+/// Where an element is drawn: the nodes of a laid-out tree from its root
+/// down to the element, whose layers it is painted in and whose clips cut it.
+pub(crate) struct Drawn<'a> {
+    path: Vec<&'a LayoutNode>,
+}
+
+impl<'a> Drawn<'a> {
+    /// The first node of `tree` that `is` picks (depth first, as
+    /// [`node_to_window`](crate::core::node_to_window) looks), if it is
+    /// painted: not fully transparent, nor in a live OS control (which
+    /// shows itself), and nothing around it either.
+    pub(crate) fn find(tree: &'a LayoutNode, is: &dyn Fn(&LayoutNode) -> bool) -> Option<Self> {
+        fn walk<'a>(
+            node: &'a LayoutNode,
+            is: &dyn Fn(&LayoutNode) -> bool,
+            path: &mut Vec<&'a LayoutNode>,
+        ) -> bool {
+            path.push(node);
+            if is(node) || node.children.iter().any(|c| walk(c, is, path)) {
+                return true;
+            }
+            path.pop();
+            false
+        }
+        let mut path = Vec::new();
+        let painted = walk(tree, is, &mut path)
+            && path
+                .iter()
+                .all(|n| n.opacity > 0.0 && n.native_live.is_none());
+        painted.then_some(Self { path })
+    }
+
+    /// The element.
+    pub(crate) fn node(&self) -> &'a LayoutNode {
+        self.path[self.path.len() - 1]
+    }
+
+    /// Draw over the element with `draw`, in its layout coordinates, as
+    /// [`paint`](crate::core::paint) draws the element itself: through the
+    /// layers of the nodes around it and its own (their transforms and
+    /// group opacity), and inside the clips of the nodes around it. So an
+    /// element scrolled partly out of its list is lit only where it shows,
+    /// and its highlight never covers the header above the list.
+    pub(crate) fn over(&self, scene: &mut Scene, draw: impl FnOnce(&mut Scene)) {
+        // What was opened, to close in turn: `true` for a layer.
+        let mut opened = Vec::with_capacity(self.path.len());
+        let (node, around) = self.path.split_last().expect("a path to the node");
+        for n in around {
+            opened.extend(layer(n, scene));
+            // A clipping node cuts what is inside it, as it cuts its
+            // children when the tree is painted (`render::paint_node`).
+            if n.clip {
+                scene.push_clip(n.bounds);
+                opened.push(false);
+            }
+        }
+        opened.extend(layer(node, scene));
+        draw(scene);
+        for was_layer in opened.into_iter().rev() {
+            if was_layer {
+                scene.pop_layer();
+            } else {
+                scene.pop_clip();
+            }
+        }
+    }
+}
+
+/// Open the layer `node` is painted in, if it has one (a transform, or a
+/// group opacity below 1): `Some(true)` when it did.
+fn layer(node: &LayoutNode, scene: &mut Scene) -> Option<bool> {
+    let affine = node.affine();
+    if affine.is_none() && node.opacity >= 1.0 {
+        return None;
+    }
+    scene.push_layer(affine.unwrap_or(Affine::IDENTITY), node.opacity);
+    Some(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,5 +343,42 @@ mod tests {
         assert!(!h.animating(None));
         h.update(None, None, None);
         assert!(h.levels(None).is_empty());
+    }
+
+    #[test]
+    fn drawn_over_an_element_is_cut_by_the_clips_around_it() {
+        use crate::geometry::{Rect, ScaleFactor, Size};
+        use crate::render::{Color, SoftwareRenderer};
+        // A 100×50 viewport at y 50 (a list under a header), clipping a row
+        // scrolled 25 px above its top.
+        let mut row = LayoutNode::container(Rect::from_xywh(0.0, 25.0, 100.0, 50.0), vec![]);
+        row.action = Some(ActionId(1));
+        let mut list = LayoutNode::container(Rect::from_xywh(0.0, 50.0, 100.0, 50.0), vec![row]);
+        list.clip = true;
+        let tree = LayoutNode::container(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), vec![list]);
+        let at = Drawn::find(&tree, &|n| n.action == Some(ActionId(1))).expect("the row");
+        assert_eq!(at.node().bounds.min_y(), 25.0);
+        let mut scene = Scene::new(Size::new(100.0, 100.0));
+        let bounds = at.node().bounds;
+        at.over(&mut scene, |scene| scene.fill_rect(bounds, Color::WHITE));
+        let out = SoftwareRenderer::new()
+            .background(Color::BLACK)
+            .render(scene, ScaleFactor::IDENTITY);
+        assert_eq!(
+            out.pixel(50, 40),
+            Some([0, 0, 0, 255]),
+            "not over the header"
+        );
+        assert_eq!(
+            out.pixel(50, 60),
+            Some([255, 255, 255, 255]),
+            "where it shows"
+        );
+        assert_eq!(out.pixel(50, 90), Some([0, 0, 0, 255]), "nor below it");
+        // Nothing for an element that isn't drawn.
+        let mut hidden = tree.clone();
+        hidden.children[0].opacity = 0.0;
+        assert!(Drawn::find(&hidden, &|n| n.action == Some(ActionId(1))).is_none());
+        assert!(Drawn::find(&tree, &|n| n.action == Some(ActionId(2))).is_none());
     }
 }

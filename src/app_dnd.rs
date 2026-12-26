@@ -12,9 +12,7 @@
 
 use std::sync::Arc;
 
-use crate::core::{
-    DragSourceId, DropId, Follow, Font, LayoutNode, drag_source_at, drop_at, find_drop,
-};
+use crate::core::{DragSourceId, DropId, Follow, Font, LayoutNode, drag_source_at, drop_at};
 use crate::geometry::{Point, Rect, Size};
 use crate::platform::{
     DragLift, DragOffer, DropData, Window, WindowAttributes, WindowId, WindowInfo,
@@ -102,21 +100,23 @@ pub(crate) fn paint_drop_target(
     theme: &Theme,
     level: f64,
 ) {
-    let Some(node) = find_drop(tree, id) else {
+    // Drawn where the target is drawn: transformed and translucent as it
+    // is, and cut by the clips around it (a target scrolled partly out of
+    // its list).
+    let Some(at) = crate::core::highlight::Drawn::find(tree, &|n| n.drop == Some(id)) else {
         return;
     };
-    // Drawn where the target is drawn, if it's transformed.
-    let to_window = crate::core::node_to_window(tree, &|n| n.drop == Some(id))
-        .map_or(crate::geometry::Affine::IDENTITY, |(_, m, _)| m);
     let level = level.clamp(0.0, 1.0);
-    let layer = !to_window.is_identity() || level < 1.0;
-    if layer {
-        scene.push_layer(to_window, level as f32);
-    }
-    paint_drop_target_at(node, scene, theme);
-    if layer {
-        scene.pop_layer();
-    }
+    at.over(scene, |scene| {
+        let fading = level < 1.0;
+        if fading {
+            scene.push_layer(crate::geometry::Affine::IDENTITY, level as f32);
+        }
+        paint_drop_target_at(at.node(), scene, theme);
+        if fading {
+            scene.pop_layer();
+        }
+    });
 }
 
 /// The drop targets the app highlights, from the targets' drag-over `states`:

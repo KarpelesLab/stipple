@@ -73,19 +73,26 @@ pub(crate) fn paint_preedit(
     let (Some((s, e)), NodeContent::Text { text, .. }) = (leaf.preedit, &leaf.content) else {
         return;
     };
-    let e = e.min(text.len());
-    let mut start = s.min(e);
-    while start < e {
-        // The rest of this line, up to a '\n' or the end of the preedit.
-        let end = text[start..e].find('\n').map_or(e, |n| start + n);
-        if let (Some((x0, y, h)), Some((x1, _, _))) =
-            (position(leaf, font, start), position(leaf, font, end))
-            && x1 > x0
-        {
-            scene.fill_rect(Rect::from_xywh(x0, y + h - 2.0, x1 - x0, 1.5), color);
+    // Drawn where the text is drawn: transformed as it is, and cut by the
+    // clips around it (a field scrolled partly out of its list).
+    let Some(at) = crate::core::highlight::Drawn::find(tree, &|n| std::ptr::eq(n, leaf)) else {
+        return;
+    };
+    at.over(scene, |scene| {
+        let e = e.min(text.len());
+        let mut start = s.min(e);
+        while start < e {
+            // The rest of this line, up to a '\n' or the end of the preedit.
+            let end = text[start..e].find('\n').map_or(e, |n| start + n);
+            if let (Some((x0, y, h)), Some((x1, _, _))) =
+                (position(leaf, font, start), position(leaf, font, end))
+                && x1 > x0
+            {
+                scene.fill_rect(Rect::from_xywh(x0, y + h - 2.0, x1 - x0, 1.5), color);
+            }
+            start = end + 1;
         }
-        start = end + 1;
-    }
+    });
 }
 
 /// Whether the focused element is a live OS text control (see
