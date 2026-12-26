@@ -77,6 +77,15 @@ jobs:
         run: cargo run --example listgestures -- --selftest
       - name: todo selftest (the getting-started app, driven headless)
         run: cargo run --example todo -- --selftest target/todo.png
+      # Pictures that arrive later (widgets::remote_image) against a pretend
+      # server: placeholders, arrival, a failure retried, and a fling that
+      # drops the loads it scrolled past. On trial: non-blocking
+      # (continue-on-error) until it has passed on the runner.
+      - name: imagefeed selftest (pictures that arrive later; on trial)
+        continue-on-error: true
+        run: |
+          cargo run --example imagefeed -- --selftest target/imagefeed.png \
+            || { echo "::error title=imagefeed (on trial)::the selftest failed"; exit 1; }
       - name: clippy (audio feature)
         run: cargo clippy --all-targets --features audio -- -D warnings
       # (Not the AAC tests yet: on trial in the step after the video ones.)
