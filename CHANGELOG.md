@@ -7,6 +7,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.13](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.12...stipple-v0.0.13) - 2026-12-26
+
+### Added
+
+- *(video)* VA-API decodes HEVC and AV1 too
+- *(video)* H.264, HEVC and AV1 decode in software where the platform's decoder can't
+- *(audio)* AAC plays, a video's sound and play_music's M4A and ADTS, at the decoder's rate and channels
+- *(examples)* mediasession, a pretend player in the system's media controls, and CI checks of it on trial
+- *(platform)* a MediaSession puts the app in the system's media controls, and App::on_media_command hears them
+- *(keys)* the media keys have names, as raw keys and as Key events, on every backend
+- *(examples)* audiostream feeds a tune into a stream and follows its clock
+- *(audio)* an app plays sound it decodes itself through a stream it writes
+- *(keys)* on Apple hosts Control takes Cocoa's text bindings, and the text's ends and a line's ends have their own commands
+- *(ios)* a hardware keyboard on iOS follows Apple's conventions, Command for shortcuts and Option for words
+- *(examples)* filedialog's folder mode picks through pick_folder_then and lists the folder
+- *(android)* scroll containers take the directional scroll actions, say where they scrolled, and their bars announce their moves
+- *(examples)* filedialog opens its dialog from a window with --window, and save writes the file
+
+### Fixed
+
+- *(audio)* implicitly signalled HE-AAC decodes at twice its core's rate, its whole band
+- *(macos)* the Dock's reopen callback reads its hasVisibleWindows BOOL as a byte
+- *(macos,ios)* a method returning a struct over 16 bytes is sent through objc_msgSend_stret on x86_64
+- *(menus)* on Apple hosts Option alone, or with a letter, leaves the drawn menu bar alone
+- *(render)* every COLR v1 composite mode combines its source and backdrop as the spec says
+- *(ci)* the macOS wheel and keys script never presses Control twice in a row, the runner's Dictation shortcut
+- *(macos)* a key that types its text reaches a raw-keys element as a press before its text
+- *(keys)* on macOS and in a browser on an Apple host, Cmd+Left and Cmd+Right go to the line's start and end
+- *(web)* a browser on a Mac, iPhone or iPad gets Command shortcuts, ⌘ labels and Option word moves
+- *(a11y)* macOS and iOS scroll a container's columns sideways when it scrolls both ways
+- *(a11y)* a container that scrolls both ways reports its sideways scrolling, and UIA's Scroll pattern moves it
+- *(ci)* the sway wheel and keys script ends its virtual pointer even while an app holds the FIFO
+- *(ci)* the web wheel and keys script sends no native key code, so Ctrl+C and Ctrl+V reach the page on Linux
+- *(wayland)* a pointer that comes back to the seat reaches the app again
+- *(render)* a COLR v1 paint kept inside another is clipped to its outline, and a glyph to its clip box
+- *(build)* a frame whose view read by handles that moved is built again before it is drawn
+- *(linux)* the theme reads the portal's color scheme on portals older than 1.18 too
+- *(android)* a scroll bar is set with ACTION_SET_PROGRESS and stepped a page with scroll forward and backward
+- *(uia)* a scroll bar's value moving raises its RangeValue change, and SetValue past its range is refused
+- *(uia)* a child that comes in tells of itself with ChildAdded, and a window's root raises its structure changes with no runtime id
+
+### Other
+
+- the Intel Mac job, the media session on Windows and the web, audiostream and the Mac keys on the web are required
+- the HE-AAC clips are optional, MPRIS's position parses, Escape is a named key
+- *(video)* AAC's priming is cut where an MP4 edit list puts it, not in Matroska
+- video plays H.264, HEVC and AV1 in software and AAC sound; what is left
+- the software video decoders and AAC are tested on Linux, on trial, with clips ffmpeg makes
+- the media session, its commands and the media keys have a guide, a row in the platform table and a roadmap entry
+- *(audio)* streams the app decodes itself, their clock and the output's latency
+- *(audio)* audiostream's selftest runs on the null output and on ALSA, on trial
+- *(macos,ios)* Intel Macs run Stipple apps, and the x86_64 simulator's check is on trial
+- *(macos,ios)* an Intel Mac job runs the x86_64 self-tests, on trial
+- *(macos)* a script runs the examples' self-tests on an x86_64 build
+- *(keys)* the editing keys table has an Apple column for macOS, iOS and a Mac's browser, with Cocoa's Control bindings and the text's ends
+- *(keys)* the new wheel and keys checks are on trial until they pass on CI
+- *(keys)* the wheel and keys scripts check Cocoa's Control bindings, the text's ends and a lone Option on a Mac
+- *(fontdemo)* --emoji-strict checks each sequence's box as Android, iOS and the web do, and runs on every desktop
+- the wheel and keys docs drop their note on steps on trial, none being left
+- *(macos)* the wheel and modified keys step is required, and the docs say how keys meet the input method
+- *(macos)* a typed key's raw event is taken, not cloned, before its text
+- *(macos)* the wheel and keys script checks that a taken key types nothing and that a dead key composes
+- *(macos)* a key the wheel and keys script misses says who had the keyboard then
+- *(web)* the wheel and keys step's comment lists the AltGr and Mac browser passes
+- *(web)* a Mac's browser gets macOS's shortcuts, and CI checks them as a Mac's browser
+- *(web)* the wheel and keys script checks a Mac's browser too: Cmd shortcuts, Cmd clipboard keys, Option and Cmd arrows
+- *(windows)* the file-dialog step's comment cites both probe runs it passed
+- *(dialogs)* footnote 5, the platform pages and the roadmap say how CI drives the file and folder dialogs, and what is required
+- *(macos)* the folder picker is driven through the AX API, on trial, beside the required open and save checks
+- *(windows)* the file dialogs are found by control id and class, the folder picker is driven, and the step is required
+- *(windows)* the wheel and modified keys step is required
+- *(android)* the scroll bar step's comment says it drives the strip's sideways bar and checks the events
+- *(a11y)* a container scrolling both ways, the directional actions and a bar's announcements are described, with what CI checks
+- *(uia)* a horizontal scroll bar and a table's sideways scrolling are driven from outside
+- Mutter and KWin's wheel and modified keys are driven in CI, Weston's aren't and why
+- *(wayland)* Mutter and KWin drive the wheel and modified keys through their remote-desktop input
+- *(wayland)* the sway wheel and keys step is required, its pointer coming back included
+- the UIA scroll-bar actions, the Windows and Linux appearance checks and the macOS file dialogs are required
+- *(wayland)* the wheel and keys step sizes each window as the X11 jobs' is, should sway configure it otherwise
+- footnote 6 and the input docs say what CI drives with real input where, and which steps are on trial
+- *(wayland)* a virtual pointer gives headless sway a wheel, a finger scroll and a drag, and wtype holds Shift and Ctrl, on trial
+- *(macos)* CGEvents scroll in lines and pixels and hold Command, Control and Shift over the X11 jobs' examples, on trial
+- *(windows)* SendInput's wheel, sideways wheel and modified keys drive the X11 jobs' examples, on trial
+- *(web)* Chrome's own wheel and modified keys reach the apps on the site, through the DevTools input domain
+- *(fonts)* what checks the emoji sequences on each platform, and what the web shows without an emoji font
+- *(web)* webdemo's index.html#emoji checks the emoji sequences through an emoji font the page hands it, and CI requires it
+- *(ios)* touchdemo's self-test checks the emoji sequences through Apple Color Emoji, and CI requires it
+- *(android)* androiddemo's scripts self-test checks every emoji sequence fontdemo --emoji checks
+- *(fontdemo)* the emoji sequences and their check live in emoji_sequences.rs, for other examples to include
+- *(identity)* a build that read scroll offsets or drop states by handles that moved is built again before the frame is drawn
+- *(rebuild)* the first frame after handles move shows what the view read by the right ones
+- *(android)* the night mode check tells a recreation during the switches from one at start
+- *(appearance)* what CI now checks of a live appearance switch, and which checks are required
+- *(macos)* a light/dark appearance switch reaches a running app, checked on trial
+- *(windows)* a light/dark app mode switch announced as Settings announces it reaches a running app, checked on trial
+- *(x11)* a color-scheme change through the real desktop portal reaches a running app, checked on trial
+- *(android)* night mode switched while androiddemo runs turns its theme dark and back, in the same process
+- *(accessibility)* what each platform's scroll bar acts with, and which CI checks drive the range actions, required or on trial
+- *(android)* the API 34 job sets androiddemo's list scroll bar through the accessibility framework and checks the list moved
+- *(uia)* an on-trial step sets touchdemo's list scroll bar through RangeValue and checks the list moved
+- *(uia)* uiademo --scroll-bars drives the scroll bars' RangeValue through their COM interfaces
+- *(dialogs)* the macOS helper empties a field through AX before typing, and takes a search-styled Go To field
+- *(examples)* filedialog's save writes the bytes CI checks for, and open and none write nothing
+- *(dialogs)* footnote 5 and the platform pages say CI drives the open and save dialogs, on trial
+- *(dialogs)* the open and save dialogs are driven from outside on Windows and macOS, on trial
+- *(ios)* the real-touch test reads whether touchdemo came back from Safari by its state, not by activate()'s own timeout
+- *(uia)* the structure-changed check logs which kinds came
+- *(accessibility)* the structure changes a tree swap raises on UIA, and which ones tell of a toast
+- *(uia)* a toast coming into touchdemo's view plans a ChildAdded from its layer, and no live control is made again
+
 ## [0.0.12](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.11...stipple-v0.0.12) - 2026-12-25
 
 ### Added
