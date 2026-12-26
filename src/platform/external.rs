@@ -30,6 +30,12 @@
 //! linear layout is mapped, an `IOSurface` or `AHardwareBuffer` locked) and
 //! draw that, converted once per image.
 //!
+//! A video frame decoded into memory (by a software decoder, or read back
+//! from a hardware one) is an external image too, of a
+//! [`YuvImage`](crate::render::YuvImage) ([`ExternalImage::yuv_image`]): a
+//! scene draws it as it draws that picture, its planes uploaded and
+//! converted in the GPU renderers' shaders.
+//!
 //! **Lifetime and fences.** The image owns its handle: the `dma-buf` file
 //! descriptors are closed, the `IOSurface` and `AHardwareBuffer` released,
 //! an NT handle closed, when the last `Arc` to it is dropped, after the
@@ -46,7 +52,7 @@
 #![allow(unsafe_code)] // the handles' FFI
 
 use crate::geometry::PhysicalSize;
-use crate::render::Pixmap;
+use crate::render::{Pixmap, YuvFormat, YuvImage};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(target_arch = "wasm32")]
@@ -83,6 +89,9 @@ pub enum ExternalFormat {
     /// The GPU samples it through an external texture that converts it
     /// (GLES `samplerExternalOES`); the CPU reads its planes through
     /// `AHardwareBuffer_lockPlanes` (Android 10). It has no DRM fourcc.
+    /// Also a YUV picture in memory in a layout other than NV12 (I420,
+    /// I010, P010): its [`YuvImage`](crate::render::YuvImage) says which
+    /// ([`ExternalImage::yuv_image`]).
     Yuv420,
 }
 
@@ -248,6 +257,9 @@ pub(crate) enum Handle {
     /// a producer that has nothing else).
     #[cfg_attr(not(test), allow(dead_code))]
     Pixels,
+    /// A YUV picture in memory (a video frame decoded on the CPU or read
+    /// back): drawn as the picture is.
+    Yuv(Arc<YuvImage>),
     /// One descriptor per plane.
     #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
     DmaBuf(Vec<OwnedFd>),
@@ -312,6 +324,7 @@ impl std::fmt::Debug for ExternalImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let kind = match &self.handle {
             Handle::Pixels => "pixels",
+            Handle::Yuv(_) => "YUV planes",
             #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
             Handle::DmaBuf(_) => "dma-buf",
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -377,6 +390,42 @@ impl ExternalImage {
             DRM_FORMAT_MOD_LINEAR,
         );
         let _ = me.pixmap.set(Some(pixels));
+        me
+    }
+
+    /// A YUV picture in memory as an image: a video frame decoded on the
+    /// CPU or read back from a hardware decoder. A scene draws it as
+    /// [`Scene::draw_yuv_image`](crate::render::Scene::draw_yuv_image) does
+    /// (the planes uploaded and converted in the GPU renderers' shaders);
+    /// its [`pixmap`](Self::pixmap) is the picture converted on the CPU. Its
+    /// format is [`Nv12`](ExternalFormat::Nv12) for NV12, else
+    /// [`Yuv420`](ExternalFormat::Yuv420); its color space the picture's.
+    #[cfg_attr(
+        not(any(test, all(feature = "video", not(target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn from_yuv(image: Arc<YuvImage>) -> Self {
+        let format = image.format();
+        let planes = (0..format.planes())
+            .map(|i| PlaneLayout {
+                offset: 0,
+                stride: image.stride(i) as u32,
+            })
+            .collect();
+        let shape = if format == YuvFormat::Nv12 {
+            ExternalFormat::Nv12
+        } else {
+            ExternalFormat::Yuv420
+        };
+        let (size, color) = (image.size(), image.yuv_color_space());
+        let mut me = Self::with_handle(
+            Handle::Yuv(image),
+            size,
+            shape,
+            planes,
+            DRM_FORMAT_MOD_LINEAR,
+        );
+        me.color = color;
         me
     }
 
@@ -629,12 +678,29 @@ impl ExternalImage {
         self.modifier
     }
 
+    /// The YUV picture in memory it is, if it's one: a video frame decoded
+    /// on the CPU (`stipple::video`'s software decoders) or read back from
+    /// a hardware decoder, with its planes' layout and color space. It can
+    /// be drawn as itself too
+    /// ([`Scene::draw_yuv_image`](crate::render::Scene::draw_yuv_image), an
+    /// [`image`](crate::widgets::image) element).
+    pub fn yuv_image(&self) -> Option<&Arc<YuvImage>> {
+        match &self.handle {
+            Handle::Yuv(image) => Some(image),
+            _ => None,
+        }
+    }
+
     /// The pixels, read from the buffer on the CPU once and kept (or the
     /// ones given with [`cpu_pixels`](Self::cpu_pixels)), converted to
     /// straight RGBA: what the software renderer draws, and a GPU renderer
     /// that can't import the buffer. `None` when it can't be read here (a
     /// tiled `dma-buf`, a DXGI texture).
     pub fn pixmap(&self) -> Option<Arc<Pixmap>> {
+        if let Handle::Yuv(image) = &self.handle {
+            // Converted, and kept, by the picture itself.
+            return Some(image.to_pixmap());
+        }
         self.pixmap
             .get_or_init(|| {
                 self.wait_acquire();
@@ -680,7 +746,7 @@ impl ExternalImage {
     /// Read the buffer into straight RGBA, if it can be read here.
     fn read(&self) -> Option<Pixmap> {
         match &self.handle {
-            Handle::Pixels => None,
+            Handle::Pixels | Handle::Yuv(_) => None,
             #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
             Handle::DmaBuf(fds) => {
                 if !modifier_is_linear(self.modifier) {
@@ -711,7 +777,7 @@ impl Drop for ExternalImage {
             f();
         }
         match &self.handle {
-            Handle::Pixels => {}
+            Handle::Pixels | Handle::Yuv(_) => {}
             #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
             Handle::DmaBuf(_) => {} // the `OwnedFd`s close themselves
             #[cfg(any(target_os = "macos", target_os = "ios"))]

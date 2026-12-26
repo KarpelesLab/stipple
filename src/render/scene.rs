@@ -300,7 +300,10 @@ impl Scene {
     /// an `IOSurface`, a DXGI shared handle, an `AHardwareBuffer`), into
     /// `dst`. A GPU renderer imports it as a texture without a copy; the
     /// software renderer draws its pixels, read on the CPU (see
-    /// [`ExternalImage`](crate::render::ExternalImage)).
+    /// [`ExternalImage`](crate::render::ExternalImage)). One that is a YUV
+    /// picture in memory (a video frame decoded on the CPU:
+    /// [`ExternalImage::yuv_image`](crate::render::ExternalImage::yuv_image))
+    /// is drawn as [`draw_yuv_image`](Self::draw_yuv_image) draws it.
     pub fn draw_external(&mut self, dst: Rect, image: &Arc<crate::render::ExternalImage>) {
         let size = image.size();
         let src = Rect::from_xywh(0.0, 0.0, size.width as f64, size.height as f64);
@@ -319,6 +322,11 @@ impl Scene {
         options: &ImageOptions,
     ) {
         if dst.width() <= 0.0 || dst.height() <= 0.0 || options.opacity <= 0.0 {
+            return;
+        }
+        if let Some(yuv) = image.yuv_image() {
+            // Its planes, converted on the GPU.
+            self.draw_yuv_image_region(src, dst, yuv, options);
             return;
         }
         let Some(draw) = ExternalDraw::new(image.clone(), src, options) else {
@@ -952,6 +960,38 @@ mod tests {
             assert_eq!(g.transform, Transform2D::identity());
             assert!(matches!(g.children.as_slice(), [Node::Path(_)]), "{g:?}");
         }
+    }
+
+    /// An external image that is a YUV picture in memory (a video frame
+    /// decoded on the CPU) is drawn as that picture: its planes, not its
+    /// pixels, the same on the software renderer.
+    #[test]
+    fn an_external_yuv_picture_is_drawn_as_one() {
+        use crate::geometry::{PhysicalSize, ScaleFactor};
+        use crate::platform::external::YuvColorSpace;
+        use crate::render::software::SoftwareRenderer;
+        use crate::render::{ExternalFormat, ExternalImage, YuvFormat, YuvImage};
+
+        let yuv = YuvImage::new(YuvFormat::I420, PhysicalSize::new(4, 2))
+            .color_space(YuvColorSpace::Bt709Limited);
+        yuv.write(&[(&[235; 8], 4), (&[128; 2], 2), (&[128; 2], 2)])
+            .unwrap();
+        let yuv = Arc::new(yuv);
+        let image = Arc::new(ExternalImage::from_yuv(yuv.clone()));
+        assert!(Arc::ptr_eq(image.yuv_image().unwrap(), &yuv));
+        assert_eq!(image.format(), ExternalFormat::Yuv420);
+        assert_eq!(image.size(), PhysicalSize::new(4, 2));
+        assert_eq!(image.yuv_color_space(), YuvColorSpace::Bt709Limited);
+        assert!(Arc::ptr_eq(&image.pixmap().unwrap(), &yuv.to_pixmap()));
+        let mut s = Scene::new(Size::new(4.0, 2.0));
+        s.draw_external(Rect::from_xywh(0.0, 0.0, 4.0, 2.0), &image);
+        assert!(matches!(s.deferred.as_slice(), [Deferred::Yuv(_)]));
+        let out = SoftwareRenderer::new().render(s, ScaleFactor::IDENTITY);
+        assert_eq!(out.pixel(3, 1), Some([255, 255, 255, 255]));
+        let nv12 = YuvImage::new(YuvFormat::Nv12, PhysicalSize::new(2, 2));
+        let nv12 = ExternalImage::from_yuv(Arc::new(nv12));
+        assert_eq!(nv12.format(), ExternalFormat::Nv12);
+        assert_eq!(nv12.planes().len(), 2);
     }
 
     /// An image lands where it's placed, keeps its colors, and blends its alpha
