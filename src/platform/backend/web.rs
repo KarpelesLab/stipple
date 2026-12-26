@@ -35,17 +35,6 @@
 //! | `gamepad_rumble(index, low, high, ms) -> u32` | `vibrationActuator.playEffect("dual-rumble")` on pad `index`; 0 if it has none |
 //! | `fetch_asset(id, ptr, len)` | `fetch` of the packaged file at that path under the page's assets URL; the bytes (or the failure) come back through `stipple_asset` |
 //! | `keep_awake(on)` | a Screen Wake Lock (`navigator.wakeLock.request("screen")`), asked again whenever the page shows, or released |
-//!
-//! Before starting the app the page says whether the browser runs on an
-//! Apple host (`stipple_apple_host`), whose keyboard follows macOS's
-//! conventions: ⌘ shortcuts, Option word moves.
-//!
-//! The page also reports the canvas's safe area, the part of it under a
-//! phone's notch, status bar or home indicator (`env(safe-area-inset-*)`,
-//! nonzero only on a page with `viewport-fit=cover`), through
-//! `stipple_safe_area(top, right, bottom, left)`, and how far up from its
-//! bottom the on-screen keyboard reaches (from `visualViewport`) through
-//! `stipple_keyboard_inset(px)`.
 //! | `date_now() -> f64` | `Date.now()` |
 //! | `share_file(name, name_len, mime, mime_len, data, data_len)` | keeps a `File` for the next `share` |
 //! | `share(id, title, title_len, text, text_len, url, url_len)` | `navigator.share` with the files kept; answers `stipple_answer(id, 0 shared / 1 cancelled / 2 unavailable)` |
@@ -70,6 +59,17 @@
 //! | `video_audio_track(id, index) -> u32` | enables `audioTracks[index]` and disables the others; 0 where there's no `audioTracks` (Chrome and Firefox without a flag) or no such track. The tracks are reported as they're added or change, through `stipple_video_tracks(id, ptr, len)`: a line each, `enabled`, `language`, `label` and `kind` apart by tabs |
 //! | `video_close(id)` | lets go of the `<video>` and its URL |
 //! | `media_session`, `media_metadata`, `media_playback`, `media_actions` | `navigator.mediaSession` for a [`MediaSession`](crate::platform::MediaSession) (see `src/platform/media/web.rs`); its action handlers call `stipple_media_command(kind, seconds)` |
+//!
+//! Before starting the app the page says whether the browser runs on an
+//! Apple host (`stipple_apple_host`), whose keyboard follows macOS's
+//! conventions: ⌘ shortcuts, Option word moves.
+//!
+//! The page also reports the canvas's safe area, the part of it under a
+//! phone's notch, status bar or home indicator (`env(safe-area-inset-*)`,
+//! nonzero only on a page with `viewport-fit=cover`), through
+//! `stipple_safe_area(top, right, bottom, left)`, and how far up from its
+//! bottom the on-screen keyboard reaches (from `visualViewport`) through
+//! `stipple_keyboard_inset(px)`.
 //!
 //! With the `gpu` feature the module also imports `gpu_init`, `gpu_texture`,
 //! `gpu_free`, `gpu_frame` and `gpu_release`, which `web/gpu.js` provides (see
