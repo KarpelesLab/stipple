@@ -278,12 +278,15 @@ thread_local! {
 
 /// A stand-in for a platform decoder that takes the stream and refuses it
 /// later: the software decoder, failing every packet (and the end) once
-/// it has given `after` frames.
+/// it has given `after` frames, and the end where it would give more (the
+/// frames it held are lost, as a platform decoder's are).
 #[cfg(test)]
 pub(super) struct Refusing {
     inner: super::soft::SoftDecoder,
     after: usize,
     given: usize,
+    /// The frames the end gave, to be received.
+    end: Vec<Decoded>,
 }
 
 #[cfg(test)]
@@ -297,11 +300,12 @@ impl Refusing {
             inner: super::soft::SoftDecoder::new(params, frame_time)?,
             after,
             given: 0,
+            end: Vec::new(),
         })
     }
 
-    fn check(&self) -> Result<(), VideoError> {
-        if self.given >= self.after {
+    fn check(&self, more: usize) -> Result<(), VideoError> {
+        if self.given + more > self.after || self.given >= self.after {
             Err(VideoError::Decode(
                 "the test decoder refuses the stream".into(),
             ))
@@ -314,17 +318,24 @@ impl Refusing {
 #[cfg(test)]
 impl FrameDecoder for Refusing {
     fn send(&mut self, packet: Coded<'_>) -> Result<(), VideoError> {
-        self.check()?;
+        self.check(0)?;
         self.inner.send(packet)
     }
     fn receive(&mut self) -> Vec<Decoded> {
-        let frames = self.inner.receive();
+        let mut frames = std::mem::take(&mut self.end);
+        frames.extend(self.inner.receive());
         self.given += frames.len();
         frames
     }
     fn flush(&mut self) -> Result<(), VideoError> {
-        self.check()?;
-        self.inner.flush()
+        self.check(0)?;
+        self.inner.flush()?;
+        // The frames it held: refused where they'd take it past `after`
+        // (nine given of ten: it refuses the end).
+        let end = self.inner.receive();
+        self.check(end.len())?;
+        self.end = end;
+        Ok(())
     }
     fn reset(&mut self) -> Result<(), VideoError> {
         self.inner.reset()

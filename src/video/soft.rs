@@ -767,7 +767,8 @@ mod tests {
             plane(1, vec![128]),
             plane(1, vec![128]),
         ]);
-        let image = to_image(v, &shape(PixelFormat::YuvJ420P, (2, 2), 2, false), 0).unwrap();
+        // (`Shape::of` takes a J format as full range, whatever it says.)
+        let image = to_image(v, &shape(PixelFormat::YuvJ420P, (2, 2), 2, true), 0).unwrap();
         let yuv = image.yuv_image().unwrap();
         assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt601Full);
         assert_eq!(yuv.stride(0), 3, "the decoder's stride");
@@ -940,15 +941,16 @@ mod tests {
                 }
             }
         }
-        // The peak moves a PQ frame's highlights, here as there: PQ's 700
-        // (about 790 cd/m²) is white from a 400 cd/m² peak, under it from
-        // the nominal 1000, further under from 4000.
+        // The peak moves a PQ frame's highlights, here as there: PQ's 650
+        // (about 466 cd/m²) is white from a 400 cd/m² peak, under it from
+        // the nominal 1000 (252, BT.2390 gives), further under from 4000
+        // (236). (700, about 790 cd/m², is 254.9 from 1000: white too.)
         let mut s = shape(PixelFormat::Yuv444P10Le, (1, 1), 9, false);
         (s.transfer, s.primaries) = (16, 9);
         let one = |peak| {
             let image = to_image(
                 frame(vec![
-                    plane(2, at(700, 1)),
+                    plane(2, at(650, 1)),
                     plane(2, at(512, 1)),
                     plane(2, at(512, 1)),
                 ]),
