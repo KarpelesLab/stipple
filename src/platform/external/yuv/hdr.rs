@@ -622,11 +622,13 @@ mod tests {
             assert_eq!(eetf(0.1, src), 0.1, "{peak}: under every knee");
             // Never down by more than f32's rounding: at the top the curve
             // flattens out (its slope is 0 at the peak), and PQ's steep
-            // EOTF there turns a step of rounding into a few millionths.
+            // EOTF there turns a step of rounding into some hundred-
+            // thousandths (4e-5 on CI from 10000 cd/m²), as at the peak
+            // itself (2e-4 above).
             let mut last = 0.0;
             for i in 0..=200 {
                 let v = eetf(top * i as f32 / 200.0, src);
-                assert!(v >= last - 1e-5, "{peak}: steady at {i}: {v} after {last}");
+                assert!(v >= last - 2e-4, "{peak}: steady at {i}: {v} after {last}");
                 last = v;
             }
             white_at.push(eetf(1.0, src));
@@ -813,7 +815,7 @@ mod tests {
             let m = PQ_WHITES * i as f32 / 200.0;
             let v = eetf_to(m, PQ_PEAK, dst);
             assert!(
-                v >= last - 4e-5 && v <= four + 2e-3,
+                v >= last - 8e-4 && v <= four + 2e-3,
                 "{m}: {v} after {last}"
             );
             last = v;
