@@ -7,6 +7,7 @@
 //! queue, so a game thread holding it never stalls the audio thread.
 
 use super::feed::FedConsumer;
+use super::limiter::Limiter;
 use super::sound::SoundData;
 use super::stream::{Consumer, StreamClock};
 use super::stretch::{Pulled, Stretch, sanitize_tempo};
@@ -20,7 +21,7 @@ pub const MAX_GROUPS: usize = 32;
 
 /// Frames mixed per block. Gains (volume, pan, fades, group volumes) move in
 /// a straight line across each block, so no change clicks.
-const BLOCK: usize = 256;
+pub(crate) const BLOCK: usize = 256;
 
 /// A volume group: every voice plays in one, and each group has a volume (for
 /// a settings screen's sliders) and can be paused on its own.
@@ -61,7 +62,8 @@ impl Group {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlayParams {
     /// Linear gain: 1 plays the sound as recorded, 0 is silent. Above 1
-    /// amplifies (the output clips at full scale).
+    /// amplifies (where the mix would go past full scale, the mixer's
+    /// limiter turns it down).
     pub volume: f32,
     /// Stereo position, from -1 (left) through 0 (centre) to 1 (right).
     pub pan: f32,
@@ -898,6 +900,7 @@ pub(crate) struct Renderer {
     voices: Vec<Box<VoiceRt>>,
     pending: Vec<Cmd>,
     group_gain: [f32; MAX_GROUPS],
+    limiter: Limiter,
     /// The buffer being rendered: when it was asked for (0 without a
     /// device), and its number.
     stamp: u64,
@@ -922,11 +925,13 @@ impl Renderer {
                 master * shared.volume(Group(g as u8))
             }
         });
+        let rate = shared.rate;
         Self {
             shared,
             voices: Vec::with_capacity(64),
             pending: Vec::with_capacity(64),
             group_gain,
+            limiter: Limiter::new(rate),
             stamp: 0,
             buffer: 0,
         }
@@ -957,7 +962,10 @@ impl Renderer {
         if !shared.paused() {
             for block in out.chunks_mut(BLOCK * 2) {
                 self.mix(block);
+                self.limiter.process(block, 2);
             }
+            // (Anything the limiter couldn't take: an over at a block's
+            // very start, after a quiet block.)
             for s in out.iter_mut() {
                 *s = s.clamp(-1.0, 1.0);
             }

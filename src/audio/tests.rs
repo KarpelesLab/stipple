@@ -56,12 +56,19 @@ fn mixes_voices_by_summing() {
     assert_eq!(out[63], 0.125);
     assert_eq!(out[62], 0.125);
     assert_eq!(out[64], 0.25);
-    // Clipped at full scale.
+    // Full scale passes as it is; past it, the limiter turns it down to
+    // it.
     let audio = Audio::offline(RATE);
     for _ in 0..4 {
         audio.play(&a, PlayParams::default());
     }
     assert_eq!(render(&audio, 1)[0], 1.0);
+    let audio = Audio::offline(RATE);
+    for _ in 0..6 {
+        audio.play(&a, PlayParams::default());
+    }
+    let out = render(&audio, 64);
+    assert!(out.iter().all(|x| (0.99..=1.0).contains(x)), "{out:?}");
 }
 
 #[test]

@@ -44,6 +44,7 @@
 mod decode;
 mod downmix;
 mod feed;
+mod limiter;
 mod mixer;
 mod output;
 mod resample;
