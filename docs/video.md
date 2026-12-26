@@ -1261,7 +1261,9 @@ show more than SDR white at all) and
 `maximumExtendedDynamicRangeColorComponentValue` (what it shows now:
 1 until a window on it asks for EDR, then rising with the brightness), on
 iOS `UIScreen`'s `potentialEDRHeadroom` and `currentEDRHeadroom`. It is read
-before each of the window's frames; a change redraws the frame whole, and
+before each of the window's frames and taken in 64ths of SDR white (the
+display's small moves, its brightness following the room's light, aren't
+each a new frame); a change redraws the frame whole, and
 asks for one more frame to read it again, until it holds still (a display
 brightening for the range it was just given). A Mac window also redraws
 when it moves to another screen and when the screens' parameters change

@@ -468,6 +468,10 @@ fn hdr_output_reaches_the_gpu_only_when_asked_for_and_shown() {
 #[test]
 fn the_output_follows_the_option_and_the_display() {
     let display = |potential, current| Headroom { potential, current };
+    let on_at = |headroom| Output {
+        extended: true,
+        headroom,
+    };
     assert_eq!(Output::of(false, display(4.0, 3.0)), Output::SDR);
     assert_eq!(Output::of(true, Headroom::SDR), Output::SDR);
     assert_eq!(Output::of(true, display(f32::NAN, 2.0)), Output::SDR);
@@ -476,6 +480,9 @@ fn the_output_follows_the_option_and_the_display() {
     assert_eq!(on.headroom, 3.0);
     assert_eq!(Output::of(true, display(4.0, 0.5)).headroom, 1.0);
     assert_eq!(Output::of(true, display(4.0, f32::NAN)).headroom, 1.0);
+    // In 64ths: a move of less than half of one is no change.
+    assert_eq!(Output::of(true, display(4.0, 2.504)), on_at(2.5));
+    assert_eq!(Output::of(true, display(4.0, 2.51)).headroom, 2.515625);
     assert_eq!(Output::default(), Output::SDR);
     assert!(
         !crate::platform::WindowAttributes::new().hdr,

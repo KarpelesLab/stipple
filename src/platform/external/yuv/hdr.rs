@@ -805,13 +805,15 @@ mod tests {
         for m in [0.5f32, 1.0, 2.0, 600.0 / WHITE_NITS] {
             assert_eq!(eetf_to(m, p600, dst), m);
         }
-        // Steady, and never past the headroom.
+        // Steady, and never past the headroom: to within f32's rounding,
+        // which near the curve's flat top at 4 is a few times what it is at
+        // SDR white.
         let mut last = 0.0;
         for i in 0..=200 {
             let m = PQ_WHITES * i as f32 / 200.0;
             let v = eetf_to(m, PQ_PEAK, dst);
             assert!(
-                v >= last - 1e-5 && v <= four + 2e-3,
+                v >= last - 4e-5 && v <= four + 2e-3,
                 "{m}: {v} after {last}"
             );
             last = v;

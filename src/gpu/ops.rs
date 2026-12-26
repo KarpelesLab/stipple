@@ -485,12 +485,14 @@ impl Output {
 
     /// For a window that asked for HDR output (`hdr`), or didn't, on a
     /// display of `headroom`: extended where it asked and the display shows
-    /// more than SDR white, at the headroom it shows now; SDR otherwise.
+    /// more than SDR white, at the headroom it shows now (in steps of 1/64,
+    /// so that its small moves as the brightness follows the room's light
+    /// don't each redraw the frame); SDR otherwise.
     pub(crate) fn of(hdr: bool, headroom: crate::platform::Headroom) -> Output {
         if hdr && headroom.potential > 1.0 {
             Output {
                 extended: true,
-                headroom: headroom.current.max(1.0),
+                headroom: (headroom.current.max(1.0) * 64.0).round() / 64.0,
             }
         } else {
             Output::SDR
