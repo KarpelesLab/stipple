@@ -292,6 +292,9 @@ class Manifest:
         self.android_network = bool(d.pop("network", False))
         # The FileProvider files dragged out of the app go through.
         self.android_drag_files = bool(d.pop("drag-files", False))
+        # platform::MediaSession's foreground service (mediaPlayback), which
+        # keeps a playing app going in the background.
+        self.android_media_playback = bool(d.pop("media-playback", False))
         # The Play Billing Library for platform::store: true (the default
         # version tools/android/billing.py packages) or a version.
         billing = d.pop("billing", False)

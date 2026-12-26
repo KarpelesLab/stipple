@@ -28,7 +28,8 @@
 //! survive a reboot), and to drop a one-off once it's shown.
 //!
 //! The same receiver hears the share sheet's chooser picking a target (see
-//! [`share`](super::share)).
+//! [`share`](super::share)), and the media notification's buttons (see
+//! [`media_notification`](super::media_notification)).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -562,6 +563,8 @@ fn received(jni: &Jni, context: JObject, intent: JObject) -> Option<()> {
             super::share::chosen(share as u32);
         }
         super::audio_focus::NOISY_ACTION => super::audio_focus::becoming_noisy(),
+        // The media notification's buttons (before Android 13).
+        a if a.starts_with("org.stipple.media.") => super::media_notification::pressed(a),
         "android.intent.action.BOOT_COMPLETED"
         | "android.intent.action.LOCKED_BOOT_COMPLETED"
         | "android.intent.action.MY_PACKAGE_REPLACED" => {

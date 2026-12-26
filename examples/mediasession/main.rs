@@ -1,7 +1,8 @@
 //! Media session: a pretend player in the system's media controls (GNOME's
 //! and KDE's media widgets and `playerctl` through MPRIS, Windows' volume
-//! flyout, macOS's Control Center, Android's media session, the browser's
-//! media hub), with a title, an artist, an album, artwork and a position
+//! flyout, macOS's Control Center, Android's notification shade and lock
+//! screen, the browser's media hub), with a title, an artist, an album,
+//! artwork and a position
 //! that moves along while it "plays". It plays no sound: the controls show
 //! what the app says. The media keys, a headset's buttons and the
 //! controls' own buttons come back as commands (`App::on_media_command`),
@@ -20,6 +21,9 @@
 //! `track <n> <title>`, `command <MediaCommand>`, `playing at <secs>` or
 //! `paused at <secs>`, `session dropped`, `done`. With `--play` it starts
 //! playing at once.
+//!
+//! On Android it's the `mediasession_android` example (`android.rs`), which
+//! takes its flags from a system property (see there).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -265,7 +269,17 @@ fn view(p: &Player, cx: &mut Cx<Player>) -> Element {
         .padding(Insets::uniform(theme.spacing.lg))
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_arch = "wasm32")]
+    let args: Vec<String> = Vec::new();
+    run(args);
+}
+
+/// The player, with the command line's flags in `args`.
+pub fn run(args: Vec<String>) {
     let session = match MediaSession::new() {
         Ok(session) => {
             println!("mediasession: session started");
@@ -277,10 +291,6 @@ fn main() {
         }
     };
     let mut player = Player::new(session);
-    #[cfg(not(target_arch = "wasm32"))]
-    let args: Vec<String> = std::env::args().collect();
-    #[cfg(target_arch = "wasm32")]
-    let args: Vec<String> = Vec::new();
     if args.iter().any(|a| a == "--play") {
         player.playing = true;
         player.show_playback();

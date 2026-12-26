@@ -134,6 +134,29 @@ class AndroidTests(unittest.TestCase):
         xml = android.manifest_xml(m, "my_app", refs)
         self.assertEqual(xml.count("ACCESS_NETWORK_STATE"), 1)
 
+    def test_media_playback(self):
+        refs = {"label": "@string/app_name", "theme": "@style/AppTheme"}
+        plain = android.manifest_xml(manifest(), "my_app", refs)
+        self.assertNotIn("MediaPlayback", plain)
+        self.assertNotIn("FOREGROUND_SERVICE", plain)
+        m = manifest(android={"media-playback": True})
+        self.assertTrue(m.android_media_playback)
+        self.assertTrue(android.needs_dex(m))
+        xml = android.manifest_xml(m, "my_app", refs)
+        self.assertIn('<service android:name="org.stipple.android.MediaPlayback"', xml)
+        self.assertIn('android:exported="false" android:foregroundServiceType="mediaPlayback"/>', xml)
+        self.assertIn('<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>', xml)
+        self.assertIn(
+            '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>', xml
+        )
+        # The service's class is in the dex.
+        self.assertIn('android:hasCode="true"', xml)
+        # Not twice when the permissions name one too.
+        m = manifest(android={"media-playback": True, "permissions": ["FOREGROUND_SERVICE"]})
+        xml = android.manifest_xml(m, "my_app", refs)
+        self.assertEqual(xml.count('"android.permission.FOREGROUND_SERVICE"'), 1)
+        ET.fromstring(xml)
+
     def test_billing(self):
         self.assertIsNone(manifest().android_billing)
         self.assertEqual(manifest(android={"billing": True}).android_billing, "8.3.0")

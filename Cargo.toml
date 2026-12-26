@@ -410,6 +410,14 @@ name = "mediasession_web"
 path = "examples/mediasession/web.rs"
 crate-type = ["cdylib"]
 
+# examples/mediasession as an Android app: libmediasession_android.so, which
+# `STIPPLE_APK_EXAMPLE=mediasession_android examples/androiddemo/build-apk.sh`
+# packages with examples/mediasession/AndroidManifest.xml.
+[[example]]
+name = "mediasession_android"
+path = "examples/mediasession/android.rs"
+crate-type = ["cdylib"]
+
 [[example]]
 name = "canvasdemo_web"
 path = "examples/canvasdemo/web.rs"

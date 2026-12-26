@@ -344,6 +344,10 @@ def manifest_xml(m, lib_name, refs):
                 perms.append(p)
     if m.android_network and "android.permission.ACCESS_NETWORK_STATE" not in perms:
         perms.append("android.permission.ACCESS_NETWORK_STATE")
+    if m.android_media_playback:
+        for p in MEDIA_PLAYBACK_PERMISSIONS:
+            if p not in perms:
+                perms.append(p)
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
         "<!-- Written by cargo-stipple from the app's packaging manifest. -->",
@@ -399,6 +403,13 @@ def manifest_xml(m, lib_name, refs):
             "    </receiver>",
         ]
     lines += link_activity(m)
+    if m.android_media_playback:
+        # The media session's foreground service, while it plays
+        # (src/platform/backend/android/media_notification.rs).
+        lines.append(
+            '    <service android:name="org.stipple.android.MediaPlayback"'
+            ' android:exported="false" android:foregroundServiceType="mediaPlayback"/>'
+        )
     if m.android_drag_files:
         # Files dragged out of the app: read-only, granted per URI.
         lines.append(
@@ -410,10 +421,21 @@ def manifest_xml(m, lib_name, refs):
     return "\n".join(lines)
 
 
+# What the media session's foreground service needs (android.media-playback).
+MEDIA_PLAYBACK_PERMISSIONS = (
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+)
+
+
 def needs_dex(m):
     """Whether the APK carries Stipple's classes.dex (receiver_dex): for the
-    Alarm receiver, the Files provider, or the Link activity."""
-    return bool(m.android_alarms or m.android_drag_files or m.url_schemes or m.link_domains)
+    Alarm receiver, the Files provider, the Link activity, or the
+    MediaPlayback service."""
+    return bool(
+        m.android_alarms or m.android_drag_files or m.url_schemes or m.link_domains
+        or m.android_media_playback
+    )
 
 
 def link_activity(m):

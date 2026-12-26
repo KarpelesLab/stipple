@@ -115,6 +115,7 @@ permissions = ["CAMERA", "POST_NOTIFICATIONS"]
 # scheduled-notifications = true   # platform::schedule_notification's receiver and dex
 # drag-files = true                # the FileProvider files dragged out of the app go through
 # network = true                   # ACCESS_NETWORK_STATE, for platform::network and App::on_network
+# media-playback = true            # platform::MediaSession's foreground service, playing on in the background
 # billing = true                   # the Play Billing Library for platform::store (or a version: "8.3.0")
 # splash-background = "#16181d"    # Android 12's splash screen
 # icon-foreground = "icons/fg.svg" # the adaptive icon's layer (default: icon)
@@ -431,7 +432,11 @@ library's ELF segments). It writes the manifest (the `NativeActivity` with
 `android.app.lib_name`, the `configChanges` and `NoActionBar` theme Stipple
 needs, predictive back, the permissions, for scheduled notifications
 the `Alarm` receiver with its `classes.dex`, and with `drag-files` the
-`FileProvider` files dragged out of the app go through (the same dex), and
+`FileProvider` files dragged out of the app go through (the same dex), with
+`media-playback` the `MediaPlayback` foreground service a playing media
+session runs in, with `FOREGROUND_SERVICE` and
+`FOREGROUND_SERVICE_MEDIA_PLAYBACK` (the same dex; see
+[media-session.md](media-session.md#android-in-the-background)), and
 for `url-schemes` and `associated-domains` the `Link` activity and its intent
 filters (the same dex again); see
 [android.md](platforms/android.md#packaging)), adds the Play Billing Library
@@ -505,7 +510,7 @@ message service. An app ships those itself, next to what Stipple writes:
   out in full in the manifest), as in Gradle.
 
 The dex files go in this order: Stipple's own (`scheduled-notifications`,
-`drag-files`), the Play Billing Library's (`billing`), the `java` sources'
+`drag-files`, `media-playback`), the Play Billing Library's (`billing`), the `java` sources'
 with the `libraries`' classes, then `dex`; with any of them the manifest says
 `android:hasCode="true"`.
 

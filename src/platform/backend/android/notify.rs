@@ -311,7 +311,7 @@ fn make_channel(jni: &Jni, manager: JObject) -> Option<()> {
 
 /// The notification's icon: the app's, else the system's info icon (a
 /// notification without one is refused).
-fn small_icon(jni: &Jni, context: JObject) -> i32 {
+pub(super) fn small_icon(jni: &Jni, context: JObject) -> i32 {
     jni.call_object(
         context,
         c"getApplicationInfo",
@@ -328,7 +328,7 @@ fn small_icon(jni: &Jni, context: JObject) -> i32 {
 /// notification `tag`: its launch intent, or, for a scheduled one when the
 /// manifest declares it, the [`Tapped`](crate::platform::dex::TAPPED)
 /// activity, which hears the tap even while the app's activity runs.
-fn launch_intent(jni: &Jni, context: JObject, tag: Option<&str>) -> Option<JObject> {
+pub(super) fn launch_intent(jni: &Jni, context: JObject, tag: Option<&str>) -> Option<JObject> {
     let intent = if tag.is_some() && super::alarm::tapped_declared(jni, context) {
         let intent = jni.new_named(c"android/content/Intent", c"()V", &[])?;
         let name = jni.string(super::alarm::TAPPED_CLASS)?;

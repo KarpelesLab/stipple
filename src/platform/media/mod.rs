@@ -416,7 +416,7 @@ impl Default for Commands {
 }
 
 impl Commands {
-    fn of(commands: &[MediaCommand]) -> Commands {
+    pub(crate) fn of(commands: &[MediaCommand]) -> Commands {
         let mut set = Commands {
             bits: 0,
             forward: DEFAULT_SKIP,

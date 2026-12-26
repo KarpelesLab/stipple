@@ -16,10 +16,16 @@
 //! The metadata goes in as a `MediaMetadata` (title, artist, album,
 //! duration, and the artwork as a `Bitmap`, the session scaling it down),
 //! the state and the commands as a `PlaybackState` (its actions say which
-//! commands). The session is active while it lives; ending it releases it.
+//! commands). The session is active while it lives, made with the
+//! application context (it outlives an activity Android recreates), its
+//! session activity the app's launch intent (what tapping the system's
+//! controls opens); ending it releases it, even with no activity left.
 //!
-//! What it doesn't do (yet): post a `MediaStyle` notification, which is what
-//! shows a session in the notification shade on Android 13 and later.
+//! Each change also goes to the session's `MediaStyle` notification, which
+//! shows it in the notification shade and on the lock screen, and puts the
+//! app's media playback service in the foreground while it plays, where
+//! the manifest declares one (see
+//! [`media_notification`](super::media_notification)).
 
 use std::ffi::{CString, c_void};
 use std::sync::Mutex;
@@ -99,21 +105,32 @@ const ACTION_PLAY_PAUSE: i64 = 512;
 /// on since Android 8; asked for before).
 const FLAGS: i32 = 1 | 2;
 
-/// The callback class (a global reference, as an address; 0 until loaded)
-/// and the session (likewise; 0 without one).
+/// The callback class (a global reference, as an address; 0 until loaded),
+/// the session (likewise; 0 without one) and its artwork's `Bitmap` (0 for
+/// none), which the notification shows too.
 struct Held {
     class: usize,
     session: usize,
+    art: usize,
 }
 
 static HELD: Mutex<Held> = Mutex::new(Held {
     class: 0,
     session: 0,
+    art: 0,
 });
 
 /// The offered skips, in milliseconds, for `onFastForward` and `onRewind`.
 static SKIP_FORWARD_MS: AtomicU64 = AtomicU64::new(10_000);
 static SKIP_BACKWARD_MS: AtomicU64 = AtomicU64::new(10_000);
+
+/// The offered skips, forward and back.
+pub(super) fn skips() -> (Duration, Duration) {
+    (
+        Duration::from_millis(SKIP_FORWARD_MS.load(Ordering::Relaxed)),
+        Duration::from_millis(SKIP_BACKWARD_MS.load(Ordering::Relaxed)),
+    )
+}
 
 /// The Rust function behind each native.
 fn function(name: &str) -> Option<*const c_void> {
@@ -159,29 +176,43 @@ fn load(jni: &Jni, activity: &ANativeActivity) -> Option<JObject> {
 }
 
 pub(crate) fn apply(state: Option<&SessionState>, changed: Changed) -> bool {
+    let Some(state) = state else {
+        return end_anyway();
+    };
     let done = with_activity(|activity| {
         // A failure inside (logged) isn't tried again until the session
         // changes; only a missing activity is.
         let _ = unsafe {
             jni::with_env(activity.vm, |jni| {
                 let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(state) = state else {
-                    end(jni, &mut held);
-                    return Some(());
-                };
+                let context = jni.call_object(
+                    activity.clazz,
+                    c"getApplicationContext",
+                    c"()Landroid/content/Context;",
+                    &[],
+                )?;
                 let mut changed = changed;
                 if held.session == 0 {
-                    held.session = start(jni, activity, &mut held)? as usize;
+                    held.session = start(jni, activity, context, &mut held)? as usize;
                     changed = Changed::ALL;
                 }
                 let session = held.session as JObject;
-                if changed.metadata && set_metadata(jni, session, state).is_none() {
+                if changed.metadata && set_metadata(jni, session, state, &mut held).is_none() {
                     log("stipple: the media session's metadata wasn't taken");
                 }
                 if (changed.playback || changed.commands)
                     && set_playback(jni, session, state).is_none()
                 {
                     log("stipple: the media session's playback state wasn't taken");
+                }
+                if changed.any() {
+                    super::media_notification::show(
+                        jni,
+                        context,
+                        session,
+                        held.art as JObject,
+                        state,
+                    );
                 }
                 Some(())
             })
@@ -192,9 +223,35 @@ pub(crate) fn apply(state: Option<&SessionState>, changed: Changed) -> bool {
     done.is_some()
 }
 
+/// End the session (if there is one), with the activity or without: an
+/// activity Android destroyed may have taken the app's `main`, and its
+/// session, with it.
+fn end_anyway() -> bool {
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if held.session == 0 {
+        return true;
+    }
+    let vm = super::java::java_vm();
+    let Some(context) = super::java::application_context() else {
+        return false;
+    };
+    unsafe {
+        jni::with_env(vm, |jni| {
+            end(jni, context, &mut held);
+            Some(())
+        })
+    }
+    .is_some()
+}
+
 /// Make the session, hear its callback on the main looper, and make it
 /// active.
-fn start(jni: &Jni, activity: &ANativeActivity, held: &mut Held) -> Option<JObject> {
+fn start(
+    jni: &Jni,
+    activity: &ANativeActivity,
+    context: JObject,
+    held: &mut Held,
+) -> Option<JObject> {
     if held.class == 0 {
         held.class = load(jni, activity)? as usize;
     }
@@ -202,7 +259,7 @@ fn start(jni: &Jni, activity: &ANativeActivity, held: &mut Held) -> Option<JObje
     let session = jni.new_named(
         c"android/media/session/MediaSession",
         c"(Landroid/content/Context;Ljava/lang/String;)V",
-        &[JValue { l: activity.clazz }, JValue { l: tag }],
+        &[JValue { l: context }, JValue { l: tag }],
     )?;
     let callback = jni.new_object(held.class as JObject, c"()V", &[])?;
     let looper = jni.call_static_object(
@@ -223,26 +280,41 @@ fn start(jni: &Jni, activity: &ANativeActivity, held: &mut Held) -> Option<JObje
         &[JValue { l: callback }, JValue { l: handler }],
     )?;
     jni.call_void(session, c"setFlags", c"(I)V", &[JValue { i: FLAGS }]);
+    // What tapping the system's controls opens: the app.
+    if let Some(open) = super::notify::launch_intent(jni, context, None) {
+        jni.call_void(
+            session,
+            c"setSessionActivity",
+            c"(Landroid/app/PendingIntent;)V",
+            &[JValue { l: open }],
+        );
+    }
     jni.call_void(session, c"setActive", c"(Z)V", &[JValue { z: 1 }])?;
     log("stipple: media session active");
     Some(jni.global(session))
 }
 
-/// Release the session, if there is one.
-fn end(jni: &Jni, held: &mut Held) {
+/// Release the session, if there is one, and remove its notification.
+fn end(jni: &Jni, context: JObject, held: &mut Held) {
     if held.session == 0 {
         return;
     }
+    super::media_notification::hide(jni, context);
     let session = held.session as JObject;
     jni.call_void(session, c"setActive", c"(Z)V", &[JValue { z: 0 }]);
     jni.call_void(session, c"release", c"()V", &[]);
     jni.delete_global(session);
     held.session = 0;
+    if held.art != 0 {
+        jni.delete_global(held.art as JObject);
+        held.art = 0;
+    }
     log("stipple: media session released");
 }
 
-/// `setMetadata` with the title, artist, album, duration and artwork.
-fn set_metadata(jni: &Jni, session: JObject, state: &SessionState) -> Option<()> {
+/// `setMetadata` with the title, artist, album, duration and artwork (kept
+/// in `held` for the notification).
+fn set_metadata(jni: &Jni, session: JObject, state: &SessionState, held: &mut Held) -> Option<()> {
     const BUILDER: &std::ffi::CStr = c"android/media/MediaMetadata$Builder";
     let meta = &state.metadata;
     let mut builder = jni.new_named(BUILDER, c"()V", &[])?;
@@ -276,7 +348,12 @@ fn set_metadata(jni: &Jni, session: JObject, state: &SessionState) -> Option<()>
             ],
         )?;
     }
-    if let Some(bitmap) = meta.artwork.as_deref().and_then(|art| bitmap(jni, art)) {
+    let art = meta.artwork.as_deref().and_then(|art| bitmap(jni, art));
+    if held.art != 0 {
+        jni.delete_global(held.art as JObject);
+    }
+    held.art = art.map_or(0, |b| jni.global(b) as usize);
+    if let Some(bitmap) = art {
         let key = jni.string("android.media.metadata.ART")?;
         builder = jni.call_object(
             builder,
@@ -423,12 +500,10 @@ unsafe extern "C" fn on_previous(_env: Env, _this: JObject) {
     heard(MediaCommand::Previous);
 }
 unsafe extern "C" fn on_fast_forward(_env: Env, _this: JObject) {
-    let by = Duration::from_millis(SKIP_FORWARD_MS.load(Ordering::Relaxed));
-    heard(MediaCommand::SeekForward(by));
+    heard(MediaCommand::SeekForward(skips().0));
 }
 unsafe extern "C" fn on_rewind(_env: Env, _this: JObject) {
-    let by = Duration::from_millis(SKIP_BACKWARD_MS.load(Ordering::Relaxed));
-    heard(MediaCommand::SeekBackward(by));
+    heard(MediaCommand::SeekBackward(skips().1));
 }
 unsafe extern "C" fn on_seek_to(_env: Env, _this: JObject, ms: i64) {
     if ms >= 0 {

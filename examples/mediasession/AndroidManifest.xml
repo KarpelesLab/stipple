@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The APK manifest for mediasession: a NativeActivity that loads
+     libstipple_android.so (built from the mediasession_android example), and
+     Stipple's media playback service (org.stipple.android.MediaPlayback, in
+     the classes.dex build-apk.sh writes), which keeps the app in the
+     foreground while its session plays. Build it with
+       STIPPLE_APK_EXAMPLE=mediasession_android \
+       STIPPLE_APK_MANIFEST=examples/mediasession/AndroidManifest.xml \
+       bash examples/androiddemo/build-apk.sh x86_64 mediasession.apk
+     A media session's notification needs no POST_NOTIFICATIONS. (cargo-stipple
+     writes the same service and permissions with android.media-playback.) -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.karpeleslab.stipple.mediasession"
+    android:versionCode="1" android:versionName="1.0">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <application android:label="Stipple Media" android:hasCode="true" android:debuggable="true"
+      android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+    <activity android:name="android.app.NativeActivity" android:exported="true"
+        android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|locale|layoutDirection">
+      <meta-data android:name="android.app.lib_name" android:value="stipple_android"/>
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+    <service android:name="org.stipple.android.MediaPlayback" android:exported="false"
+        android:foregroundServiceType="mediaPlayback"/>
+  </application>
+</manifest>

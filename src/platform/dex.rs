@@ -809,9 +809,28 @@ pub(crate) const FILES: Class = Class {
     load_library: None,
 };
 
-/// A `classes.dex` holding [`ALARM`], [`TAPPED`], [`LINK`] and [`FILES`], each loading
-/// native library `lib` (the `android.app.lib_name` of the app's
-/// `NativeActivity`, without `lib` and `.so`), for the APK.
+/// The foreground service a playing media session runs in, when the app's
+/// manifest declares it (`foregroundServiceType="mediaPlayback"`, with the
+/// dex from [`receiver_dex`] in its APK): its `onStartCommand`, `onBind` and
+/// `onDestroy` are the library's `Java_org_stipple_android_MediaPlayback_*`
+/// (see the backend's `media_notification`).
+pub(crate) const MEDIA_PLAYBACK: Class = Class {
+    name: "Lorg/stipple/android/MediaPlayback;",
+    superclass: "Landroid/app/Service;",
+    interfaces: &[],
+    ctor: &[],
+    natives: &[
+        native("onStartCommand", &[INTENT, "I", "I"], "I"),
+        native("onBind", &[INTENT], "Landroid/os/IBinder;"),
+        native("onDestroy", &[], "V"),
+    ],
+    load_library: None,
+};
+
+/// A `classes.dex` holding [`ALARM`], [`TAPPED`], [`LINK`], [`FILES`] and
+/// [`MEDIA_PLAYBACK`], each loading native library `lib` (the
+/// `android.app.lib_name` of the app's `NativeActivity`, without `lib` and
+/// `.so`), for the APK.
 pub(crate) fn receiver_dex(lib: &str) -> Vec<u8> {
     let lib: &'static str = Box::leak(lib.to_string().into_boxed_str());
     build(&[
@@ -830,6 +849,10 @@ pub(crate) fn receiver_dex(lib: &str) -> Vec<u8> {
         Class {
             load_library: Some(lib),
             ..FILES
+        },
+        Class {
+            load_library: Some(lib),
+            ..MEDIA_PLAYBACK
         },
     ])
 }
@@ -1077,7 +1100,7 @@ mod tests {
         let dex = build(&[RECEIVER]);
         assert_eq!(read_u32(&dex, 8), adler32(&dex[12..]));
         let dex = receiver_dex("stipple_android");
-        assert_eq!(read_u32(&dex, 96), 4, "four classes");
+        assert_eq!(read_u32(&dex, 96), 5, "five classes");
         assert_eq!(read_u32(&dex, 8), adler32(&dex[12..]));
         assert_eq!(&dex[12..32], &sha1(&dex[32..]));
         // Code items: each class's constructor and `<clinit>`, whose header
@@ -1100,6 +1123,12 @@ mod tests {
         assert!(dex.windows(26).any(|w| w == b"Lorg/stipple/android/Link;"));
         assert!(dex.windows(8).any(|w| w == b"onCreate"));
         assert!(dex.windows(8).any(|w| w == b"openFile"));
+        assert_eq!(
+            binary_name(MEDIA_PLAYBACK.name),
+            "org.stipple.android.MediaPlayback"
+        );
+        assert!(dex.windows(14).any(|w| w == b"onStartCommand"));
+        assert!(dex.windows(21).any(|w| w == b"Landroid/app/Service;"));
     }
 
     /// With `STIPPLE_DEX_OUT` set, write the Android backend's classes there

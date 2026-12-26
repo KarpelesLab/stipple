@@ -90,6 +90,11 @@ mod insets;
 pub(crate) mod java;
 /// Hand-written JNI for the clipboard, key characters and the accent color.
 mod jni;
+/// The media notification's buttons (JVM-free, tested on hosts).
+mod media_buttons;
+/// The media session's `MediaStyle` notification and its foreground
+/// service.
+mod media_notification;
 /// The media session: `android.media.session.MediaSession`.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod media_session;

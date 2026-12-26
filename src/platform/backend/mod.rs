@@ -92,6 +92,9 @@ mod android_dex_file;
 #[path = "android/insets.rs"]
 mod android_insets;
 #[cfg(all(test, not(target_os = "android")))]
+#[path = "android/media_buttons.rs"]
+mod android_media_buttons;
+#[cfg(all(test, not(target_os = "android")))]
 #[path = "android/permission_state.rs"]
 mod android_permission_state;
 #[cfg(all(test, not(target_os = "android")))]
