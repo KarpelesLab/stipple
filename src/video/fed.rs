@@ -17,7 +17,8 @@ use super::stream::{
     Asking, FeedBackend, JOIN, NeedFn, Span, StreamOptions, StreamTrack, Timeline, covered, dur,
     intersect, merge, ns, ranges, resume, wanted,
 };
-use super::{Shared, VideoError, VideoSound};
+use super::tracks::{self, AudioTrack};
+use super::{Shared, VideoError, VideoSound, mp4box};
 use crate::audio::Audio;
 use crate::geometry::PhysicalSize;
 use crate::render::ExternalImage;
@@ -313,6 +314,17 @@ impl Store {
         }
     }
 
+    /// Say the stream's sound is the audio track of `params` that the init
+    /// segment `bytes` carries: [`Video::audio_tracks`](super::Video::audio_tracks)
+    /// lists it, the one there is.
+    fn describe(&self, bytes: &[u8], params: &CodecParameters, said: &VideoSound, decodes: bool) {
+        let track = describe(bytes, params, decodes);
+        let mut st = self.shared.lock();
+        st.audio_tracks = vec![track];
+        st.track_sounds = vec![said.clone()];
+        st.audio_track = Some(0);
+    }
+
     fn rendition(
         &self,
         st: &mut StoreState,
@@ -371,7 +383,7 @@ impl Store {
 
 impl FeedBackend for Store {
     fn init(&self, track: StreamTrack, bytes: Arc<[u8]>) -> Result<(), VideoError> {
-        let reader = fragment::open(bytes)?;
+        let reader = fragment::open(bytes.clone())?;
         let streams = reader.streams().to_vec();
         let find = |kind: MediaType| streams.iter().find(|s| s.params.media_type == kind);
         match track {
@@ -384,6 +396,7 @@ impl FeedBackend for Store {
                 let sound = a.map(|a| {
                     let params = sound::decoder_params_of(&a.params);
                     let (said, decodes) = self.sound_of(&params);
+                    self.describe(&bytes, &a.params, &said, decodes);
                     (params, a.index, said, decodes)
                 });
                 let mut st = self.lock();
@@ -426,6 +439,7 @@ impl FeedBackend for Store {
                     if st.tracks[1].rendition.is_none() {
                         st.tracks[1].decodes = Some(false);
                         self.shared.lock().sound = said.clone();
+                        self.describe(&bytes, &a.params, &said, false);
                     }
                     drop(st);
                     self.wake();
@@ -434,6 +448,7 @@ impl FeedBackend for Store {
                         _ => VideoError::Unsupported("no sound output".into()),
                     });
                 }
+                self.describe(&bytes, &a.params, &said, true);
                 let r = self.rendition(&mut st, params, a.index, &reader);
                 st.tracks[1].rendition = Some(r);
                 st.tracks[1].decodes = Some(true);
@@ -512,6 +527,35 @@ impl FeedBackend for Store {
         self.asking.set(f);
         self.wake();
     }
+}
+
+/// The audio track of `params` an init segment (`bytes`) carries, as
+/// [`Video::audio_tracks`](super::Video::audio_tracks) lists it: its
+/// language and name from the segment's `moov`.
+fn describe(bytes: &[u8], params: &CodecParameters, decodes: bool) -> AudioTrack {
+    let said = mp4box::init_tracks(bytes)
+        .and_then(|t| t.into_iter().find(|t| t.kind == mp4box::Kind::Audio));
+    let mut track = AudioTrack::new(Some(params.codec_id.as_str().to_owned()));
+    track.language = tracks::tagged(
+        said.as_ref()
+            .and_then(|s| s.language.as_deref())
+            .or(params.language.as_deref()),
+    );
+    track.label = said
+        .as_ref()
+        .and_then(|s| s.name.as_deref())
+        .and_then(tracks::label);
+    track.channels = params
+        .channels
+        .filter(|&c| c > 0)
+        .or(said.as_ref().and_then(|s| s.channels));
+    track.sample_rate = params
+        .sample_rate
+        .filter(|&r| r > 0)
+        .or(said.as_ref().and_then(|s| s.sample_rate));
+    track.default = true;
+    track.playable = decodes;
+    track
 }
 
 /// What a reader gets.

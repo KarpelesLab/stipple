@@ -677,3 +677,135 @@ fn the_latency_is_counted_at_the_rate_it_was_played_at() {
         last = now;
     }
 }
+
+/// `tracks-pcm.mkv`: half a second of the picture (MPEG-2) with two PCM
+/// audio tracks at 4 kHz: 440 Hz tagged `eng` and named "English" (the
+/// default), and 660 Hz tagged `fre` and named "Français" (not).
+const TRACKS: &[u8] = include_bytes!("testdata/tracks-pcm.mkv");
+
+/// `tracks-aac.mp4`: two AAC tracks alone, at 16 kHz: mono, `eng`, the
+/// handler named "English", enabled; stereo, `fra`, named "Commentary" in
+/// `udta`, not enabled.
+const TRACKS_MP4: &[u8] = include_bytes!("testdata/tracks-aac.mp4");
+
+fn listed(clip: &'static [u8]) -> Vec<AudioTrack> {
+    let source = Source::Bytes(clip.into());
+    let (demuxer, container) = super::player::open_demuxer(&source).unwrap();
+    super::sound::audio_tracks(&source, &*demuxer, container)
+        .into_iter()
+        .map(|l| l.track)
+        .collect()
+}
+
+#[test]
+fn a_files_audio_tracks_are_listed_as_its_container_says() {
+    let mkv = listed(TRACKS);
+    assert_eq!(mkv.len(), 2, "{mkv:?}");
+    let (a, b) = (&mkv[0], &mkv[1]);
+    assert_eq!(a.language.as_deref(), Some("eng"));
+    assert_eq!(a.label.as_deref(), Some("English"));
+    assert_eq!(a.codec.as_deref(), Some("pcm_s16le"));
+    assert_eq!((a.channels, a.sample_rate), (Some(1), Some(4000)));
+    assert!(a.default && a.playable);
+    assert_eq!(b.language.as_deref(), Some("fre"));
+    assert_eq!(b.label.as_deref(), Some("Français"));
+    assert!(!b.default && b.playable);
+
+    let mp4 = listed(TRACKS_MP4);
+    assert_eq!(mp4.len(), 2, "{mp4:?}");
+    let (a, b) = (&mp4[0], &mp4[1]);
+    assert_eq!(a.language.as_deref(), Some("eng"));
+    assert_eq!(a.label.as_deref(), Some("English"), "the handler's name");
+    assert_eq!(a.codec.as_deref(), Some("aac"));
+    assert_eq!((a.channels, a.sample_rate), (Some(1), Some(16_000)));
+    assert!(a.default);
+    assert_eq!(b.language.as_deref(), Some("fra"));
+    assert_eq!(b.label.as_deref(), Some("Commentary"), "udta's name");
+    assert_eq!(b.channels, Some(2));
+    assert!(!b.default, "not enabled");
+    // AAC plays with the `audio` feature's decoder.
+    assert_eq!(a.playable, cfg!(feature = "audio"));
+    assert_eq!(b.playable, cfg!(feature = "audio"));
+
+    // A file without sound has none; a clip's single track, untagged.
+    assert!(listed(include_bytes!("testdata/bars-mpeg2.mkv")).is_empty());
+    let one = listed(PCM);
+    assert_eq!(one.len(), 1);
+    assert_eq!(
+        (one[0].language.as_deref(), one[0].label.as_deref()),
+        (None, None)
+    );
+}
+
+#[test]
+fn the_track_played_is_the_default_or_the_language_asked_for() {
+    let audio = Audio::offline(RATE);
+    let video = Video::open_with_audio(TRACKS, VideoOptions::new(), &audio).unwrap();
+    assert_eq!(video.audio_tracks().len(), 2);
+    assert_eq!(video.audio_track(), Some(0));
+    assert_eq!(
+        video.sound(),
+        VideoSound::Plays {
+            codec: "pcm_s16le".into()
+        }
+    );
+    for (wanted, index) in [("fr", 1), ("fra", 1), ("fr-BE", 1), ("en", 0), ("ja", 0)] {
+        let options = VideoOptions::new().audio_language(wanted);
+        let video = Video::open_with_audio(TRACKS, options, &audio).unwrap();
+        assert_eq!(video.audio_track(), Some(index), "{wanted}");
+    }
+    // What can't be chosen: nothing changes.
+    assert!(matches!(
+        video.set_audio_track(2),
+        Err(VideoError::Unsupported(_))
+    ));
+    assert_eq!(video.set_audio_track(0), Ok(()), "the one playing");
+    assert_eq!(video.audio_track(), Some(0));
+}
+
+/// Switching while playing: the other track from where the sound is, the
+/// picture following it all along; switching while paused: from where it
+/// was, once played.
+#[test]
+fn switching_the_audio_track_goes_on_from_where_the_sound_is() {
+    let rig = Rig::new(TRACKS, VideoOptions::new().autoplay(true));
+    let video = &rig.video;
+    rig.wait_status(VideoStatus::Playing);
+    let switched = || {
+        wait_until("the switch", || {
+            video.shared().lock().audio_select.is_none()
+        });
+    };
+    let out = rig.render(ms(150));
+    assert_pitch(part(&out, 0.03, 0.15), RATE, 440.0, "English");
+    rig.wait_position(ms(100));
+
+    // Playing: the French track crossfades in over 30 ms.
+    assert_eq!(video.set_audio_track(1), Ok(()));
+    assert_eq!(video.audio_track(), Some(1));
+    switched();
+    let out = rig.render(ms(150));
+    assert_pitch(part(&out, 0.05, 0.15), RATE, 660.0, "French");
+    // No silence where it switched: the old one fades as the new one rises.
+    let quiet = part(&out, 0.0, 0.05)
+        .chunks(RATE as usize / 1000)
+        .filter(|ms| ms.iter().all(|s| s.abs() < 0.01))
+        .count();
+    assert_eq!(quiet, 0, "{quiet} silent milliseconds at the switch");
+    rig.wait_position(ms(300));
+    rig.assert_never_ahead();
+
+    // Paused: back to English, from where it was once it plays.
+    video.pause();
+    rig.wait_status(VideoStatus::Paused);
+    assert_eq!(video.set_audio_track(0), Ok(()));
+    switched();
+    assert!(silent(&rig.render(ms(50))));
+    rig.limit.fetch_sub(50_000, Ordering::SeqCst);
+    video.play();
+    rig.wait_status(VideoStatus::Playing);
+    let out = rig.render(ms(100));
+    assert_pitch(part(&out, 0.02, 0.1), RATE, 440.0, "English again");
+    rig.wait_position(ms(400));
+    rig.assert_never_ahead();
+}

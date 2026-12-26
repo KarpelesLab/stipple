@@ -1510,7 +1510,7 @@ CPU elsewhere, and the CPU is always the fallback.
   the committed clips cut into segments, `examples/videostream`'s
   self-test and a headless-Chrome check, all on trial on CI; nothing run
   yet. Left: the `FragmentDemuxer` swap, MPEG-TS segments, demuxed
-  packets fed directly, a choice of audio track and a playback rate. See
+  packets fed directly. See
   [docs/video.md](docs/video.md#streams-the-app-feeds).*
 - 🚧 Subtitles over a video (#120).
   *`Subtitles::parse` (the `subtitles` feature, which `video` turns on:
@@ -1538,6 +1538,27 @@ CPU elsewhere, and the CPU is always the fallback.
   edit list on the subtitle track, a Matroska track read without reading
   the whole file, the in-file tracks on the web. See
   [docs/video.md](docs/video.md#subtitles).*
+- 🚧 A video's playback rate and a choice of audio track (#120, #116).
+  *`Video::set_playback_rate` and `VideoOptions::playback_rate`, 0.25 to
+  4: natively the sound (a file's track or a stream's) plays at the rate
+  through the mixer's time-stretch (`PlayParams::tempo`, WSOLA), its pitch
+  kept, and the picture follows its clock, what the output's latency holds
+  counted at the rate it was handed over at; without sound the player's
+  own clock moves on at the rate; a picture more than a second late is
+  sought ahead to where the clock is. On the web the `<video>`'s
+  `playbackRate` with `preservesPitch`. `Video::audio_tracks` (language,
+  name, codec, channels, sample rate, default, playable: Matroska's track
+  entries, MP4's `mdhd`, `elng`, `hdlr` and `udta`), `audio_track`,
+  `set_audio_track` (a file's: reopened at the position being played and
+  crossfaded in over 30 ms) and `VideoOptions::audio_language` (ISO 639-1
+  and -2 and BCP 47 tags matched); a stream's is the rendition fed,
+  described from its init segment, switched by feeding another; on the
+  web the browser's `audioTracks` where it has them (Safari). Unit tests
+  of the stretch, the clocks, the language matching, and on the offline
+  mixer the picture at a rate and a track switch, against a committed
+  clip with two tracks; compile-checked only, nothing run yet. Left: the
+  tests to pass on CI, the stretch to be listened to, and `audioTracks`
+  outside Safari. See [docs/video.md](docs/video.md#playback-rate).*
 - 🚧 Natively drawn controls (`Theme::native()`) kept as cached textures, so
   the native theme works under the GPU renderers.
   *The bitmaps the OS draws, cached by control, value, state, appearance,
@@ -3827,7 +3848,11 @@ game needs on top:
   volumes and pauses, `pause_all`. Commands reach the audio thread through a
   `try_lock`ed queue; gains ramp per 256 frames. WAV built in; Ogg Vorbis,
   MP3, FLAC and Opus behind the `audio` feature. `Audio::offline` renders
-  without a device; unit-tested exactly. See `docs/audio.md`.*
+  without a device; unit-tested exactly. A tempo (`PlayParams::tempo`,
+  `Voice::set_tempo`, 0.25 to 4) plays any voice faster or slower at its
+  pitch: a WSOLA time-stretch in the voice, a stream's clock counting the
+  sound's own time (unit-tested on sines; not listened to yet). See
+  `docs/audio.md`.*
 - ✅ Sound the app decodes itself (a stream from the network, a call, an
   emulator), played through the mixer, with a clock a picture follows.
   *`Audio::play_stream(rate, channels, PlayParams)` → a `Voice` and a

@@ -25,6 +25,7 @@ use super::stream::{
     Asking, FeedBackend, NeedFn, Span, StreamOptions, StreamTrack, Timeline, merge, ns, ranges,
     wanted,
 };
+use super::tracks::{self, AudioTrack};
 use super::{Shared, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus};
 use crate::geometry::PhysicalSize;
 use crate::platform::backend::web as js;
@@ -36,6 +37,10 @@ use std::time::Duration;
 
 /// The open videos, by the id the page knows them by.
 static OPEN: Mutex<Option<HashMap<u32, Arc<Shared>>>> = Mutex::new(None);
+
+/// The audio language a video's options asked for, until the page has
+/// listed its tracks and the one in it was chosen.
+static LANGUAGE: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
 fn shared(id: u32) -> Option<Arc<Shared>> {
@@ -59,6 +64,13 @@ pub(super) fn open(bytes: &[u8], shared: Arc<Shared>, options: &VideoOptions) ->
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(id, shared);
+    if let Some(language) = &options.language {
+        LANGUAGE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(id, language.as_str().to_owned());
+    }
     js::video_open(id, bytes, options.autoplay, options.looping, options.muted);
     if options.rate.0 != 1.0 {
         js::video_rate(id, f64::from(options.rate.0));
@@ -68,6 +80,9 @@ pub(super) fn open(bytes: &[u8], shared: Arc<Shared>, options: &VideoOptions) ->
 
 pub(super) fn close(id: u32) {
     if let Some(map) = OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&id);
+    }
+    if let Some(map) = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&id);
     }
     let feed = FEEDS
@@ -112,6 +127,101 @@ pub(super) fn set_volume(id: u32, volume: f32) {
 
 pub(super) fn set_rate(id: u32, rate: f32) {
     js::video_rate(id, f64::from(rate));
+}
+
+/// Enable the `<video>`'s audio track `index` (of `audioTracks`).
+pub(super) fn set_audio_track(id: u32, index: usize) -> Result<(), VideoError> {
+    let index32 = u32::try_from(index).unwrap_or(u32::MAX);
+    if !js::video_audio_track(id, index32) {
+        return Err(VideoError::Unsupported(
+            "this browser doesn't let a page choose a video's audio track \
+             (`audioTracks`: Safari has it; Chrome and Firefox behind a flag)"
+                .into(),
+        ));
+    }
+    if let Some(shared) = shared(id) {
+        shared.lock().audio_track = Some(index);
+    }
+    Ok(())
+}
+
+/// The `<video>` of video `id` lists `text`'s audio tracks (its
+/// `audioTracks`): a line each, `enabled`, `language`, `label` and `kind`
+/// apart by tabs. A stream's sound is described by its init segment
+/// instead.
+pub(crate) fn audio_tracks(id: u32, text: &str) {
+    let Some(shared) = shared(id) else {
+        return;
+    };
+    let mut list = Vec::new();
+    let mut enabled = None;
+    for line in text.lines() {
+        let mut f = line.split('\t');
+        let on = f.next() == Some("1");
+        let mut track = AudioTrack::new(None);
+        track.language = tracks::tagged(f.next());
+        track.label = f.next().and_then(tracks::label);
+        track.default = on;
+        if on && enabled.is_none() {
+            enabled = Some(list.len());
+        }
+        list.push(track);
+    }
+    if shared.lock().stream {
+        return;
+    }
+    // The language the options asked for, once the tracks are known.
+    let wanted = LANGUAGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|map| map.remove(&id));
+    if let Some(wanted) = wanted
+        && let Some(chosen) = tracks::choose(&list, Some(&wanted))
+        && enabled != Some(chosen)
+        && js::video_audio_track(id, u32::try_from(chosen).unwrap_or(u32::MAX))
+    {
+        enabled = Some(chosen);
+        for (i, t) in list.iter_mut().enumerate() {
+            t.default = i == chosen;
+        }
+    }
+    let mut st = shared.lock();
+    st.track_sounds = list
+        .iter()
+        .map(|_| VideoSound::Plays {
+            codec: "browser".into(),
+        })
+        .collect();
+    st.audio_track = enabled.or((!list.is_empty()).then_some(0));
+    st.audio_tracks = list;
+}
+
+/// Say stream video `id`'s sound is the audio track `bytes` (an init
+/// segment) carries, as the browser takes it.
+fn describe(id: u32, bytes: &[u8]) {
+    let Some(said) =
+        mp4box::init_tracks(bytes).and_then(|t| t.into_iter().find(|t| t.kind == Kind::Audio))
+    else {
+        return;
+    };
+    let mut track = AudioTrack::new(
+        said.codec
+            .as_deref()
+            .and_then(mp4box::audio_codec)
+            .map(str::to_owned),
+    );
+    track.language = tracks::tagged(said.language.as_deref());
+    track.label = said.name.as_deref().and_then(tracks::label);
+    track.channels = said.channels;
+    track.sample_rate = said.sample_rate;
+    track.default = true;
+    if let Some(shared) = shared(id) {
+        let mut st = shared.lock();
+        st.audio_tracks = vec![track];
+        st.track_sounds = vec![st.sound.clone()];
+        st.audio_track = Some(0);
+    }
 }
 
 /// The page muted video `id` (the browser wouldn't play its sound without
@@ -355,6 +465,9 @@ impl FeedBackend for WebFeed {
         }
         self.st.lock().unwrap_or_else(|e| e.into_inner()).main[track.index()] =
             Some((main.id, main.timescale.max(1)));
+        if kinds.contains(&Kind::Audio) {
+            describe(self.id, &bytes);
+        }
         Ok(())
     }
 

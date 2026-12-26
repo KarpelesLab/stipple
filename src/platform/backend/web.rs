@@ -67,6 +67,7 @@
 //! | `video_stream_init(id, track, mime, mime_len, ptr, len)`, `video_stream_append(id, track, offset, ptr, len)`, `video_stream_end(id)` | an init segment of type `mime` (0 if `MediaSource.isTypeSupported` says no; another codec than the last goes through `changeType`), a media segment appended at `timestampOffset` `offset` seconds, each queued while the buffer is updating; `endOfStream()` once all are in |
 //! | `video_mute(id, on)`, `video_volume(id, volume)` | `muted`, `volume` (0 to 1). A playing video the browser pauses for being unmuted without the user's doing goes back to muted and plays on (`stipple_video_muted(id, 1)`) |
 //! | `video_rate(id, rate)` | `playbackRate` and `defaultPlaybackRate` (which a reload keeps), the pitch kept (`preservesPitch`) |
+//! | `video_audio_track(id, index) -> u32` | enables `audioTracks[index]` and disables the others; 0 where there's no `audioTracks` (Chrome and Firefox without a flag) or no such track. The tracks are reported as they're added or change, through `stipple_video_tracks(id, ptr, len)`: a line each, `enabled`, `language`, `label` and `kind` apart by tabs |
 //! | `video_close(id)` | lets go of the `<video>` and its URL |
 //! | `media_session`, `media_metadata`, `media_playback`, `media_actions` | `navigator.mediaSession` for a [`MediaSession`](crate::platform::MediaSession) (see `src/platform/media/web.rs`); its action handlers call `stipple_media_command(kind, seconds)` |
 //!
@@ -175,6 +176,7 @@ mod js {
         pub fn video_mute(id: u32, on: u32);
         pub fn video_volume(id: u32, volume: f64);
         pub fn video_rate(id: u32, rate: f64);
+        pub fn video_audio_track(id: u32, index: u32) -> u32;
         pub fn video_play(id: u32, on: u32);
         pub fn video_seek(id: u32, seconds: f64);
         pub fn video_loop(id: u32, on: u32);
@@ -1288,6 +1290,12 @@ pub(crate) fn video_rate(id: u32, rate: f64) {
     unsafe { js::video_rate(id, rate) }
 }
 
+/// Enable audio track `index` of video `id`'s `<video>`; `false` where the
+/// browser has no `audioTracks` (or no such track).
+pub(crate) fn video_audio_track(id: u32, index: u32) -> bool {
+    unsafe { js::video_audio_track(id, index) != 0 }
+}
+
 pub(crate) fn video_play(id: u32, on: bool) {
     unsafe { js::video_play(id, u32::from(on)) }
 }
@@ -1405,6 +1413,14 @@ pub fn video_waiting(id: u32) {
 #[doc(hidden)]
 pub fn video_buffered(id: u32, track: u32, seconds: f64, bytes: Vec<u8>) {
     crate::video::web::buffered(id, track, seconds, &bytes);
+    drain();
+}
+
+/// Video `id`'s `<video>` lists these audio tracks (`audioTracks`): a line
+/// each, `enabled`, `language`, `label` and `kind` apart by tabs.
+#[doc(hidden)]
+pub fn video_tracks(id: u32, text: String) {
+    crate::video::web::audio_tracks(id, &text);
     drain();
 }
 

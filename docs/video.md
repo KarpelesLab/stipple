@@ -62,6 +62,10 @@ let app = App::new(State { video }, view);
   a stream is fed (a file: all of it).
 - `set_volume`, `set_muted` and `sound` are its sound's: see
   [Sound](#sound).
+- `set_playback_rate` plays it faster or slower, its sound at its pitch:
+  see [Playback rate](#playback-rate). `audio_tracks`, `audio_track` and
+  `set_audio_track` list its audio tracks and switch between them: see
+  [Audio tracks](#audio-tracks).
 - `video_view(cx, &video)` is the element: the current frame letterboxed in
   its box (black bars around it), black until the first frame, and over it
   the video's [subtitles](#subtitles). It grows to fill its parent; size it
@@ -85,7 +89,8 @@ than falling further behind.
 
 ## Sound
 
-A file's audio track (the first, if there are several) plays through
+A file's audio track (of several, the one [chosen](#audio-tracks): by
+default the one the container marks, else the first) plays through
 `stipple::audio`'s mixer, as streamed music does: a second demuxer reads
 the track's packets, a worker thread decodes them about 0.7 s ahead, and
 the mixer plays them in a voice of its own. Nothing is asked of the app:
@@ -201,6 +206,107 @@ video that would start with sound (an unmuted `autoplay`, `play` or
 `set_muted(false)` outside a tap's handler) plays muted instead, and
 `is_muted()` says so. Open it muted and unmute from a tap, as the example
 does.
+
+## Playback rate
+
+```rust,no_run
+use stipple::video::{Video, VideoOptions};
+
+let video = Video::open_file("talk.mp4", VideoOptions::new().playback_rate(1.5)).unwrap();
+video.set_playback_rate(2.0); // on from where it is
+assert_eq!(video.playback_rate(), 2.0);
+```
+
+- `Video::set_playback_rate(rate)` (and `VideoOptions::playback_rate` to
+  start with) plays it from 0.25 to 4 times as fast (1.25 to 2 are a video
+  client's usual choices); `playback_rate()` says what it is. The frames
+  are shown by their time in the video, on a clock that moves on at the
+  rate: a change goes on from where it is, playing or paused.
+- **The sound** plays at the rate at its own pitch: natively through the
+  mixer's time-stretch (`PlayParams::tempo`, see
+  [audio.md](audio.md#tempo)), a file's track and a stream's alike, and
+  the picture follows its clock as it does at 1. That clock counts the
+  video's own time. What the output's latency holds was handed over at the
+  rate it played at then, so right after a change the time being heard
+  moves on at the old rate for as long as the latency, then at the new
+  one: it doesn't jump. A change is heard within 30 ms (the stretch's
+  sequence playing ends at the old rate). What is heard is up to 15 ms off
+  the clock (where each sequence of the stretch was taken), and the clock
+  steps forward by that much where the rate goes back to 1, from where
+  the sound plays through as it was recorded.
+- **Muted, or without sound** (no track, one that doesn't decode, the null
+  output), the picture follows the player's own clock at the rate. Muted,
+  the voice plays on silently, and its clock is still the one.
+- **Frames.** At 2 the decoder has to deliver twice the frames a second.
+  The player decodes every frame (they reference each other) and shows
+  each when its time comes, dropping one more than 60 ms late by the real
+  clock (unless nothing was shown for 250 ms), as at 1. A decoder that
+  can't keep up falls behind; once the picture is more than a second late
+  it's caught up with: the frames are sought to where the clock will be
+  half a second on (at the rate), decoding from the keyframe before there
+  rather than every frame between, while the sound plays on. A decoder far
+  too slow for the rate shows a picture at each catch-up, the sound going
+  on at the rate. A stream not fed that far yet waits there, as for a seek.
+- **On the web** the `<video>`'s `playbackRate` (and `defaultPlaybackRate`,
+  which a reload goes back to) with `preservesPitch`: the browser
+  stretches the sound and keeps picture and sound together. (Firefox
+  mutes the sound outside 0.25 to 4, the range here anyway.)
+
+## Audio tracks
+
+```rust,no_run
+use stipple::video::{Video, VideoOptions};
+
+let video = Video::open_file("film.mkv", VideoOptions::new().audio_language("fr")).unwrap();
+for (i, track) in video.audio_tracks().iter().enumerate() {
+    let name = track.label.as_deref().or(track.language.as_deref()).unwrap_or("Unknown");
+    let playing = video.audio_track() == Some(i);
+    println!("{i}: {name} ({:?}, {:?} channels){}", track.codec, track.channels,
+        if playing { ", playing" } else { "" });
+}
+video.set_audio_track(1).unwrap(); // the second, crossfaded in
+```
+
+- `Video::audio_tracks()` lists a file's audio tracks in the container's
+  order, an `AudioTrack` each: its `language` as the container tags it
+  (Matroska's `LanguageBCP47` or `Language`, MP4's `elng` or `mdhd`;
+  `None` for `und`), its `label` (Matroska's track `Name`; MP4's `udta`
+  `name`, else its handler's name unless it's a muxer's generic one,
+  `SoundHandler` and the like), `codec`, `channels` and `sample_rate`,
+  whether the container marks it as the `default` (Matroska's
+  `FlagDefault` with `FlagEnabled`, MP4's enabled track) and whether this
+  build plays it (`playable`). `audio_track()` is the one playing.
+- **The one played** at first is the one in the language
+  `VideoOptions::audio_language` asks for (a BCP 47 tag or an ISO 639
+  code: `"fr"`, `"fra"`, `"fre"` and `"fr-CA"` all match a track tagged
+  `fre`; a region or script the track has too wins), else the default,
+  else the first. Tracks this build can't decode are passed over: a file
+  whose first track is AC-3 and second AAC plays the AAC. `Video::sound()`
+  says what the one playing does.
+- **Switching** with `set_audio_track(index)` while playing opens the file
+  again for that track at the position the output has got to (being
+  played, not yet heard: the new track takes over where the last one
+  leaves off) and crossfades: the last one fades out over 30 ms while the
+  new one fades in, so there's no gap, both heard for 30 ms. The picture
+  follows the new voice's clock, which goes on from the last one's.
+  Paused, the new track waits where the video is. An index past the list,
+  or a track this build can't decode, is `VideoError::Unsupported` (saying
+  why), and nothing changes. With the null output the choice is kept,
+  silently.
+- **A stream's** sound is the rendition the app feeds: an HLS or DASH
+  client chooses the audio rendition (its language) from its playlist,
+  and feeds that one's init segment and segments; feeding another
+  rendition's init segment switches, as for a bitrate (see [Another
+  rendition](#streams-the-app-feeds)). `audio_tracks()` describes what's
+  fed: one track, from the last init segment (the language from `elng`
+  or `mdhd`, the name, the codec, channels and rate), natively and on the
+  web; `audio_track()` is `Some(0)`, and `set_audio_track` of another
+  index says how to switch.
+- **On the web** a file's tracks are the browser's `audioTracks`: Safari
+  lists and switches them; Chrome and Firefox have them only behind a
+  flag, so there a file's list is empty and it plays the track the
+  browser picks (its default). `VideoOptions::audio_language` picks among
+  them once the browser has listed them.
 
 ## Streams the app feeds
 
@@ -584,9 +690,12 @@ Not yet:
   heard: the first frame of each loop stays up for the output's latency
   longer (about 0.17 s on the Android emulator, whose output is that far
   behind; a few tens of milliseconds through ALSA).
-- **A choice of audio track, a playback rate, more than two channels.**
-  (A stream's sound renditions are the app's to choose: it feeds the
-  language it wants.)
+- **More than two channels.** Of more, the first two play.
+- **The stretch, heard.** The playback rate's time-stretch is tested on
+  sines (length, pitch, joins); nobody has listened to speech or music
+  through it, nor compared it with a browser's.
+- **`audioTracks` outside Safari**: a file's tracks on the web in Chrome
+  and Firefox (above).
 - **Windows without a copy.** A DXVA picture is copied once on the GPU into
   a texture of its own (the decoder's are an array it reuses, not shared),
   and a software-decoded one uploaded; a pool of shared textures opened
@@ -788,6 +897,23 @@ against how much sound was rendered.
 - Without the `audio` feature an AAC track leaves the video silent, saying
   it needs it, and playing by the clock (an Opus track says so too); with
   it, an AAC track plays and the picture follows it.
+- At playback rate 2 the sound plays twice as fast at its pitch and the
+  picture follows it; slowed to 0.5 around a pause it goes on from where it
+  was at half the speed, no frame shown before the sound got to it. What
+  the latency holds is counted at the rate it was handed over at, so the
+  time heard doesn't jump at a change (`sound::Tempo`); the player's own
+  clock moves on at the rate and goes on from where it is at a change
+  (`player::Anchor`, in `player.rs`).
+- `tracks-pcm.mkv` (half a second of the picture with two PCM tracks:
+  440 Hz tagged `eng` and named, the default; 660 Hz tagged `fre`) and
+  `tracks-aac.mp4` (two AAC tracks: mono `eng` with its handler named,
+  enabled; stereo `fra` named in `udta`, not): listed with their
+  languages, names, codecs, channels, rates and defaults; the default
+  played, or the language asked for (`fr`, `fra`, `fr-BE`); a switch while
+  playing gives the other track's tone within 30 ms, without a silent
+  millisecond, the picture following; one while paused, once played.
+  `src/video/tracks.rs` checks the language matching (ISO 639-1 and both
+  -2 forms, regions and scripts) and the choice.
 
 ```sh
 cargo test --features video video::
@@ -847,7 +973,10 @@ remuxed into fragmented MP4 a fragment per GOP: segments from 0, 0.4 and
   (`Buffering`, the sound asked for) and both going on once fed; an audio
   rendition switch at each segment without a moment of silence;
 - with the `av1` and `h264` features an AV1 rendition followed by an H.264
-  one, and with `audio` AAC as the separate sound.
+  one, and with `audio` AAC as the separate sound;
+- the sound's rendition as `audio_tracks()` describes it (its language
+  from `mdhd`, rewritten to `deu`, its codec, channels and rate), another
+  index refused, and a new rendition's init segment taking its place.
 
 They're on trial (`#[ignore]`d, so the steps that run all of `video::`
 skip them): CI's `check` job runs them with `--ignored` (the `video`
@@ -881,7 +1010,9 @@ and as `Sound::decode` reads it. It prints each decoder's speed.
 
 Run so far: all of the above on an Apple M5 Max (macOS: VideoToolbox, the
 software decoder, Metal and the software renderer), before the H.264, HEVC
-and AV1 software decoders and AAC; those, and the ffmpeg clips, are CI's
+and AV1 software decoders and AAC, the playback rate and the audio tracks
+(their tests compile-checked only when this was written: CI's to run, the
+stream's among the on-trial ones); those, and the ffmpeg clips, are CI's
 alone (the `check` job's "on trial" steps and the `video-codecs` job, on
 trial until they have passed there; not yet run when this was written). CI runs the MPEG-2 tests
 and the self-test on Linux; on its Windows runner (required, the

@@ -890,3 +890,53 @@ fn a_separate_aac_sound_plays_with_the_picture() {
     });
     rig.assert_never_ahead();
 }
+
+/// Rewrite an init segment's `mdhd` language (ISO 639-2, three letters).
+fn set_language(init: &mut [u8], code: [u8; 3]) {
+    let at = init.windows(4).position(|w| w == b"mdhd").expect("an mdhd");
+    let body = at + 4;
+    let v1 = init[body] == 1;
+    let lang = body + if v1 { 32 } else { 20 };
+    let packed = code
+        .iter()
+        .fold(0u16, |p, &c| (p << 5) | u16::from(c - 0x60));
+    init[lang..lang + 2].copy_from_slice(&packed.to_be_bytes());
+}
+
+/// A stream's sound is the rendition fed: its audio track is that one, as
+/// its init segment describes it, and switching is feeding another.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_streams_audio_track_is_the_rendition_fed() {
+    let audio = Audio::offline(RATE);
+    let (video, feed) = Video::open_stream_with_audio(
+        StreamOptions::new().separate_audio(true),
+        VideoOptions::new(),
+        &audio,
+    )
+    .unwrap();
+    assert!(video.audio_tracks().is_empty());
+    assert_eq!(video.audio_track(), None);
+    let mut sound = cut(PCM);
+    // Tagged German, as a playlist's rendition is.
+    set_language(&mut sound.init, *b"deu");
+    feed.audio().init(sound.init.clone()).unwrap();
+    let tracks = video.audio_tracks();
+    assert_eq!(tracks.len(), 1, "{tracks:?}");
+    let t = &tracks[0];
+    assert_eq!(t.language.as_deref(), Some("deu"));
+    assert_eq!(t.codec.as_deref(), Some("pcm_s16le"));
+    assert_eq!((t.channels, t.sample_rate), (Some(1), Some(4000)));
+    assert_eq!(t.label, None, "ffmpeg's handler name is no name");
+    assert!(t.playable);
+    assert_eq!(video.audio_track(), Some(0));
+    assert_eq!(video.set_audio_track(0), Ok(()));
+    assert!(matches!(
+        video.set_audio_track(1),
+        Err(VideoError::Unsupported(_))
+    ));
+    // Another rendition (here the same, untagged): it's the track now.
+    let plain = cut(PCM);
+    feed.audio().init(plain.init).unwrap();
+    assert_eq!(video.audio_tracks()[0].language, None);
+}

@@ -421,6 +421,27 @@ export async function start(canvas, wasmUrl, options = {}) {
     };
     video.addEventListener("loadedmetadata", () => e?.stipple_video_meta?.(id,
       video.videoWidth, video.videoHeight, Number.isFinite(video.duration) ? video.duration : -1));
+    // Its audio tracks, where the browser lists them (audioTracks: Safari;
+    // Chrome and Firefox behind a flag): a line each, enabled, language,
+    // label and kind apart by tabs.
+    const tracks = () => {
+      const list = video.audioTracks;
+      if (v.closed || !list || !e?.stipple_video_tracks) return;
+      const clean = (s) => String(s ?? "").replace(/[\t\r\n]/g, " ");
+      let text = "";
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        text += `${t.enabled ? 1 : 0}\t${clean(t.language)}\t${clean(t.label)}\t${clean(t.kind)}\n`;
+      }
+      const [ptr, len] = passStr(text);
+      e.stipple_video_tracks(id, ptr, len);
+    };
+    video.addEventListener("loadedmetadata", tracks);
+    if (video.audioTracks) {
+      for (const ev of ["addtrack", "removetrack", "change"]) {
+        video.audioTracks.addEventListener?.(ev, tracks);
+      }
+    }
     for (const ev of ["loadeddata", "seeked", "play", "pause"]) {
       video.addEventListener(ev, () => frame(null));
     }
@@ -1413,6 +1434,14 @@ export async function start(canvas, wasmUrl, options = {}) {
       video_volume(id, volume) {
         const v = videos.get(id);
         if (v) v.video.volume = Math.min(1, Math.max(0, volume));
+      },
+      // Enable audio track `index` alone, where the browser lists them; 0
+      // where it doesn't (or there's no such track).
+      video_audio_track(id, index) {
+        const list = videos.get(id)?.video.audioTracks;
+        if (!list || index >= list.length) return 0;
+        for (let i = 0; i < list.length; i++) list[i].enabled = i === index;
+        return 1;
       },
       // The playback rate, its sound at its pitch (the default, said
       // anyway; older WebKit and Gecko had it prefixed). The default rate

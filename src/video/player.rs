@@ -12,8 +12,10 @@
 //! loop: its frames and its sound may run out of data, and then playback
 //! waits for the app (`Buffering`), asking it for what's missing.
 
-use super::sound::{self, Sound};
-use super::{Shared, Source, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus};
+use super::sound::{self, Selected, Sound};
+use super::{
+    Shared, Source, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus, tracks,
+};
 use crate::audio::Audio;
 use crate::geometry::PhysicalSize;
 use crate::render::ExternalImage;
@@ -89,17 +91,22 @@ pub(super) fn decode_err(e: Error) -> VideoError {
     }
 }
 
+/// `source`'s bytes, to read.
+pub(super) fn open_input(source: &Source) -> Result<Box<dyn oxideav_core::ReadSeek>, VideoError> {
+    Ok(match source {
+        Source::Bytes(b) => Box::new(Cursor::new(Bytes(b.clone()))),
+        Source::File(p) => Box::new(std::io::BufReader::new(
+            std::fs::File::open(p).map_err(|e| VideoError::Io(format!("{}: {e}", p.display())))?,
+        )),
+    })
+}
+
 /// Open `source`'s container.
 pub(super) fn open_demuxer(
     source: &Source,
 ) -> Result<(Box<dyn Demuxer>, &'static str), VideoError> {
     let ctx = context();
-    let mut input: Box<dyn oxideav_core::ReadSeek> = match source {
-        Source::Bytes(b) => Box::new(Cursor::new(Bytes(b.clone()))),
-        Source::File(p) => Box::new(std::io::BufReader::new(
-            std::fs::File::open(p).map_err(|e| VideoError::Io(format!("{}: {e}", p.display())))?,
-        )),
-    };
+    let mut input = open_input(source)?;
     let name = ctx
         .containers
         .probe_input(&mut *input, None)
@@ -280,6 +287,11 @@ pub(super) trait SoundOut: Send {
     fn set_gain(&mut self, gain: f32);
     /// The playback rate: the voice's tempo.
     fn set_rate(&mut self, rate: f32);
+    /// Play audio track `index` (of the video's list) from where the sound
+    /// is. A stream's sound is what the app feeds: nothing to do.
+    fn select(&mut self, _index: usize) -> Selected {
+        Selected::Done
+    }
     /// The media time being heard, while a voice plays; `None` without one
     /// (the player keeps time by the clock).
     fn now(&self) -> Option<Duration>;
@@ -309,6 +321,9 @@ impl SoundOut for Sound {
     fn set_rate(&mut self, rate: f32) {
         Sound::set_rate(self, rate);
     }
+    fn select(&mut self, index: usize) -> Selected {
+        Sound::select(self, index)
+    }
     fn now(&self) -> Option<Duration> {
         Sound::now(self)
     }
@@ -335,6 +350,8 @@ impl Frames for Stream {
 /// A video's file, decoded frame by frame in presentation order.
 pub(super) struct Stream {
     source: Source,
+    /// The container: `"mp4"`, `"matroska"`, `"webm"`.
+    container: &'static str,
     demuxer: Box<dyn Demuxer>,
     stream: u32,
     time_base: TimeBase,
@@ -348,8 +365,6 @@ pub(super) struct Stream {
     pub(super) size: PhysicalSize,
     /// One frame's time (from the frame rate; 1/30 s if unknown).
     pub(super) frame_time: Duration,
-    /// What the file has for sound.
-    pub(super) sound: VideoSound,
 }
 
 impl Stream {
@@ -379,9 +394,9 @@ impl Stream {
             info.params.width.unwrap_or(0),
             info.params.height.unwrap_or(0),
         );
-        let sound = sound::probe(&*demuxer);
         let mut me = Self {
             source,
+            container,
             demuxer,
             stream: info.index,
             time_base: info.time_base,
@@ -392,7 +407,6 @@ impl Stream {
             duration,
             size,
             frame_time,
-            sound,
         };
         me.demuxer.set_active_streams(&[me.stream]);
         Ok(me)
@@ -476,22 +490,32 @@ pub(super) fn start(
     options: &VideoOptions,
     audio: Option<Audio>,
 ) -> Result<std::thread::JoinHandle<()>, VideoError> {
-    let mut stream = Stream::open(source.clone(), options.hardware)?;
+    let stream = Stream::open(source.clone(), options.hardware)?;
+    // The audio tracks, and the one to play.
+    let listed = sound::audio_tracks(&source, &*stream.demuxer, stream.container);
+    let list: Vec<_> = listed.iter().map(|l| l.track.clone()).collect();
+    let mut says: Vec<VideoSound> = listed.iter().map(|l| l.says.clone()).collect();
+    let chosen = tracks::choose(&list, options.language.as_ref().map(|l| l.as_str()));
     let mut sound = None;
-    if matches!(stream.sound, VideoSound::Plays { .. }) {
+    if list.iter().any(|t| t.playable) {
         let audio = audio.unwrap_or_else(Audio::shared);
         if audio.backend() == "null" {
             // Nothing would be heard, and the null output's pace is no
             // better a clock than the player's own.
-            stream.sound = VideoSound::Silent {
-                reason: "no audio output".into(),
-            };
+            for s in &mut says {
+                if matches!(s, VideoSound::Plays { .. }) {
+                    *s = VideoSound::Silent {
+                        reason: "no audio output".into(),
+                    };
+                }
+            }
         } else {
             let group = options
                 .group
                 .or_else(|| audio.group("video"))
                 .unwrap_or(crate::audio::Group::MASTER);
-            sound = Some(Sound::new(source, audio, group));
+            let indices = listed.iter().map(|l| l.index).collect();
+            sound = Some(Sound::new(source, audio, group, indices, chosen));
         }
     }
     {
@@ -499,7 +523,10 @@ pub(super) fn start(
         st.duration = stream.duration;
         st.size = stream.size;
         st.decoder = stream.decoder_name();
-        st.sound = stream.sound.clone();
+        st.sound = chosen.map_or(VideoSound::None, |i| says[i].clone());
+        st.audio_tracks = list;
+        st.track_sounds = says;
+        st.audio_track = chosen;
     }
     spawn(stream, shared, sound)
 }
@@ -642,7 +669,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
     // once what's needed is fed.
     let mut buffering = false;
     loop {
-        let (playing, looping, seek, generation, gain, new_rate) = {
+        let (playing, looping, seek, generation, gain, new_rate, select) = {
             let mut st = shared.lock();
             if st.quit {
                 return;
@@ -656,11 +683,29 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 st.generation,
                 gain,
                 r,
+                st.audio_select,
             )
         };
         if let Some(s) = &mut sound {
             s.set_gain(gain);
             s.set_rate(new_rate);
+            if let Some(index) = select {
+                match s.select(index) {
+                    Selected::Done => {}
+                    // A voice to start: where the next frame shows.
+                    Selected::Start => sound_at = None,
+                    Selected::Failed(reason) => {
+                        shared.lock().sound = VideoSound::Silent { reason };
+                    }
+                }
+            }
+        }
+        if let Some(index) = select {
+            // Done (unless another was asked for meanwhile).
+            let mut st = shared.lock();
+            if st.audio_select == Some(index) {
+                st.audio_select = None;
+            }
         }
         if new_rate != rate {
             // The clock goes on from where it is, at the new rate.

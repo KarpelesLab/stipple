@@ -14,8 +14,9 @@
 //! rate (half the one decoded, SBR doubling it) and one channel where
 //! parametric stereo makes two.
 
-use super::player::{open_demuxer, to_ticks};
-use super::{Source, VideoSound};
+use super::player::{open_demuxer, open_input, to_ticks};
+use super::tracks::{self, AudioTrack};
+use super::{Source, VideoSound, mp4box};
 use crate::audio::{Audio, AudioError, Group, PcmStream, PlayParams, StreamClock, Voice};
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
 use std::time::{Duration, Instant};
@@ -186,26 +187,163 @@ fn decoder(params: &CodecParameters) -> Result<Dec, String> {
     })
 }
 
-/// The file's audio track (the first one), if it has one.
-fn audio_stream(demuxer: &dyn Demuxer) -> Option<&StreamInfo> {
+/// The file's audio track `track` (by its stream index; the first one
+/// without), if it has it.
+fn audio_stream(demuxer: &dyn Demuxer, track: Option<u32>) -> Option<&StreamInfo> {
     demuxer
         .streams()
         .iter()
-        .find(|s| s.params.media_type == MediaType::Audio)
+        .filter(|s| s.params.media_type == MediaType::Audio)
+        .find(|s| track.is_none_or(|t| s.index == t))
+}
+
+/// An audio track of a file: its stream index, what's said of it, and what
+/// [`Video::sound`](super::Video::sound) would say playing it.
+pub(super) struct Listed {
+    pub(super) index: u32,
+    pub(super) track: AudioTrack,
+    pub(super) says: VideoSound,
+}
+
+/// What a container says of a track beyond its codec's parameters.
+#[derive(Clone, Debug, Default)]
+struct Labels {
+    language: Option<String>,
+    name: Option<String>,
+    default: Option<bool>,
+}
+
+/// The file's audio tracks, in order.
+pub(super) fn audio_tracks(source: &Source, demuxer: &dyn Demuxer, container: &str) -> Vec<Listed> {
+    let streams = demuxer.streams();
+    if !streams
+        .iter()
+        .any(|s| s.params.media_type == MediaType::Audio)
+    {
+        return Vec::new();
+    }
+    let labels = labels(source, container, streams);
+    streams
+        .iter()
+        .filter(|s| s.params.media_type == MediaType::Audio)
+        .map(|info| {
+            let says = probe_params(&decoder_params(info));
+            let said = labels.get(info.index as usize).cloned().unwrap_or_default();
+            let p = &info.params;
+            let mut track = AudioTrack::new(Some(p.codec_id.as_str().to_owned()));
+            track.language = tracks::tagged(said.language.as_deref().or(p.language.as_deref()));
+            track.label = said.name.as_deref().and_then(tracks::label);
+            track.channels = p.channels.filter(|&c| c > 0);
+            track.sample_rate = p.sample_rate.filter(|&r| r > 0);
+            track.default = said.default.unwrap_or(true);
+            track.playable = matches!(says, VideoSound::Plays { .. });
+            Listed {
+                index: info.index,
+                track,
+                says,
+            }
+        })
+        .collect()
+}
+
+/// What the container says of each of `streams` (by stream index) that
+/// the demuxer doesn't: MP4's languages, names and enabled tracks, read
+/// from its `moov`; Matroska's names and default flags, from its own
+/// demuxer's track entries.
+fn labels(source: &Source, container: &str, streams: &[StreamInfo]) -> Vec<Labels> {
+    match container {
+        "mp4" => {
+            let traks = match source {
+                Source::Bytes(b) => mp4box::child(b, b"moov").map(|m| mp4box::moov_tracks(m.body)),
+                Source::File(p) => file_moov(p).map(|m| mp4box::moov_tracks(&m)),
+            }
+            .unwrap_or_default();
+            // (The demuxer numbers the tracks in order: said only where
+            // the kinds agree.)
+            streams
+                .iter()
+                .map(|s| match traks.get(s.index as usize) {
+                    Some(t)
+                        if (t.kind == mp4box::Kind::Audio)
+                            == (s.params.media_type == MediaType::Audio) =>
+                    {
+                        Labels {
+                            language: t.language.clone(),
+                            name: t.name.clone(),
+                            default: Some(t.enabled),
+                        }
+                    }
+                    _ => Labels::default(),
+                })
+                .collect()
+        }
+        "matroska" | "webm" => {
+            let ctx = super::player::context();
+            let Ok(mkv) = open_input(source)
+                .ok()
+                .map(|input| oxideav_mkv::demux::open_typed(input, &ctx.codecs))
+                .ok_or(())
+                .and_then(|r| r.map_err(|_| ()))
+            else {
+                return Vec::new();
+            };
+            streams
+                .iter()
+                .map(|s| match mkv.track_identity(s.index) {
+                    Some(t) => Labels {
+                        language: t.language().map(str::to_owned),
+                        name: t.name().map(str::to_owned),
+                        default: Some(t.default() && t.enabled()),
+                    },
+                    None => Labels::default(),
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The body of an MP4 file's `moov` box, read from the file (64 MB at
+/// most).
+fn file_moov(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut at = 0u64;
+    while at + 8 <= len {
+        f.seek(SeekFrom::Start(at)).ok()?;
+        let mut head = [0u8; 16];
+        f.read_exact(&mut head[..8]).ok()?;
+        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let (size, header) = match size32 {
+            0 => (len - at, 8),
+            1 => {
+                f.read_exact(&mut head[8..]).ok()?;
+                (u64::from_be_bytes(head[8..].try_into().ok()?), 16)
+            }
+            s => (u64::from(s), 8),
+        };
+        if size < header {
+            return None;
+        }
+        if &head[4..8] == b"moov" {
+            let body = size - header;
+            if body > 64 << 20 {
+                return None;
+            }
+            let mut out = vec![0; body as usize];
+            f.read_exact(&mut out).ok()?;
+            return Some(out);
+        }
+        at = at.checked_add(size)?;
+    }
+    None
 }
 
 /// The audio track's parameters as its decoder gets them.
 #[cfg(all(test, feature = "audio"))]
 pub(super) fn audio_params(demuxer: &dyn Demuxer) -> Option<CodecParameters> {
-    audio_stream(demuxer).map(decoder_params)
-}
-
-/// What `demuxer`'s file has for sound, and whether this build decodes it.
-pub(super) fn probe(demuxer: &dyn Demuxer) -> VideoSound {
-    let Some(info) = audio_stream(demuxer) else {
-        return VideoSound::None;
-    };
-    probe_params(&decoder_params(info))
+    audio_stream(demuxer, None).map(decoder_params)
 }
 
 /// Whether this build decodes an audio track of `params` (as
@@ -261,11 +399,22 @@ fn signed_nanos(ticks: i64, tb: TimeBase) -> i128 {
 }
 
 impl TrackStream {
-    /// Open `source` again for its audio track, at `at`: its first packet
-    /// read and decoded, which says the rate and the channels.
+    /// Open `source` again for its first audio track, at `at`.
+    #[cfg(test)]
     pub(super) fn open(source: &Source, at: Duration) -> Result<Self, String> {
+        Self::open_track(source, None, at)
+    }
+
+    /// Open `source` again for its audio track `track` (by its stream
+    /// index; the first without), at `at`: its first packet read and
+    /// decoded, which says the rate and the channels.
+    pub(super) fn open_track(
+        source: &Source,
+        track: Option<u32>,
+        at: Duration,
+    ) -> Result<Self, String> {
         let (mut demuxer, _) = open_demuxer(source).map_err(|e| e.to_string())?;
-        let info = audio_stream(&*demuxer)
+        let info = audio_stream(&*demuxer, track)
             .ok_or_else(|| "no audio track".to_owned())?
             .clone();
         let params = decoder_params(&info);
@@ -301,6 +450,17 @@ impl TrackStream {
         };
         me.align().map_err(|e| e.to_string())?;
         Ok(me)
+    }
+
+    /// Start `by` later than it was opened at: what's between is dropped
+    /// (or the silence before the track shortened).
+    pub(super) fn start_later(&mut self, by: Duration) {
+        let mut frames = (by.as_secs_f64() * f64::from(self.rate)).round() as u64;
+        let lead = self.lead.min(frames);
+        self.lead -= lead;
+        frames -= lead;
+        self.skip += frames;
+        self.at += by;
     }
 
     /// The track's next packet; `None` at the end.
@@ -660,6 +820,22 @@ enum Playing {
     Dead,
 }
 
+/// How long a switch of audio track crossfades: the last track fading
+/// out as the new one fades in.
+const SWITCH_FADE: Duration = Duration::from_millis(30);
+
+/// What [`Sound::select`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Selected {
+    /// Switched (or will play the track when it starts).
+    Done,
+    /// The sound had stopped for good (its last track couldn't be
+    /// opened): it plays again once started, where the picture is.
+    Start,
+    /// The track couldn't be opened: silent, for this reason.
+    Failed(String),
+}
+
 /// The player's end of a video's sound.
 pub(super) struct Sound {
     source: Source,
@@ -667,18 +843,102 @@ pub(super) struct Sound {
     group: Group,
     gain: f32,
     tempo: Tempo,
+    /// The audio tracks' stream indices, in the video's list, and the one
+    /// playing.
+    tracks: Vec<u32>,
+    track: Option<u32>,
     playing: Playing,
 }
 
 impl Sound {
-    pub(super) fn new(source: Source, audio: Audio, group: Group) -> Self {
+    /// The sound of `source`'s audio tracks (`tracks`, stream indices),
+    /// track `chosen` of them playing.
+    pub(super) fn new(
+        source: Source,
+        audio: Audio,
+        group: Group,
+        tracks: Vec<u32>,
+        chosen: Option<usize>,
+    ) -> Self {
+        let track = chosen.and_then(|i| tracks.get(i).copied());
         Self {
             source,
             audio,
             group,
             gain: 1.0,
             tempo: Tempo::new(1.0),
-            playing: Playing::Stopped,
+            tracks,
+            track,
+            playing: if track.is_some() {
+                Playing::Stopped
+            } else {
+                Playing::Dead
+            },
+        }
+    }
+
+    fn params(&self) -> PlayParams {
+        PlayParams::default()
+            .volume(self.gain)
+            .group(self.group)
+            .tempo(self.tempo.rate())
+    }
+
+    /// Play the track at `index` of the list from where the sound is:
+    /// opened again there and crossfaded in (over [`SWITCH_FADE`]) as the
+    /// last one fades out, the clock carrying on from the last one's.
+    pub(super) fn select(&mut self, index: usize) -> Selected {
+        let Some(&track) = self.tracks.get(index) else {
+            return Selected::Done;
+        };
+        if self.track == Some(track) {
+            return Selected::Done;
+        }
+        self.track = Some(track);
+        let live = match std::mem::replace(&mut self.playing, Playing::Stopped) {
+            Playing::Live(live) => live,
+            // The next start plays it.
+            Playing::Stopped => return Selected::Done,
+            Playing::Dead => return Selected::Start,
+        };
+        // Where the output has got to in the last track (what's being
+        // played, not yet heard: the new one goes on from there).
+        let played = |l: &Live| l.base + l.clock.played();
+        if !(live.running && live.voice.is_playing()) {
+            // Held (or played out): the new one held where it was.
+            let at = played(&live);
+            live.voice.stop();
+            live.clock.close();
+            self.start(at, live.running);
+            return match self.playing {
+                Playing::Dead => Selected::Failed("its audio track couldn't be opened".into()),
+                _ => Selected::Done,
+            };
+        }
+        let from = played(&live);
+        match TrackStream::open_track(&self.source, Some(track), from) {
+            Ok(mut stream) => {
+                // The last one played on while this one opened.
+                let now = played(&live).max(from);
+                stream.start_later(now - from);
+                let params = self.params().fade_in(SWITCH_FADE);
+                let (voice, clock) = self.audio.play_decoded(Box::new(stream), params, false);
+                live.voice.fade_out(SWITCH_FADE);
+                live.clock.close();
+                self.playing = Playing::Live(Live {
+                    voice,
+                    clock,
+                    base: now,
+                    running: true,
+                });
+                Selected::Done
+            }
+            Err(e) => {
+                live.voice.stop();
+                live.clock.close();
+                self.playing = Playing::Dead;
+                Selected::Failed(format!("its audio track couldn't be opened: {e}"))
+            }
         }
     }
 
@@ -690,12 +950,13 @@ impl Sound {
     /// Start a voice at media time `at`, running or held.
     pub(super) fn start(&mut self, at: Duration, running: bool) {
         self.stop();
-        self.playing = match TrackStream::open(&self.source, at) {
+        let Some(track) = self.track else {
+            self.playing = Playing::Dead;
+            return;
+        };
+        self.playing = match TrackStream::open_track(&self.source, Some(track), at) {
             Ok(stream) => {
-                let params = PlayParams::default()
-                    .volume(self.gain)
-                    .group(self.group)
-                    .tempo(self.tempo.rate());
+                let params = self.params();
                 let (voice, clock) = self.audio.play_decoded(Box::new(stream), params, !running);
                 Playing::Live(Live {
                     voice,

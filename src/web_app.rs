@@ -392,6 +392,13 @@ macro_rules! web_app {
             /// # Safety
             /// `ptr`/`len` come from one `stipple_alloc(len)`.
             #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn stipple_video_tracks(id: u32, ptr: *mut u8, len: usize) {
+                glue::video_tracks(id, unsafe { glue::take_string(ptr, len) });
+            }
+
+            /// # Safety
+            /// `ptr`/`len` come from one `stipple_alloc(len)`.
+            #[unsafe(no_mangle)]
             pub unsafe extern "C" fn stipple_notification(ptr: *mut u8, len: usize) {
                 glue::notification_tapped(unsafe { glue::take_string(ptr, len) });
             }

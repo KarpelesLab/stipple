@@ -33,6 +33,12 @@
 //!   turn it down or off, [`Video::sound`] says whether the file's audio
 //!   track plays. While it does, frames are shown against what has been
 //!   heard, so the picture follows the sound.
+//! - [`set_playback_rate`](Video::set_playback_rate) plays it faster or
+//!   slower (0.25 to 4 times), its sound at its own pitch.
+//!   [`Video::audio_tracks`] lists its audio tracks (language, name,
+//!   codec, channels), [`set_audio_track`](Video::set_audio_track) switches
+//!   from one to another, and [`VideoOptions::audio_language`] picks the
+//!   one to start with.
 //! - [`video_view`] is the element that shows it: the current frame,
 //!   letterboxed in the element's box, repainted by itself as frames come
 //!   (without the view being rebuilt).
@@ -80,6 +86,8 @@ mod mp4box;
 #[cfg_attr(not(any(feature = "video", target_arch = "wasm32")), allow(dead_code))]
 mod stream;
 mod subtitles;
+#[cfg_attr(not(any(feature = "video", target_arch = "wasm32")), allow(dead_code))]
+mod tracks;
 mod view;
 
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
@@ -126,6 +134,7 @@ pub use stream::{StreamOptions, StreamTrack, TrackFeed, VideoFeed};
 pub use subtitles::{
     Cue, CueAlign, CueLine, CuePlacement, SubtitleError, SubtitleLook, SubtitleTrack, Subtitles,
 };
+pub use tracks::AudioTrack;
 pub use view::{VideoView, video_view};
 
 use crate::audio::Group;
@@ -165,6 +174,9 @@ pub struct VideoOptions {
     pub group: Option<Group>,
     /// The playback rate it starts at ([`playback_rate`](Self::playback_rate)).
     rate: PlaybackRate,
+    /// The language whose audio track it plays
+    /// ([`audio_language`](Self::audio_language)).
+    language: Option<tracks::LanguageTag>,
 }
 
 impl Default for VideoOptions {
@@ -176,6 +188,7 @@ impl Default for VideoOptions {
             muted: false,
             group: None,
             rate: PlaybackRate(1.0),
+            language: None,
         }
     }
 }
@@ -242,6 +255,18 @@ impl VideoOptions {
     /// [`Video::set_playback_rate`].
     pub fn playback_rate(mut self, rate: f32) -> Self {
         self.rate = PlaybackRate(sanitize_rate(rate));
+        self
+    }
+
+    /// Play the audio track in `language` where the video has one: a BCP 47
+    /// tag or an ISO 639 code (`"fr"`, `"fr-CA"`, `"fra"`, `"fre"` all match
+    /// a track tagged `"fre"`; a region or script the track has too wins
+    /// over one it hasn't). Without a match (or without this) the track the
+    /// container marks as the default plays, else the first; tracks this
+    /// build can't decode are passed over. Up to 15 characters of the tag
+    /// are kept. See [`Video::audio_tracks`].
+    pub fn audio_language(mut self, language: &str) -> Self {
+        self.language = tracks::LanguageTag::new(language);
         self
     }
 }
@@ -362,6 +387,13 @@ pub(crate) struct State {
     pub(crate) muted: bool,
     /// The playback rate (1: as recorded).
     pub(crate) rate: f32,
+    /// The audio tracks, what [`Video::sound`] would say with each, the
+    /// one playing, and one asked for that the player hasn't switched to.
+    pub(crate) audio_tracks: Vec<AudioTrack>,
+    pub(crate) track_sounds: Vec<VideoSound>,
+    pub(crate) audio_track: Option<usize>,
+    #[cfg_attr(any(not(feature = "video"), target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) audio_select: Option<usize>,
     /// A stream the app feeds ([`Video::open_stream`]).
     pub(crate) stream: bool,
     /// A stream's spans fed, picture and sound.
@@ -399,6 +431,10 @@ impl Shared {
                 volume: 1.0,
                 muted: options.muted,
                 rate: options.rate.0,
+                audio_tracks: Vec::new(),
+                track_sounds: Vec::new(),
+                audio_track: None,
+                audio_select: None,
                 stream: false,
                 buffered: Vec::new(),
                 target: None,
@@ -889,6 +925,80 @@ impl Video {
     /// The playback rate (1 as recorded).
     pub fn playback_rate(&self) -> f32 {
         self.inner.shared.lock().rate
+    }
+
+    /// The video's audio tracks, in the container's order, as it describes
+    /// them: language, name, codec, channels. A file's are known once it's
+    /// open (natively; on the web, where the browser lists them: Safari's
+    /// `audioTracks`, not Chrome's or Firefox's without a flag, so none
+    /// there). A stream's is the sound rendition fed (natively, and on the
+    /// web from its init segment), as its last init segment says: one.
+    pub fn audio_tracks(&self) -> Vec<AudioTrack> {
+        self.inner.shared.lock().audio_tracks.clone()
+    }
+
+    /// The audio track playing, as an index into
+    /// [`audio_tracks`](Self::audio_tracks); `None` without one.
+    pub fn audio_track(&self) -> Option<usize> {
+        self.inner.shared.lock().audio_track
+    }
+
+    /// Play audio track `index` (of [`audio_tracks`](Self::audio_tracks))
+    /// from where the video is. Natively the track is opened again at the
+    /// position being played and crossfaded in over 30 ms as the last one
+    /// fades out, without a gap; paused, it waits where the video is. On
+    /// the web, the browser's `audioTracks` switch (where there are any).
+    ///
+    /// [`VideoError::Unsupported`], nothing changed, for an index that isn't
+    /// one of them, a track this build doesn't decode (it says why), a
+    /// browser that doesn't let the page choose, and another track of a
+    /// stream: a stream's sound is the rendition the app feeds, so it
+    /// switches by feeding another rendition's init segment
+    /// ([`VideoFeed::audio`]), as it does a bitrate.
+    pub fn set_audio_track(&self, index: usize) -> Result<(), VideoError> {
+        {
+            let st = self.inner.shared.lock();
+            let count = st.audio_tracks.len();
+            if index >= count {
+                return Err(VideoError::Unsupported(format!(
+                    "no audio track {index}: the video has {count}"
+                )));
+            }
+            if st.audio_track == Some(index) {
+                return Ok(());
+            }
+            if st.stream {
+                return Err(VideoError::Unsupported(
+                    "a stream's sound is the rendition the app feeds: \
+                     feed another rendition's init segment to switch"
+                        .into(),
+                ));
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Backend::Web(id) = self.inner.backend {
+            return web::set_audio_track(id, index);
+        }
+        let mut result = Ok(());
+        self.inner.shared.update(|st| {
+            let said = st.track_sounds.get(index).cloned();
+            if !st.audio_tracks.get(index).is_some_and(|t| t.playable) {
+                let reason = match said {
+                    Some(VideoSound::Silent { reason }) => reason,
+                    _ => "a codec this build doesn't decode".into(),
+                };
+                result = Err(VideoError::Unsupported(format!(
+                    "audio track {index}: {reason}"
+                )));
+                return;
+            }
+            st.audio_track = Some(index);
+            st.audio_select = Some(index);
+            if let Some(said) = said {
+                st.sound = said;
+            }
+        });
+        result
     }
 
     /// What the video has for sound: whether its audio track plays, and if

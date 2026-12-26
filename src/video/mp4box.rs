@@ -73,7 +73,7 @@ pub(crate) enum Kind {
     Other,
 }
 
-/// A track of an init segment.
+/// A track of an init segment (or of a whole file's `moov`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Track {
     pub(crate) id: u32,
@@ -82,46 +82,123 @@ pub(crate) struct Track {
     /// Its codec as RFC 6381 says (`avc1.64001F`, `mp4a.40.2`), where the
     /// sample entry is one this knows.
     pub(crate) codec: Option<String>,
+    /// Its language: `elng`'s BCP 47 tag, else `mdhd`'s ISO 639-2 code (as
+    /// written; `"und"` too).
+    pub(crate) language: Option<String>,
+    /// Its name: `udta`'s `name`, else the handler's (`hdlr`), as written.
+    pub(crate) name: Option<String>,
+    /// `tkhd` says it's enabled (the track a player plays by default).
+    pub(crate) enabled: bool,
+    /// An audio sample entry's channels and rate.
+    pub(crate) channels: Option<u16>,
+    pub(crate) sample_rate: Option<u32>,
 }
 
 /// The tracks of an init segment (`ftyp` and `moov`); `None` without a
 /// `moov`.
 pub(crate) fn init_tracks(bytes: &[u8]) -> Option<Vec<Track>> {
     let moov = child(bytes, b"moov")?;
-    let mut out = Vec::new();
-    for trak in boxes(moov.body).filter(|b| &b.kind == b"trak") {
-        let Some(t) = track(trak.body) else {
-            continue;
-        };
-        out.push(t);
-    }
-    Some(out)
+    Some(moov_tracks(moov.body))
+}
+
+/// The tracks of a `moov` box's body, in order (those that can't be read
+/// left out).
+pub(crate) fn moov_tracks(moov: &[u8]) -> Vec<Track> {
+    boxes(moov)
+        .filter(|b| &b.kind == b"trak")
+        .filter_map(|trak| track(trak.body))
+        .collect()
+}
+
+fn be16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+/// A string as boxes hold them: up to its NUL, if it has one.
+fn c_string(b: &[u8]) -> Option<String> {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    let s = String::from_utf8_lossy(&b[..end]).trim().to_owned();
+    (!s.is_empty()).then_some(s)
 }
 
 fn track(trak: &[u8]) -> Option<Track> {
     let tkhd = child(trak, b"tkhd")?.body;
     // Version 1 has 64-bit times before the id.
     let id = be32(tkhd, if tkhd.first() == Some(&1) { 20 } else { 12 })?;
+    let enabled = be32(tkhd, 0).is_some_and(|f| f & 1 != 0);
     let mdia = child(trak, b"mdia")?.body;
     let mdhd = child(mdia, b"mdhd")?.body;
-    let timescale = be32(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 })?;
-    let handler = child(mdia, b"hdlr").and_then(|h| h.body.get(8..12));
+    let v1 = mdhd.first() == Some(&1);
+    let timescale = be32(mdhd, if v1 { 20 } else { 12 })?;
+    // Three letters of five bits each (each less 0x60), below a pad bit.
+    let packed = be16(mdhd, if v1 { 32 } else { 20 }).filter(|&p| p != 0);
+    let iso = packed.and_then(|p| {
+        let letters = [(p >> 10) & 0x1F, (p >> 5) & 0x1F, p & 0x1F].map(|c| c as u8 + 0x60);
+        letters
+            .iter()
+            .all(u8::is_ascii_lowercase)
+            .then(|| String::from_utf8_lossy(&letters).into_owned())
+    });
+    let elng = child(mdia, b"elng").and_then(|e| c_string(e.body.get(4..)?));
+    let hdlr = child(mdia, b"hdlr");
+    let handler = hdlr.and_then(|h| h.body.get(8..12));
     let kind = match handler {
         Some(b"vide") => Kind::Video,
         Some(b"soun") => Kind::Audio,
         _ => Kind::Other,
     };
+    // The handler's name, NUL-terminated (QuickTime's: counted, its first
+    // byte its length).
+    let handler_name = hdlr.and_then(|h| {
+        let n = h.body.get(24..)?;
+        match n.first() {
+            Some(&len) if usize::from(len) + 1 == n.len() && len > 0 => c_string(&n[1..]),
+            _ => c_string(n),
+        }
+    });
+    // `udta`'s `name`: the string itself (ffmpeg's track title).
+    let udta_name = child(trak, b"udta")
+        .and_then(|u| child(u.body, b"name"))
+        .and_then(|n| c_string(n.body));
     let stsd = child(mdia, b"minf")
         .and_then(|m| child(m.body, b"stbl"))
         .and_then(|s| child(s.body, b"stsd"));
     // (Version and flags, then the entry count.)
     let entry = stsd.and_then(|s| boxes(s.body.get(8..)?).next());
-    let codec = entry.and_then(|e| codec_string(&e, kind));
+    let codec = entry.as_ref().and_then(|e| codec_string(e, kind));
+    // An audio sample entry: six reserved bytes and a reference index, two
+    // versions' words, then the channels, the sample size, two more, and
+    // the rate in 16.16.
+    let audio = entry.filter(|_| kind == Kind::Audio);
+    let channels = audio.and_then(|e| be16(e.body, 16)).filter(|&c| c > 0);
+    let sample_rate = audio
+        .and_then(|e| be32(e.body, 24))
+        .map(|r| r >> 16)
+        .filter(|&r| r > 0);
     Some(Track {
         id,
         kind,
         timescale,
         codec,
+        language: elng.or(iso),
+        name: udta_name.or(handler_name),
+        enabled,
+        channels,
+        sample_rate,
+    })
+}
+
+/// The codec an RFC 6381 audio codec string names, as Stipple names it
+/// (`mp4a.40.2` is `"aac"`).
+pub(crate) fn audio_codec(codec: &str) -> Option<&'static str> {
+    Some(match codec {
+        c if c.starts_with("mp4a.40") => "aac",
+        "mp4a.6B" | "mp4a.69" => "mp3",
+        "opus" => "opus",
+        "flac" => "flac",
+        "ac-3" => "ac-3",
+        "ec-3" => "ec-3",
+        _ => return None,
     })
 }
 
