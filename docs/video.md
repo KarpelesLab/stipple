@@ -10,7 +10,9 @@ screen without a copy: on macOS and iOS, VideoToolbox's `CVPixelBuffer`s are
 `IOSurface`s that Metal binds as textures and converts in its shader; on
 Android, `MediaCodec`'s pictures are `AHardwareBuffer`s the GPU renderer
 samples; on Windows, Media Foundation's pictures become shared NV12 textures
-Direct3D 11 samples.
+Direct3D 11 samples. A picture decoded into memory (by oxideav's software
+decoders, or read back from VA-API) goes to the GPU as its YUV planes and is
+converted in the shader too.
 
 ```sh
 cargo run --example videoplayer --features video
@@ -612,10 +614,10 @@ is none among the committed clips.
 | | Containers | Codecs | Decoder | Frames |
 |---|---|---|---|---|
 | macOS, iOS | MP4, Matroska | H.264, HEVC | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s: drawn by Metal without a copy, locked and converted by the software renderer |
-| Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12; P010 taken to 8 bits), converted, uploaded |
-| Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once, converted, uploaded |
-| Android | MP4, Matroska | H.264, HEVC | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer`, sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes read once, converted, uploaded |
-| all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream, and for everything with `hardware(false)` | RGBA pixels (converted from 8 to 12-bit 4:2:0, 4:2:2 or 4:4:4), uploaded |
+| Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12, or P010) into a `YuvImage`: its planes uploaded and converted in the GPU renderer's shader, converted once by the software renderer |
+| Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once into a `YuvImage`, its planes uploaded and converted in the shader |
+| Android | MP4, Matroska | H.264, HEVC | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer`, sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into an NV12 `YuvImage`, uploaded and converted in the shader |
+| all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream, and for everything with `hardware(false)` | 8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020: the decoder's planes, moved into a `YuvImage` (not copied), uploaded and converted in the GPU renderer's shader; anything else (4:2:2, 4:4:4, 12 bits, gray, SMPTE 240M, FCC, GBR) RGBA pixels converted on the player's thread, uploaded |
 | Web | what the browser plays | what the browser plays | the browser, in a `<video>` | the `<video>` itself: imported each frame by WebGPU (`importExternalTexture`), handed to WebGL2's `texImage2D`, drawn into a 2D canvas and read back by the software renderer |
 
 Natively everything needs the **`video` feature**: oxideav's MP4 and
@@ -660,11 +662,19 @@ cargo add stipple --features video,h264,hevc,av1
   prints how fast its runner goes.
 - Frames come out in presentation order with their packet's time, and the
   decoder describes them (`Decoder::output_params`): the visible size, the
-  layout and the color signal, where a new sequence changes them. They are
+  layout and the color signal, where a new sequence changes them. A frame
+  in 8- or 10-bit 4:2:0 (planar or NV12) whose matrix is BT.601, BT.709 or
+  BT.2020 is handed over as its planes: the decoder's buffers are moved
+  into a `YuvImage` (`ExternalImage::yuv_image` on the frame) with the
+  stream's matrix and range, nothing copied or converted on the player's
+  thread. The GPU renderers upload the planes (packed on the way where the
+  decoder pads its rows; 10-bit samples narrowed to 8) and convert them in
+  their YUV shaders; the software renderer converts each frame once (the
+  same matrix, in 16.16 fixed point). Any other frame
+  (4:2:2, 4:4:4, 12 bits, gray, FCC's or SMPTE 240M's matrix, G, B, R) is
   converted to RGBA on the player's thread (fixed point, a row at a time:
   the plane layouts above directly, anything else through oxideav's pixel
-  conversion) and handed over as pixels, which the renderers upload: there
-  is no zero-copy path for a software decoder's frames.
+  conversion) and handed over as pixels, which the renderers upload.
 
 Not yet:
 
@@ -706,7 +716,9 @@ Not yet:
   once by the renderer would spare the opening of a new one per frame.
 - **Android buffers with padding.** A picture whose visible part is
   smaller than its buffer (a decoder that aligns its rows, crops the rest)
-  is converted on the CPU: the external image has no crop rectangle yet.
+  isn't drawn from its `AHardwareBuffer`: its visible planes are copied on
+  the CPU into an NV12 `YuvImage` (converted on the GPU, no longer on the
+  CPU), as the external image has no crop rectangle yet.
 - **MPEG-2 in MP4.** `oxideav-mp4` labels an `mp4v` track with an MPEG-2
   object type as MPEG-4 Part 2, so MPEG-2 plays from Matroska only. A pure
   MPEG-1 stream (no MPEG-2 extensions) doesn't decode yet either.
@@ -745,7 +757,8 @@ and a seek flushes them.
   the renderer is doing at the time: while Direct3D 11 imports NV12 (it drew
   in the last half second), a shared NV12 texture (`D3D11_RESOURCE_MISC_SHARED`,
   its legacy handle an `ExternalImage::dxgi_shared_handle`); otherwise NV12
-  read once (a staging texture for DXVA's) and converted. A Windows without
+  read once (a staging texture for DXVA's) into a `YuvImage`, converted as
+  it's drawn. A Windows without
   Media Foundation (the N editions without the Media Feature Pack, a Server
   without the feature) says `Unsupported`. `STIPPLE_VIDEO_NO_DXVA` keeps it
   in software.
@@ -757,10 +770,11 @@ and a seek flushes them.
   newer one). While the renderer imports `ExternalFormat::Yuv420` (as for
   the camera), the image's `AHardwareBuffer` is the frame and the `AImage`
   stays out of the reader until the frame goes; otherwise its planes are
-  converted at once and the image given back. Without a reader (older
+  copied at once into an NV12 `YuvImage` (converted as it's drawn) and the
+  image given back. Without a reader (older
   systems, a decoder that won't render into one; `STIPPLE_VIDEO_NO_SURFACE`
   forces it) the decoder writes into its own buffers, planar or semi-planar
-  as its output format says, converted the same way. A native executable
+  as its output format says, copied the same way. A native executable
   has no binder threads for the media service to call back on:
   `ABinderProcess_startThreadPool` starts them (a no-op in an app).
 
@@ -771,7 +785,8 @@ and a seek flushes them.
   finished when the next one starts, and takes the time of the packet that
   brought it) and AV1 profile 0 at 8 and 10 bits (a temporal unit a packet,
   showing at most one frame; the sequence header from the `av1C` record).
-  10-bit pictures are read as P010 and taken to 8 bits. A stream the
+  Pictures are read as NV12 (10-bit ones as P010) into buffers that
+  become the frame's `YuvImage` planes, nothing converted. A stream the
   bridge or the driver won't take (another profile, a size above the
   driver's, no such decoder on the GPU) goes to software where the
   feature is there. After a seek HEVC is given an end of sequence, so the
@@ -824,7 +839,10 @@ range their bitstream signals (H.264's and HEVC's VUI, AV1's sequence
 header; else the container's `colr` or `Colour`): BT.601, BT.709, BT.2020,
 SMPTE 240M, FCC, or G, B, R as they are. Where nothing says, they are taken
 as BT.601 up to 576 lines and BT.709 above, as MPEG-2 streams nearly always
-are; so are VA-API's pictures.
+are; so are VA-API's pictures. A frame handed over as a `YuvImage` carries
+its matrix and range (`YuvColorSpace`: BT.601, BT.709 or BT.2020, full or
+limited) to the renderer that converts it; SMPTE 240M, FCC and G, B, R,
+which `YuvColorSpace` doesn't have, are converted on the player's thread.
 
 ## Checking it
 
@@ -873,6 +891,20 @@ lime and yellow (the sound's tests follow):
 - On Android, while the renderer imports YUV buffers, every frame is an
   `AHardwareBuffer` with the right colors when its planes are read, and
   with the `gl` feature GLES draws them (nothing uploaded).
+- `src/video/soft.rs`'s tests: every frame of the committed clips the
+  software decoders take (MPEG-2; H.264, HEVC and AV1 with their features)
+  is a `YuvImage` (I420, BT.601 limited range: 160×120, nothing signaled),
+  and the software renderer draws it within 2 of 255 of the RGBA the
+  player converted its planes to before. Made-up frames: 8- and 10-bit
+  4:2:0, planar and NV12, described or not, arrive as `YuvImage`s in the
+  stream's matrix and range, their planes the very buffers the decoder
+  gave; 4:2:2, 4:4:4, 12 bits, gray, FCC's, SMPTE 240M's and the identity
+  matrix, and chroma cropped short, are converted to RGBA as before; each
+  color space converts as the player's own matrix did, within 1 of 255.
+  `src/video/nv12.rs`'s: NV12 lent by a platform decoder is copied packed
+  into a `YuvImage` that converts within 1 of 255 of the CPU conversion it
+  replaced, and planes handed over whole are taken without a copy. Not
+  run yet when this was written (CI runs them with the rest of `video::`).
 
 `src/video/sound_tests.rs` plays the `tones-*` clips: the same pictures
 with a mono audio track, 440 Hz for half a second then 880 Hz, so what is

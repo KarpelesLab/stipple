@@ -1109,10 +1109,17 @@ abstraction is frozen at the end of Phase 2.
   In the GPU corpus (`yuv-i420`, `yuv-nv12`, `yuv-i010`, `yuv-p010`) and
   its upload test, which CI's GPU jobs run. See
   [`docs/images.md`](docs/images.md#frames-an-app-decodes-itself) and
-  [`docs/gpu.md`](docs/gpu.md#yuv-pictures-in-memory). Not done: 10-bit
-  planes as 16-bit textures (they're narrowed to 8 bits as they go up),
-  4:2:2 and 4:4:4, and `stipple::video`'s software-decoded frames, still
-  converted to RGBA on the player's thread, drawn through it.*
+  [`docs/gpu.md`](docs/gpu.md#yuv-pictures-in-memory). `stipple::video`
+  hands its frames decoded into memory over as `YuvImage`s too (an
+  `ExternalImage` of one, `ExternalImage::yuv_image`, which
+  `draw_external` draws as the picture): the software decoders' 8- and
+  10-bit 4:2:0 in BT.601, BT.709 or BT.2020, their planes moved, not
+  copied, and the NV12 and P010 VA-API reads back, Media Foundation's
+  without Direct3D 11 and `MediaCodec`'s planes (copied as NV12); written
+  and compile-checked, its tests (the committed clips against the RGBA
+  conversion they replaced) not run yet. Not done: 10-bit planes as 16-bit
+  textures (they're narrowed to 8 bits as they go up), 4:2:2 and 4:4:4
+  (a software decoder's still converted to RGBA on the player's thread).*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and
@@ -1459,12 +1466,12 @@ CPU elsewhere, and the CPU is always the fallback.
   and AV1 compile-checked); Media Foundation's H.264 and
   HEVC (Windows: a hand-driven `IMFTransform`, DXVA through an
   `IMFDXGIDeviceManager` where there's a GPU, else software) are shared
-  NV12 textures while Direct3D 11 draws, else NV12 converted (run on CI's
+  NV12 textures while Direct3D 11 draws, else NV12 `YuvImage`s (run on CI's
   WARP-only runner: software decoding, D3D11 drawing the textures);
   `MediaCodec`'s (Android) are an `AImageReader`'s `AHardwareBuffer`s
-  while the GPU renderer imports them, else converted, with a `ByteBuffer`
+  while the GPU renderer imports them, else NV12 `YuvImage`s, with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
-  decodes in software (oxideav) as pixels, and with the `h264`, `hevc` and
+  decodes in software (oxideav) into `YuvImage`s, and with the `h264`, `hevc` and
   `av1` features so do H.264, HEVC and AV1 (`oxideav-h264`, `-h265`,
   `-av1`, a thread budget of up to 8) where the platform's decoder is
   missing or refuses the stream, or with `hardware(false)` (#117: on
