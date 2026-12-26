@@ -1439,7 +1439,7 @@ impl D3dExecutor {
             }
             self.uploads = 0;
             self.draws = 0;
-            self.externals.begin(self.count);
+            self.externals.begin(self.device.ptr(), self.count);
             self.update_textures(plan);
             self.fixed_state();
             self.sync_atlas(&plan.atlas)?;
