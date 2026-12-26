@@ -15,8 +15,8 @@
 //! parametric stereo makes two. More than two channels ([`Downmix`]: where
 //! the decoder says they stand, else where the codec's order puts them)
 //! play on the output's own where it has them, folded down to stereo
-//! where it hasn't. (A stream's sound, decoded a packet at a time by
-//! [`AudioDec`], is folded down to stereo.)
+//! where it hasn't, a file's sound and a stream's (decoded a packet at a
+//! time by [`AudioDec`]) alike.
 //!
 //! A seek keeps the voice: the thread decoding the track is handed the
 //! track opened at the new time, drops what it had decoded ahead, and
@@ -28,7 +28,6 @@ use super::tracks::{self, AudioTrack};
 use super::{Source, VideoSound, mp4box};
 use crate::audio::{
     Audio, AudioError, Downmix, Group, Order, PcmStream, PlayParams, Speakers, StreamClock, Voice,
-    fold_to_stereo,
 };
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
 use std::collections::VecDeque;
@@ -632,11 +631,11 @@ impl Pass {
     }
 }
 
-/// Samples decoded from a stream's packet: interleaved, `channels` (one
-/// or two: more are folded down to stereo) a frame.
+/// Samples decoded from a stream's packet: interleaved, of the channels
+/// `speakers` names (one to eight, where they stand).
 pub(super) struct Chunk {
     pub(super) samples: Vec<f32>,
-    pub(super) channels: usize,
+    pub(super) speakers: Speakers,
 }
 
 /// An audio track's packets decoded one at a time, as a stream's are fed.
@@ -644,16 +643,15 @@ pub(super) struct AudioDec {
     dec: Dec,
     /// The decoder's rate (the container's until its first frame).
     rate: u32,
-    /// How the channels decoded come out (folded down to stereo after).
+    /// How the channels decoded come out.
     mix: Downmix,
 }
 
-/// `samples` of `mix`'s channels as a stream's sound plays them: one or
-/// two, more folded down to stereo.
+/// `samples` of `mix`'s channels, where they stand.
 fn chunk_of(mix: &Downmix, samples: Vec<f32>) -> Chunk {
     Chunk {
-        samples: fold_to_stereo(&mix.speakers(), samples),
-        channels: mix.out_channels().min(2),
+        samples,
+        speakers: mix.speakers(),
     }
 }
 

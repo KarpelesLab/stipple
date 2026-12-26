@@ -794,15 +794,16 @@ mod aac_tests {
 /// -9 dB, stereo, 44.1 kHz, a quarter of a second: eight frames of 1536
 /// samples, the encoder's 256 of priming among them (an elementary stream
 /// has nothing to say they're to be cut). `sine440-5.1.ec3` is its E-AC-3
-/// of 5.1 at 48 kHz, a sine in each channel (L R C LFE Ls Rs) at 0.1 to
-/// 0.6, the LFE's at 110 Hz (AC-3 codes the LFE to about 120 Hz):
+/// of 5.1 at 48 kHz, half a second (sixteen frames), a sine in each
+/// channel (L R C LFE Ls Rs) at 0.1 to 0.6, the LFE's at 110 Hz (AC-3
+/// codes the LFE to about 120 Hz):
 ///
 /// ```text
 /// ffmpeg -f lavfi -i "aevalsrc=exprs=0.355*sin(2*PI*440*t)|0.355*sin(2*PI*440*t):c=stereo:\
 ///   s=44100:d=0.25" -c:a ac3 -b:a 96k -bitexact -f ac3 sine440.ac3
 /// ffmpeg -f lavfi -i "aevalsrc=exprs=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)|\
 ///   0.3*sin(2*PI*440*t)|0.4*sin(2*PI*110*t)|0.5*sin(2*PI*440*t)|0.6*sin(2*PI*440*t):c=5.1:\
-///   s=48000:d=0.25" -c:a eac3 -b:a 192k -bitexact -f eac3 sine440-5.1.ec3
+///   s=48000:d=0.5" -c:a eac3 -b:a 128k -bitexact -f eac3 sine440-5.1.ec3
 /// ```
 ///
 /// The decoder gives the 5.1 in WAVE's order, L R C LFE Ls Rs, though it
@@ -845,7 +846,7 @@ mod ac3_tests {
         let s = Sound::decode(FIVE_ONE).unwrap();
         assert_eq!((s.rate(), s.channels()), (48_000, 2));
         let d = s.duration().as_secs_f64();
-        assert!((d - 8.0 * 1536.0 / 48_000.0).abs() < 0.001, "{d} s");
+        assert!((d - 16.0 * 1536.0 / 48_000.0).abs() < 0.001, "{d} s");
         let h = std::f32::consts::FRAC_1_SQRT_2;
         let want = [0.1 + h * 0.3 + h * 0.5, 0.2 + h * 0.3 + h * 0.6];
         for (ch, want) in want.into_iter().enumerate() {

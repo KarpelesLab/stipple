@@ -2006,6 +2006,78 @@ fn ac3_ts_segments_play_with_their_sound() {
     rig.assert_never_ahead();
 }
 
+/// 5.1 E-AC-3 as packed audio: the audio module's clip, half a second of a
+/// sine in each channel (L R C LFE Ls Rs) at 0.1 to 0.6, the LFE's at
+/// 110 Hz.
+#[cfg(feature = "audio")]
+const ES_EAC3_51: &[u8] = include_bytes!("../audio/testdata/sine440-5.1.ec3");
+
+/// A stream's surround sound keeps its channels where they stand, as a
+/// file's does: on a 5.1 output each plays on its own speaker, on a stereo
+/// one they fold down, L + C/√2 + Ls/√2 on the left, the LFE dropped.
+#[cfg(feature = "audio")]
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_streams_surround_sound_plays_on_its_own_channels_or_folded_down() {
+    use crate::audio::{Order, Speakers};
+    let five_one = Speakers::new(&Order::Wave.positions(6)).unwrap();
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let as_is = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
+    let folded = [0.1 + h * 0.3 + h * 0.5, 0.2 + h * 0.3 + h * 0.6];
+    let pitches = [440.0, 440.0, 440.0, 110.0, 440.0, 440.0];
+    let outputs = [
+        (five_one, &as_is[..], &pitches[..]),
+        (Speakers::STEREO, &folded[..], &[440.0; 2][..]),
+    ];
+    for (speakers, want, pitches) in outputs {
+        let channels = speakers.len();
+        let audio = Audio::offline_on(RATE, speakers);
+        let (video, feed) = Video::open_stream_with_audio(
+            StreamOptions::new().separate_audio(true),
+            VideoOptions::new(),
+            &audio,
+        )
+        .unwrap();
+        // The picture from 0.1 s; the sound from 0 (both at 1.4 s on the
+        // transport stream's clock).
+        for (i, ts) in TS_MPEG2.iter().enumerate() {
+            feed.video().ts_segment(ms(400 * i as u64), *ts).unwrap();
+        }
+        feed.audio()
+            .ts_segment(Duration::ZERO, packed(126_000, ES_EAC3_51))
+            .unwrap();
+        feed.end();
+        assert_eq!(
+            video.sound(),
+            VideoSound::Plays {
+                codec: "eac3".into()
+            }
+        );
+        reached(&video, "the first frame", || {
+            video.frame().is_some() && video.status() == VideoStatus::Paused
+        });
+        video.play();
+        reached(&video, "playing", || video.status() == VideoStatus::Playing);
+        let mut mix = vec![0.0; channels * RATE as usize * 3 / 10];
+        assert!(audio.render(&mut mix));
+        let frames = mix.len() / channels;
+        for (ch, (want, hz)) in want.iter().zip(pitches).enumerate() {
+            let side: Vec<f32> = mix.iter().skip(ch).step_by(channels).copied().collect();
+            let mid = &side[frames / 5..frames * 4 / 5];
+            let peak = mid.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(
+                (peak - want).abs() < 0.02,
+                "on {channels} channels, channel {ch}: peak {peak}, not about {want}"
+            );
+            let got = pitch(mid);
+            assert!(
+                (got - hz).abs() < hz * 0.06,
+                "on {channels} channels, channel {ch}: {got:.0} Hz, not about {hz} Hz"
+            );
+        }
+    }
+}
+
 /// Without the `audio` feature nothing decodes AC-3 or E-AC-3: the picture
 /// of a segment with AC-3 plays by itself (the sound says why it's
 /// silent), and the sound's own segments of E-AC-3 are refused.

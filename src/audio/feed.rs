@@ -10,9 +10,10 @@
 //! fades to silence over 5 ms while the frames after the break rise from
 //! it over the same time.
 
-use super::downmix::{Fit, Frame, MAX_CHANNELS, Order, Speakers, voice_speakers};
+use super::downmix::{Fit, Frame, MAX_CHANNELS, Speakers, voice_speakers};
 use super::stream::{Progress, Ring, StreamClock};
 use super::stretch::Pulled;
+use oxideav_core::ChannelPosition;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,19 +83,20 @@ fn clean(s: f32) -> f32 {
 }
 
 impl StreamWriter {
-    /// The writer of a stream at `rate` frames per second, `channels`
-    /// samples a frame, for a voice on an output of `output`'s speakers.
-    pub(crate) fn new(rate: u32, channels: u16, output: &Speakers) -> Self {
+    /// The writer of a stream at `rate` frames per second whose frames'
+    /// channels stand at `from` (WAVE's order for the app's, a decoder's
+    /// layout for a video stream's), for a voice on an output of
+    /// `output`'s speakers.
+    pub(crate) fn at(rate: u32, from: &[Option<ChannelPosition>], output: &Speakers) -> Self {
         // About a second of sound, whatever its rate (the ring holds a
         // power of two).
         let frames = (rate as usize).clamp(4096, 1 << 20);
-        let from = Order::Wave.positions(usize::from(channels));
-        let speakers = voice_speakers(&from, output);
+        let speakers = voice_speakers(from, output);
         Self {
             ring: Ring::new(frames, speakers),
             rate,
-            channels,
-            fit: Fit::new(&from, &speakers),
+            channels: from.len() as u16,
+            fit: Fit::new(from, &speakers),
         }
     }
 

@@ -99,7 +99,7 @@ pub(crate) use decode::oxide::{
     not(all(feature = "video", not(target_arch = "wasm32"))),
     allow(unused_imports)
 )]
-pub(crate) use downmix::{Downmix, Order, Speakers, fold_to_stereo};
+pub(crate) use downmix::{Downmix, Fit, Order, Speakers};
 
 use mixer::{Renderer, Shared, Source};
 use std::fmt;
@@ -485,8 +485,25 @@ impl Audio {
         params: PlayParams,
     ) -> (Voice, StreamWriter) {
         assert!(channels > 0, "a stream has at least one channel");
+        let from = Order::Wave.positions(usize::from(channels));
+        self.play_stream_at(rate, &from, params)
+    }
+
+    /// [`play_stream`](Self::play_stream) of frames whose channels stand
+    /// at `from` (one to eight; a decoder's layout, where it isn't WAVE's
+    /// order): a video stream's sound, decoded as it's fed.
+    ///
+    /// # Panics
+    /// If `from` is empty or `rate` is 0.
+    pub(crate) fn play_stream_at(
+        &self,
+        rate: u32,
+        from: &[Option<oxideav_core::ChannelPosition>],
+        params: PlayParams,
+    ) -> (Voice, StreamWriter) {
+        assert!(!from.is_empty(), "a stream has at least one channel");
         assert!(rate > 0, "a stream's rate can't be 0");
-        let writer = StreamWriter::new(rate, channels, &self.inner.shared.speakers);
+        let writer = StreamWriter::at(rate, from, &self.inner.shared.speakers);
         let ring = writer.ring().clone();
         let p = PlayParams {
             looping: false,
@@ -495,7 +512,7 @@ impl Audio {
         let voice = self.inner.shared.play(
             Source::Fed(feed::FedConsumer::new(ring.clone(), rate)),
             rate,
-            channels == 1,
+            from.len() == 1,
             &p,
             Some(StreamClock::new(ring, rate)),
         );
