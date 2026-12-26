@@ -233,6 +233,16 @@ impl KeyTracker {
     }
 }
 
+/// The keysym key press or release `keycode` with modifier mask `mask`
+/// stands for, as the key's translation into editing keys and text goes by:
+/// the level the mask selects, as the raw event's text is (Shift, inverted
+/// by Caps Lock for letters and by Num Lock on the keypad, and AltGr). So
+/// the keypad gives its navigation keys (`KP_Prior`, `KP_Home`, ...) with
+/// Num Lock off and its digits with it on.
+pub(super) fn typed_keysym(keymap: &Keymap, keycode: u8, mask: u16) -> u32 {
+    Levels::of(keymap, keycode).at(mask, true)
+}
+
 /// A keycode's keysyms in the core mapping: group 1's levels 1 and 2, and
 /// (as XKB lays the core mapping out) its levels 3 and 4 in columns 5 and 6.
 struct Levels([u32; 4]);

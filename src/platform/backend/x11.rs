@@ -2300,7 +2300,9 @@ where
                     alt: mask & 0x0008 != 0,
                     meta: mask & 0x0040 != 0,
                 };
-                let ks = keymap.keysym(keycode, modifiers.shift);
+                // The level the modifiers and locks select: the keypad's
+                // navigation keys without Num Lock, its digits with it.
+                let ks = keys::typed_keysym(&keymap, keycode, mask);
                 dbg(format_args!("key {keycode} {state:?} keysym {ks:#x}"));
                 let shortcut = modifiers.ctrl || modifiers.meta;
                 let composed = (state == ButtonState::Pressed)
@@ -2533,20 +2535,23 @@ fn keysym_to_event(ks: u32, state: ButtonState, modifiers: Modifiers) -> Option<
     let code = match ks {
         0xff08 => Some(KeyCode::Backspace),
         // Tab, and ISO_Left_Tab, which Shift+Tab gives (the Shift stays in
-        // `modifiers`: focus goes back).
-        0xff09 | 0xfe20 => Some(KeyCode::Tab),
-        0xff0d => Some(KeyCode::Enter),
+        // `modifiers`: focus goes back); KP_Tab.
+        0xff09 | 0xfe20 | 0xff89 => Some(KeyCode::Tab),
+        0xff0d | 0xff8d => Some(KeyCode::Enter), // Return, KP_Enter
         0xff1b => Some(KeyCode::Escape),
-        0xff51 => Some(KeyCode::ArrowLeft),
-        0xff52 => Some(KeyCode::ArrowUp),
-        0xff53 => Some(KeyCode::ArrowRight),
-        0xff54 => Some(KeyCode::ArrowDown),
-        0xff50 => Some(KeyCode::Home),
-        0xff57 => Some(KeyCode::End),
-        0xff55 => Some(KeyCode::PageUp),   // XK_Prior
-        0xff56 => Some(KeyCode::PageDown), // XK_Next
-        0xff63 => Some(KeyCode::Insert),
-        0xffff => Some(KeyCode::Delete),
+        // The main block's navigation keys, and the keypad's, which it
+        // gives with Num Lock off (KP_Left, KP_Up, ...).
+        0xff51 | 0xff96 => Some(KeyCode::ArrowLeft),
+        0xff52 | 0xff97 => Some(KeyCode::ArrowUp),
+        0xff53 | 0xff98 => Some(KeyCode::ArrowRight),
+        0xff54 | 0xff99 => Some(KeyCode::ArrowDown),
+        0xff50 | 0xff95 => Some(KeyCode::Home),
+        0xff57 | 0xff9c => Some(KeyCode::End),
+        0xff55 | 0xff9a => Some(KeyCode::PageUp), // XK_Prior, XK_KP_Prior
+        0xff56 | 0xff9b => Some(KeyCode::PageDown), // XK_Next, XK_KP_Next
+        0xff63 | 0xff9e => Some(KeyCode::Insert),
+        0xffff | 0xff9f => Some(KeyCode::Delete),
+        0xff9d => Some(KeyCode::Clear), // KP_Begin, the keypad's 5
         // XK_F1 … XK_F12 are consecutive.
         0xffbe..=0xffc9 => Some(FUNCTION_KEYS[(ks - 0xffbe) as usize]),
         // XK_Alt_L / XK_Alt_R, and XK_Meta_L / XK_Meta_R that Shift+Alt gives.
@@ -2966,6 +2971,58 @@ mod tests {
         assert_eq!(
             keysym_to_event(0x63, ButtonState::Pressed, Modifiers::default()),
             Some(Event::Text("c".into()))
+        );
+    }
+
+    /// The keypad: with Num Lock off a key press picks its navigation
+    /// keysym, which is the main block's key (KP_Prior is PageUp, KP_Begin
+    /// Clear, KP_Enter Enter); with Num Lock on (Mod2), its digit, which
+    /// types; Shift then gives the navigation key back.
+    #[test]
+    fn the_keypad_without_num_lock_is_navigation_keys() {
+        let key = |ks| match keysym_to_event(ks, ButtonState::Pressed, Modifiers::default()) {
+            Some(Event::Key { code, .. }) => Some(code),
+            _ => None,
+        };
+        for (ks, code) in [
+            (0xff9a, KeyCode::PageUp),    // KP_Prior
+            (0xff9b, KeyCode::PageDown),  // KP_Next
+            (0xff95, KeyCode::Home),      // KP_Home
+            (0xff9c, KeyCode::End),       // KP_End
+            (0xff97, KeyCode::ArrowUp),   // KP_Up
+            (0xff99, KeyCode::ArrowDown), // KP_Down
+            (0xff96, KeyCode::ArrowLeft), // KP_Left
+            (0xff98, KeyCode::ArrowRight),
+            (0xff9e, KeyCode::Insert), // KP_Insert
+            (0xff9f, KeyCode::Delete), // KP_Delete
+            (0xff9d, KeyCode::Clear),  // KP_Begin
+            (0xff8d, KeyCode::Enter),  // KP_Enter
+            (0xff89, KeyCode::Tab),    // KP_Tab
+        ] {
+            assert_eq!(key(ks), Some(code), "{ks:#x}");
+        }
+        // The keypad's 9 (keycode 81) and 5 (84) as XKB lays out the core
+        // mapping: KP_Prior / KP_9 and KP_Begin / KP_5.
+        let mut syms = vec![0u32; 6 * 248];
+        for (kc, nav, digit) in [(81u8, 0xff9a, 0xffb9), (84, 0xff9d, 0xffb5)] {
+            let base = (kc as usize - 8) * 6;
+            syms[base..base + 4].copy_from_slice(&[nav, digit, nav, digit]);
+        }
+        let map = Keymap {
+            syms,
+            per: 6,
+            min: 8,
+        };
+        let num_lock = 0x0010;
+        let shift = 0x0001;
+        assert_eq!(keys::typed_keysym(&map, 81, 0), 0xff9a);
+        assert_eq!(keys::typed_keysym(&map, 81, num_lock), 0xffb9);
+        assert_eq!(keys::typed_keysym(&map, 81, num_lock | shift), 0xff9a);
+        assert_eq!(keys::typed_keysym(&map, 84, 0), 0xff9d);
+        assert_eq!(
+            keysym_to_event(0xffb9, ButtonState::Pressed, Modifiers::default()),
+            Some(Event::Text("9".into())),
+            "Num Lock on: a digit"
         );
     }
 

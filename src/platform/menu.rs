@@ -219,6 +219,7 @@ fn key_name(key: KeyCode, mac: bool) -> String {
         KeyCode::ScrollLock => "ScrollLock".into(),
         KeyCode::PrintScreen => "PrintScreen".into(),
         KeyCode::Pause => "Pause".into(),
+        KeyCode::Clear => named("Clear", "\u{2327}"),
         KeyCode::MediaPlayPause => named("Play/Pause", "\u{23EF}"),
         KeyCode::MediaPlay => named("Play", "\u{25B6}"),
         KeyCode::MediaPause => named("Pause", "\u{23F8}"),

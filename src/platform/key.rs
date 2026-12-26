@@ -814,6 +814,7 @@ pub(crate) fn keysym_logical(ks: u32) -> KeyCode {
         0xff56 | 0xff9b => KeyCode::PageDown,
         0xff63 | 0xff9e => KeyCode::Insert,
         0xffff | 0xff9f => KeyCode::Delete,
+        0xff9d => KeyCode::Clear, // KP_Begin, the keypad's 5 without Num Lock
         0xffbe..=0xffc9 => F_KEYS[(ks - 0xffbe) as usize],
         0xffe1 | 0xffe2 => KeyCode::Shift,
         0xffe3 | 0xffe4 => KeyCode::Control,
@@ -1195,6 +1196,40 @@ mod tests {
         assert_eq!(key_text("\u{F704}"), None); // NSF1FunctionKey
         assert_eq!(key_text("\u{3}"), None);
         assert_eq!(key_text("∫").as_deref(), Some("∫"));
+    }
+
+    /// The keypad's keysyms with Num Lock off (the level xkb gives then) are
+    /// the navigation keys they are marked with, KP_Begin (its 5) Clear;
+    /// with Num Lock on (the other level), digits that type.
+    #[test]
+    fn keypad_keysyms_without_num_lock_are_navigation_keys() {
+        for (name, key) in [
+            ("KP_Prior", KeyCode::PageUp),
+            ("KP_Page_Up", KeyCode::PageUp),
+            ("KP_Next", KeyCode::PageDown),
+            ("KP_Page_Down", KeyCode::PageDown),
+            ("KP_Home", KeyCode::Home),
+            ("KP_End", KeyCode::End),
+            ("KP_Up", KeyCode::ArrowUp),
+            ("KP_Down", KeyCode::ArrowDown),
+            ("KP_Left", KeyCode::ArrowLeft),
+            ("KP_Right", KeyCode::ArrowRight),
+            ("KP_Insert", KeyCode::Insert),
+            ("KP_Delete", KeyCode::Delete),
+            ("KP_Begin", KeyCode::Clear),
+        ] {
+            let ks = keysym_named(name).expect(name);
+            assert_eq!(keysym_logical(ks), key, "{name}");
+            assert_eq!(keysym_text(ks), None, "{name} types nothing");
+        }
+        for d in 0..=9u32 {
+            let ks = keysym_named(&format!("KP_{d}")).unwrap();
+            assert_eq!(keysym_text(ks), Some(d.to_string()));
+        }
+        assert_eq!(
+            keysym_text(keysym_named("KP_Decimal").unwrap()),
+            Some(".".into())
+        );
     }
 
     #[test]

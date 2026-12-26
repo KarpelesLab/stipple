@@ -79,13 +79,18 @@ impl WarpLock {
 // ---- Win32 ------------------------------------------------------------------
 
 /// Translate a Win32 virtual-key code (`WM_KEYDOWN`'s `wParam`) into a named
-/// [`KeyCode`]. Printable keys arrive as text through `WM_CHAR` instead.
+/// [`KeyCode`]. Printable keys arrive as text through `WM_CHAR` instead. The
+/// keypad with Num Lock off sends the main block's virtual keys (`VK_PRIOR`,
+/// `VK_HOME`, ..., without the extended-key flag the main block's carry) and
+/// `VK_CLEAR` for its 5, so they map the same; with Num Lock on its digits
+/// come as `WM_CHAR`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn win32_vk(vk: usize) -> Option<KeyCode> {
     Some(match vk {
         0x08 => KeyCode::Backspace, // VK_BACK
         0x09 => KeyCode::Tab,       // VK_TAB
         0x0D => KeyCode::Enter,     // VK_RETURN
+        0x0C => KeyCode::Clear,     // VK_CLEAR
         0x1B => KeyCode::Escape,    // VK_ESCAPE
         0x21 => KeyCode::PageUp,    // VK_PRIOR
         0x22 => KeyCode::PageDown,  // VK_NEXT
@@ -384,7 +389,9 @@ pub(crate) fn mac_is_function_key(s: &str) -> bool {
 
 /// Translate a DOM `KeyboardEvent.key` into a [`KeyCode`]. Named keys map to
 /// their variants, a single character to [`KeyCode::Char`]; modifier keys on
-/// their own and anything else unknown return `None`.
+/// their own and anything else unknown return `None`. The keypad with Num
+/// Lock off gives the main block's keys (`"PageUp"` with the `code`
+/// `"Numpad9"`, `"Clear"` for its 5), so it maps the same.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn web_key(key: &str) -> Option<KeyCode> {
     Some(match key {
@@ -403,6 +410,7 @@ pub(crate) fn web_key(key: &str) -> Option<KeyCode> {
         "PageDown" => KeyCode::PageDown,
         "Insert" => KeyCode::Insert,
         "Delete" | "Del" => KeyCode::Delete,
+        "Clear" => KeyCode::Clear,
         "F1" => KeyCode::F1,
         "F2" => KeyCode::F2,
         "F3" => KeyCode::F3,
@@ -575,6 +583,38 @@ pub(crate) fn android_keycode(kc: i32) -> Option<KeyCode> {
         131..=142 => ANDROID_FUNCTION_KEYS[(kc - 131) as usize],
         _ => return None,
     })
+}
+
+/// [`android_keycode`] for a key pressed with meta state `meta`
+/// (`AKeyEvent_getMetaState`): the keypad's digits with Num Lock off
+/// (`AMETA_NUM_LOCK_ON` clear) are the navigation keys they are marked
+/// with, as Android's generic key character map falls back to
+/// (`KEYCODE_NUMPAD_9` is PageUp, `KEYCODE_NUMPAD_DOT` Delete), its 5 being
+/// Clear; with Num Lock on they type their digits through the key
+/// character map.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn android_key(kc: i32, meta: i32) -> Option<KeyCode> {
+    const AMETA_NUM_LOCK_ON: i32 = 0x20_0000;
+    if meta & AMETA_NUM_LOCK_ON == 0 {
+        let nav = match kc {
+            144 => Some(KeyCode::Insert), // AKEYCODE_NUMPAD_0
+            145 => Some(KeyCode::End),
+            146 => Some(KeyCode::ArrowDown),
+            147 => Some(KeyCode::PageDown),
+            148 => Some(KeyCode::ArrowLeft),
+            149 => Some(KeyCode::Clear),
+            150 => Some(KeyCode::ArrowRight),
+            151 => Some(KeyCode::Home),
+            152 => Some(KeyCode::ArrowUp),
+            153 => Some(KeyCode::PageUp), // AKEYCODE_NUMPAD_9
+            158 => Some(KeyCode::Delete), // AKEYCODE_NUMPAD_DOT
+            _ => None,
+        };
+        if nav.is_some() {
+            return nav;
+        }
+    }
+    android_keycode(kc)
 }
 
 const ANDROID_FUNCTION_KEYS: [KeyCode; 12] = [
@@ -964,8 +1004,8 @@ pub(crate) fn android_sides(meta: i32) -> ModifierSides {
 
 /// The named key for an Android key code, modifiers and locks included.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn android_named(kc: i32) -> Option<KeyCode> {
-    android_keycode(kc).or(match kc {
+pub(crate) fn android_named(kc: i32, meta: i32) -> Option<KeyCode> {
+    android_key(kc, meta).or(match kc {
         59 | 60 => Some(KeyCode::Shift),
         113 | 114 => Some(KeyCode::Control),
         57 | 58 => Some(KeyCode::Alt),
@@ -1412,14 +1452,71 @@ mod tests {
         // Android.
         let s = android_sides(0x20 | 0x40);
         assert!(s.right_alt() && s.left_shift() && !s.left_alt());
-        assert_eq!(android_named(60), Some(KeyCode::Shift));
-        assert_eq!(android_named(62), Some(KeyCode::Space));
-        assert_eq!(android_named(29), None);
+        assert_eq!(android_named(60, 0), Some(KeyCode::Shift));
+        assert_eq!(android_named(62, 0), Some(KeyCode::Space));
+        assert_eq!(android_named(29, 0), None);
         // Win32.
         assert_eq!(win32_named(0x12), Some(KeyCode::Alt));
         assert_eq!(win32_named(0xA5), Some(KeyCode::Alt));
         assert_eq!(win32_named(0x10), Some(KeyCode::Shift));
         assert_eq!(win32_named(0x5B), Some(KeyCode::Meta));
         assert_eq!(win32_named(0x41), None);
+    }
+
+    /// The keypad with Num Lock off, on each host: its keys are the main
+    /// block's navigation keys (its 9 PageUp, its 5 Clear), and with Num
+    /// Lock on its digits, which type.
+    #[test]
+    fn the_keypad_without_num_lock_is_navigation_keys() {
+        // Windows: the main block's virtual keys, without the extended-key
+        // flag (which only the physical key reads), and VK_CLEAR.
+        assert_eq!(win32_vk(0x21), Some(KeyCode::PageUp)); // VK_PRIOR
+        assert_eq!(win32_vk(0x22), Some(KeyCode::PageDown));
+        assert_eq!(win32_vk(0x24), Some(KeyCode::Home));
+        assert_eq!(win32_vk(0x2E), Some(KeyCode::Delete));
+        assert_eq!(win32_vk(0x0C), Some(KeyCode::Clear));
+        assert_eq!(win32_vk(0x69), None, "VK_NUMPAD9 types through WM_CHAR");
+        let pad9 = PhysicalKey::from_win32_scancode(0x49, false);
+        let main = PhysicalKey::from_win32_scancode(0x49, true);
+        assert_eq!(pad9.name(), Some("Numpad9"));
+        assert_eq!(main.name(), Some("PageUp"));
+        for physical in [pad9, main] {
+            assert_eq!(
+                raw_logical(win32_named(0x21), physical, None, 0x49),
+                KeyCode::PageUp
+            );
+        }
+        // Android: KEYCODE_NUMPAD_* by AMETA_NUM_LOCK_ON.
+        let num_lock = 0x20_0000;
+        for (kc, key) in [
+            (153, KeyCode::PageUp),
+            (147, KeyCode::PageDown),
+            (151, KeyCode::Home),
+            (145, KeyCode::End),
+            (152, KeyCode::ArrowUp),
+            (146, KeyCode::ArrowDown),
+            (148, KeyCode::ArrowLeft),
+            (150, KeyCode::ArrowRight),
+            (144, KeyCode::Insert),
+            (158, KeyCode::Delete),
+            (149, KeyCode::Clear),
+        ] {
+            assert_eq!(android_key(kc, 0), Some(key), "{kc}");
+            assert_eq!(android_key(kc, 0x1), Some(key), "{kc} with Shift");
+            assert_eq!(android_key(kc, num_lock), None, "{kc} types");
+            assert_eq!(android_named(kc, 0), Some(key));
+        }
+        assert_eq!(android_key(160, num_lock), Some(KeyCode::Enter));
+        assert_eq!(android_key(92, num_lock), Some(KeyCode::PageUp));
+        // The web: `key` names the main block's key, `code` the keypad's.
+        assert_eq!(web_key("PageUp"), Some(KeyCode::PageUp));
+        assert_eq!(web_key("Clear"), Some(KeyCode::Clear));
+        assert_eq!(web_key("9"), Some(KeyCode::Char('9')));
+        let numpad9 = PhysicalKey::from_name("Numpad9").unwrap();
+        assert_eq!(
+            raw_logical(web_key("PageUp"), numpad9, None, 0),
+            KeyCode::PageUp
+        );
+        assert_eq!(web_text_ignoring_modifiers("Numpad9", false, None), None);
     }
 }

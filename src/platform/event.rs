@@ -244,6 +244,11 @@ pub enum KeyCode {
     ScrollLock,
     PrintScreen,
     Pause,
+    /// Clear: the keypad's 5 with Num Lock off (X11's and Wayland's
+    /// `KP_Begin`, Windows' `VK_CLEAR`, the web's `"Clear"`, Android's
+    /// `KEYCODE_NUMPAD_5` without Num Lock), the keypad's other keys then
+    /// being the navigation keys they are marked with. It edits nothing.
+    Clear,
     /// The Play/Pause media key. With a
     /// [`MediaSession`](crate::platform::MediaSession), the media keys go to
     /// it instead, as [`MediaCommand`](crate::platform::MediaCommand)s, where

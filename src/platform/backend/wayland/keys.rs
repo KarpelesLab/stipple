@@ -9,7 +9,10 @@
 //! through the same path as the press (input method aside: a key the
 //! compositor's input method took never reaches the client).
 
-use super::{XkbKeymap, evdev_to_event, keysym_name_to_event, keysym_value, wl_modifiers};
+use super::{
+    XKB_MOD2, XkbKeymap, evdev_keypad_event, evdev_to_event, keysym_name_to_event, keysym_value,
+    wl_modifiers,
+};
 use crate::platform::ControlFlow;
 use crate::platform::compose::ComposeState;
 use crate::platform::event::{ButtonState, Event, KeyCode};
@@ -73,7 +76,7 @@ impl Keys {
         let logical = match ks {
             Some(ks) => keysym_logical(ks),
             // No keymap: the layout-independent table's idea of the key.
-            None => match evdev_to_event(key, true, modifiers) {
+            None => match no_keymap_event(key, true, mods) {
                 Some(Event::Key { code, .. }) => code,
                 Some(Event::Text(t)) => t
                     .chars()
@@ -118,13 +121,22 @@ impl Keys {
         }
         let ev = match sym {
             Some(sym) => keysym_name_to_event(sym, pressed, modifiers),
-            None => evdev_to_event(key, pressed, modifiers),
+            None => no_keymap_event(key, pressed, mods),
         };
         match ev {
             Some(ev) => handler(ev),
             None => ControlFlow::Wait,
         }
     }
+}
+
+/// Key `key` (evdev) as the layout-independent tables have it, for when no
+/// keymap came, with the modifier state `mods`: the keypad by Num Lock
+/// (taken to be Mod2), the rest by the evdev table.
+fn no_keymap_event(key: u32, pressed: bool, mods: u32) -> Option<Event> {
+    let modifiers = wl_modifiers(mods, None);
+    evdev_keypad_event(key, pressed, modifiers, mods & XKB_MOD2 != 0)
+        .or_else(|| evdev_to_event(key, pressed, modifiers))
 }
 
 /// Whether holding a key repeats it: not the modifiers and locks.

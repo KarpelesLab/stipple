@@ -392,6 +392,45 @@ const FUNCTION_KEYS: [KeyCode; 12] = [
     KeyCode::F12,
 ];
 
+/// The keypad's keys by evdev code, for when no keymap came: with Num Lock
+/// on (`num_lock`), the digit or the decimal point each types; off, the
+/// navigation key it is marked with (KEY_KP9 is PageUp, KEY_KP5 Clear), as
+/// xkb's keypad type has them. Shift picks the other one, as there.
+fn evdev_keypad_event(
+    code: u32,
+    pressed: bool,
+    modifiers: Modifiers,
+    num_lock: bool,
+) -> Option<Event> {
+    let (digit, nav) = match code {
+        71 => ('7', KeyCode::Home),
+        72 => ('8', KeyCode::ArrowUp),
+        73 => ('9', KeyCode::PageUp),
+        75 => ('4', KeyCode::ArrowLeft),
+        76 => ('5', KeyCode::Clear),
+        77 => ('6', KeyCode::ArrowRight),
+        79 => ('1', KeyCode::End),
+        80 => ('2', KeyCode::ArrowDown),
+        81 => ('3', KeyCode::PageDown),
+        82 => ('0', KeyCode::Insert),
+        83 => ('.', KeyCode::Delete),
+        _ => return None,
+    };
+    let state = if pressed {
+        ButtonState::Pressed
+    } else {
+        ButtonState::Released
+    };
+    if num_lock != modifiers.shift {
+        return char_event(digit, state, modifiers);
+    }
+    Some(Event::Key {
+        code: nav,
+        state,
+        modifiers,
+    })
+}
+
 /// The event for a printable character: a [`KeyCode::Char`] shortcut while
 /// Ctrl, Alt or the logo key is held (press and release), otherwise
 /// [`Event::Text`] on press only. AltGr is another modifier, so it still types.
@@ -418,6 +457,8 @@ const XKB_CONTROL: u32 = 1 << 2;
 /// key on Mod4.
 const XKB_MOD1: u32 = 1 << 3;
 const XKB_MOD4: u32 = 1 << 6;
+/// Num Lock's usual binding: Mod2.
+pub(super) const XKB_MOD2: u32 = 1 << 4;
 
 /// What we read from the compositor's XKB_V1 keymap.
 #[derive(Debug)]
@@ -427,6 +468,8 @@ struct XkbKeymap {
     /// The modifier bits that mean Alt and the logo (Super) key.
     alt_mask: u32,
     meta_mask: u32,
+    /// The modifier bit Num Lock locks.
+    num_mask: u32,
     /// Whether the keycodes are evdev codes plus 8, as a real keyboard's
     /// are (the keymap names its keys the way xkb's `evdev` keycodes do).
     /// Virtual keyboards such as `wtype`'s number their own keys
@@ -438,9 +481,19 @@ struct XkbKeymap {
 impl XkbKeymap {
     /// The keysym name for `keycode` under the given modifier state: the
     /// level-2 symbol when Shift (or Caps Lock, for letters) selects it, else
-    /// level 1.
+    /// level 1. On the keypad, whose level 1 is a navigation key (`KP_Home`)
+    /// and level 2 a digit (`KP_7`), Num Lock selects level 2 and Shift with
+    /// it level 1 again, as xkb's `KEYPAD` type does.
     fn sym(&self, keycode: u32, mask: u32) -> Option<&str> {
         let (base, shifted) = self.keys.get(&keycode)?;
+        if let Some(digit) = shifted
+            .as_deref()
+            .filter(|s| base.starts_with("KP_") && s.starts_with("KP_"))
+        {
+            let num_lock = mask & self.num_mask != 0;
+            let shift = mask & XKB_SHIFT != 0;
+            return Some(if num_lock != shift { digit } else { base });
+        }
         let letter = base.chars().count() == 1 && base.chars().all(char::is_alphabetic);
         let shift = mask & XKB_SHIFT != 0;
         let caps = mask & XKB_LOCK != 0 && letter;
@@ -526,6 +579,18 @@ fn keysym_canonical_name(sym: &str) -> String {
         0xff56 => "Next",
         0xff63 => "Insert",
         0xff1b => "Escape",
+        0xff95 => "KP_Home",
+        0xff96 => "KP_Left",
+        0xff97 => "KP_Up",
+        0xff98 => "KP_Right",
+        0xff99 => "KP_Down",
+        0xff9a => "KP_Prior",
+        0xff9b => "KP_Next",
+        0xff9c => "KP_End",
+        0xff9d => "KP_Begin",
+        0xff9e => "KP_Insert",
+        0xff9f => "KP_Delete",
+        0xffb0..=0xffb9 => return format!("KP_{}", value - 0xffb0),
         0x20 => "space",
         0xffbe..=0xffc9 => return format!("F{}", value - 0xffbe + 1),
         // Latin-1 keysyms are the code point; 0x01000000 + cp is Unicode.
@@ -611,7 +676,7 @@ fn parse_xkb(text: &str) -> XkbKeymap {
         }
     }
     // Which modifier bits hold Alt/Meta and Super keys.
-    let (mut alt_mask, mut meta_mask) = (0, 0);
+    let (mut alt_mask, mut meta_mask, mut num_mask) = (0, 0, 0);
     for (bit, members) in &mod_maps {
         for member in members {
             let sym = match member.strip_prefix('<').and_then(|m| m.strip_suffix('>')) {
@@ -622,6 +687,8 @@ fn parse_xkb(text: &str) -> XkbKeymap {
                 alt_mask |= bit;
             } else if sym.starts_with("Super_") {
                 meta_mask |= bit;
+            } else if sym == "Num_Lock" {
+                num_mask |= bit;
             }
         }
     }
@@ -643,6 +710,7 @@ fn parse_xkb(text: &str) -> XkbKeymap {
         keys,
         alt_mask: if alt_mask == 0 { XKB_MOD1 } else { alt_mask },
         meta_mask: if meta_mask == 0 { XKB_MOD4 } else { meta_mask },
+        num_mask: if num_mask == 0 { XKB_MOD2 } else { num_mask },
         evdev_keycodes,
     }
 }
@@ -663,6 +731,19 @@ fn keysym_name_to_key(name: &str) -> Option<KeyCode> {
         "Prior" | "Page_Up" => KeyCode::PageUp,
         "Next" | "Page_Down" => KeyCode::PageDown,
         "Insert" => KeyCode::Insert,
+        // The keypad's keys as Num Lock off gives them: the main block's.
+        "KP_Left" => KeyCode::ArrowLeft,
+        "KP_Right" => KeyCode::ArrowRight,
+        "KP_Up" => KeyCode::ArrowUp,
+        "KP_Down" => KeyCode::ArrowDown,
+        "KP_Home" => KeyCode::Home,
+        "KP_End" => KeyCode::End,
+        "KP_Prior" | "KP_Page_Up" => KeyCode::PageUp,
+        "KP_Next" | "KP_Page_Down" => KeyCode::PageDown,
+        "KP_Insert" => KeyCode::Insert,
+        "KP_Delete" => KeyCode::Delete,
+        "KP_Begin" => KeyCode::Clear,
+        "KP_Tab" => KeyCode::Tab,
         "Escape" => KeyCode::Escape,
         "F1" => KeyCode::F1,
         "F2" => KeyCode::F2,
@@ -3283,5 +3364,108 @@ xkb_symbols \"x\" {
         assert_eq!(keysym_value("é"), Some(0xe9));
         assert_eq!(keysym_value("€"), Some(0x0100_20ac));
         assert_eq!(keysym_value("Multi_key"), Some(0xff20));
+    }
+
+    /// The keypad as xkbcommon serializes it: with Num Lock off (Mod2 not
+    /// locked) its keys are the main block's navigation keys (KP_Prior is
+    /// PageUp, KP_Begin Clear); with Num Lock on, digits that type, Shift
+    /// giving the navigation key back. A keymap binding Num Lock elsewhere
+    /// says so in its modifier map; one that came by value (a virtual
+    /// keyboard's) names the keypad's keysyms. With no keymap, the evdev
+    /// codes do the same by Mod2.
+    #[test]
+    fn the_keypad_without_num_lock_is_navigation_keys() {
+        let keymap = "\
+xkb_keymap {
+xkb_keycodes \"x\" {
+    <KP9>  = 81;
+    <KP5>  = 84;
+    <KPDL> = 91;
+    <NMLK> = 77;
+};
+xkb_symbols \"x\" {
+    key  <KP9> {	[        KP_Prior,            KP_9 ] };
+    key  <KP5> {	[        KP_Begin,            KP_5 ] };
+    key <KPDL> {	[       KP_Delete,      KP_Decimal ] };
+    key <NMLK> {	[        Num_Lock ] };
+    modifier_map Mod2 { <NMLK> };
+};
+};";
+        let map = parse_xkb(keymap);
+        assert_eq!(map.num_mask, XKB_MOD2);
+        assert_eq!(map.sym(81, 0), Some("KP_Prior"));
+        assert_eq!(map.sym(81, XKB_MOD2), Some("KP_9"));
+        assert_eq!(map.sym(81, XKB_MOD2 | XKB_SHIFT), Some("KP_Prior"));
+        assert_eq!(map.sym(81, XKB_SHIFT), Some("KP_9"));
+        assert_eq!(map.sym(84, 0), Some("KP_Begin"));
+        assert_eq!(map.sym(91, XKB_MOD2), Some("KP_Decimal"));
+        let none = Modifiers::default();
+        let key = |name| match keysym_name_to_event(name, true, none) {
+            Some(Event::Key { code, .. }) => Some(code),
+            _ => None,
+        };
+        for (name, code) in [
+            ("KP_Prior", KeyCode::PageUp),
+            ("KP_Page_Up", KeyCode::PageUp),
+            ("KP_Next", KeyCode::PageDown),
+            ("KP_Home", KeyCode::Home),
+            ("KP_End", KeyCode::End),
+            ("KP_Up", KeyCode::ArrowUp),
+            ("KP_Down", KeyCode::ArrowDown),
+            ("KP_Left", KeyCode::ArrowLeft),
+            ("KP_Right", KeyCode::ArrowRight),
+            ("KP_Insert", KeyCode::Insert),
+            ("KP_Delete", KeyCode::Delete),
+            ("KP_Begin", KeyCode::Clear),
+            ("KP_Enter", KeyCode::Enter),
+        ] {
+            assert_eq!(key(name), Some(code), "{name}");
+        }
+        assert_eq!(
+            keysym_name_to_event("KP_9", true, none),
+            Some(Event::Text("9".into()))
+        );
+        assert_eq!(
+            keysym_name_to_event("KP_Decimal", true, none),
+            Some(Event::Text(".".into()))
+        );
+        // Num Lock on Mod3.
+        let moved = parse_xkb(&keymap.replace("modifier_map Mod2", "modifier_map Mod3"));
+        assert_eq!(moved.sym(81, 1 << 5), Some("KP_9"));
+        assert_eq!(moved.sym(81, XKB_MOD2), Some("KP_Prior"));
+        // By value.
+        assert_eq!(keysym_canonical_name("0xff9a"), "KP_Prior");
+        assert_eq!(keysym_canonical_name("0xffb9"), "KP_9");
+        // No keymap: KEY_KP9 and KEY_KP5 by Num Lock.
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert!(matches!(
+            evdev_keypad_event(73, true, none, false),
+            Some(Event::Key {
+                code: KeyCode::PageUp,
+                ..
+            })
+        ));
+        assert!(matches!(
+            evdev_keypad_event(76, true, none, false),
+            Some(Event::Key {
+                code: KeyCode::Clear,
+                ..
+            })
+        ));
+        assert_eq!(
+            evdev_keypad_event(73, true, none, true),
+            Some(Event::Text("9".into()))
+        );
+        assert!(matches!(
+            evdev_keypad_event(73, true, shift, true),
+            Some(Event::Key {
+                code: KeyCode::PageUp,
+                ..
+            })
+        ));
+        assert_eq!(evdev_keypad_event(30, true, none, false), None);
     }
 }

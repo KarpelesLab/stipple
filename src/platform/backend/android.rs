@@ -2180,7 +2180,8 @@ impl Loop<'_> {
         if self.raw_key(event, code, meta, device, state) {
             return true;
         }
-        if let Some(code) = input::android_keycode(code) {
+        // The keypad's digits are its navigation keys without Num Lock.
+        if let Some(code) = input::android_key(code, meta) {
             self.deliver(Event::Key {
                 code,
                 state,
@@ -2228,7 +2229,7 @@ impl Loop<'_> {
         let vm = unsafe { (*self.instance.activity).vm };
         let typing = meta & !(AMETA_CTRL_MASK | AMETA_META_MASK);
         let value = unsafe { jni::key_value(vm, device, code, typing) }.unwrap_or(0);
-        let named = input::android_keycode(code).map(|k| match k {
+        let named = input::android_key(code, meta).map(|k| match k {
             KeyCode::Backspace | KeyCode::Escape => NamedKey::Cancel,
             _ => NamedKey::Other,
         });
@@ -2312,7 +2313,7 @@ impl Loop<'_> {
             unsafe { jni::unicode_char(vm, device, code, meta & (0x1 | 0x40 | 0x80)) }
                 .or_else(|| input::android_ascii(code, modifiers.shift)),
         );
-        let named = input::android_named(code);
+        let named = input::android_named(code, meta);
         let logical = input::raw_logical(named, physical, shifted.as_deref(), code as u32);
         let mut ev = KeyEvent::new(state, logical, physical);
         ev.modifiers = modifiers;
