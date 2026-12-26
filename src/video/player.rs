@@ -324,6 +324,11 @@ pub(super) trait SoundOut: Send {
     fn start(&mut self, at: Duration, running: bool);
     /// Stop the voice (a seek, a loop, the video closing).
     fn stop(&mut self);
+    /// A seek: silence the voice until the next start says where the sound
+    /// goes on from (a file's keeps its voice for it); others stop it.
+    fn hold(&mut self) {
+        self.stop();
+    }
     /// Whether the video loops.
     fn set_looping(&mut self, _looping: bool) {}
     /// The picture looped back to the start: a voice that goes on into
@@ -362,6 +367,9 @@ impl SoundOut for Sound {
     }
     fn stop(&mut self) {
         Sound::stop(self);
+    }
+    fn hold(&mut self) {
+        Sound::hold(self);
     }
     fn set_looping(&mut self, looping: bool) {
         Sound::set_looping(self, looping);
@@ -809,7 +817,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
             tail = None;
             buffering = false;
             if let Some(s) = &mut sound {
-                s.stop();
+                s.hold();
             }
             seeking = Some(at);
         }

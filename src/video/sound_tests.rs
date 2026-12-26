@@ -637,6 +637,106 @@ fn a_loop_at_a_playback_rate_goes_on_without_a_gap() {
     );
 }
 
+/// A seek keeps the voice: the thread decoding the track goes on from the
+/// new time, what it had decoded ahead dropped. The sound from there is
+/// heard at once (what played fading out over 5 ms as it fades in, no new
+/// voice to start up), and the time heard reads the new time at once and
+/// goes on from it.
+#[test]
+fn a_seek_keeps_the_voice_and_goes_on_from_the_new_time() {
+    let audio = Audio::offline(RATE);
+    let mut sound = sound_of(PCM, &audio);
+    sound.start(Duration::ZERO, true);
+    let voice = sound.voice().expect("a voice");
+    let before = render_left(&audio, ms(300));
+    assert_pitch(part(&before, 0.05, 0.3), RATE, 440.0, "before the seek");
+    sound.hold();
+    assert!(sound.stopped(), "held: the player starts it again");
+    sound.start(ms(700), true);
+    assert!(!sound.stopped());
+    assert_eq!(secs(sound.now()), 0.7, "the new time, at once");
+    assert_eq!(
+        sound.voice().expect("a voice").id(),
+        voice.id(),
+        "the same voice"
+    );
+    let after = render_left(&audio, ms(150));
+    let silence = silent_ms(&after[..RATE as usize / 20]);
+    assert!(silence <= 5, "{silence} silent milliseconds after the seek");
+    assert_pitch(part(&after, 0.01, 0.15), RATE, 880.0, "after the seek");
+    let t = secs(sound.now());
+    assert!((t - 0.85).abs() < 0.005, "{t} s heard");
+    assert_eq!(audio.stats().voices, 1, "one voice");
+    assert!(voice.is_playing());
+    // Back again, held (a seek while paused): it goes on from there once
+    // it runs.
+    sound.set_running(false);
+    sound.hold();
+    sound.start(ms(100), false);
+    assert_eq!(secs(sound.now()), 0.1);
+    assert!(silent(&render_left(&audio, ms(50))), "held");
+    sound.set_running(true);
+    let out = render_left(&audio, ms(150));
+    assert_pitch(part(&out, 0.01, 0.15), RATE, 440.0, "from 0.1 s");
+    let t = secs(sound.now());
+    assert!((t - 0.25).abs() < 0.005, "{t} s heard");
+    assert_eq!(sound.voice().expect("a voice").id(), voice.id());
+}
+
+/// At a playback rate the sound goes on from a seek in the same voice
+/// too, its stretcher started over there, and the time heard moves on
+/// from the new time at the rate.
+#[test]
+fn a_seek_at_a_playback_rate_keeps_the_voice_and_the_clock_at_the_rate() {
+    let audio = Audio::offline(RATE);
+    let mut sound = sound_of(PCM, &audio);
+    sound.set_rate(1.5);
+    sound.start(Duration::ZERO, true);
+    let voice = sound.voice().expect("a voice");
+    let _ = render_left(&audio, ms(200));
+    sound.hold();
+    sound.start(ms(200), true);
+    assert_eq!(secs(sound.now()), 0.2);
+    let out = render_left(&audio, ms(200));
+    let silence = silent_ms(&out[..RATE as usize / 20]);
+    assert!(silence <= 5, "{silence} silent milliseconds after the seek");
+    // 0.2 s heard at 1.5: 0.3 s of the clip (give or take the 15 ms a
+    // stretched sequence may be taken from off its place).
+    let t = secs(sound.now());
+    assert!((t - 0.5).abs() < 0.02, "{t} s heard");
+    assert_eq!(sound.voice().expect("a voice").id(), voice.id());
+    assert_eq!(audio.stats().voices, 1);
+}
+
+/// A seek in a looping video keeps its voice, and the voice still goes on
+/// into the next pass at the end without a gap, the picture looping with
+/// it.
+#[test]
+fn a_seek_keeps_a_looping_voice_going_on_into_its_next_pass() {
+    let audio = Audio::offline(RATE);
+    let mut sound = sound_of(PCM, &audio);
+    sound.set_looping(true);
+    sound.start(Duration::ZERO, true);
+    let voice = sound.voice().expect("a voice");
+    let _ = render_left(&audio, ms(200));
+    sound.hold();
+    sound.start(ms(800), true);
+    // 0.15 s, then across the join at 1 s.
+    let first = render_left(&audio, ms(150));
+    assert_pitch(part(&first, 0.01, 0.15), RATE, 880.0, "after the seek");
+    let join = render_left(&audio, ms(100));
+    assert_eq!(silent_ms(&join), 0, "silent milliseconds at the join");
+    assert_pitch(part(&join, 0.0, 0.045), RATE, 880.0, "before the join");
+    assert_pitch(part(&join, 0.055, 0.1), RATE, 440.0, "after the join");
+    let t = secs(sound.now());
+    assert!((t - 1.05).abs() < 0.005, "past the end: {t} s");
+    sound.loop_back();
+    let t = secs(sound.now());
+    assert!((t - 0.05).abs() < 0.005, "{t} s into the next pass");
+    assert_eq!(sound.voice().expect("a voice").id(), voice.id());
+    assert_eq!(audio.stats().voices, 1);
+}
+
 /// Turned off while the decoder is in the next pass already, the voice
 /// starts again where it is and ends with the track; turned off before,
 /// the voice goes on and ends with the track.

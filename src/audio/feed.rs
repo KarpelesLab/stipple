@@ -260,7 +260,7 @@ impl FedConsumer {
 
     /// [`next`](Self::next), saying what the frame is: the stream's, the
     /// first after a flush, or silence (and fades) while the writer is
-    /// behind.
+    /// behind or a fence holds it (see [`Ring::raise_fence`]).
     pub(crate) fn pull(&mut self, underruns: &AtomicU64) -> Pulled {
         // In the crate's tests, an offline render waits for a writer that
         // says it's writing (a video stream's sound thread) instead of
@@ -279,7 +279,10 @@ impl FedConsumer {
         }
         let mut jumped = false;
         let ch = self.channels;
-        let fresh = match self.ring.take() {
+        // Held for a flush to come: what's there is from before it.
+        let fenced = self.ring.fenced();
+        let taken = if fenced { None } else { self.ring.take() };
+        let fresh = match taken {
             Some((at, frame)) => {
                 let mut broke = at != self.expect;
                 if let Some((n, flushed_at, base)) = self.ring.try_read_flush()
@@ -306,12 +309,13 @@ impl FedConsumer {
                 self.flowing = true;
                 Some(frame)
             }
-            None if self.ring.is_ended() => return Pulled::End,
+            // (Held for a flush, it goes on: the producer writes again.)
+            None if self.ring.is_ended() && !fenced => return Pulled::End,
             None => {
                 if self.flowing {
                     // Ran dry: the last frame fades out. Not an underrun
                     // while a flush's frames haven't come yet.
-                    if self.ring.flush_number() == self.flush {
+                    if !fenced && self.ring.flush_number() == self.flush {
                         underruns.fetch_add(1, Ordering::Relaxed);
                     }
                     if !self.broke {

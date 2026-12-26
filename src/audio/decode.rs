@@ -33,6 +33,23 @@ pub(crate) trait PcmStream: Send {
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError>;
     /// Go back to the start.
     fn rewind(&mut self) -> Result<(), AudioError>;
+    /// Where the stream went on from, if it jumped since it was last asked
+    /// (a seek its owner gave it, taken in [`next_chunk`](Self::next_chunk)
+    /// or [`poll_jump`](Self::poll_jump)): the stream's frame the chunk
+    /// after the jump starts at. What was read of it before is dropped.
+    fn take_jump(&mut self) -> Option<u64> {
+        None
+    }
+    /// Take a seek its owner gave it, if one is waiting, between chunks:
+    /// [`take_jump`](Self::take_jump) then says so.
+    fn poll_jump(&mut self) {}
+    /// Whether the stream may still be told to go on from elsewhere once
+    /// it has ended (a video's sound, for a seek): the thread decoding it
+    /// waits for that, or for its voice to end.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    fn may_jump(&self) -> bool {
+        false
+    }
 }
 
 /// Open `data` for decoding.

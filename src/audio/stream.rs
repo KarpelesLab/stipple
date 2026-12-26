@@ -12,7 +12,10 @@
 //! The producer may also move the read position forward, past everything
 //! written so far (a flush): the consumer takes each frame by a
 //! compare-and-swap of the read position, so a frame dropped under it is
-//! never played.
+//! never played. A stream Stipple decodes flushes when it's told to go on
+//! from somewhere else (a video's seek): the voice is held silent from
+//! the moment it's told (a fence) until the flush, then plays what follows
+//! it, the clock going on from the new place.
 //!
 //! Each frame in the ring has the voice's channels: one or two channels
 //! as stereo (mono in both), more as the stream has them where the output
@@ -78,6 +81,10 @@ pub(crate) struct Ring {
     flush_seq: AtomicU64,
     flush_at: AtomicU64,
     flush_base: AtomicU64,
+    /// The number of the flush the consumer waits for before it plays
+    /// anything more (a seek's: what is written before it is from where
+    /// the stream was); at or below the last flush's for none.
+    fence: AtomicU64,
     /// The thread decoding into it, for [`StreamClock::close`] to wait for.
     #[cfg(not(target_arch = "wasm32"))]
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -197,6 +204,37 @@ impl StreamClock {
         // Nothing more comes: the consumer ends once the ring is empty.
         self.ring.set_ended();
     }
+
+    /// The number of the producer's last flush (0 for none).
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn flushes(&self) -> u64 {
+        self.ring.read_flush().0
+    }
+
+    /// Hold the voice silent from its next frame (what plays fades out
+    /// over 5 ms) until the producer's next flush, whose number this
+    /// returns: what was decoded ahead is from before a seek.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn fence(&self) -> u64 {
+        self.ring.raise_fence()
+    }
+
+    /// Wake the thread decoding into the ring, if it waits for room, so it
+    /// looks at once for a seek it has been given.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(feature = "video"), allow(dead_code))]
+    pub(crate) fn wake(&self) {
+        let worker = self.ring.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = worker.as_ref() {
+            w.thread().unpark();
+        }
+    }
 }
 
 /// The frames (of a stream at `rate`) played by `now`, given those read by
@@ -242,6 +280,7 @@ impl Ring {
             flush_seq: AtomicU64::new(0),
             flush_at: AtomicU64::new(0),
             flush_base: AtomicU64::new(0),
+            fence: AtomicU64::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             worker: std::sync::Mutex::new(None),
         })
@@ -255,6 +294,21 @@ impl Ring {
     /// Samples in a frame.
     pub(crate) fn channels(&self) -> usize {
         self.channels
+    }
+
+    /// Hold the consumer, from the next frame it asks for, until the
+    /// producer's next flush: nothing written before it plays. From any
+    /// thread; the flush's number.
+    pub(crate) fn raise_fence(&self) -> u64 {
+        let n = self.flush_number() + 1;
+        self.fence.store(n, Ordering::Release);
+        n
+    }
+
+    /// Whether the consumer waits for a flush (see
+    /// [`raise_fence`](Self::raise_fence)).
+    pub(crate) fn fenced(&self) -> bool {
+        self.fence.load(Ordering::Acquire) > self.flush_number()
     }
 
     /// Publish what was played. Consumer only.
@@ -424,6 +478,14 @@ impl Ring {
         self.ended.store(true, Ordering::Release);
     }
 
+    /// The producer writes again after it ended (a seek's): the consumer
+    /// doesn't end once it's read all. Producer only, while a fence holds
+    /// the consumer (which doesn't end meanwhile).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reopen(&self) {
+        self.ended.store(false, Ordering::Release);
+    }
+
     pub(crate) fn is_ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
     }
@@ -537,6 +599,7 @@ impl Feeder {
         if self.ring.is_closed() {
             return Step::Done;
         }
+        self.jump();
         if self.offset >= self.pending.len() {
             match self.decode() {
                 Ok(true) => {}
@@ -555,6 +618,45 @@ impl Feeder {
         if n == 0 { Step::Full } else { Step::Progress }
     }
 
+    /// At the stream's end: wait, if it may still be told to go on from
+    /// elsewhere, until it is (then on from there: `true`) or the voice is
+    /// over (`false`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_jump(&mut self) -> bool {
+        if !self.stream.may_jump() {
+            return false;
+        }
+        loop {
+            if self.ring.is_closed() {
+                return false;
+            }
+            self.stream.poll_jump();
+            if let Some(base) = self.stream.take_jump() {
+                self.pending.clear();
+                self.offset = 0;
+                // (Open again before the flush lifts the fence: the reader
+                // doesn't see the end in between.)
+                self.ring.reopen();
+                self.ring.flush(base);
+                return true;
+            }
+            // `StreamClock::wake` and `close` wake it sooner.
+            std::thread::park_timeout(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Go on from where the stream says it jumped to (a seek), if it
+    /// did, taking one that's waiting: what was decoded before is dropped,
+    /// from the ring too.
+    fn jump(&mut self) {
+        self.stream.poll_jump();
+        if let Some(base) = self.stream.take_jump() {
+            self.pending.clear();
+            self.offset = 0;
+            self.ring.flush(base);
+        }
+    }
+
     /// Fill `pending` with the next chunk (as the ring's frames, inside
     /// the loop points); `false` at the end.
     fn decode(&mut self) -> Result<bool, AudioError> {
@@ -567,6 +669,12 @@ impl Feeder {
             } else {
                 self.stream.next_chunk()?
             };
+            // (A chunk from where a seek went to: the ring is flushed
+            // before it goes in. Only a seek the chunk was read after: one
+            // that came since waits for the next.)
+            if let Some(base) = self.stream.take_jump() {
+                self.ring.flush(base);
+            }
             let Some(chunk) = chunk else {
                 // A pass that made nothing (an empty stream, or a loop start
                 // past the end) would spin: stop instead.
@@ -699,12 +807,13 @@ impl Consumer {
             }
         }
         // In the crate's tests, an offline render waits for the decoder
-        // thread instead of racing it, however loaded the runner.
+        // thread instead of racing it, however loaded the runner (and for
+        // the flush a seek waits for).
         #[cfg(all(test, not(target_arch = "wasm32")))]
         {
             let waited = std::time::Instant::now();
-            while self.ring.len_frames() == 0
-                && !self.ring.is_ended()
+            while ((self.ring.len_frames() == 0 && !self.ring.is_ended()) || self.ring.fenced())
+                && !self.ring.is_closed()
                 && waited.elapsed() < std::time::Duration::from_secs(10)
             {
                 std::thread::sleep(std::time::Duration::from_micros(200));
@@ -801,6 +910,7 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints, output: &Spea
                         Step::Full => {
                             std::thread::park_timeout(std::time::Duration::from_millis(10));
                         }
+                        Step::Done if feeder.wait_for_jump() => {}
                         Step::Done => break,
                     }
                 }

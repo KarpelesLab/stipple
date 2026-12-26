@@ -285,6 +285,12 @@ impl Voice {
         self.send(Cmd::Seek(self.id, frame));
     }
 
+    /// The voice's number, which no other voice of its mixer has.
+    #[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     fn frames(&self, d: Duration) -> u32 {
         let rate = self.shared.upgrade().map_or(48_000, |s| s.rate);
         duration_frames(d, rate)
