@@ -4,12 +4,30 @@
 //! the rows in view (a font picker's hundreds of families cost a screenful),
 //! and follows the keyboard's highlight.
 
-use crate::core::{Axis, Cx, Element, Role, ScrollId, ScrollRequests};
+use crate::core::{Axis, Cx, Element, KeyInput, Role, ScrollId, ScrollRequests};
 use crate::geometry::Insets;
 use crate::style::Theme;
 
 /// Lists longer than this scroll.
 pub(crate) const MAX_VISIBLE: usize = 8;
+
+/// How many rows PageUp and PageDown move the highlight in an open list: as
+/// many as it shows, less one, so the one highlighted before stays in view.
+pub(crate) const PAGE: usize = MAX_VISIBLE - 1;
+
+/// Whether `key` is one of the page keys an open list moves its highlight
+/// by (with Shift, and an Apple host's scroll-only ones too).
+pub(crate) fn is_page_key(key: &KeyInput) -> bool {
+    matches!(
+        key,
+        KeyInput::PageUp
+            | KeyInput::PageDown
+            | KeyInput::SelectPageUp
+            | KeyInput::SelectPageDown
+            | KeyInput::ScrollPageUp
+            | KeyInput::ScrollPageDown
+    )
+}
 
 /// The gap between rows.
 const GAP: f64 = 2.0;

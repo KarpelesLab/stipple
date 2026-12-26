@@ -10,7 +10,7 @@ use crate::platform::native::NativeControl;
 
 use super::motion::{self, Memo, Shown};
 use super::native_size;
-use super::popup_list::{ListScroll, MAX_VISIBLE, PopupList, popup_list};
+use super::popup_list::{ListScroll, PAGE, PopupList, is_page_key, popup_list};
 use super::text_input::{FieldHooks, FieldKey, TextInput, keyed_text_field, line_key};
 
 /// The state of a [`select`]: which option is chosen, whether the list is open,
@@ -238,25 +238,6 @@ impl Select {
         }
         self.selected != before
     }
-}
-
-/// How many options PageUp and PageDown move the highlight in an open list:
-/// as many as it shows, less one, so the one highlighted before stays in
-/// view.
-const PAGE: usize = MAX_VISIBLE - 1;
-
-/// Whether `key` is one of the page keys an open list moves its highlight
-/// by.
-fn is_page_key(key: &KeyInput) -> bool {
-    matches!(
-        key,
-        KeyInput::PageUp
-            | KeyInput::PageDown
-            | KeyInput::SelectPageUp
-            | KeyInput::SelectPageDown
-            | KeyInput::ScrollPageUp
-            | KeyInput::ScrollPageDown
-    )
 }
 
 /// The first option after `from` (wrapping) whose label starts with `typed`,

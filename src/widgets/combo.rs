@@ -6,7 +6,7 @@ use std::cell::Cell;
 use crate::core::{Anchor, Cx, Element, KeyInput, OverlaySpec};
 
 use super::motion::{self, Memo, Shown};
-use super::popup_list::{ListScroll, PopupList, popup_list};
+use super::popup_list::{ListScroll, PAGE, PopupList, popup_list};
 use super::text_input::{FieldHooks, FieldKey, TextInput, keyed_text_field, line_key};
 
 /// The state of a [`combo_box`]: the text (a [`TextInput`]), whether the
@@ -244,7 +244,11 @@ impl ComboBox {
     ///
     /// Down opens the list (on the suggestions matching the text, or all of
     /// them) and moves the highlight down it; Up moves it up, and off the
-    /// top back to the typed text. Enter (and Tab, while the list shows)
+    /// top back to the typed text. While the list shows, PageDown and
+    /// PageUp move the highlight a page (as many suggestions as the list
+    /// shows, less one), to the last or the first, and PageUp from the
+    /// first back to the typed text; Home and End stay the field's. Enter
+    /// (and Tab, while the list shows)
     /// takes the highlighted suggestion; with none highlighted, Enter
     /// closes the list and submits the field. Escape closes the list,
     /// keeping the text. Other keys edit the text, as in a
@@ -285,6 +289,24 @@ impl ComboBox {
                 self.highlighted = match at {
                     Some(0) | None => None,
                     Some(k) => matches.get(k - 1).copied(),
+                };
+                FieldKey::Kept
+            }
+            // A page of the list, not the field's start or end; the typed
+            // text stands just above the first suggestion.
+            KeyInput::PageDown | KeyInput::SelectPageDown | KeyInput::ScrollPageDown
+                if self.open && !matches.is_empty() =>
+            {
+                let next = at.map_or(PAGE - 1, |k| k + PAGE);
+                self.highlighted = Some(matches[next.min(matches.len() - 1)]);
+                FieldKey::Kept
+            }
+            KeyInput::PageUp | KeyInput::SelectPageUp | KeyInput::ScrollPageUp
+                if self.open && !matches.is_empty() =>
+            {
+                self.highlighted = match at {
+                    Some(0) | None => None,
+                    Some(k) => Some(matches[k.saturating_sub(PAGE)]),
                 };
                 FieldKey::Kept
             }
@@ -364,7 +386,8 @@ fn rest_after_prefix<'a>(suggestion: &'a str, typed: &str) -> Option<&'a str> {
 /// containing the text dropped below it as the user types (the ones
 /// starting with it first), and a button at its end showing them all (a
 /// history of hosts, a font family out of [`Font::families`]). Up and Down
-/// move through the list, Enter or Tab takes the highlighted suggestion, a
+/// move through the list (PageUp and PageDown a page of it, the form
+/// around staying), Enter or Tab takes the highlighted suggestion, a
 /// tap takes one, and Escape (or a press outside) closes the list; the
 /// typed text stays unless a suggestion is taken (see
 /// [`ComboBox::handle_key`]). A long list builds only the rows in view and
@@ -480,9 +503,10 @@ pub fn combo_box<S: 'static, T: AsRef<str>>(
             .on_tap(cx, move |s| field(s).toggle());
         frame.push(chevron);
     }
-    // The field controls its list while it shows (`Element::controls`).
+    // The field controls its list while it shows (`Element::controls`),
+    // and its page keys page through the list, not the form behind it.
     if list.is_some() {
-        el = el.controls(list_id);
+        el = el.controls(list_id).keeps_page_keys(true);
     }
     if let (Some((content, dismiss)), Some(id)) = (list, el.focus) {
         cx.overlay(OverlaySpec {
@@ -810,5 +834,149 @@ mod tests {
             None
         );
         assert_eq!(rest_after_prefix("abc", "abd"), None);
+    }
+
+    /// Twenty hosts, each starting with "host".
+    fn many() -> Vec<String> {
+        (0..20).map(|i| format!("host-{i:02}")).collect()
+    }
+
+    /// With the list open, PageDown and PageUp move the highlight a page
+    /// (as many suggestions as the list shows, less one), the typed text
+    /// standing just above the first suggestion: to the last, and up to the
+    /// first, then the typed text; with Shift, and an Apple host's
+    /// scroll-only page keys, too. They go through the suggestions matching
+    /// the text. Closed, they are the field's: PageDown goes to its end.
+    #[test]
+    fn page_keys_move_the_highlight_a_page() {
+        let many = many();
+        let mut c = ComboBox::new();
+        c.handle_key(&KeyInput::Text("host".into()), &many);
+        assert!(c.is_open() && c.highlighted().is_none());
+        c.handle_key(&KeyInput::PageDown, &many);
+        assert_eq!(c.highlighted(), Some(PAGE - 1));
+        c.handle_key(&KeyInput::ScrollPageDown, &many);
+        assert_eq!(c.highlighted(), Some(2 * PAGE - 1));
+        c.handle_key(&KeyInput::SelectPageDown, &many);
+        assert_eq!(c.highlighted(), Some(19), "the last");
+        c.handle_key(&KeyInput::PageDown, &many);
+        assert_eq!(c.highlighted(), Some(19));
+        c.handle_key(&KeyInput::PageUp, &many);
+        assert_eq!(c.highlighted(), Some(19 - PAGE));
+        c.handle_key(&KeyInput::ScrollPageUp, &many);
+        assert_eq!(c.highlighted(), Some(19 - 2 * PAGE));
+        c.handle_key(&KeyInput::SelectPageUp, &many);
+        assert_eq!(c.highlighted(), Some(0), "the first");
+        c.handle_key(&KeyInput::PageUp, &many);
+        assert_eq!(c.highlighted(), None, "the typed text");
+        assert!(c.is_open() && c.text() == "host");
+        // "host-1" matches host-10 to host-19, in order.
+        c.handle_key(&KeyInput::Text("-1".into()), &many);
+        c.handle_key(&KeyInput::PageDown, &many);
+        assert_eq!(c.highlighted(), Some(10 + PAGE - 1));
+        c.handle_key(&KeyInput::PageDown, &many);
+        assert_eq!(c.highlighted(), Some(19));
+        c.handle_key(&KeyInput::Enter, &many);
+        assert_eq!((c.text(), c.is_open()), ("host-19", false));
+        // Closed: the field's end.
+        c.input_mut().buffer_mut().place_caret(0);
+        c.handle_key(&KeyInput::PageDown, &many);
+        assert_eq!(c.input().buffer().caret(), "host-19".len());
+        assert!(!c.is_open() && c.highlighted().is_none());
+    }
+
+    /// A combo box in a 200 px form above 600 px of more, its list open on
+    /// twenty hosts: the physical PageDown and PageUp move the list's
+    /// highlight a page, on any host, the form staying and the highlight in
+    /// view; Home and End stay the field's (off an Apple host, its start
+    /// and end). Closed, PageDown is the field's off an Apple host (its
+    /// end), and on one scrolls the form a page (its 200 px less a little:
+    /// 180).
+    #[test]
+    fn page_keys_in_an_open_list_page_it_not_the_form() {
+        use crate::platform::{KeyCode, Modifiers};
+        struct Form {
+            host: ComboBox,
+            hosts: Vec<String>,
+        }
+        let none = Modifiers::NONE;
+        let form = || {
+            let state = Form {
+                host: ComboBox::new(),
+                hosts: many(),
+            };
+            App::new(state, |s: &Form, cx: &mut Cx<Form>| {
+                crate::widgets::scroll(cx).height(200.0).children(vec![
+                    combo_box(cx, &s.host, &s.hosts, |s| &mut s.host),
+                    crate::widgets::spacer().height(600.0),
+                ])
+            })
+            .no_font()
+            .logical_size(Size::new(300.0, 200.0))
+        };
+        // The form's offset: the first scroll container in the tree (the
+        // list's comes after it, in its overlay).
+        let offset = |app: &App<Form>| {
+            fn first(n: &crate::core::LayoutNode) -> Option<crate::core::ScrollId> {
+                n.scroll.or_else(|| n.children.iter().find_map(first))
+            }
+            let pane = &app.panes[0];
+            let id = pane.tree.as_ref().and_then(first).expect("the form");
+            pane.scroll_offsets.get(&id).copied().unwrap_or(0.0)
+        };
+        let hosts = many();
+        for apple in [false, true] {
+            crate::platform::with_apple_keys(apple, || {
+                let mut app = form();
+                app.render_once();
+                assert!(app.focus_next());
+                app.type_text("host");
+                app.render_once();
+                assert!(app.state().host.is_open());
+                assert!(app.press_key_code(KeyCode::PageDown, none));
+                app.render_once();
+                assert_eq!(
+                    app.state().host.highlighted(),
+                    Some(PAGE - 1),
+                    "Apple {apple}"
+                );
+                assert!(app.press_key_code(KeyCode::PageDown, none));
+                app.render_once();
+                assert_eq!(app.state().host.highlighted(), Some(2 * PAGE - 1));
+                assert!(app.press_key_code(KeyCode::PageUp, none));
+                app.render_once();
+                assert_eq!(app.state().host.highlighted(), Some(PAGE - 1));
+                assert_eq!(offset(&app), 0.0, "the form stays");
+                assert_eq!(app.state().host.text(), "host");
+                // The highlight is in view.
+                let list = app.find(Role::List, "").expect("the list");
+                let row = app.find(Role::ListItem, &hosts[PAGE - 1]).expect("in view");
+                assert!(row.bounds.min_y() >= list.bounds.min_y() - 0.5);
+                assert!(row.bounds.max_y() <= list.bounds.max_y() + 0.5);
+                // Home and End: the field's, the highlight staying.
+                app.press_key_code(KeyCode::Home, none);
+                app.render_once();
+                let caret = app.state().host.input().buffer().caret();
+                assert_eq!(caret, if apple { 4 } else { 0 }, "Apple {apple}");
+                app.press_key_code(KeyCode::End, none);
+                app.render_once();
+                assert_eq!(app.state().host.input().buffer().caret(), 4);
+                assert_eq!(app.state().host.highlighted(), Some(PAGE - 1));
+                assert!(app.state().host.is_open());
+                assert_eq!(offset(&app), 0.0);
+                // Closed: the field's PageDown, or the form's.
+                app.press_key(KeyInput::Escape);
+                app.render_once();
+                assert!(!app.state().host.is_open());
+                app.state_mut().host.input_mut().buffer_mut().place_caret(0);
+                app.render_once();
+                assert!(app.press_key_code(KeyCode::PageDown, none));
+                app.render_once();
+                let (caret, form) = if apple { (0, 180.0) } else { (4, 0.0) };
+                assert_eq!(app.state().host.input().buffer().caret(), caret);
+                assert_eq!(offset(&app), form, "Apple {apple}");
+                assert_eq!(app.state().host.text(), "host");
+            });
+        }
     }
 }
