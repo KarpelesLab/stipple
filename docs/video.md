@@ -314,7 +314,8 @@ video.set_audio_track(1).unwrap(); // the second, crossfaded in
 
 A streaming service's video isn't a file: HLS and DASH give each
 rendition (a bitrate, a codec) as an init segment and media segments
-fetched as playback goes, often with the sound as a rendition of its own.
+fetched as playback goes, often with the sound as a rendition of its own
+(or, in older HLS, as MPEG-TS segments, which need no init segment).
 `Video::open_stream` plays that, the network staying the app's: the app
 fetches the segments (with its own HTTP client, from the playlist it read)
 and feeds them; the video demuxes and decodes them, keeps picture and
@@ -370,14 +371,28 @@ feed.on_need(move |track, from| {
   `duration` says the same). A `VideoFeed` is a cheap handle, usable from
   any thread; its calls don't wait for playback (natively a segment is
   demuxed on the thread that feeds it).
+- **MPEG-TS segments.** `ts_segment(at, bytes)` takes a segment of MPEG-TS
+  (an HLS playlist's without `EXT-X-MAP`: H.264 or HEVC, and AAC) where
+  `segment` takes fragmented MP4's, and needs no `init`: its codec
+  settings are its own, its parameter sets (SPS, PPS, HEVC's VPS) and its
+  ADTS headers. A segment without parameter sets (one that doesn't start a
+  GOP) has the last segment's; settings unlike the last segment's (another
+  variant's) switch rendition where it begins, as another init segment
+  would. The video's segments carry their sound unless it's separate; then
+  the sound's segments may be MPEG-TS too (the AAC in them alone). Sound
+  in another codec (MP3, AC-3) is left out.
 - **Errors at once.** An init segment of a codec this build can't play
   (natively: the codecs and features of [What plays where](#what-plays-where);
   on the web, what `MediaSource.isTypeSupported` refuses) is
   `VideoError::Unsupported` and changes nothing: feed another rendition's.
-  What isn't an init or a media segment, or a segment before its track's
-  init, is `VideoError::Decode`.
+  What isn't an init or a media segment, a segment before its track's
+  init, or one cut short, is `VideoError::Decode`. An MPEG-TS segment of a
+  codec that can't play is `Unsupported` the same way; one that isn't
+  MPEG-TS, has no picture (the video's) or no sound (the sound's), or has
+  no parameter sets with none fed before, is `Decode`.
 - **The timeline.** The first segment fed (of either track) places the
-  segments' own times (their `tfdt`): the times of the others follow from
+  segments' own times (their `tfdt`, an MPEG-TS segment's first decode
+  time on its 90 kHz clock): the times of the others follow from
   there, so picture and sound stay as they were muxed whatever the
   playlist's rounding (and a live stream's times in hours start where the
   app says). `TrackFeed::discontinuity(n)` (HLS's discontinuity sequence,
@@ -419,16 +434,39 @@ clock stops, which holds the picture: that's how a sound that ran out
 holds both. With no audio output (the null one) or a sound that doesn't
 decode, the picture keeps its own time and doesn't wait for the sound.
 
-**The demuxer.** `oxideav-mp4` 0.0.12, the release Stipple depends on,
-reads a complete file only, so each media segment is read as a small file
-of its own: its init segment, then it, opened with that demuxer and read to
-its end (a `tfhd` that states its base offset, where it was cut from, gets
-its `moof`'s new place). That's a demuxer opened, and the init segment
-read again, for each segment (not measured; small beside decoding the
-segment's frames). Its `FragmentDemuxer` (OxideAV/oxideav-mp4#23: the init segment once, then
-each `moof`+`mdat` as it arrives) is on oxideav-mp4's master but not
-released; once it is, it replaces the reader behind the one seam
-(`src/video/fragment.rs`'s `SegmentReader`), and nothing else changes.
+**The demuxer.** Each init segment fed makes an `oxideav-mp4`
+`FragmentDemuxer` (0.1: movie fragments read as they arrive), behind the
+one seam that reads segments (`src/video/fragment.rs`'s `SegmentReader`):
+the init segment is read once, and each media segment is pushed to it as
+it's fed and read out to its end (a `tfhd` that states its base offset,
+where the segment was cut from, gets its `moof`'s place in the segment).
+A segment cut short is refused rather than played in part, and one with a
+`moov` in it is refused rather than taken for other streams.
+`discontinuity` reaches the demuxer: a fragment without a `tfdt` after it
+is timed from zero rather than from the end of the one before. A
+rendition switch is a demuxer of its own (`from_init` again, not
+`set_init`): a segment is read with the init segment in force when it was
+fed, whatever another of the app's threads feeds meanwhile.
+
+**MPEG-TS** segments are remuxed into fragmented MP4 in Rust and fed as
+that (`src/video/stream/ts.rs`), natively and on the web alike: each is
+demuxed by `oxideav-mpegts` (its PES packets, its ADTS frames), its
+parameter sets written as an `avcC` or `hvcC` record (the SPS read for the
+picture's size, profile and bit depth) and its first ADTS header as an
+AudioSpecificConfig, into an init segment that is fed once while they stay
+the same. The picture's samples are its access units with each unit after
+its 4-byte length, less the access unit delimiters, filler and the
+parameter sets the record holds (a set the record doesn't hold stays where
+it came); a sample is a sync sample when it has an IDR (H.264) or IRAP
+(HEVC) picture, or an H.264 I picture the stream marks as a random access
+point. The sound's samples are the ADTS frames without their headers. The
+times stay the transport stream's: the picture on its 90 kHz clock (each
+sample lasting until the next decodes, the last as the one before), the
+sound at its sample rate (1024 samples a frame, from the first frame's
+time), each fragment's `tfdt` where its first sample decodes, without an
+edit list. Natively the decoders then get what a fragmented MP4 gives
+them: the record as their configuration, length-prefixed units, raw AAC
+with its AudioSpecificConfig.
 
 **On the web** the segments go to the browser through Media Source
 Extensions (`ManagedMediaSource` where that's all there is, as on iOS):
@@ -444,17 +482,22 @@ buffer is busy; what ended `behind` before the position is removed, and a
 full buffer (`QuotaExceededError`) drops what's behind and tries again.
 What the buffers hold is told back after each append and as the `<video>`
 plays, and the asking above goes by it. The `<video>`'s `waiting` is
-`Buffering`. `end()` is `endOfStream()` once everything is appended.
+`Buffering`. `end()` is `endOfStream()` once everything is appended. No
+`SourceBuffer` takes MPEG-TS, so its segments go in remuxed (above), the
+codecs named from the init segment made of them; that needs the `video`
+feature on the web too (it brings `oxideav-mpegts`), and without it
+`ts_segment` is `VideoError::Unsupported`.
 
 Not yet:
 
-- **The `FragmentDemuxer`**, above: pending its release.
-- **MPEG-TS segments** (older HLS). `oxideav-mpegts` 0.0.5 is published
-  and demuxes TS, but a TS segment has no init segment and carries H.264
-  as Annex B with its parameter sets in-band and AAC as ADTS: an init-less
-  track and converting for the decoders that want `avcC` and an
-  `AudioSpecificConfig`, not done yet. On the web, browsers don't take TS
-  in a `SourceBuffer` either (hls.js remuxes it).
+- **More of MPEG-TS.** Sound other than AAC in it (MP3, AC-3, E-AC-3) is
+  left out, and HLS's packed audio (ADTS or MP3 files timed by an ID3
+  tag) isn't taken; an ADTS frame of several raw data blocks, or whose
+  channels a program config element gives, is dropped. A PES packet is
+  taken for one access unit (as HLS's segmenters write them). Timed ID3
+  metadata and captions in the stream are left out. A stream whose
+  33-bit clock wraps (after 26.5 hours) goes on where `at` says, as a
+  discontinuity the app didn't mark.
 - **Demuxed packets fed directly**, with their codec parameters, for an
   app that demuxes itself: it would expose oxideav's types, which the API
   doesn't.

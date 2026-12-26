@@ -47,11 +47,12 @@
 //!   [`Scene::draw_external`](crate::render::Scene::draw_external), or to
 //!   show in a viewport. [`Video::on_frame`] hears each frame as it's shown.
 //! - [`Video::open_stream`] plays a stream the app feeds segment by segment
-//!   (fragmented MP4: HLS's and DASH's CMAF renditions), each track's init
-//!   segment and media segments through a [`VideoFeed`]; it asks for what's
-//!   missing ([`VideoFeed::on_need`]), says [`VideoStatus::Buffering`] while
-//!   it waits, and [`Video::buffered`] how far what's fed goes. On the web
-//!   the segments go to the browser through Media Source Extensions.
+//!   (fragmented MP4: HLS's and DASH's CMAF renditions; or older HLS's
+//!   MPEG-TS), each track's init segment and media segments through a
+//!   [`VideoFeed`]; it asks for what's missing ([`VideoFeed::on_need`]),
+//!   says [`VideoStatus::Buffering`] while it waits, and [`Video::buffered`]
+//!   how far what's fed goes. On the web the segments go to the browser
+//!   through Media Source Extensions.
 //! - [`Video::set_subtitles`] shows [`Subtitles`] over its views: an SRT
 //!   or WebVTT file read with [`Subtitles::parse`] (the `subtitles`
 //!   feature, which `video` turns on), or the app's own cues;
