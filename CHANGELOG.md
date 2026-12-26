@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.15](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.14...stipple-v0.0.15) - 2026-12-26
+
+### Other
+
+- *(images)* the cache test shows the picture that loads last, so one landing mid-build can't let go of another before it's seen
+
 ## [0.0.14](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.13...stipple-v0.0.14) - 2026-12-26
 
 ### Added
