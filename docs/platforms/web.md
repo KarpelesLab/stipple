@@ -166,10 +166,9 @@ no stdout). It does so with the browser saying it runs on Linux, then again
 saying it runs on a Mac (`Emulation.setUserAgentOverride`: a Mac's user
 agent, `navigator.platform` and client hints), where Cmd+T is `rawkeys`'
 menu shortcut and Ctrl+T reaches its element, Cmd+D runs `menudemo`'s Add
-Item and Ctrl+D doesn't, a lone Option leaves its menu bar alone (on
-trial), Cmd+A, C and V, Option+Left, Cmd+Right and Ctrl+A and E edit
+Item and Ctrl+D doesn't, a lone Option leaves its menu bar alone, Cmd+A, C and V, Option+Left, Cmd+Right and Ctrl+A and E edit
 `clipboarddemo`'s field, and Cmd+Up and Down, Ctrl+A, E and K edit
-`textarea`'s lines (on trial). See
+`textarea`'s lines. See
 [pointer-events.md](../pointer-events.md#testing) and
 [keyboard.md](../keyboard.md#testing). Standard-library Python, like
 `check.py`; run it on a built site with

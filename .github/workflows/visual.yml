@@ -4516,9 +4516,8 @@ jobs:
       # textarea; then, with the browser saying it runs on a Mac, Command
       # shortcuts over rawkeys, menudemo and clipboarddemo, a lone Option
       # leaving menudemo's bar alone, and Cocoa's Control bindings and
-      # Cmd+Up/Down in clipboarddemo and textarea. The textarea checks and
-      # the lone Option's are on trial (an ::error:: line, not a failure)
-      # until they pass here. See .github/scripts/web-wheel-keys.py.
+      # Cmd+Up/Down in clipboarddemo and textarea. See
+      # .github/scripts/web-wheel-keys.py.
       - name: The wheel and modified keys in Chrome (DevTools input)
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/web-wheel-keys.py site --chrome google-chrome --out visual_output/wheel-keys
@@ -4528,12 +4527,9 @@ jobs:
       # playbackState, position state and action handlers read over the
       # DevTools protocol; the handlers run as the browser's controls would
       # (stipple.js's mediaAction), and the app's answers read back
-      # (.github/scripts/media-session-web.py). On trial: non-blocking
-      # (continue-on-error), its failures as ::error:: lines, until it has
-      # passed on the runner.
+      # (.github/scripts/media-session-web.py).
       - name: Media session in Chrome (navigator.mediaSession)
         if: ${{ !cancelled() }}
-        continue-on-error: true
         run: python3 .github/scripts/media-session-web.py site --chrome google-chrome --out visual_output/media-session
 
       - name: Upload the wheel and keys screenshots
@@ -6162,11 +6158,8 @@ jobs:
       # source) sees it, its title, artist, album, status and timeline, and
       # TryTogglePlayPauseAsync, TrySkipNextAsync and
       # TryChangePlaybackPositionAsync back in the app's log
-      # (.github/scripts/media-session-windows.ps1). On trial: non-blocking
-      # (continue-on-error), its failures as ::error:: lines, until it has
-      # passed on the runner.
+      # (.github/scripts/media-session-windows.ps1).
       - name: Media session in the System Media Transport Controls
-        continue-on-error: true
         timeout-minutes: 10
         shell: powershell
         run: |
@@ -7346,12 +7339,10 @@ jobs:
   # x86_64 a method returning a struct over 16 bytes (an NSRect, a
   # UIEdgeInsets) is sent through objc_msgSend_stret, which arm64 doesn't
   # have (objc::msg_send); with a send cast wrongly the apps crash as they
-  # start, which no arm64 job sees. On trial until it has passed on the
-  # runner: it fails loudly (::error::) but doesn't fail the workflow.
+  # start, which no arm64 job sees.
   intel-mac:
     name: Intel Mac (x86_64 macOS and iOS simulator)
     runs-on: macos-15-intel
-    continue-on-error: true
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6

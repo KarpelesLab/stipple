@@ -477,7 +477,7 @@ frame, and no step at a flush or where it ran dry larger than a 440 Hz
 sine's own. `audiostream --selftest` plays one on the real output: held,
 then its clock against real time with the writer on another thread, a
 flush, a pause, the end to the last frame and a stop (CI runs it on the
-null output and through ALSA, on trial until it has passed there).
+null output and through ALSA).
 `audiodemo --selftest` opens the real output, plays
 for half a second and checks the output pulled about as many frames as that
 takes (`--expect-backend alsa` also checks which output opened), then

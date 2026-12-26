@@ -86,14 +86,9 @@ jobs:
         run: STIPPLE_AUDIO=null cargo run --example audiodemo -- --selftest --expect-backend null
       # A stream the app writes (Audio::play_stream): held, then its clock
       # against real time with the writer on a thread, a flush, a pause,
-      # the end to the last frame, a stop. On trial: non-blocking
-      # (continue-on-error) until it has passed on the runner; then it joins
-      # the step above.
+      # the end to the last frame, a stop.
       - name: audiostream selftest (a stream the app writes, the null output)
-        continue-on-error: true
-        run: |
-          STIPPLE_AUDIO=null cargo run --example audiostream -- --selftest --expect-backend null \
-            || { echo "::error::audiostream selftest failed on the null output (on trial)"; exit 1; }
+        run: STIPPLE_AUDIO=null cargo run --example audiostream -- --selftest --expect-backend null
       # stipple::video: MPEG-2 decoded in software (oxideav), and H.264
       # saying Unsupported where there's no VA-API device (the runner has
       # none); the player shown off screen.
@@ -118,11 +113,8 @@ jobs:
         run: |
           cargo test --lib --features video,audio,h264,hevc,av1 -- video:: aac_tests \
             || { echo "::error title=video codecs (on trial)::the software decoders' or AAC's tests failed"; exit 1; }
-      - name: videoplayer selftest (H.264 decoded in software, off-screen; on trial)
-        continue-on-error: true
-        run: |
-          STIPPLE_AUDIO=null cargo run --example videoplayer --features video,audio,h264,hevc,av1 -- --selftest \
-            || { echo "::error title=videoplayer (on trial)::the selftest with the software decoders failed"; exit 1; }
+      - name: videoplayer selftest (H.264 decoded in software, off-screen)
+        run: STIPPLE_AUDIO=null cargo run --example videoplayer --features video,audio,h264,hevc,av1 -- --selftest
       - name: gamedemo selftest (a seeded game played by script, its score and saves checked)
         run: STIPPLE_AUDIO=null cargo run --example gamedemo -- --selftest
       # The runners have no sound card: ALSA's dummy driver (a card that plays
@@ -143,8 +135,7 @@ jobs:
             sudo chmod a+rw /dev/snd/* || true
             cat /proc/asound/cards
             $B/audiodemo --selftest --expect-backend alsa
-            $B/audiostream --selftest --expect-backend alsa \
-              || echo "::error::audiostream selftest failed on ALSA (on trial)"
+            $B/audiostream --selftest --expect-backend alsa
           else
             sudo apt-get install -y -qq pipewire pipewire-alsa wireplumber dbus
             export XDG_RUNTIME_DIR="$RUNNER_TEMP/pwrt"
@@ -158,8 +149,7 @@ jobs:
               sleep 2
               wpctl status | head -40 || true
               "$0"/audiodemo --selftest --expect-backend alsa
-              "$0"/audiostream --selftest --expect-backend alsa \
-                || echo "::error::audiostream selftest failed on ALSA (on trial)"
+              "$0"/audiostream --selftest --expect-backend alsa
             ' "$B"
           fi
 
@@ -251,12 +241,9 @@ jobs:
       - name: cargo check (library and examples)
         run: cargo check --examples --features gpu
       # The codec crates (oxideav-aac, -h264, -h265, -av1, -mp4, -vaapi) ask
-      # for 1.95 too. On trial until it has passed: it doesn't fail the job.
-      - name: cargo check (video and audio codecs; on trial)
-        continue-on-error: true
-        run: |
-          cargo check --lib --features video,audio,h264,hevc,av1 \
-            || { echo "::error title=MSRV (on trial)::the codec features don't build with 1.95"; exit 1; }
+      # for 1.95 too.
+      - name: cargo check (video and audio codecs)
+        run: cargo check --lib --features video,audio,h264,hevc,av1
 
   # Static Linux binaries (docs/platforms/linux.md#static-builds). fullrust
   # (x86_64-unknown-linux-fullrust, no C library at all): the backends' libc

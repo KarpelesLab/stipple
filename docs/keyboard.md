@@ -268,13 +268,11 @@ Ctrl+V (Cmd on macOS) double the field through the system clipboard.
   hints), and the keys are a Mac's
   ([web.md](platforms/web.md#shortcuts-on-a-mac)): Cmd+T is the menu's and
   Ctrl+T reaches the element; Cmd+D runs `menudemo`'s Add Item and Ctrl+D
-  doesn't, and a lone Option or Option+F leaves its menu bar alone (on
-  trial); Cmd+A, Cmd+C and Cmd+V edit the field, Option+Left moves back a
+  doesn't, and a lone Option or Option+F leaves its menu bar alone; Cmd+A, Cmd+C and Cmd+V edit the field, Option+Left moves back a
   word, Cmd+Right to the end, and Ctrl+A and Ctrl+E to the line's ends; in
-  `textarea` (on trial), Cmd+Up and Cmd+Down go to the text's ends and
-  Ctrl+K deletes to the line's end, joining the next line there. What the
-  app shows is read from the ARIA overlay. A check on trial prints its
-  `::error::` line without failing the job, until it has passed there.
+  `textarea`, Cmd+Up and Cmd+Down go to the text's ends and Ctrl+K
+  deletes to the line's end, joining the next line there. What the app
+  shows is read from the ARIA overlay.
   [`web-wheel-keys.py`](../.github/scripts/web-wheel-keys.py).
 - **Windows** (required): `SendInput` keys with their scan codes: the left
   Control, Ctrl+D, Shift+A with its text, Tab and Shift+Tab with the left

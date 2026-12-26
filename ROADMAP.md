@@ -2142,9 +2142,9 @@ Most input only works on X11 today.
   `stipple.js` on the web. The media keys have names (`KeyCode::MediaPlayPause`
   and the others, W3C `code`s on the Consumer page) on every backend, and go
   to the system while there's a session. `examples/mediasession` is a pretend
-  player. Build-checked on every target; CI's checks on Linux (`gdbus`,
-  `playerctl`), the web (headless Chrome), Windows (WinRT's session manager)
-  and macOS (MediaRemote) are on trial, not yet seen passing. Left: a
+  player. Build-checked on every target; CI checks it on the web (headless
+  Chrome) and Windows (WinRT's session manager), and, on trial, on Linux
+  (`gdbus`, `playerctl`) and macOS (MediaRemote). Left: a
   `MediaStyle` notification on Android (the shade), runs on iOS and Android,
   and macOS's media keys as raw keys when no session takes them
   (`NSSystemDefined`). See [docs/media-session.md](docs/media-session.md)._

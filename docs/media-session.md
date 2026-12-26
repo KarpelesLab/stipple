@@ -166,8 +166,9 @@ Android in logcat).
   and printed (`mediasession: command Toggle`). `--seconds N` quits after N
   seconds, `--drop N` drops the session N seconds in, `--play` starts
   playing. It runs on the site too.
-- CI (each step on trial: it reports failures as `::error::` lines without
-  failing the job until it has passed on the runner):
+- CI (the Linux and macOS steps are on trial: they report failures as
+  `::error::` lines without failing the job until they have passed on the
+  runner):
   - Linux: `.github/scripts/media-session-linux.sh` runs the example on a
     private session bus, reads the player with `gdbus`, calls `PlayPause`,
     `Next`, `Seek` and `SetPosition`, drives it with `playerctl`, watches the

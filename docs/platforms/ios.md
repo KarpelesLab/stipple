@@ -16,10 +16,9 @@ On an Intel Mac the simulator runs x86_64 apps: build for
 struct over 16 bytes (`CGRect`, `UIEdgeInsets`) is sent through
 `objc_msgSend_stret` (see [macOS](macos.md#apple-silicon-and-intel)).
 
-> Not yet run in an x86_64 simulator. CI's `intel-mac` job runs the window
-> example and `nativegallery`'s self-test there, on GitHub's Intel runner
-> (`macos-15-intel`); it is on trial: it reports a failure but doesn't fail
-> the workflow until it has passed on the runner.
+CI's `intel-mac` job runs the window example and `nativegallery`'s
+self-test in an x86_64 simulator, on GitHub's Intel runner
+(`macos-15-intel`).
 
 ## Packaging
 

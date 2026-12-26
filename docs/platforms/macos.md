@@ -23,9 +23,6 @@ where the runner has a device, and the real AppKit controls. Under
 Rosetta 2 on an Apple silicon Mac, the windowed examples crashed as they
 started before the fix, and their self-tests pass with it.
 
-> The job is on trial: it reports a failure (`::error::`) but doesn't fail
-> the workflow until it has passed on the runner.
-
 ## High-DPI
 
 The framebuffer renders at the window's `backingScaleFactor`, and follows it when

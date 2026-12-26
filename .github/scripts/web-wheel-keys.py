@@ -38,7 +38,7 @@ read the app's log, which a wasm module has no stdout for:
 - altgr: AltGr+Q on a German Windows keyboard as Chrome reports it (Ctrl+Alt
   held, key "@", with its text) types one "@" into the field: the page
   keeps it from the hidden textarea, whose input event would type it again.
-- textarea (on trial, see TRIAL): in a text area of two lines, Ctrl+Home
+- textarea: in a text area of two lines, Ctrl+Home
   goes to the text's start and Ctrl+End to its end (Home and End, its
   lines'); Ctrl+Shift+Home selects back to the start.
 
@@ -51,7 +51,7 @@ conventions:
 
 - mac-rawkeys: the menu's Shortcut::cmd('t') is Cmd+T there, which never
   reaches the raw-keys element, while Ctrl+T, another key on a Mac, does.
-- mac-menus: in menudemo (on trial, these first three), a lone Option
+- mac-menus: in menudemo, a lone Option
   neither underlines the menu bar's mnemonics nor focuses it (its pixels
   stay; Down and Enter then open no menu), and Option+F opens no File menu:
   on a Mac, Option types characters. Cmd+D runs Edit > Add Item (the status line, read from the
@@ -63,7 +63,7 @@ conventions:
   commands, see MAC_COMMANDS); Option+Left moves back a word, Cmd+Right to
   the end of the line; Ctrl+A goes to the line's start and Ctrl+E to its
   end (Cocoa's bindings, where off a Mac Ctrl+A selects all).
-- mac-textarea (on trial): in a text area of two lines, Cmd+Up goes to the text's
+- mac-textarea: in a text area of two lines, Cmd+Up goes to the text's
   start and Cmd+Down to its end; Ctrl+A and Ctrl+E to a line's ends; Ctrl+K
   deletes to the line's end, and at its end joins the next line;
   Cmd+Shift+Up selects back to the start.
@@ -439,7 +439,7 @@ HELPERS = """window.__wk = {
 
 # Tests on trial: their failures are ::error:: lines that don't fail the
 # run, until they have passed on CI (then they move out of here).
-TRIAL = {"textarea", "mac-textarea"}
+TRIAL: set[str] = set()
 
 
 class Checks:
@@ -725,18 +725,17 @@ def mac_menus(page, out, c):
     time.sleep(0.3)
     page.snap("web-mac-bar-option", out)
     bar = page.ae("web-mac-bar", "web-mac-bar-option", [640, 30, 0, 0])
-    c.check("mac lone option", bar == 0, f"{bar} pixels of the menu bar changed after Option alone",
-            trial=True)
+    c.check("mac lone option", bar == 0, f"{bar} pixels of the menu bar changed after Option alone")
     page.key("ArrowDown")
     page.key("Enter")
     time.sleep(0.3)
     c.check("mac lone option keys", menus() == 0 and status() == before,
-            f"Option, Down, Enter: {menus()} menus open, status {before!r} -> {status()!r}", trial=True)
+            f"Option, Down, Enter: {menus()} menus open, status {before!r} -> {status()!r}")
     # Option and a letter (sent as the letter; a Mac's layout types ƒ for
     # Option+F) opens no menu.
     page.key("f", "alt")
     time.sleep(0.3)
-    c.check("mac option-f", menus() == 0, f"Option+F: {menus()} menus open", trial=True)
+    c.check("mac option-f", menus() == 0, f"Option+F: {menus()} menus open")
     page.key("Escape")
     page.key("d", "meta")
     time.sleep(0.3)
