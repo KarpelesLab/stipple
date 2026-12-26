@@ -893,7 +893,13 @@ software decoders for those where the platform's decoder is missing or
 refuses the stream; on the web, whatever the browser plays, in a
 `<video>` the GPU renderer imports. The sound plays through
 `stipple::audio`: PCM, and with the `audio` feature AAC (HE-AAC too),
-Opus, Vorbis, MP3 and FLAC. Run on macOS (VideoToolbox, Metal, the
+Opus, Vorbis, MP3 and FLAC. A stream the app feeds segment by segment
+(`Video::open_stream`: HLS's and DASH's fragmented MP4 renditions, the
+sound in them or as a rendition of its own) plays the same way natively,
+and through Media Source Extensions on the web: it asks for what's
+missing, says `Buffering` while it waits, and switches rendition at a new
+init segment (its tests and `videostream`'s self-test on trial on CI, not
+run yet). Run on macOS (VideoToolbox, Metal, the
 MPEG-2 decoder), on Linux with NVIDIA's VA-API driver (H.264), on CI's
 Windows runner (Media Foundation in software, Direct3D 11 on WARP drawing
 the frames) and the API 34 emulator (MediaCodec, GLES drawing the
@@ -1126,7 +1132,7 @@ they: use `open_file_contents` and `save_file_contents` there.
 - [Windows and cursors](windows-and-cursors.md): several windows opened and closed at run time, titles, position, size and state, size limits, maximize, fullscreen, the icon, and cursor shapes
 - [Closing, quitting, focus and attention](window-lifecycle.md): asking before a window closes or the app quits, window focus, attention requests, the bell, Wayland title bars, and mobile apps going to the background
 - [The camera and permissions](camera.md): `stipple::camera`'s live preview, frames on a capture thread, torch, zoom, focus and lenses; asking for the camera, microphone, notifications, photos and location
-- [Video](video.md): `stipple::video`: playing MP4 and Matroska files decoded in hardware (VideoToolbox, VA-API, Media Foundation, MediaCodec) or software (MPEG-2; H.264, HEVC and AV1 with their features), their sound (AAC, Opus, Vorbis, MP3, FLAC, PCM), `video_view`, and frames drawn on the GPU without a copy
+- [Video](video.md): `stipple::video`: playing MP4 and Matroska files decoded in hardware (VideoToolbox, VA-API, Media Foundation, MediaCodec) or software (MPEG-2; H.264, HEVC and AV1 with their features), their sound (AAC, Opus, Vorbis, MP3, FLAC, PCM), streams the app feeds segment by segment (fragmented MP4; Media Source Extensions on the web), `video_view`, and frames drawn on the GPU without a copy
 - [Sound](audio.md): `stipple::audio`: sound effects, streamed music, volume groups, streams the app decodes itself and their clock, the formats, each platform's output, latency, and the web's autoplay rule
 - [Rendering on the GPU](gpu.md): `stipple::gpu` under `App::render_with`, what it draws how, how close it is to the software renderer, where it's the default, and hidden windows
 - [High-DPI](high-dpi.md): logical and physical pixels, and where the scale comes from

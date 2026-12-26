@@ -1436,6 +1436,25 @@ CPU elsewhere, and the CPU is always the fallback.
   decoder that fails after opening, and the sound to be heard, and its
   latency checked, on devices; DXVA, a phone's hardware decoder and HEVC
   to run on devices.*
+- 🚧 Video streams the app feeds (#116, for #120's HLS client).
+  *`Video::open_stream(StreamOptions, VideoOptions)` → the `Video` and a
+  `VideoFeed`: each track's init and media segments (fragmented MP4,
+  CMAF), the sound in the video's segments or as a rendition of its own
+  (`StreamOptions::separate_audio`), `on_need(track, from)` asking for
+  what's missing, `end`, `discontinuity`; `VideoStatus::Buffering`,
+  `Video::buffered` and `buffered_ranges`, a seek to where nothing is fed
+  asking for it; another init segment switching rendition (a decoder per
+  rendition, the sound's without a gap). Natively each segment is demuxed
+  as a file of its own (oxideav-mp4 0.0.12 reads whole files; its
+  unreleased `FragmentDemuxer` goes behind `src/video/fragment.rs`), the
+  sound decoded into an `Audio::play_stream` voice the picture follows; on
+  the web Media Source Extensions (`isTypeSupported` on the codecs named
+  from the init segment, `changeType`, `timestampOffset`). Unit tests on
+  the committed clips cut into segments, `examples/videostream`'s
+  self-test and a headless-Chrome check, all on trial on CI; nothing run
+  yet. Left: the `FragmentDemuxer` swap, MPEG-TS segments, demuxed
+  packets fed directly, a choice of audio track and a playback rate. See
+  [docs/video.md](docs/video.md#streams-the-app-feeds).*
 - 🚧 Natively drawn controls (`Theme::native()`) kept as cached textures, so
   the native theme works under the GPU renderers.
   *The bitmaps the OS draws, cached by control, value, state, appearance,

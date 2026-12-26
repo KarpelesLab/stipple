@@ -1,6 +1,7 @@
 # Video
 
-`stipple::video` plays a video file: its frames are decoded (in hardware
+`stipple::video` plays a video file, or a stream the app feeds segment by
+segment ([Streams](#streams-the-app-feeds)): its frames are decoded (in hardware
 where the platform has a decoder Stipple drives), put back in presentation
 order, shown each at its time, and drawn by the renderer. Its sound plays
 through `stipple::audio`, and while it does the picture follows it. Where the
@@ -16,6 +17,7 @@ cargo run --example videoplayer --features video
 cargo run --example videoplayer --features video,audio      # with the clip's sound
 cargo run --example videoplayer --features video -- clip.mp4
 cargo run --example videoplayer --release --features video,audio,h264,hevc,av1 -- clip.mp4
+cargo run --example videostream --features video            # a stream fed as it asks
 ```
 
 <!-- live: videoplayer -->
@@ -55,7 +57,9 @@ let app = App::new(State { video }, view);
   after it, within half a frame), paused or not; `play` after the end starts
   again.
 - `position`, `duration`, `size`, `status` (`Loading`, `Paused`, `Playing`,
-  `Ended`, `Failed`) and `decoder` say where it stands.
+  `Buffering` for a stream waiting for data, `Ended`, `Failed`) and
+  `decoder` say where it stands; `buffered` and `buffered_ranges` how far
+  a stream is fed (a file: all of it).
 - `set_volume`, `set_muted` and `sound` are its sound's: see
   [Sound](#sound).
 - `video_view(cx, &video)` is the element: the current frame letterboxed in
@@ -197,6 +201,165 @@ video that would start with sound (an unmuted `autoplay`, `play` or
 `is_muted()` says so. Open it muted and unmute from a tap, as the example
 does.
 
+## Streams the app feeds
+
+A streaming service's video isn't a file: HLS and DASH give each
+rendition (a bitrate, a codec) as an init segment and media segments
+fetched as playback goes, often with the sound as a rendition of its own.
+`Video::open_stream` plays that, the network staying the app's: the app
+fetches the segments (with its own HTTP client, from the playlist it read)
+and feeds them; the video demuxes and decodes them, keeps picture and
+sound together as it does a file's, says what's fed and asks for what's
+missing.
+
+```rust,no_run
+use std::time::Duration;
+use stipple::video::{StreamOptions, StreamTrack, Video, VideoOptions};
+
+# fn fetch(_: StreamTrack, _: Duration) -> Option<(Duration, Vec<u8>)> { None }
+# let (video_init, audio_init, first_video, first_audio): (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) = Default::default();
+let (video, feed) = Video::open_stream(
+    StreamOptions::new()
+        .duration(Duration::from_secs_f64(228.345)) // the playlist knows it, a fragment doesn't
+        .separate_audio(true),                      // the sound is a rendition of its own
+    VideoOptions::new().autoplay(true),
+)
+.unwrap();
+feed.video().init(video_init).unwrap();                    // ftyp + moov
+feed.video().segment(Duration::ZERO, first_video).unwrap(); // moof + mdat, where it starts
+feed.audio().init(audio_init).unwrap();
+feed.audio().segment(Duration::ZERO, first_audio).unwrap();
+let f = feed.clone();
+feed.on_need(move |track, from| {
+    // Near the end of what's fed, or a seek where nothing is: fetch the
+    // segment that holds `from` (on a thread of the app's, in a real app).
+    if let Some((at, bytes)) = fetch(track, from) {
+        let _ = f.track(track).segment(at, bytes);
+    }
+});
+// ... and once the last segment is in: feed.end();
+# drop(video);
+```
+
+- **The feed.** `feed.video()` and (with `StreamOptions::separate_audio`)
+  `feed.audio()` are each a track's end. `init(bytes)` takes its init
+  segment (fragmented MP4: `ftyp` and `moov`), `segment(at, bytes)` a media
+  segment (`moof` and `mdat`, a `styp` or `sidx` before them or not) and
+  where it starts on the stream's timeline: the playlist's time of its
+  first frame. Without `separate_audio` the sound is the video segments'
+  audio track, if they have one. `on_need(track, from)` hears what's
+  needed: when playback is nearer the end of what's fed than
+  `StreamOptions::ahead` (10 s by default), from that end; when a seek lands
+  where nothing is fed, from there. Each place is asked for once (a failed
+  fetch is the app's to try again), nothing at or past the end, and only
+  once the callback is set: the first segment is the app's to feed. `end()`
+  says the last segment is in (playback ends where the segments end; the
+  `duration` says the same). A `VideoFeed` is a cheap handle, usable from
+  any thread; its calls don't wait for playback (natively a segment is
+  demuxed on the thread that feeds it).
+- **Errors at once.** An init segment of a codec this build can't play
+  (natively: the codecs and features of [What plays where](#what-plays-where);
+  on the web, what `MediaSource.isTypeSupported` refuses) is
+  `VideoError::Unsupported` and changes nothing: feed another rendition's.
+  What isn't an init or a media segment, or a segment before its track's
+  init, is `VideoError::Decode`.
+- **The timeline.** The first segment fed (of either track) places the
+  segments' own times (their `tfdt`): the times of the others follow from
+  there, so picture and sound stay as they were muxed whatever the
+  playlist's rounding (and a live stream's times in hours start where the
+  app says). `TrackFeed::discontinuity(n)` (HLS's discontinuity sequence,
+  a DASH period) says the segments fed after it start their times afresh,
+  placed by the first of them; a segment whose own time is more than 10 s
+  from its `at` goes where `at` says (a discontinuity the app didn't mark).
+- **What's fed.** `Video::buffered()` is how far the fed data (picture and
+  sound) runs on from the position, a seek bar's buffered mark;
+  `buffered_ranges()` all of it. What ended more than
+  `StreamOptions::behind` before the position (30 s by default) is let go
+  of; a seek back there asks for it again.
+- **Waiting.** Where the picture or the sound runs out of what's fed,
+  both hold and the video says `VideoStatus::Buffering` (still playing:
+  `is_playing()`); they go on by themselves once a second (or `ahead`, if
+  less) is fed past the position. A `seek` to where nothing is fed asks for
+  it, says `Buffering` (paused or not) with `position()` the time asked
+  for, and shows the frame there when it comes. Playback starts at 0: to
+  start elsewhere (a live edge, where the user left off), `seek` there
+  first.
+- **Another rendition.** Another init segment for the same timeline
+  switches rendition: the segments fed after it are of it. The player
+  opens a decoder for it where its segments begin (the last one's frames
+  all shown first), so a quality menu or a bandwidth estimate switches at a
+  segment boundary; the frames' size follows. A segment fed over others of
+  its track (a better rendition fed again ahead of playback) takes their
+  place, unless playback is in them already. The sound's renditions switch
+  the same way, its new decoder taking over where its segments begin
+  without a gap (the voice keeps the first rendition's rate; another rate
+  is converted).
+
+Natively each segment is demuxed as it's fed (on the feeding thread) into
+packets kept by track, and the player's thread reads them in order: the
+segment that starts where the last one ended, by decode time. The picture
+goes to the decoders a file's would (the platform's, or oxideav's in
+software); the sound is decoded on a thread of its own and written into an
+`Audio::play_stream` voice in the video's mixer group, whose clock the
+picture follows as it does a file's sound's. Where that voice runs dry its
+clock stops, which holds the picture: that's how a sound that ran out
+holds both. With no audio output (the null one) or a sound that doesn't
+decode, the picture keeps its own time and doesn't wait for the sound.
+
+**The demuxer.** `oxideav-mp4` 0.0.12, the release Stipple depends on,
+reads a complete file only, so each media segment is read as a small file
+of its own: its init segment, then it, opened with that demuxer and read to
+its end (a `tfhd` that states its base offset, where it was cut from, gets
+its `moof`'s new place). That's a demuxer opened, and the init segment
+read again, for each segment (not measured; small beside decoding the
+segment's frames). Its `FragmentDemuxer` (OxideAV/oxideav-mp4#23: the init segment once, then
+each `moof`+`mdat` as it arrives) is on oxideav-mp4's master but not
+released; once it is, it replaces the reader behind the one seam
+(`src/video/fragment.rs`'s `SegmentReader`), and nothing else changes.
+
+**On the web** the segments go to the browser through Media Source
+Extensions (`ManagedMediaSource` where that's all there is, as on iOS):
+the `<video>`'s source is a `MediaSource`, with a `SourceBuffer` per track
+(the video's, and the sound's when it's separate, made once every track's
+first init segment is in). The codecs are named from each init segment
+(RFC 6381: `avc1.64001F`, `hvc1.1.6.L93.B0`, `av01.0.08M.08`, `vp09.00.31.08`,
+`mp4a.40.2`, `opus`, `flac`, `ac-3`, `ec-3`) and `MediaSource.isTypeSupported`
+says what plays; another codec in a later init segment goes through
+`SourceBuffer.changeType`. Each media segment is appended at the
+`timestampOffset` the timeline above gives it, the appends queued while a
+buffer is busy; what ended `behind` before the position is removed, and a
+full buffer (`QuotaExceededError`) drops what's behind and tries again.
+What the buffers hold is told back after each append and as the `<video>`
+plays, and the asking above goes by it. The `<video>`'s `waiting` is
+`Buffering`. `end()` is `endOfStream()` once everything is appended.
+
+Not yet:
+
+- **The `FragmentDemuxer`**, above: pending its release.
+- **MPEG-TS segments** (older HLS). `oxideav-mpegts` 0.0.5 is published
+  and demuxes TS, but a TS segment has no init segment and carries H.264
+  as Annex B with its parameter sets in-band and AAC as ADTS: an init-less
+  track and converting for the decoders that want `avcC` and an
+  `AudioSpecificConfig`, not done yet. On the web, browsers don't take TS
+  in a `SourceBuffer` either (hls.js remuxes it).
+- **Demuxed packets fed directly**, with their codec parameters, for an
+  app that demuxes itself: it would expose oxideav's types, which the API
+  doesn't.
+- **HLS itself.** Reading a playlist (OxideAV/oxideav-workspace#11) is
+  the app's: Stipple takes the segments.
+- **Encrypted segments** (CENC: `encv`, `enca`).
+- **A decoder held across renditions of one codec.** Each init segment
+  opens a decoder of its own where its segments begin, even one with the
+  same parameters.
+
+`examples/videostream` is such a client, with a server in memory: a
+clip's two renditions and its sound cut into segments (as a CDN serves
+them), played 30 times over as one 30 s stream (each pass a
+discontinuity), fetched by a thread of the app's after a network delay as
+the video asks, a quality switch and a slow network at a tick. Natively the
+MPEG-2 renditions and PCM sound; in the browser (on the site) H.264 and AV1
+renditions and AAC sound through Media Source Extensions.
+
 ## What plays where
 
 | | Containers | Codecs | Decoder | Frames |
@@ -285,6 +448,8 @@ Not yet:
   longer (about 0.17 s on the Android emulator, whose output is that far
   behind; a few tens of milliseconds through ALSA).
 - **A choice of audio track, a playback rate, more than two channels.**
+  (A stream's sound renditions are the app's to choose: it feeds the
+  language it wants.)
 - **Windows without a copy.** A DXVA picture is copied once on the GPU into
   a texture of its own (the decoder's are an array it reuses, not shared),
   and a software-decoded one uploaded; a pool of shared textures opened
@@ -513,6 +678,56 @@ for and the frames it underran.
 MPEG-2 one everywhere) in the app's window off screen, muted, checks the
 picture in it, plays half a second and checks again, and reports what each
 has for sound.
+
+`src/video/stream_tests.rs` feeds streams: the committed fragmented clips
+cut into init and media segments in the test (each `moof` with its
+`mdat`, starting at its `tfdt`): `bars-mpeg2-frag.mp4` (the MPEG-2 clip
+remuxed into fragmented MP4 a fragment per GOP: segments from 0, 0.4 and
+0.8 s, frames shown from 0.1 s), `bars-mpeg2-small-frag.mp4` (the same at
+80×60: another rendition), `tones-pcm-frag.mp4` (the PCM sound alone, from
+0, 0.508 and 0.996 s), `bars-h264-frag.mp4`, and `bars-av1.mp4` and
+`tones-aac-frag.mp4` as they are:
+
+- the cuts, the codec strings and MIME types the web would name, a
+  segment's decode time, a stated base offset moved with its segment; the
+  spans fed, what's asked for and where segments go on the timeline;
+- a stream fed whole plays its frames in order with the right colors, at
+  the init segment's size, its buffered span the segments'; fed one
+  segment, it asks for the start before anything is fed, plays what's fed,
+  asks for what follows, says `Buffering` with `buffered()` at the fed end,
+  and plays to the end once fed (nothing past the end asked for);
+- a seek where nothing is fed: `Buffering`, the position the one asked
+  for, that place asked for, the frame shown once its segment is fed, and
+  a seek back within what's fed at once;
+- another rendition from a segment on: the frames in order across, each
+  at its rendition's size; a segment fed over the next ones takes their
+  place;
+- what isn't a stream refused: a segment before its init, an init that
+  isn't one, a media segment for an init and the other way round, a sound
+  init without `separate_audio`, a video init without video;
+- the separate sound on an offline mixer: the picture following it, the
+  right tone on each side of the change; run out, the picture held
+  (`Buffering`, the sound asked for) and both going on once fed; an audio
+  rendition switch at each segment without a moment of silence;
+- with the `av1` and `h264` features an AV1 rendition followed by an H.264
+  one, and with `audio` AAC as the separate sound.
+
+They're on trial (`#[ignore]`d, so the steps that run all of `video::`
+skip them): CI's `check` job runs them with `--ignored` (the `video`
+feature, then the codecs and AAC), then `videostream --selftest`, which
+plays its 30 s stream off screen and muted: the first frame in the window,
+across a discontinuity, the small rendition's frames, a seek to 12.3 s
+where nothing was fed, a network stall waited through. The `visual-site`
+job opens `videostream` in headless Chrome and checks its `<video>`'s
+`MediaSource` is fed from the start, has the stream's duration, plays past
+1.5 s and on from a seek to 12.3 s (`.github/scripts/video-stream-web.py`).
+None of it has run yet, here or on CI, when this was written.
+
+```sh
+cargo test --features video video::stream_tests -- --ignored
+cargo test --features video,audio,h264,hevc,av1 video::stream_tests -- --ignored
+cargo run --example videostream --features video -- --selftest
+```
 
 `.github/scripts/video-clips.sh` makes bigger clips with ffmpeg (testsrc2's
 moving colors, tagged BT.709, and a 440 Hz tone): H.264 High at 720p in

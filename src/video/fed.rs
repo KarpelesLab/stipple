@@ -1,5 +1,5 @@
 //! A stream the app feeds, natively: the segments fed, demuxed as they come
-//! ([`fragment`](super::fragment)) and kept as packets placed on the
+//! ([`fragment`]) and kept as packets placed on the
 //! stream's timeline, per track; what reads them in order (the picture's
 //! decoder here, the sound's thread in [`fed_sound`](super::fed_sound));
 //! and the picture's side of the player ([`FedVideo`]), which opens a
