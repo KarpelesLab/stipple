@@ -506,6 +506,7 @@ mod tests {
         row.action = Some(ActionId(1));
         let mut list = LayoutNode::container(Rect::from_xywh(50.0, 50.0, 100.0, 100.0), vec![row]);
         list.clip = true;
+        list.decoration.radius = 10.0;
         let tree = LayoutNode::container(window, vec![list]);
         let at = Drawn::find(&tree, &|n| n.action == Some(ActionId(1))).expect("the row");
         let b = at.node().bounds;
