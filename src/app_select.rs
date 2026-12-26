@@ -390,6 +390,7 @@ impl<S: 'static> Pane<S> {
             | KeyInput::SelectParagraphStart
             | KeyInput::SelectParagraphEnd
             | KeyInput::SelectPageDown
+            | KeyInput::SelectPageUp
             | KeyInput::SelectWordLeft
             | KeyInput::SelectWordRight
             | KeyInput::SelectWord

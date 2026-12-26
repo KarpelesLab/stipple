@@ -1388,8 +1388,9 @@ fn the_texts_ends_and_deleting_to_a_lines_ends() {
 
 /// By paragraph (Option+Up and Option+Down on an Apple host): a block's
 /// start or end, then the previous one's or the next one's, Shift
-/// selecting; and a page down (Ctrl+V there), as many lines as the App
-/// measured the editor showing.
+/// selecting; and a page down and up (PageDown and PageUp, Ctrl+V on an
+/// Apple host), as many lines as the App measured the editor showing. A
+/// page scrolled (an Apple host's PageDown) leaves the caret.
 #[test]
 fn moving_by_paragraph_and_by_page() {
     // "Title" 0..5, "body text" 6..15, "end" 16..19.
@@ -1415,4 +1416,14 @@ fn moving_by_paragraph_and_by_page() {
     ed.select(0, 0);
     ed.apply(&KeyInput::SelectPageDown);
     assert_eq!(ed.selection(), Some((0, 6)));
+    // Up from "end|": two lines to "Tit|le", the same column; unmeasured,
+    // a line, selecting.
+    ed.select(19, 19);
+    crate::core::keys::with_page_lines(2, || ed.apply(&KeyInput::PageUp));
+    assert_eq!(ed.caret(), 3);
+    ed.select(19, 19);
+    ed.apply(&KeyInput::SelectPageUp);
+    assert_eq!(ed.selection(), Some((9, 19)));
+    assert!(!ed.apply(&KeyInput::ScrollPageDown));
+    assert_eq!(ed.selection(), Some((9, 19)));
 }

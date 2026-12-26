@@ -754,7 +754,9 @@ impl RichEditor {
                 }
             }
             KeyInput::Paste => self.paste(),
-            KeyInput::Escape => {}
+            // Scrolling a page leaves the caret where it is (the App
+            // scrolls).
+            KeyInput::Escape | KeyInput::ScrollPageDown | KeyInput::ScrollPageUp => {}
             nav @ (KeyInput::Left
             | KeyInput::Right
             | KeyInput::Up
@@ -777,6 +779,8 @@ impl RichEditor {
             | KeyInput::SelectParagraphEnd
             | KeyInput::PageDown
             | KeyInput::SelectPageDown
+            | KeyInput::PageUp
+            | KeyInput::SelectPageUp
             | KeyInput::SelectAll
             | KeyInput::WordLeft
             | KeyInput::WordRight

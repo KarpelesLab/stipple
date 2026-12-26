@@ -1177,6 +1177,43 @@ mod tests {
         assert!(!items(&a).iter().any(|n| n.name == "Row 0"));
     }
 
+    /// PageDown and PageUp on a focused list scroll its rows a page (its
+    /// 240 px less a little: 216, nine rows) and leave its selection, on
+    /// any host (an Apple host's PageDown scrolls, as Cocoa's lists do).
+    #[test]
+    fn page_keys_scroll_the_list_a_page_and_leave_its_selection() {
+        use crate::platform::KeyCode;
+        for apple in [false, true] {
+            crate::platform::with_apple_keys(apple, || {
+                let mut app = list_app();
+                app.render_once();
+                assert!(app.click_at(crate::geometry::Point::new(50.0, 1.0 + 24.0 + 12.0)));
+                app.render_once();
+                let offset =
+                    |app: &crate::App<App>| app.panes[0].scroll_offsets.values().sum::<f64>();
+                assert!(app.press_key_code(KeyCode::PageDown, Modifiers::NONE));
+                assert_eq!(offset(&app), 216.0, "Apple {apple}");
+                app.render_once();
+                // Row 9 at the top of the list's viewport.
+                let a = app.accessibility_tree().unwrap();
+                let ninth = items(&a).into_iter().find(|n| n.name == "Row 9").unwrap();
+                assert!(
+                    (ninth.bounds.min_y() - 1.0).abs() < 0.5,
+                    "{:?}",
+                    ninth.bounds
+                );
+                assert_eq!(app.state().list.selected().collect::<Vec<_>>(), vec![1]);
+                assert!(app.press_key_code(KeyCode::PageDown, Modifiers::SHIFT));
+                assert_eq!(offset(&app), 432.0);
+                app.render_once();
+                assert!(app.press_key_code(KeyCode::PageUp, Modifiers::NONE));
+                assert!(app.press_key_code(KeyCode::PageUp, Modifiers::NONE));
+                assert_eq!(offset(&app), 0.0);
+                assert_eq!(app.state().list.selected().collect::<Vec<_>>(), vec![1]);
+            });
+        }
+    }
+
     #[test]
     fn shift_click_extends_through_the_pointer_modifiers() {
         let mut app = list_app();

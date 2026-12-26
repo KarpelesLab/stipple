@@ -169,6 +169,12 @@ mod tests {
             for m in [Modifiers::NONE, Modifiers::META, Modifiers::ALT] {
                 assert_eq!(key_down(KeyCode::ArrowLeft, m, apple), kept(None));
             }
+            // PageUp and PageDown page the app's text and lists, not the
+            // page around it.
+            for m in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT] {
+                assert_eq!(key_down(KeyCode::PageUp, m, apple), kept(None));
+                assert_eq!(key_down(KeyCode::PageDown, m, apple), kept(None));
+            }
             assert_eq!(key_down(KeyCode::F5, Modifiers::NONE, apple), left(None));
             assert_eq!(
                 key_down(KeyCode::Space, Modifiers::NONE, apple),

@@ -2677,7 +2677,8 @@ impl<S: 'static> Pane<S> {
         self.send_key(state, theme, font, input)
     }
 
-    /// How many lines a page is in the focused element ([`KeyInput::PageDown`]):
+    /// How many lines a page is in the focused element ([`KeyInput::PageDown`],
+    /// [`KeyInput::PageUp`]):
     /// as many as it shows of its text, its height less the inset above its
     /// text (taken again below) over a line's height, at least one; a
     /// single-line field shows one. An element with no caret of Stipple's
@@ -2744,11 +2745,15 @@ impl<S: 'static> Pane<S> {
                 | KeyInput::ParagraphStart
                 | KeyInput::ParagraphEnd
                 | KeyInput::PageDown
+                | KeyInput::PageUp
                 | KeyInput::Enter
         ) || crate::core::tab_focus::activates(&input)
         {
             self.keyed_focus();
         }
+        // A page key that moves no caret scrolls a page, around whatever
+        // has focus; the element gets the key too.
+        let paged = self.page_scroll(state, theme, font, id, &input);
         // In a spatial group (a game's menu), the arrows move focus by where
         // the controls are.
         if self
@@ -2756,7 +2761,7 @@ impl<S: 'static> Pane<S> {
             .as_ref()
             .is_some_and(|t| crate::core::tab_focus::spatial_takes(t, id, &input))
         {
-            return self.arrow_focus(state, id, &input);
+            return self.arrow_focus(state, id, &input) || paged;
         }
         // A focused button: Enter or Space presses it, in its middle, as a
         // tap there would; it takes no other keys.
@@ -2766,7 +2771,7 @@ impl<S: 'static> Pane<S> {
             .and_then(|t| crate::core::tab_focus::tap_activation(t, id))
         {
             if !crate::core::tab_focus::activates(&input) {
-                return self.arrow_focus(state, id, &input);
+                return self.arrow_focus(state, id, &input) || paged;
             }
             crate::core::set_pointer_position(at, None);
             let ran = self.handlers.dispatch(action, state);
@@ -2778,7 +2783,10 @@ impl<S: 'static> Pane<S> {
         // A page is as many lines as the focused text shows, which only
         // the layout knows: measured here for the field's key handler.
         let lines = match input {
-            KeyInput::PageDown | KeyInput::SelectPageDown => self.page_lines(theme, font),
+            KeyInput::PageDown
+            | KeyInput::SelectPageDown
+            | KeyInput::PageUp
+            | KeyInput::SelectPageUp => self.page_lines(theme, font),
             _ => 0,
         };
         let ran = crate::core::keys::with_page_lines(lines, || {
@@ -2787,7 +2795,45 @@ impl<S: 'static> Pane<S> {
         if ran {
             self.dirty = true;
         }
-        ran
+        ran || paged
+    }
+
+    /// Scroll a page for page key `input` while `focused` has focus, if the
+    /// key moves no caret: in an element that edits text only
+    /// [`ScrollPageUp`](KeyInput::ScrollPageUp) and
+    /// [`ScrollPageDown`](KeyInput::ScrollPageDown) do (an Apple host's
+    /// PageUp and PageDown), and in any other every page key, which there
+    /// moves nothing else. What scrolls is the vertical scroll container the
+    /// element is or holds, else the innermost one around it
+    /// ([`page_scroll_target`](crate::core::page_scroll_target)), by its
+    /// height less a little ([`page`](crate::core::scroll_bar::page)).
+    /// Returns whether it moved.
+    fn page_scroll(
+        &mut self,
+        state: &S,
+        theme: &Theme,
+        font: Option<&Font>,
+        focused: FocusId,
+        input: &KeyInput,
+    ) -> bool {
+        let edits = self.focus_edits();
+        let forward = match input {
+            KeyInput::ScrollPageUp => false,
+            KeyInput::ScrollPageDown => true,
+            KeyInput::PageUp | KeyInput::SelectPageUp if !edits => false,
+            KeyInput::PageDown | KeyInput::SelectPageDown if !edits => true,
+            _ => return false,
+        };
+        let Some((id, viewport)) = self
+            .tree
+            .as_ref()
+            .and_then(|t| crate::core::page_scroll_target(t, focused))
+        else {
+            return false;
+        };
+        let page = crate::core::scroll_bar::page(viewport);
+        let by = if forward { page } else { -page };
+        self.scroll_container_by(state, theme, font, id, by).0
     }
 
     /// A press (a click, a tap) came: the focus, wherever it is now, shows
@@ -5530,8 +5576,13 @@ fn map_key(code: KeyCode, modifiers: Modifiers) -> Option<KeyInput> {
 /// `moveBackward:` and `moveToBeginningOfParagraph:`, `moveForward:` and
 /// `moveToEndOfParagraph:`), Cmd+Backspace deletes to the line's start;
 /// Cmd+A selects all, while Control and a letter is Cocoa's binding for it
-/// ([`cocoa_control`]). Elsewhere the word modifier is Ctrl, Ctrl+A (or the
-/// logo key and A) selects all, and Alt+Up/Down are Up and Down.
+/// ([`cocoa_control`]); PageUp and PageDown scroll a page and leave the caret
+/// (Cocoa's `scrollPageUp:`), Option with them moves it (`pageUp:`) and
+/// Shift selects (`pageUpAndModifySelection:`). Elsewhere the word modifier
+/// is Ctrl, Ctrl+A (or the logo key and A) selects all, Alt+Up/Down are Up
+/// and Down, and PageUp and PageDown move the caret a page, Shift
+/// selecting. With Ctrl or Cmd (the logo key) held, PageUp and PageDown are
+/// the app's (a tab's switch), on every host.
 fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInput> {
     let shift = modifiers.shift;
     let command = modifiers.ctrl || modifiers.meta;
@@ -5553,7 +5604,17 @@ fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInpu
     let paragraph = mac && modifiers.alt && !(modifiers.meta || modifiers.ctrl);
     // Ctrl+A goes to the line's start on an Apple host (above).
     let select_all = if mac { modifiers.meta } else { command };
+    // PageUp and PageDown alone scroll on an Apple host, leaving the caret;
+    // with Option they move it, as they do alone elsewhere.
+    let scroll_page = mac && !modifiers.alt;
     Some(match code {
+        KeyCode::PageUp | KeyCode::PageDown if command => return None,
+        KeyCode::PageUp if shift => KeyInput::SelectPageUp,
+        KeyCode::PageDown if shift => KeyInput::SelectPageDown,
+        KeyCode::PageUp if scroll_page => KeyInput::ScrollPageUp,
+        KeyCode::PageDown if scroll_page => KeyInput::ScrollPageDown,
+        KeyCode::PageUp => KeyInput::PageUp,
+        KeyCode::PageDown => KeyInput::PageDown,
         KeyCode::ArrowLeft if line && shift => KeyInput::SelectHome,
         KeyCode::ArrowLeft if line => KeyInput::Home,
         KeyCode::ArrowRight if line && shift => KeyInput::SelectEnd,
@@ -5638,9 +5699,11 @@ fn cocoa_control(c: char, shift: bool) -> Option<KeyInput> {
 
 /// What an element that doesn't edit text gets for a key that moves to the
 /// text's start or end: Home or End (a list's first or last row, a log's
-/// top or end), with Shift its selecting kin; and for one that moves by
+/// top or end), with Shift its selecting kin; for one that moves by
 /// paragraph (Option+Up and Down on an Apple host), Up and Down, as the keys
-/// were before they moved by paragraph.
+/// were before they moved by paragraph; and for one that scrolls a page
+/// past the caret (PageUp and PageDown on an Apple host), PageUp and
+/// PageDown: with no caret, paging is scrolling.
 fn document_as_line(input: KeyInput) -> KeyInput {
     match input {
         KeyInput::DocumentStart => KeyInput::Home,
@@ -5651,6 +5714,8 @@ fn document_as_line(input: KeyInput) -> KeyInput {
         KeyInput::ParagraphEnd => KeyInput::Down,
         KeyInput::SelectParagraphStart => KeyInput::SelectUp,
         KeyInput::SelectParagraphEnd => KeyInput::SelectDown,
+        KeyInput::ScrollPageUp => KeyInput::PageUp,
+        KeyInput::ScrollPageDown => KeyInput::PageDown,
         other => other,
     }
 }
@@ -6860,7 +6925,9 @@ mod tests {
 
     /// What an element that edits no text gets for the paragraph keys: Up
     /// and Down (with Shift, their selecting kin), as Option+Up and Down
-    /// were before they moved by paragraph; a page down stays one.
+    /// were before they moved by paragraph; a page down stays one, and an
+    /// Apple host's scroll-only page keys are page keys (with no caret,
+    /// paging is scrolling).
     #[test]
     fn paragraph_keys_are_up_and_down_off_text() {
         for (input, off) in [
@@ -6869,9 +6936,95 @@ mod tests {
             (KeyInput::SelectParagraphStart, KeyInput::SelectUp),
             (KeyInput::SelectParagraphEnd, KeyInput::SelectDown),
             (KeyInput::PageDown, KeyInput::PageDown),
+            (KeyInput::PageUp, KeyInput::PageUp),
+            (KeyInput::ScrollPageDown, KeyInput::PageDown),
+            (KeyInput::ScrollPageUp, KeyInput::PageUp),
+            (KeyInput::SelectPageUp, KeyInput::SelectPageUp),
             (KeyInput::DocumentStart, KeyInput::Home),
         ] {
             assert_eq!(document_as_line(input.clone()), off, "{input:?}");
+        }
+    }
+
+    /// The physical PageUp and PageDown: off an Apple host they move the
+    /// caret a page, Shift selecting (Alt changes nothing); on one, alone
+    /// they scroll and leave the caret (Cocoa's scrollPageUp: and
+    /// scrollPageDown:), Option with them moves it (pageUp:, pageDown:) and
+    /// Shift selects (pageUpAndModifySelection:), with or without Option.
+    /// With Ctrl or Cmd (the logo key) they are the app's on every host.
+    #[test]
+    fn page_keys_follow_the_host() {
+        let none = Modifiers::NONE;
+        let shift = mods(true, false, false, false);
+        let alt = mods(false, false, true, false);
+        let alt_shift = mods(true, false, true, false);
+        let (up, down) = (KeyCode::PageUp, KeyCode::PageDown);
+        let mac = |code, md| map_key_for(code, md, true);
+        let pc = |code, md| map_key_for(code, md, false);
+        assert_eq!(pc(up, none), Some(KeyInput::PageUp));
+        assert_eq!(pc(down, none), Some(KeyInput::PageDown));
+        assert_eq!(pc(up, shift), Some(KeyInput::SelectPageUp));
+        assert_eq!(pc(down, shift), Some(KeyInput::SelectPageDown));
+        assert_eq!(pc(up, alt), Some(KeyInput::PageUp));
+        assert_eq!(pc(down, alt_shift), Some(KeyInput::SelectPageDown));
+        assert_eq!(mac(up, none), Some(KeyInput::ScrollPageUp));
+        assert_eq!(mac(down, none), Some(KeyInput::ScrollPageDown));
+        assert_eq!(mac(up, alt), Some(KeyInput::PageUp));
+        assert_eq!(mac(down, alt), Some(KeyInput::PageDown));
+        assert_eq!(mac(up, shift), Some(KeyInput::SelectPageUp));
+        assert_eq!(mac(down, shift), Some(KeyInput::SelectPageDown));
+        assert_eq!(mac(up, alt_shift), Some(KeyInput::SelectPageUp));
+        for apple in [false, true] {
+            for md in [
+                mods(false, true, false, false),
+                mods(false, false, false, true),
+                mods(true, true, false, false),
+            ] {
+                assert_eq!(map_key_for(up, md, apple), None, "{md:?}, Apple {apple}");
+                assert_eq!(map_key_for(down, md, apple), None, "{md:?}, Apple {apple}");
+            }
+        }
+        // Through the host's answer, as the App asks.
+        crate::platform::with_apple_keys(true, || {
+            assert_eq!(map_key(down, none), Some(KeyInput::ScrollPageDown));
+        });
+        crate::platform::with_apple_keys(false, || {
+            assert_eq!(map_key(down, none), Some(KeyInput::PageDown));
+        });
+    }
+
+    /// PageDown and PageUp on a focused button in a scroll container scroll
+    /// the container a page (its 200 px less a little: 180), Shift held or
+    /// not, page after page to its end, on any host: an Apple host's
+    /// PageDown scrolls, and a button has no caret to move. With Ctrl they
+    /// scroll nothing.
+    #[test]
+    fn page_keys_scroll_the_container_around_the_focus() {
+        let none = Modifiers::NONE;
+        let shift = mods(true, false, false, false);
+        let ctrl = mods(false, true, false, false);
+        for apple in [false, true] {
+            crate::platform::with_apple_keys(apple, || {
+                let mut app = list_app();
+                app.render_once();
+                assert!(app.focus_next());
+                assert!(app.press_key_code(KeyCode::PageDown, none));
+                assert_eq!(list_offset(&app), 180.0, "Apple {apple}");
+                app.render_once();
+                assert!(app.press_key_code(KeyCode::PageDown, shift));
+                assert_eq!(list_offset(&app), 360.0);
+                assert!(app.press_key_code(KeyCode::PageUp, none));
+                assert_eq!(list_offset(&app), 180.0);
+                assert!(!app.press_key_code(KeyCode::PageDown, ctrl));
+                assert_eq!(list_offset(&app), 180.0);
+                for _ in 0..5 {
+                    app.press_key_code(KeyCode::PageDown, none);
+                    app.render_once();
+                }
+                assert_eq!(list_offset(&app), 800.0, "to the end");
+                assert!(!app.press_key_code(KeyCode::PageDown, none), "past it");
+                assert_eq!(app.state(), &Vec::<usize>::new(), "no button pressed");
+            });
         }
     }
 

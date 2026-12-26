@@ -52,6 +52,14 @@ pub(crate) fn set_gutter(width: f64) {
     GUTTER.with(|g| g.set(width.max(0.0)));
 }
 
+/// How far a page moves a scroll container showing `viewport` logical
+/// pixels: the viewport, less a little so a line stays in view across the
+/// jump. A press on the bar's track pages so, and so do PageUp and
+/// PageDown.
+pub(crate) fn page(viewport: f64) -> f64 {
+    (viewport - (viewport * 0.1).min(40.0)).max(1.0)
+}
+
 /// What a bar's parts are drawn with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Dress {
@@ -465,8 +473,7 @@ impl Geometry {
     /// The offset a press on `part` goes to: a page for the track, `step`
     /// for an arrow, clamped; nowhere for the thumb.
     pub(crate) fn pressed(&self, part: Part, step: f64) -> f64 {
-        // A viewport, less a little so a line stays in view across the jump.
-        let page = (self.viewport - (self.viewport * 0.1).min(40.0)).max(1.0);
+        let page = page(self.viewport);
         let step = step.max(1.0);
         match part {
             Part::Before => (self.offset - page).max(0.0),

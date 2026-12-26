@@ -1272,10 +1272,25 @@ impl EditBuffer {
         self.seal();
     }
 
-    /// Extend the selection down `lines` lines (Ctrl+Shift+V on an Apple
-    /// host).
+    /// Extend the selection down `lines` lines (Shift+PageDown, or
+    /// Ctrl+Shift+V on an Apple host).
     pub fn select_page_down(&mut self, lines: usize) {
         self.extend(|b| b.caret = b.lines_down(b.caret, lines));
+    }
+
+    /// Move the caret up `lines` lines (at least one; from the first line,
+    /// to the text's start), clearing the selection: a page up, `lines`
+    /// being as many as the field shows (PageUp; Option+PageUp on an Apple
+    /// host, as Cocoa's `pageUp:`).
+    pub fn page_up(&mut self, lines: usize) {
+        self.caret = self.lines_up(self.caret, lines);
+        self.anchor = None;
+        self.seal();
+    }
+
+    /// Extend the selection up `lines` lines (Shift+PageUp).
+    pub fn select_page_up(&mut self, lines: usize) {
+        self.extend(|b| b.caret = b.lines_up(b.caret, lines));
     }
 
     /// The start of the paragraph holding byte `i`, or the previous one's
@@ -1301,6 +1316,11 @@ impl EditBuffer {
     /// The caret position `lines` lines (at least one) below byte `i`.
     fn lines_down(&self, i: usize, lines: usize) -> usize {
         (0..lines.max(1)).fold(i, |at, _| self.caret_down(at))
+    }
+
+    /// The caret position `lines` lines (at least one) above byte `i`.
+    fn lines_up(&self, i: usize, lines: usize) -> usize {
+        (0..lines.max(1)).fold(i, |at, _| self.caret_up(at))
     }
 
     /// Delete the selection, or from the caret to the end of its line; at
@@ -1494,6 +1514,8 @@ impl EditBuffer {
             // As many lines as the field shows, as the App measured it.
             KeyInput::PageDown => self.page_down(crate::core::keys::page_lines()),
             KeyInput::SelectPageDown => self.select_page_down(crate::core::keys::page_lines()),
+            KeyInput::PageUp => self.page_up(crate::core::keys::page_lines()),
+            KeyInput::SelectPageUp => self.select_page_up(crate::core::keys::page_lines()),
             KeyInput::DeleteToLineEnd => self.delete_to_line_end(),
             KeyInput::DeleteToLineStart => self.delete_to_line_start(),
             KeyInput::SelectWord => self.select_word(),
@@ -1526,7 +1548,9 @@ impl EditBuffer {
             // Enter inserts a newline (the buffer is multi-line capable), as
             // its own undo step.
             KeyInput::Enter => self.insert_as("\n", EditKind::Other),
-            KeyInput::Escape => {}
+            // Scrolling a page leaves the caret where it is (the App
+            // scrolls).
+            KeyInput::Escape | KeyInput::ScrollPageDown | KeyInput::ScrollPageUp => {}
         }
     }
 

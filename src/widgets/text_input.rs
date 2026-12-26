@@ -471,16 +471,16 @@ pub fn text_field<S: 'static>(
 }
 
 /// Key `k` as a single-line field takes it: its paragraph and its page are
-/// the whole field, so a key moving to a paragraph's start goes to its start
-/// and one moving to a paragraph's end or down a page to its end (Cocoa's
-/// field editor does the same with Option+Up and Down and Ctrl+V); the
-/// rest as they are.
+/// the whole field, so a key moving to a paragraph's start or up a page goes
+/// to its start and one moving to a paragraph's end or down a page to its
+/// end (Cocoa's field editor does the same with Option+Up and Down, Ctrl+V
+/// and Option+PageUp and PageDown); the rest as they are.
 pub(crate) fn single_line(k: &KeyInput) -> std::borrow::Cow<'_, KeyInput> {
     use std::borrow::Cow;
     Cow::Owned(match k {
-        KeyInput::ParagraphStart => KeyInput::DocumentStart,
+        KeyInput::ParagraphStart | KeyInput::PageUp => KeyInput::DocumentStart,
         KeyInput::ParagraphEnd | KeyInput::PageDown => KeyInput::DocumentEnd,
-        KeyInput::SelectParagraphStart => KeyInput::SelectDocumentStart,
+        KeyInput::SelectParagraphStart | KeyInput::SelectPageUp => KeyInput::SelectDocumentStart,
         KeyInput::SelectParagraphEnd | KeyInput::SelectPageDown => KeyInput::SelectDocumentEnd,
         other => return Cow::Borrowed(other),
     })
@@ -1037,6 +1037,157 @@ mod tests {
         // Past the last line: the text's end.
         crate::core::keys::with_page_lines(4, || t.apply(&KeyInput::PageDown));
         assert_eq!(t.buffer().caret(), t.text().len());
+    }
+
+    /// A page up moves as many lines as the App measured the field showing
+    /// (one when nothing measured it), to the text's start from the first
+    /// line; with Shift, it selects, from where the caret was.
+    #[test]
+    fn a_page_up_moves_the_lines_a_page_shows() {
+        let text: Vec<String> = (0..10).map(|i| format!("l{i}")).collect();
+        let mut t = TextInput::from_text(text.join("\n"));
+        // From "l9|" (line 9, its end: byte 29).
+        crate::core::keys::with_page_lines(4, || t.apply(&KeyInput::PageUp));
+        assert_eq!(t.buffer().caret(), 17, "line 5, the same column");
+        crate::core::keys::with_page_lines(4, || t.apply(&KeyInput::SelectPageUp));
+        assert_eq!(t.buffer().selection(), Some((5, 17)));
+        // Unmeasured: a line, and the selection goes.
+        t.apply(&KeyInput::PageUp);
+        assert_eq!((t.buffer().caret(), t.buffer().selection()), (2, None));
+        // Above the first line: the text's start.
+        crate::core::keys::with_page_lines(4, || t.apply(&KeyInput::PageUp));
+        assert_eq!(t.buffer().caret(), 0);
+        // A single-line field takes a page as the whole field.
+        assert_eq!(*single_line(&KeyInput::PageUp), KeyInput::DocumentStart);
+        assert_eq!(
+            *single_line(&KeyInput::SelectPageUp),
+            KeyInput::SelectDocumentStart
+        );
+        assert_eq!(*single_line(&KeyInput::PageDown), KeyInput::DocumentEnd);
+    }
+
+    /// The physical PageDown and PageUp, in a text area of 60 lines: off an
+    /// Apple host they move the caret as many lines as the area shows, page
+    /// after page, Shift selecting; on one, alone they leave the caret (they
+    /// scroll), Option with them moves it and Shift selects. In a field,
+    /// PageUp goes to its start and PageDown to its end.
+    #[test]
+    fn page_keys_move_the_caret_a_page_in_a_text_area() {
+        use crate::platform::{KeyCode, Modifiers};
+        let (up, down) = (KeyCode::PageUp, KeyCode::PageDown);
+        let shift = Modifiers::SHIFT;
+        for apple in [false, true] {
+            crate::platform::with_apple_keys(apple, || {
+                // On an Apple host Option moves the caret; elsewhere the
+                // keys alone do.
+                let moving = if apple {
+                    Modifiers::ALT
+                } else {
+                    Modifiers::NONE
+                };
+                let mut app = keys_app();
+                app.render_once();
+                // The field: to its start, then its end.
+                app.focus_next();
+                app.type_text("bc");
+                assert!(app.press_key_code(up, moving));
+                app.type_text("a");
+                assert!(app.press_key_code(down, moving));
+                app.type_text("d");
+                assert_eq!(app.state().field.text(), "abcd", "Apple {apple}");
+                // The area: 60 lines of three characters ("l07"), so line k
+                // starts at 4k.
+                app.focus_next();
+                let text: Vec<String> = (0..60).map(|i| format!("l{i:02}")).collect();
+                app.state_mut().area.set_text(text.join("\n"));
+                app.render_once();
+                app.press_key_code(KeyCode::Home, Modifiers::CTRL);
+                let lines = app.panes[0].page_lines(&app.theme, None);
+                assert!((3..=10).contains(&lines), "a page: {lines} lines");
+                let caret = |app: &App<Keys>| app.state().area.buffer().caret();
+                assert!(app.press_key_code(down, moving));
+                assert_eq!(caret(&app), 4 * lines, "a page down");
+                assert!(app.press_key_code(down, moving));
+                assert_eq!(caret(&app), 8 * lines, "another");
+                assert!(app.press_key_code(up, moving));
+                assert_eq!(caret(&app), 4 * lines, "a page up");
+                // Shift selects a page, down then back up past where it
+                // started.
+                assert!(app.press_key_code(down, moving | shift));
+                assert_eq!(
+                    app.state().area.buffer().selection(),
+                    Some((4 * lines, 8 * lines))
+                );
+                app.press_key_code(up, moving | shift);
+                app.press_key_code(up, moving | shift);
+                assert_eq!(app.state().area.buffer().selection(), Some((0, 4 * lines)));
+                // Alone on an Apple host, the keys leave the caret.
+                app.press_key_code(KeyCode::ArrowDown, Modifiers::NONE);
+                let at = caret(&app);
+                app.press_key_code(down, Modifiers::NONE);
+                app.press_key_code(down, Modifiers::NONE);
+                if apple {
+                    assert_eq!(caret(&app), at, "PageDown scrolls on an Apple host");
+                } else {
+                    assert_eq!(caret(&app), at + 8 * lines);
+                }
+            });
+        }
+    }
+
+    /// A text area in a 200 px scroll container, above 600 px of more: on
+    /// an Apple host PageDown and PageUp scroll the container a page (180
+    /// px) and leave the caret, which no build then brings back into view;
+    /// elsewhere they move the caret, which in one line goes to the text's
+    /// ends, and scroll nothing.
+    #[test]
+    fn an_apple_hosts_page_keys_scroll_around_a_text_area() {
+        use crate::platform::{KeyCode, Modifiers};
+        let none = Modifiers::NONE;
+        let app = || {
+            App::new(Keys::default(), |s: &Keys, cx: &mut Cx<Keys>| {
+                crate::widgets::scroll(cx).height(200.0).children(vec![
+                    text_area(cx, &s.area, |s| &mut s.area),
+                    crate::widgets::spacer().height(600.0),
+                ])
+            })
+            .no_font()
+            .logical_size(Size::new(300.0, 200.0))
+        };
+        let offset = |app: &App<Keys>| app.panes[0].scroll_offsets.values().sum::<f64>();
+        crate::platform::with_apple_keys(true, || {
+            let mut app = app();
+            app.render_once();
+            assert!(app.focus_next());
+            app.type_text("ab");
+            app.render_once();
+            assert!(app.press_key_code(KeyCode::PageDown, none));
+            assert_eq!(offset(&app), 180.0);
+            app.render_once();
+            assert!(app.press_key_code(KeyCode::PageDown, none));
+            assert_eq!(offset(&app), 360.0);
+            app.render_once();
+            assert!(app.press_key_code(KeyCode::PageUp, none));
+            app.render_once();
+            assert_eq!(offset(&app), 180.0, "a build doesn't bring the caret back");
+            assert_eq!(app.state().area.buffer().caret(), 2);
+            // Typing brings the area back into view.
+            app.type_text("c");
+            app.render_once();
+            assert_eq!(offset(&app), 0.0);
+        });
+        crate::platform::with_apple_keys(false, || {
+            let mut app = app();
+            app.render_once();
+            assert!(app.focus_next());
+            app.type_text("ab");
+            app.press_key_code(KeyCode::PageUp, none);
+            assert_eq!(app.state().area.buffer().caret(), 0);
+            app.press_key_code(KeyCode::PageDown, none);
+            assert_eq!(app.state().area.buffer().caret(), 2);
+            app.render_once();
+            assert_eq!(offset(&app), 0.0);
+        });
     }
 
     /// Option+Up and Option+Down on an Apple host, in a text area of three

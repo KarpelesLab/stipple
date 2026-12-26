@@ -213,12 +213,12 @@ thread_local! {
     static PAGE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many lines down [`KeyInput::PageDown`] moves the caret in the text
-/// it is handled in: as many as the focused field shows, which the App
-/// measures before it hands the key on (a key handler gets only the app
-/// state and the key, as a tap handler reads the pointer from
-/// [`pointer()`](crate::core::pointer)); one when nothing measured it (an
-/// [`EditBuffer`](crate::widgets::EditBuffer) driven directly).
+/// How many lines [`KeyInput::PageDown`] and [`KeyInput::PageUp`] move the
+/// caret in the text they are handled in: as many as the focused field
+/// shows, which the App measures before it hands the key on (a key handler
+/// gets only the app state and the key, as a tap handler reads the pointer
+/// from [`pointer()`](crate::core::pointer)); one when nothing measured it
+/// (an [`EditBuffer`](crate::widgets::EditBuffer) driven directly).
 pub(crate) fn page_lines() -> usize {
     PAGE_LINES.with(|p| p.get()).max(1)
 }

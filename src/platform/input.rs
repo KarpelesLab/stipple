@@ -1106,6 +1106,9 @@ mod tests {
         assert_eq!(ios_key(0x3A, "", none), Some(KeyCode::F1));
         assert_eq!(ios_key(0x45, "", none), Some(KeyCode::F12));
         assert_eq!(ios_key(0x4C, "", none), Some(KeyCode::Delete));
+        // UIKeyInputPageUp and UIKeyInputPageDown.
+        assert_eq!(ios_key(0x4B, "", none), Some(KeyCode::PageUp));
+        assert_eq!(ios_key(0x4E, "", shift), Some(KeyCode::PageDown));
         // Typing goes through UIKeyInput.
         assert_eq!(ios_key(0x04, "a", none), None);
         assert_eq!(ios_key(0x04, "A", shift), None);
@@ -1283,6 +1286,9 @@ mod tests {
         assert_eq!(android_keycode(112), Some(KeyCode::Delete));
         assert_eq!(android_keycode(21), Some(KeyCode::ArrowLeft));
         assert_eq!(android_keycode(160), Some(KeyCode::Enter));
+        // KEYCODE_PAGE_UP and KEYCODE_PAGE_DOWN.
+        assert_eq!(android_keycode(92), Some(KeyCode::PageUp));
+        assert_eq!(android_keycode(93), Some(KeyCode::PageDown));
         assert_eq!(android_keycode(131), Some(KeyCode::F1));
         assert_eq!(android_keycode(142), Some(KeyCode::F12));
         assert_eq!(android_keycode(29), None); // 'a' types a character
@@ -1334,6 +1340,7 @@ mod tests {
     #[test]
     fn web_keys_wheel_and_cursors() {
         assert_eq!(web_key("ArrowLeft"), Some(KeyCode::ArrowLeft));
+        assert_eq!(web_key("PageUp"), Some(KeyCode::PageUp));
         assert_eq!(web_key("PageDown"), Some(KeyCode::PageDown));
         assert_eq!(web_key("F12"), Some(KeyCode::F12));
         assert_eq!(web_key(" "), Some(KeyCode::Space));

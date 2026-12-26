@@ -107,6 +107,24 @@ fn ten_thousand_lines_lay_out_a_screenful_and_read_as_text() {
     assert_eq!(shown(&app).first().map(String::as_str), Some("line 5000"));
 }
 
+/// PageDown and PageUp on the focused view scroll it a page: its viewport
+/// less a little, so a line stays in view.
+#[test]
+fn page_keys_scroll_it_a_page() {
+    use crate::platform::{KeyCode, Modifiers};
+    let mut app = app(log(1_000), false, None);
+    app.render_once();
+    assert!(app.focus_next());
+    assert!(app.press_key_code(KeyCode::PageDown, Modifiers::NONE));
+    app.render_once();
+    let s = text_node(&app).scroll.unwrap();
+    let page = crate::core::scroll_bar::page(s.viewport);
+    assert!((s.offset - page).abs() < 0.5, "{s:?}");
+    assert!(app.press_key_code(KeyCode::PageUp, Modifiers::NONE));
+    app.render_once();
+    assert_eq!(text_node(&app).scroll.unwrap().offset, 0.0);
+}
+
 #[test]
 fn it_follows_appended_lines_until_scrolled_up() {
     let mut app = app(log(100), true, None);

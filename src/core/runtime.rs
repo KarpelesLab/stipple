@@ -469,12 +469,35 @@ pub enum KeyInput {
     /// [`SelectDown`](KeyInput::SelectDown).
     SelectParagraphEnd,
     /// Move the caret down a page: as many lines as the focused field shows,
-    /// to the text's end from its last page (Ctrl+V on an Apple host,
-    /// Cocoa's `pageDown:`; elsewhere Ctrl+V pastes). In a single-line
-    /// field, to its end.
+    /// to the text's end from its last page (PageDown; on an Apple host
+    /// Option+PageDown or Ctrl+V, Cocoa's `pageDown:`, where Cmd+V pastes).
+    /// In a single-line field, to its end. In an element that doesn't edit
+    /// text, the App scrolls a page down (see
+    /// [`ScrollPageDown`](KeyInput::ScrollPageDown)) and the element gets
+    /// the key too.
     PageDown,
-    /// Extend the selection down a page (with Shift).
+    /// Extend the selection down a page (Shift+PageDown, or Ctrl+Shift+V on
+    /// an Apple host).
     SelectPageDown,
+    /// Move the caret up a page: as many lines as the focused field shows,
+    /// to the text's start from its first page (PageUp; Option+PageUp on an
+    /// Apple host, Cocoa's `pageUp:`). In a single-line field, to its start.
+    /// In an element that doesn't edit text, the App scrolls a page up and
+    /// the element gets the key too.
+    PageUp,
+    /// Extend the selection up a page (Shift+PageUp).
+    SelectPageUp,
+    /// Scroll a page down and leave the caret where it is (PageDown on an
+    /// Apple host, Cocoa's `scrollPageDown:`). The App scrolls the vertical
+    /// scroll container the focused element is or holds, else the innermost
+    /// one around it, by its height less a little, so a line stays in view;
+    /// a text field moves nothing. An element that doesn't edit text gets
+    /// [`PageDown`](KeyInput::PageDown) for it.
+    ScrollPageDown,
+    /// Scroll a page up and leave the caret where it is (PageUp on an Apple
+    /// host, Cocoa's `scrollPageUp:`). An element that doesn't edit text
+    /// gets [`PageUp`](KeyInput::PageUp) for it.
+    ScrollPageUp,
     /// Delete the selection, or from the caret to the end of its line; at
     /// the line's end, the line break (Ctrl+K on macOS, Cocoa's
     /// `deleteToEndOfParagraph:`).
@@ -2440,6 +2463,31 @@ pub(crate) fn find_scroll(node: &LayoutNode, id: ScrollId) -> Option<&LayoutNode
         return Some(node);
     }
     node.children.iter().find_map(|c| find_scroll(c, id))
+}
+
+/// The vertical scroll container a page key scrolls while `focused` has
+/// focus, with how tall it shows: the one the focused element is or holds,
+/// the first in order (a log's lines, a list's or a table's rows), else the
+/// innermost one around it (a form's, around a field or a button). `None`
+/// when there is none, or `focused` isn't in `tree`.
+pub(crate) fn page_scroll_target(tree: &LayoutNode, focused: FocusId) -> Option<(ScrollId, f64)> {
+    fn vertical(n: &LayoutNode) -> Option<(ScrollId, f64)> {
+        n.scroll
+            .filter(|_| !n.scroll_horizontal)
+            .map(|id| (id, n.bounds.height()))
+    }
+    fn held(n: &LayoutNode) -> Option<(ScrollId, f64)> {
+        vertical(n).or_else(|| n.children.iter().find_map(held))
+    }
+    // `Some` when `focused` is in `n`'s subtree, with what it found.
+    fn walk(n: &LayoutNode, focused: FocusId) -> Option<Option<(ScrollId, f64)>> {
+        if n.focus == Some(focused) {
+            return Some(held(n));
+        }
+        let inner = n.children.iter().find_map(|c| walk(c, focused))?;
+        Some(inner.or_else(|| vertical(n)))
+    }
+    walk(tree, focused).flatten()
 }
 
 /// Find the node carrying focus `id`, if present.
