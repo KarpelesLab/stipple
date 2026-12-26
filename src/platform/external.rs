@@ -892,6 +892,7 @@ impl ExternalImage {
     /// the driver (GLES's external texture, Vulkan's sampler YCbCr
     /// conversion at its suggested siting), which may site it with the even
     /// pixels instead: half a pixel more on the right and bottom.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn crop_clamp(&self) -> Option<[f32; 4]> {
         let crop = self.crop?;
         let yuv = matches!(
