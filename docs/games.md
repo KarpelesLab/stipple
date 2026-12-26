@@ -22,6 +22,9 @@ that are a game's own:
   and dialogue boxes.
 - **Saving** ([below](#saving)): settings and save slots, written
   atomically with a backup.
+- **Online** ([below](#online-sign-in-achievements-a-review)): Game Center
+  and Play Games sign-in, achievements, leaderboards, the store's review
+  prompt.
 
 Pointer lock is in [pointer-events.md](pointer-events.md#pointer-lock),
 gamepads in [gamepads.md](gamepads.md) and sound in [audio.md](audio.md). See
@@ -1124,3 +1127,20 @@ browsers allow a few megabytes. `SaveStore::new(dir)` takes any directory,
 
 The `gamedemo` example keeps its settings, controls and high score this
 way.
+
+## Online: sign-in, achievements, a review
+
+`platform::game_services()` signs the player in to Game Center (iOS, macOS)
+or Play Games Services (Android, with its library in the APK), and
+`App::on_game_player` hears who they are and each change; `unlock_achievement`
+and `submit_score` report to the service. `platform::request_review()` asks
+StoreKit or Google Play's In-App Review for its rating card (the app's store
+page where there's no card), and says what it asked, never whether the card
+showed. See [game-services.md](game-services.md), and the `gameservices`
+example.
+
+Rewarded ads aren't Stipple's: the ad networks ship SDKs of their own,
+which an app drives through [`platform::android`](platforms/android.md)'s
+JNI or the Objective-C runtime. Nor is skeletal (Spine-style) or
+Live2D-style animation, whose runtime would be a crate of its own over the
+canvas's `Scene`; Stipple has frame sprites and tweened transforms.

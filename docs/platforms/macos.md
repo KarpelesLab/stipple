@@ -178,6 +178,18 @@ out). cargo-stipple doesn't build macOS bundles, so the app's own bundle
 carries the key; see
 [os-integration.md](../os-integration.md#urls-that-open-the-app).
 
+## Game Center and the review prompt
+
+`platform::game_services` is Game Center, as on iOS (GameKit loaded on
+first use); its sign-in sheet shows through `GKDialogController` over the
+key window. The app must be signed with the
+`com.apple.developer.game-center` entitlement and known to App Store
+Connect, which cargo-stipple doesn't set up for macOS; an unsigned build
+answers "not recognized" (`GameServicesError::Unavailable`).
+`platform::request_review` calls `SKStoreReviewController requestReview`,
+which shows only in an app from the Mac App Store. Build-checked only. See
+[game-services.md](../game-services.md).
+
 ## File dialogs
 
 `open_file`, `save_file` and `pick_folder` run `NSOpenPanel` / `NSSavePanel`

@@ -485,6 +485,22 @@ observer is added as the app finishes launching when it has an
 Build-checked only; testing needs a sandbox account or an Xcode StoreKit
 configuration. See [purchases.md](../purchases.md).
 
+## Game Center and the review prompt
+
+`platform::game_services` is Game Center: `GKLocalPlayer`'s
+`authenticateHandler` (a block built by hand; GameKit is loaded on first
+use, so apps that don't ask don't link it), whose sign-in sheet is
+presented from the app window's top view controller once the window is
+up. The app needs the `com.apple.developer.game-center` entitlement
+(cargo-stipple's `game-center = true`) and an App Store Connect record with
+Game Center on; otherwise GameKit answers "not recognized", reported as
+`GameServicesError::Unavailable`. `platform::request_review` calls
+`SKStoreReviewController requestReviewInScene:` with the window's scene
+(iOS 14; `requestReview` before), which always shows in a development
+build and never in TestFlight. CI runs `gameservices`' self-test in the
+simulator, on trial: the review is asked for and Game Center's first answer
+arrives. See [game-services.md](../game-services.md).
+
 ## File pickers
 
 `dialog::open_file_contents` and `dialog::save_file_contents` (or

@@ -2204,6 +2204,8 @@ Most input only works on X11 today.
   `STIPPLE_STORE=mock`) everywhere, `Unavailable` on desktops and the web.
   CI runs the Android driver against a stand-in for the library; no real
   purchase has been made (that needs store listings and signed-in testers)._
+- ✅ The store's review prompt and game sign-in (`platform::request_review`,
+  `platform::game_services`, #63): _see 9g._
 - ✅ JNI access for apps on Android (`platform::android`, #68): _the
   `JavaVM`, the current activity (a global reference the caller owns), the
   application context (also without an activity), `run_on_ui_thread` on the
@@ -3900,6 +3902,39 @@ game needs on top:
   `.bak`. `KeyValues` (`key = value` text), `SaveSlots` (listed with the
   time saved, `latest`). Unit-tested with a crash simulated at each step.
   See [docs/games.md](docs/games.md#saving).*
+
+#### 9g — Online services
+- ✅ The store's review prompt (`platform::request_review`, #63).
+  *`ReviewRequest` says what was asked, never whether a card showed (the
+  store decides): `SKStoreReviewController` on iOS (`requestReviewInScene:`
+  with the window's scene, iOS 14) and macOS; Google Play's In-App Review
+  over JNI when the APK has `com.google.android.play:review` (its `Task`s
+  heard through an `OnCompleteListener` proxy over the native invocation
+  handler), else the app's Play Store page; the Microsoft Store's review
+  page for a packaged Windows app; `Unavailable` on Linux and the web.
+  Build-checked; CI asks for one in the iOS simulator, on trial. See
+  [docs/game-services.md](docs/game-services.md).*
+- ✅ Game sign-in, achievements, leaderboards (`platform::game_services`,
+  `App::on_game_player`, `Event::GamePlayer`, #63).
+  *Game Center through `GKLocalPlayer`'s authenticate handler (GameKit
+  loaded on first use, its sign-in sheet presented over the app's window,
+  `GKDialogController` on macOS), the player's `gamePlayerID`,
+  `teamPlayerID` and display name; Play Games Services v2 over JNI when the
+  APK has the library (`PlayGamesSdk.initialize`, `isAuthenticated`,
+  `signIn`, `getCurrentPlayer`); `unlock_achievement` and `submit_score`
+  fire and forget. cargo-stipple: `ios.game-center` (the entitlement),
+  `android.play-games` with `play-games-app-id` and `android.play-review`
+  (fetched from Maven with their dependencies, packaged as libraries with
+  their resources). Error codes, change detection, the hook and the
+  packaging options are unit-tested; CI waits for Game Center's first
+  answer in the iOS simulator, on trial. Not yet: a real sign-in on either
+  service, the system's achievement and leaderboard screens, saved games,
+  a mock service for the desktop build of a phone game. See
+  [docs/game-services.md](docs/game-services.md).*
+- Not Stipple's: rewarded and other ads (the networks ship SDKs of their
+  own, which an app drives through `platform::android` or the Objective-C
+  runtime), and skeletal (Spine-style) or Live2D-style animation, whose
+  runtime belongs in a crate of its own over the canvas's `Scene`.
 
 - **Exit criteria:** `examples/gamedemo`, a small original game, runs on the
   desktops, the web and the phones: a title menu, a settings screen (volume,

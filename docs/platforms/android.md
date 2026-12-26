@@ -893,6 +893,23 @@ that answer in `test-on-device.sh`, then runs the purchase path against a
 stand-in for the library (`.github/billing/android/test-billing.sh`). See
 [purchases.md](../purchases.md) for the Play Console side and testing.
 
+## Play Games and In-App Review
+
+`platform::game_services` drives Play Games Services v2 and
+`platform::request_review` Google Play's In-App Review the same way: their
+classes from the activity's class loader, called by name, their `Task`s
+heard through an `OnCompleteListener` proxy over the `Invoke` class (the
+handler passes `onComplete` on). Both libraries are AARs with resources of
+their own, so the APK gets them as libraries: cargo-stipple's
+`play-games = true` (with `play-games-app-id`, the
+`com.google.android.gms.games.APP_ID` meta-data) and `play-review = true`
+fetch them with their dependencies; a Gradle build adds the dependencies
+and `-keep` rules. Without In-App Review, `request_review` opens the app's
+Play Store page (`market://details?id=…`, or the web page) and answers
+`StorePage`; without Play Games, `game_services()` is `Unavailable`.
+Build-checked only: neither has run on a device or an emulator. See
+[game-services.md](../game-services.md).
+
 ## Fonts
 
 `Font::system_default()` is Roboto, from `/system/fonts`. Text in another

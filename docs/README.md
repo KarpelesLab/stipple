@@ -108,6 +108,8 @@ How to build, package and run on each platform, and what works there today.
 | Runtime permissions (`platform::permission`) | — | — | camera, microphone ⁷² | ✅ ⁷² | ✅ ⁷² | ✅ ⁷² |
 | Video playback, decoded in hardware or software (`stipple::video`) | VA-API ⁹⁵ | Media Foundation ⁹⁵ | VideoToolbox ⁹⁵ | VideoToolbox ⁹⁵ | MediaCodec ⁹⁵ | `<video>` ⁹⁵ |
 | In-app purchases (`platform::store`) | mock ⁷³ | mock ⁷³ | mock ⁷³ | StoreKit ⁷³ | Play Billing ⁷³ | mock ⁷³ |
+| The store's review prompt (`platform::request_review`) | — | Store page, packaged apps ¹⁰⁸ | StoreKit ¹⁰⁸ | StoreKit ¹⁰⁸ | In-App Review, else the Play Store page ¹⁰⁸ | — |
+| Game sign-in, achievements, leaderboards (`platform::game_services`, `App::on_game_player`) | — | — | Game Center ¹⁰⁸ | Game Center ¹⁰⁸ | Play Games ¹⁰⁸ | — |
 | Calling the platform's own APIs: JNI access, activities started for a result (`platform::android`) | — | — | — | — | ✅ ⁸⁷ | — |
 | App extensions and app groups' shared containers (`platform::shared_dir`) | — | — | `shared_dir` ¹⁰ | ✅ ⁸⁹ | — | — |
 | The app's own platform code and manifest entries (`cargo-stipple`) | — | — | — | — | Java, dex, AARs and jars, resources, manifest fragment ⁹⁰ | — |
@@ -1087,6 +1089,17 @@ Chrome) and Windows (WinRT's session manager); its checks of MPRIS
 keys posted into the app's own queue) and the Android emulator (`dumpsys`,
 `cmd media_session dispatch`) are on trial, not yet seen passing; iOS
 hasn't been run. See [media-session.md](media-session.md).
+¹⁰⁸ The review prompt answers what it asked (`Requested`, `StorePage`,
+`Unavailable`), never whether a card showed: the store decides.
+Game Center through `GKLocalPlayer`'s authenticate handler (GameKit loaded
+on first use), with its sign-in sheet presented over the app; Play Games
+Services v2 and Google Play's In-App Review driven over JNI when the APK has
+their libraries (cargo-stipple's `play-games` and `play-review` fetch them),
+the app's Play Store page otherwise. Build-checked everywhere, with the
+codes and the hook unit-tested; CI asks for a review and waits for Game
+Center's first answer in the iOS simulator, on trial. No real sign-in,
+achievement or review card has been seen. Rewarded ads aren't wrapped. See
+[game-services.md](game-services.md).
 
 Where the clipboard isn't wired up, copy and paste still work inside the app.
 Where file dialogs aren't, `open_file` and friends return `None`, as if cancelled;
@@ -1106,6 +1119,7 @@ they: use `open_file_contents` and `save_file_contents` there.
 - [System media controls and media keys](media-session.md): `platform::MediaSession`, what plays in MPRIS, the System Media Transport Controls, Now Playing, Android's media session (its notification and foreground service) and the browser's, `App::on_media_command`, and the media keys
 - [Network status](network.md): online or offline, Wi-Fi, cellular or a cable, metered and Low Data Mode, and hearing the default network change
 - [In-app purchases](purchases.md): StoreKit and Google Play Billing, products, purchases, restoring, the mock store, and checking purchases on a server
+- [Game services and store reviews](game-services.md): `platform::game_services` for Game Center and Play Games sign-in, achievements and leaderboards, `platform::request_review` for the store's rating prompt, and what's left to other crates (ads, skeletal animation)
 - [Secure storage](secure-storage.md): `platform::secure_store`: secrets in the Keychain, the Android Keystore, Credential Manager and the Secret Service, sharing them with an app extension, and what each platform protects
 - [Drag and drop](drag-and-drop.md): drop targets, their animated drag-over state, in-app drags, and dragging files and text out to other apps
 - [Timers and background work](async.md): `AppHandle`, threads and tokio

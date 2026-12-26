@@ -156,6 +156,15 @@ loop starts. A URL while the app runs starts a second process: there is no
 single-instance forwarding yet. See
 [os-integration.md](../os-integration.md#urls-that-open-the-app).
 
+## Reviews and game services
+
+`platform::request_review` opens the Microsoft Store's review page for a
+packaged (MSIX) app, found by its package family name
+(`GetCurrentPackageFamilyName`, looked up at run time), and answers
+`StorePage`; an unpackaged app has no Store page and answers `Unavailable`.
+There's no game service (`game_services()` is `Unavailable`; Xbox services
+aren't wrapped). See [game-services.md](../game-services.md).
+
 ## File dialogs
 
 `open_file`, `save_file` and `pick_folder` show the shell's own dialog
