@@ -11,8 +11,8 @@
 //! presentation (window create + paint + close), and `wl_seat` input —
 //! **keyboard** (decodes the compositor's `wl_keyboard.keymap`, received as an
 //! fd via `recvmsg`/`SCM_RIGHTS`, by parsing the XKB_V1 text to map keycodes to
-//! keysyms and to find the Alt/Super modifier bits for `wl_keyboard.modifiers`;
-//! falls back to a layout-independent evdev table if none) and **pointer**
+//! keysyms at each level and to find the Alt/Super, Num Lock and level-shift
+//! modifier bits for `wl_keyboard.modifiers`; no libxkbcommon; falls back to a layout-independent evdev table if none) and **pointer**
 //! (motion, buttons and `axis` scrolling via `wl_pointer`, coordinates from
 //! `wl_fixed`). The clipboard goes through `wl_data_device` (`wayland/clipboard.rs`).
 //! GPU renderers hand their frames over as `dma-buf`s through
@@ -459,17 +459,88 @@ const XKB_MOD1: u32 = 1 << 3;
 const XKB_MOD4: u32 = 1 << 6;
 /// Num Lock's usual binding: Mod2.
 pub(super) const XKB_MOD2: u32 = 1 << 4;
+/// AltGr's usual binding (`ISO_Level3_Shift`): Mod5.
+const XKB_MOD5: u32 = 1 << 7;
+
+/// A key's symbols in the keymap's first group, by level, and its type.
+#[derive(Clone, Debug)]
+struct XkbKey {
+    /// The keysym names at levels 1, 2, 3… (`None` for `NoSymbol`); level 1
+    /// is always there.
+    levels: Vec<Option<String>>,
+    /// The type the keymap names for the key (`FOUR_LEVEL_SEMIALPHABETIC`),
+    /// if it does; else xkb's automatic one goes by the symbols.
+    kind: Option<String>,
+}
+
+impl XkbKey {
+    /// The keysym name at level `level` (0 for level 1), if the key has one
+    /// there.
+    fn at(&self, level: usize) -> Option<&str> {
+        self.levels.get(level).and_then(Option::as_deref)
+    }
+
+    /// Whether the key's levels are the keypad's: a navigation keysym and a
+    /// digit (`KP_Home`, `KP_7`), Num Lock choosing between them, as xkb's
+    /// `KEYPAD` types do.
+    fn keypad(&self) -> bool {
+        match &self.kind {
+            Some(kind) => kind.contains("KEYPAD"),
+            None => [0, 1]
+                .iter()
+                .any(|&l| self.at(l).is_some_and(|s| s.starts_with("KP_"))),
+        }
+    }
+
+    /// Whether Caps Lock inverts Shift at levels 1 and 2 (`low`) or at the
+    /// levels above them: by the key's type, as xkb's `ALPHABETIC` types
+    /// (at every level) and `SEMIALPHABETIC` ones (at levels 1 and 2 only)
+    /// have it, or, for a key the keymap gives no type, by the one xkb
+    /// gives it: a lowercase letter and a capital at levels 1 and 2 are
+    /// `ALPHABETIC`, and on a key of four levels, another pair at 3 and 4
+    /// makes it `FOUR_LEVEL_ALPHABETIC`, else `FOUR_LEVEL_SEMIALPHABETIC`.
+    fn caps(&self, low: bool) -> bool {
+        match &self.kind {
+            Some(kind) if kind.contains("SEMIALPHABETIC") => low,
+            Some(kind) => kind.contains("ALPHABETIC"),
+            None => {
+                let cased = |l: usize| {
+                    self.at(l).is_some_and(|s| letter_case(s) == Some(false))
+                        && self.at(l + 1).is_some_and(|s| letter_case(s) == Some(true))
+                };
+                cased(0) && (low || (self.levels.len() <= 4 && cased(2)))
+            }
+        }
+    }
+}
+
+/// Whether keysym name `name` is a letter with a case: `Some(true)` for a
+/// capital, `Some(false)` for a lowercase one.
+fn letter_case(name: &str) -> Option<bool> {
+    let c = crate::platform::compose::keysym_to_char(keysym_value(name)?)?;
+    if c.is_uppercase() {
+        Some(true)
+    } else if c.is_lowercase() {
+        Some(false)
+    } else {
+        None
+    }
+}
 
 /// What we read from the compositor's XKB_V1 keymap.
 #[derive(Debug)]
 struct XkbKeymap {
-    /// xkb keycode (evdev + 8) → keysym names at shift levels 1 and 2.
-    keys: std::collections::HashMap<u32, (String, Option<String>)>,
+    /// xkb keycode (evdev + 8) → the key's symbols by level.
+    keys: std::collections::HashMap<u32, XkbKey>,
     /// The modifier bits that mean Alt and the logo (Super) key.
     alt_mask: u32,
     meta_mask: u32,
     /// The modifier bit Num Lock locks.
     num_mask: u32,
+    /// The modifier bits that select level 3 (AltGr, `ISO_Level3_Shift`)
+    /// and level 5 (`ISO_Level5_Shift`; 0 when the keymap has none).
+    level3_mask: u32,
+    level5_mask: u32,
     /// Whether the keycodes are evdev codes plus 8, as a real keyboard's
     /// are (the keymap names its keys the way xkb's `evdev` keycodes do).
     /// Virtual keyboards such as `wtype`'s number their own keys
@@ -479,30 +550,53 @@ struct XkbKeymap {
 }
 
 impl XkbKeymap {
-    /// The keysym name for `keycode` under the given modifier state: the
-    /// level-2 symbol when Shift (or Caps Lock, for letters) selects it, else
-    /// level 1. On the keypad, whose level 1 is a navigation key (`KP_Home`)
-    /// and level 2 a digit (`KP_7`), Num Lock selects level 2 and Shift with
-    /// it level 1 again, as xkb's `KEYPAD` type does.
+    /// The keysym name for `keycode` under the given modifier state, at the
+    /// level xkb's standard key types pick: AltGr (level 3) and Level 5
+    /// select the key's levels 3 and 4, 5 and 6, or 7 and 8 when it has
+    /// them, and Shift the second of the two. Caps Lock inverts Shift on
+    /// letters as the key's type says (on a `SEMIALPHABETIC` key, as
+    /// German's Q is with its @ at level 3, only at levels 1 and 2). On the
+    /// keypad, whose level 1 is a navigation key (`KP_Home`) and level 2 a
+    /// digit (`KP_7`), Num Lock selects level 2 and Shift with it level 1
+    /// again, as xkb's `KEYPAD` type does. A level the key leaves empty
+    /// gives the first of its pair, else level 1.
     fn sym(&self, keycode: u32, mask: u32) -> Option<&str> {
-        let (base, shifted) = self.keys.get(&keycode)?;
-        if let Some(digit) = shifted
-            .as_deref()
-            .filter(|s| base.starts_with("KP_") && s.starts_with("KP_"))
-        {
-            let num_lock = mask & self.num_mask != 0;
-            let shift = mask & XKB_SHIFT != 0;
-            return Some(if num_lock != shift { digit } else { base });
+        let key = self.keys.get(&keycode)?;
+        let base = key.at(0)?;
+        let keypad = key.keypad();
+        // Named keys (Tab → ISO_Left_Tab, …) stay themselves: Shift is
+        // reported through the modifiers instead.
+        if !keypad && keysym_name_to_key(base).is_some() {
+            return Some(base);
         }
-        let letter = base.chars().count() == 1 && base.chars().all(char::is_alphabetic);
-        let shift = mask & XKB_SHIFT != 0;
-        let caps = mask & XKB_LOCK != 0 && letter;
-        match shifted {
-            // Named keys (Tab → ISO_Left_Tab, …) stay themselves: Shift is
-            // reported through the modifiers instead.
-            Some(s) if shift != caps && keysym_name_to_key(base).is_none() => Some(s),
-            _ => Some(base),
+        let held = |bits: u32| bits != 0 && mask & bits != 0;
+        // Which pair of levels: a level the key's type has no room for
+        // leaves its modifier out, as a two-level key ignores AltGr.
+        let width = key.levels.len();
+        let mut pair = 0;
+        if width > 2 && held(self.level3_mask) {
+            pair += 1;
         }
+        if width > 4 && held(self.level5_mask) {
+            pair += 2;
+        }
+        let mut shift = mask & XKB_SHIFT != 0;
+        if pair == 0 && keypad && mask & self.num_mask != 0 {
+            shift = !shift;
+        }
+        if mask & XKB_LOCK != 0 && key.caps(pair == 0) {
+            shift = !shift;
+        }
+        let first = 2 * pair;
+        let level = first + usize::from(shift);
+        key.at(level).or_else(|| key.at(first)).or(Some(base))
+    }
+
+    /// The keysym name for `keycode` with Shift and the locks applied as
+    /// held but not AltGr or Level 5: the key's identity, as a raw key's
+    /// `logical` and `text_ignoring_modifiers` give it.
+    fn logical_sym(&self, keycode: u32, mask: u32) -> Option<&str> {
+        self.sym(keycode, mask & !(self.level3_mask | self.level5_mask))
     }
 }
 
@@ -547,10 +641,6 @@ fn symbol_list(t: &str) -> Option<Vec<&str>> {
     Some(inner.split(',').map(str::trim).collect())
 }
 
-/// Parse an XKB_V1 keymap. We read keycode definitions `<NAME> = N;`, per-key
-/// symbols (`key <NAME> { [ sym1, sym2 ] };`, or the multi-line form with a
-/// `symbols[Group1]= [ … ]` line), and `modifier_map ModN { … };` to learn
-/// which modifier bits Alt and Super use.
 /// A keysym name as the rest of the backend expects it. Keymaps written by
 /// tools like `wtype` name keysyms by value (`0x61`, `0xff09`, `0x100263a`)
 /// rather than by name; those become the name (`Tab`), the character (`a`) or
@@ -603,23 +693,47 @@ fn keysym_canonical_name(sym: &str) -> String {
     named.to_string()
 }
 
+/// The type a line of a `key` names for the key's first group
+/// (`type= "FOUR_LEVEL"`, `type[Group1]= "…"`), if it names one.
+fn key_type(t: &str) -> Option<&str> {
+    let at = t.find("type")?;
+    let mut rest = t[at + 4..].trim_start();
+    if let Some(sub) = rest.strip_prefix('[') {
+        let (group, after) = sub.split_once(']')?;
+        if !group.trim().eq_ignore_ascii_case("group1") {
+            return None;
+        }
+        rest = after.trim_start();
+    }
+    let rest = rest.strip_prefix('=')?.trim_start().strip_prefix('"')?;
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Parse an XKB_V1 keymap. We read keycode definitions `<NAME> = N;`, per-key
+/// symbols at every level of the first group (`key <NAME> { [ sym1, sym2,
+/// sym3 ] };`, or the multi-line form with a `symbols[Group1]= [ … ]` line)
+/// and the type a key names (`type= "…"`), and `modifier_map ModN { … };` to
+/// learn which modifier bits Alt, Super, Num Lock and the level 3 and level
+/// 5 shifts use.
 fn parse_xkb(text: &str) -> XkbKeymap {
     use std::collections::HashMap;
     let mut codes: HashMap<&str, u32> = HashMap::new();
-    let mut syms: HashMap<&str, (String, Option<String>)> = HashMap::new();
+    let mut syms: HashMap<&str, XkbKey> = HashMap::new();
     // (modifier bit, members: `<KEY>` names or keysym names)
     let mut mod_maps: Vec<(u32, Vec<&str>)> = Vec::new();
-    // A multi-line `key <NAME> {` block whose symbols are still to come.
-    let mut open_key: Option<&str> = None;
-    let mut record = |name, list: Vec<&str>| {
-        let level = |i: usize| {
-            list.get(i)
-                .copied()
-                .filter(|s| !s.is_empty() && *s != "NoSymbol")
-                .map(keysym_canonical_name)
-        };
-        if let Some(base) = level(0) {
-            syms.insert(name, (base, level(1)));
+    // A multi-line `key <NAME> {` block whose symbols are still to come, and
+    // the type it named before them.
+    let mut open_key: Option<(&str, Option<&str>)> = None;
+    let mut record = |name, list: Vec<&str>, kind: Option<&str>| {
+        let levels: Vec<Option<String>> = list
+            .iter()
+            .take(8)
+            .map(|s| Some(*s).filter(|s| !s.is_empty() && *s != "NoSymbol"))
+            .map(|s| s.map(keysym_canonical_name))
+            .collect();
+        if levels.first().is_some_and(Option::is_some) {
+            let kind = kind.map(str::to_string);
+            syms.insert(name, XkbKey { levels, kind });
         }
     };
     for line in text.lines() {
@@ -634,20 +748,22 @@ fn parse_xkb(text: &str) -> XkbKeymap {
             if let Some(end) = rest.find('>') {
                 let name = &rest[..end];
                 match symbol_list(t) {
-                    Some(list) => record(name, list),
-                    None if !t.ends_with("};") => open_key = Some(name),
+                    Some(list) => record(name, list, key_type(t)),
+                    None if !t.ends_with("};") => open_key = Some((name, key_type(t))),
                     None => {}
                 }
             }
-        } else if let Some(name) = open_key {
+        } else if let Some((name, kind)) = open_key {
             if t.starts_with('}') {
                 open_key = None;
             } else if (t.starts_with("symbols[") || t.starts_with('['))
                 && let Some(list) = symbol_list(t)
             {
                 // Only the first group's symbols.
-                record(name, list);
+                record(name, list, kind);
                 open_key = None;
+            } else if let Some(named) = key_type(t) {
+                open_key = Some((name, Some(named)));
             }
         } else if let Some(rest) = t.strip_prefix("modifier_map ") {
             // modifier_map Mod1 { <LALT>, <META> };
@@ -675,12 +791,14 @@ fn parse_xkb(text: &str) -> XkbKeymap {
             }
         }
     }
-    // Which modifier bits hold Alt/Meta and Super keys.
+    // Which modifier bits hold Alt/Meta, Super, Num Lock and the level
+    // shifts.
     let (mut alt_mask, mut meta_mask, mut num_mask) = (0, 0, 0);
+    let (mut level3_mask, mut level5_mask) = (0, 0);
     for (bit, members) in &mod_maps {
         for member in members {
             let sym = match member.strip_prefix('<').and_then(|m| m.strip_suffix('>')) {
-                Some(key) => syms.get(key).map_or("", |(base, _)| base.as_str()),
+                Some(key) => syms.get(key).and_then(|k| k.at(0)).unwrap_or(""),
                 None => member,
             };
             if sym.starts_with("Alt_") || sym.starts_with("Meta_") {
@@ -689,6 +807,10 @@ fn parse_xkb(text: &str) -> XkbKeymap {
                 meta_mask |= bit;
             } else if sym == "Num_Lock" {
                 num_mask |= bit;
+            } else if sym.starts_with("ISO_Level3_") {
+                level3_mask |= bit;
+            } else if sym.starts_with("ISO_Level5_") {
+                level5_mask |= bit;
             }
         }
     }
@@ -711,6 +833,12 @@ fn parse_xkb(text: &str) -> XkbKeymap {
         alt_mask: if alt_mask == 0 { XKB_MOD1 } else { alt_mask },
         meta_mask: if meta_mask == 0 { XKB_MOD4 } else { meta_mask },
         num_mask: if num_mask == 0 { XKB_MOD2 } else { num_mask },
+        level3_mask: if level3_mask == 0 {
+            XKB_MOD5
+        } else {
+            level3_mask
+        },
+        level5_mask,
         evdev_keycodes,
     }
 }
@@ -3467,5 +3595,147 @@ xkb_symbols \"x\" {
             })
         ));
         assert_eq!(evdev_keypad_event(30, true, none, false), None);
+    }
+
+    /// Part of a German keymap as xkbcommon serializes it: four levels on
+    /// the letters and digits with no type named (xkb gives Q, with its @
+    /// and Ω, `FOUR_LEVEL_SEMIALPHABETIC`, and A, with its æ and Æ,
+    /// `FOUR_LEVEL_ALPHABETIC`), AltGr (`ISO_Level3_Shift`) on Mod5, and a
+    /// key of eight levels with Level 5 on Mod3.
+    pub(super) const GERMAN_KEYMAP: &str = "\
+xkb_keymap {
+xkb_keycodes \"evdev+aliases(qwertz)\" {
+\tminimum = 8;
+\tmaximum = 255;
+\t<ESC>                = 9;
+\t<AE01>               = 10;
+\t<AE11>               = 20;
+\t<TAB>                = 23;
+\t<AD01>               = 24;
+\t<AD03>               = 26;
+\t<AD06>               = 29;
+\t<AC01>               = 38;
+\t<AC02>               = 39;
+\t<AC03>               = 40;
+\t<SPCE>               = 65;
+\t<RALT>               = 108;
+\t<LVL3>               = 92;
+\t<LVL5>               = 203;
+\t<MDSW>               = 204;
+};
+xkb_types \"complete\" {
+\tvirtual_modifiers NumLock,Alt,LevelThree,LevelFive,Meta,Super;
+\ttype \"FOUR_LEVEL_SEMIALPHABETIC\" {
+\t\tmodifiers= Shift+Lock+LevelThree;
+\t\tmap[Shift]= 2;
+\t\tmap[Lock]= 2;
+\t\tmap[LevelThree]= 3;
+\t\tlevel_name[1]= \"Base\";
+\t};
+};
+xkb_symbols \"pc+de+inet(evdev)\" {
+\tname[Group1]=\"German\";
+\tkey <ESC>                {\t[          Escape ] };
+\tkey <AE01>               {\t[               1,          exclam,     onesuperior,      exclamdown ] };
+\tkey <AE11>               {\t[          ssharp,        question,       backslash,    questiondown ] };
+\tkey <TAB>                {
+\t\ttype= \"TWO_LEVEL\",
+\t\tsymbols[Group1]= [             Tab,    ISO_Left_Tab ]
+\t};
+\tkey <AD01>               {\t[               q,               Q,              at,     Greek_OMEGA ] };
+\tkey <AD03>               {\t[               e,               E,        EuroSign,        EuroSign ] };
+\tkey <AD06>               {
+\t\ttype= \"FOUR_LEVEL_ALPHABETIC\",
+\t\tsymbols[Group1]= [               z,               Z,       leftarrow,             yen ]
+\t};
+\tkey <AC01>               {\t[               a,               A,              ae,              AE ] };
+\tkey <AC02>               {
+\t\ttype= \"TWO_LEVEL\",
+\t\tsymbols[Group1]= [               s,               S ]
+\t};
+\tkey <AC03>               {
+\t\ttype[Group1]= \"EIGHT_LEVEL\",
+\t\tsymbols[Group1]= [ d, D, U010F, U1E0C, eth, ETH, dstroke, NoSymbol ]
+\t};
+\tkey <SPCE>               {\t[           space,           space,           space,    nobreakspace ] };
+\tkey <RALT>               {
+\t\ttype= \"ONE_LEVEL\",
+\t\tsymbols[Group1]= [ ISO_Level3_Shift ]
+\t};
+\tkey <LVL3>               {
+\t\ttype= \"ONE_LEVEL\",
+\t\tsymbols[Group1]= [ ISO_Level3_Shift ]
+\t};
+\tkey <LVL5>               {
+\t\ttype= \"ONE_LEVEL\",
+\t\tsymbols[Group1]= [ ISO_Level5_Shift ]
+\t};
+\tkey <MDSW>               {
+\t\ttype= \"ONE_LEVEL\",
+\t\tsymbols[Group1]= [     Mode_switch ]
+\t};
+\tmodifier_map Mod3 { <LVL5> };
+\tmodifier_map Mod5 { <LVL3>, <MDSW> };
+};
+};";
+
+    /// AltGr's levels: in a German keymap AltGr+Q is @ and AltGr+E €,
+    /// Shift with AltGr the fourth level; Caps Lock leaves Q's @ alone (its
+    /// type is semi-alphabetic) and turns A's æ into Æ (alphabetic), and a
+    /// key's named type wins over its symbols (S is `TWO_LEVEL`: no Caps
+    /// Lock). A key of two levels, or a named key, ignores AltGr; Level 5
+    /// picks levels 5 to 8 of a key that has them and nothing on one that
+    /// hasn't. The key's identity is its level without AltGr.
+    #[test]
+    fn altgr_and_level_five_pick_their_levels() {
+        let map = parse_xkb(GERMAN_KEYMAP);
+        let alt_gr = 1 << 7;
+        let level5 = 1 << 5;
+        assert_eq!((map.level3_mask, map.level5_mask), (alt_gr, level5));
+        assert_eq!(map.sym(24, 0), Some("q"));
+        assert_eq!(map.sym(24, XKB_SHIFT), Some("Q"));
+        assert_eq!(map.sym(24, alt_gr), Some("at"));
+        assert_eq!(map.sym(24, alt_gr | XKB_SHIFT), Some("Greek_OMEGA"));
+        assert_eq!(map.sym(24, XKB_LOCK), Some("Q"));
+        assert_eq!(map.sym(24, alt_gr | XKB_LOCK), Some("at"), "semi");
+        assert_eq!(map.sym(26, alt_gr), Some("EuroSign"));
+        assert_eq!(map.sym(38, alt_gr), Some("ae"));
+        assert_eq!(map.sym(38, alt_gr | XKB_LOCK), Some("AE"), "alphabetic");
+        assert_eq!(map.sym(29, alt_gr | XKB_LOCK), Some("yen"), "named type");
+        assert_eq!(map.sym(39, XKB_LOCK), Some("s"), "TWO_LEVEL");
+        assert_eq!(map.sym(39, alt_gr), Some("s"));
+        assert_eq!(map.sym(10, alt_gr), Some("onesuperior"));
+        assert_eq!(map.sym(10, XKB_LOCK), Some("1"));
+        assert_eq!(map.sym(20, XKB_LOCK), Some("ssharp"));
+        assert_eq!(map.sym(20, alt_gr), Some("backslash"));
+        assert_eq!(map.sym(65, alt_gr | XKB_SHIFT), Some("nobreakspace"));
+        assert_eq!(map.sym(23, alt_gr | XKB_SHIFT), Some("Tab"));
+        assert_eq!(map.sym(9, alt_gr), Some("Escape"));
+        // Level 5 (and with AltGr, level 7); an empty level 8 gives level 7.
+        assert_eq!(map.sym(40, level5), Some("eth"));
+        assert_eq!(map.sym(40, level5 | XKB_SHIFT), Some("ETH"));
+        assert_eq!(map.sym(40, level5 | alt_gr), Some("dstroke"));
+        assert_eq!(map.sym(40, level5 | alt_gr | XKB_SHIFT), Some("dstroke"));
+        assert_eq!(map.sym(40, alt_gr | XKB_SHIFT), Some("U1E0C"));
+        assert_eq!(map.sym(24, level5), Some("q"), "four levels");
+        assert_eq!(map.sym(24, level5 | alt_gr), Some("at"));
+        // The key without AltGr.
+        assert_eq!(map.logical_sym(24, alt_gr | XKB_SHIFT), Some("Q"));
+        assert_eq!(map.logical_sym(40, level5 | alt_gr), Some("d"));
+        // AltGr isn't Alt: what it gives types.
+        assert_eq!(wl_modifiers(alt_gr, Some(&map)), Modifiers::default());
+        let typed =
+            |mask| keysym_name_to_event(map.sym(24, mask)?, true, wl_modifiers(mask, Some(&map)));
+        assert_eq!(typed(alt_gr), Some(Event::Text("@".into())));
+        assert_eq!(
+            keysym_name_to_event("EuroSign", true, Modifiers::default()),
+            Some(Event::Text("\u{20ac}".into()))
+        );
+        // A keymap with no level 3 shift in its modifier map: AltGr is
+        // taken to be Mod5, and there is no Level 5.
+        let plain = parse_xkb(&GERMAN_KEYMAP.replace("modifier_map", "# modifier_map"));
+        assert_eq!((plain.level3_mask, plain.level5_mask), (alt_gr, 0));
+        assert_eq!(plain.sym(24, alt_gr), Some("at"));
+        assert_eq!(plain.sym(40, level5), Some("d"));
     }
 }

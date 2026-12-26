@@ -60,8 +60,13 @@ impl Keys {
         let pressed = stroke != Stroke::Release;
         let repeat = stroke == Stroke::Repeat;
         let modifiers = wl_modifiers(mods, keymap);
+        // What the key types, at the level AltGr picks too, and the key
+        // itself, at the level Shift and the locks pick.
         let sym = keymap.and_then(|m| m.sym(key + 8, mods));
         let ks = sym.and_then(keysym_value);
+        let unshifted = keymap
+            .and_then(|m| m.logical_sym(key + 8, mods))
+            .and_then(keysym_value);
         let state = if pressed {
             ButtonState::Pressed
         } else {
@@ -73,7 +78,7 @@ impl Keys {
             Some(m) if !m.evdev_keycodes => PhysicalKey::UNIDENTIFIED,
             _ => PhysicalKey::from_evdev(key),
         };
-        let logical = match ks {
+        let logical = match unshifted {
             Some(ks) => keysym_logical(ks),
             // No keymap: the layout-independent table's idea of the key.
             None => match no_keymap_event(key, true, mods) {
@@ -105,15 +110,13 @@ impl Keys {
         raw.repeat = repeat;
         raw.scancode = key + 8;
         if pressed {
-            raw.text = match ks {
-                Some(ks) => keysym_text(ks),
-                None => match logical {
-                    KeyCode::Char(c) => Some(c.to_string()),
-                    KeyCode::Space => Some(" ".into()),
-                    _ => None,
-                },
+            let no_keymap = match logical {
+                KeyCode::Char(c) => Some(c.to_string()),
+                KeyCode::Space => Some(" ".into()),
+                _ => None,
             };
-            raw.text_ignoring_modifiers = raw.text.clone();
+            raw.text = ks.map_or_else(|| no_keymap.clone(), keysym_text);
+            raw.text_ignoring_modifiers = unshifted.map_or(no_keymap, keysym_text);
         }
         let (used, flow) = crate::platform::key::deliver_raw(raw, &mut *handler);
         if used || flow == ControlFlow::Exit {
@@ -306,5 +309,48 @@ key <K4> {[0x62]};
         // wtype's key 1 isn't Escape, and its key 4 isn't the 3 key.
         assert!(raw.iter().all(|k| k.physical == PhysicalKey::UNIDENTIFIED));
         assert_eq!(raw[0].scancode, 9);
+    }
+
+    /// AltGr+Q and AltGr+E in a German keymap: the raw key is Q or E (its
+    /// level without AltGr, as `text_ignoring_modifiers` is), its text @ or
+    /// €, which the field then gets; Shift+AltGr+Q gives Ω.
+    #[test]
+    fn altgr_types_the_third_level() {
+        let map = super::super::parse_xkb(super::super::tests::GERMAN_KEYMAP);
+        let alt_gr = 1 << 7;
+        let shift = super::super::XKB_SHIFT;
+        let mut keys = Keys::default();
+        let t0 = Instant::now();
+        let mut press = |key: u32, mods: u32| {
+            let mut out = Vec::new();
+            keys.key(Some(&map), mods, (key, Stroke::Press), t0, &mut |e| {
+                out.push(e);
+                ControlFlow::Wait
+            });
+            keys.key(Some(&map), mods, (key, Stroke::Release), t0, &mut |_| {
+                ControlFlow::Wait
+            });
+            out
+        };
+        // KEY_Q (16), KEY_E (18).
+        for (key, mods, logical, text) in [
+            (16, alt_gr, 'q', "@"),
+            (18, alt_gr, 'e', "\u{20ac}"),
+            (16, alt_gr | shift, 'Q', "\u{3a9}"),
+            (16, 0, 'q', "q"),
+        ] {
+            let out = press(key, mods);
+            let Some(Event::RawKey(raw)) = out.first() else {
+                panic!("raw first: {out:?}")
+            };
+            assert_eq!(raw.logical, KeyCode::Char(logical), "{text}");
+            assert_eq!(raw.text.as_deref(), Some(text));
+            assert_eq!(
+                raw.text_ignoring_modifiers.as_deref(),
+                Some(logical.to_string().as_str())
+            );
+            assert!(!raw.modifiers.alt, "AltGr isn't Alt");
+            assert_eq!(out.get(1), Some(&Event::Text(text.into())));
+        }
     }
 }
