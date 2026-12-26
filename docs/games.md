@@ -815,7 +815,9 @@ amber, square corners).
 **The focus ring.** `Theme::focus` is a `FocusLook`, for any theme: the
 ring's `width`, its `offset` from a button, and a `glow` fading out around
 it. `FocusLook::STANDARD` is the usual 2 px ring; `FocusLook::BOLD` (3 px,
-3 px off, an 8 px glow) is a game's. The ring follows rounded corners.
+3 px off, an 8 px glow) is a game's. The ring follows rounded corners, and
+is drawn inside its element's edge where a clip around the element (or the
+window's edge) would cut it standing off it.
 
 ### Menus for the keyboard and the gamepad
 

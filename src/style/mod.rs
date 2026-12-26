@@ -273,6 +273,11 @@ pub struct Theme {
 /// [`FocusLook::STANDARD`], is a 2 px ring standing 2 px off a button; a game
 /// menu read from a couch wants something bolder, like
 /// [`FocusLook::BOLD`].
+///
+/// Where a clip around the focused element (a scroll container it is flush
+/// with, a swipe row, the window's edge) would cut a ring standing there,
+/// the ring is drawn inside the element's edge instead, following its
+/// corners, so it always shows.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct FocusLook {

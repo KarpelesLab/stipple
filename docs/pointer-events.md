@@ -278,10 +278,19 @@ and press highlight, the focus ring and caret, a drop target's highlight, the
 composition underline — is drawn where the element is: through its
 transforms and opacity, and inside the clips of the elements around it, as
 the element itself is. A row scrolled partly out of its list is lit only where
-it shows, never over the header above the list. A focus ring that stands off
-an element flush with a clipping container (a scroll list's edge, a
-`swipe_row`) is cut there too, and a container with a `radius` cuts them to
-its rounded corners, as it cuts its children.
+it shows, never over the header above the list, and a container with a
+`radius` cuts them to its rounded corners, as it cuts its children.
+
+The focus ring is the exception, since a keyboard user must always see where
+focus is. It stands a little off its element's edge, and where a clip around
+the element would cut it there (the element is flush with a scroll list's
+edge, a tab strip's, a split pane's or a table body's, it is a `swipe_row`'s
+content, or it touches the window's edge), the whole ring is drawn inside
+the element's box instead, its outer edge on the element's and its corners
+following the element's `radius`, as a browser draws an outline with a
+negative `outline-offset`. On an element filled with the ring's own color (a
+primary button) a line in black or white, whichever stands out on the ring,
+runs just inside it there. A free-standing element's ring is unchanged.
 
 ## Buttons per platform
 

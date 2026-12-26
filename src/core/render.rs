@@ -1299,17 +1299,33 @@ pub(crate) fn paint_focus_look(
         return;
     };
     let node = at.node();
+    // The ring stands outside the node where all of it shows; inside where
+    // a clip around the node (or the window's edge) would cut it.
+    let size = scene.logical_size();
+    let window = Rect::from_xywh(0.0, 0.0, size.width, size.height);
+    let whole = |shape: Rect, radius: f64| at.shows_whole(window, shape, radius);
     at.over(scene, |scene| {
-        paint_focus_node(node, scene, font, (ring, look, visible), caret, selection);
+        paint_focus_node(
+            node,
+            scene,
+            font,
+            (ring, look, visible),
+            &whole,
+            caret,
+            selection,
+        );
     });
 }
 
-/// [`paint_focus`] for the focused `node`, in its layout coordinates.
+/// [`paint_focus`] for the focused `node`, in its layout coordinates;
+/// `whole` says whether a ring (its outer edge's box and corner radius)
+/// would show whole there.
 fn paint_focus_node(
     node: &LayoutNode,
     scene: &mut Scene,
     font: Option<&Font>,
     (ring, look, visible): (Color, &crate::style::FocusLook, bool),
+    whole: &dyn Fn(Rect, f64) -> bool,
     caret: Color,
     selection: Color,
 ) {
@@ -1337,26 +1353,35 @@ fn paint_focus_node(
         // A button's ring stands off it, following its corners, so it
         // shows on a button filled with the ring's color too.
         let tap = crate::core::tab_focus::is_tap_focus(node);
-        let (r, out) = if tap {
-            (node.decoration.radius, look.offset)
-        } else {
-            (node.decoration.radius, 0.0)
-        };
+        let r = node.decoration.radius;
+        let out = if tap { look.offset } else { 0.0 };
+        let w = look.width;
         let b = node.bounds;
         let grown = |by: f64| {
             Rect::from_xywh(
                 b.min_x() - by,
                 b.min_y() - by,
-                b.width() + 2.0 * by,
-                b.height() + 2.0 * by,
+                (b.width() + 2.0 * by).max(0.0),
+                (b.height() + 2.0 * by).max(0.0),
             )
         };
-        let corner = |by: f64| if r > 0.0 { r + by } else { 0.0 };
+        let corner = |by: f64| if r > 0.0 { (r + by).max(0.0) } else { 0.0 };
+        // Where its stroke runs, off the edge (`out`), or, where a clip
+        // around the node would cut it there (a scroll container or a
+        // swipe row it is flush with, the window's edge), inside the box,
+        // its outer edge on the node's (as CSS's negative
+        // `outline-offset`), so a keyboard user always sees it.
+        let inset = !whole(grown(out + w / 2.0), corner(out + w / 2.0));
+        let at = if inset {
+            -(w / 2.0).min(b.width().min(b.height()) / 2.0)
+        } else {
+            out
+        };
         // The glow: rings fading out beyond the ring, drawn first.
         if look.glow > 0.0 {
             let steps = (look.glow / 2.0).ceil().max(1.0) as usize;
             for i in (0..steps).rev() {
-                let by = out + look.width / 2.0 + 1.0 + 2.0 * i as f64;
+                let by = at + w / 2.0 + 1.0 + 2.0 * i as f64;
                 let fade = 1.0 - i as f64 / steps as f64;
                 let a = (f64::from(ring.a) * 0.3 * fade * fade).round() as u8;
                 let color = Color { a, ..ring };
@@ -1364,9 +1389,24 @@ fn paint_focus_node(
             }
         }
         if tap || r > 0.0 {
-            scene.stroke_round_rect(grown(out), corner(out), ring, look.width);
+            scene.stroke_round_rect(grown(at), corner(at), ring, w);
         } else {
-            scene.stroke_rect(b, ring, look.width);
+            scene.stroke_rect(grown(at), ring, w);
+        }
+        // Inside a node filled with the ring's own color (a primary
+        // button), a line of the color that stands out on it, just inside
+        // the ring: the ring itself wouldn't show there.
+        let near = |a: u8, b: u8| a.abs_diff(b) < 48;
+        let same_fill = node.decoration.fill.is_some_and(|f| {
+            f.a > 128 && near(f.r, ring.r) && near(f.g, ring.g) && near(f.b, ring.b)
+        });
+        if inset && same_fill {
+            let by = at - w;
+            if tap || r > 0.0 {
+                scene.stroke_round_rect(grown(by), corner(by), ring.on_color(), w);
+            } else {
+                scene.stroke_rect(grown(by), ring.on_color(), w);
+            }
         }
     }
     if !entry {

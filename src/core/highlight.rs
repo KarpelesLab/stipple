@@ -10,13 +10,15 @@
 //! pass of its own after the tree (the focus ring and caret, a drop target's
 //! highlight, the composition underline), is drawn [`Drawn::over`] the
 //! element: where and as the element itself is drawn, cut by the clips
-//! around it.
+//! around it. The focus ring, which stands outside its element, goes inside
+//! the element's box where those clips (or the window's edge) would cut it
+//! ([`Drawn::shows_whole`]): a keyboard user always sees where focus is.
 
 use std::time::Duration;
 
 use crate::anim::{Easing, Tween};
 use crate::core::runtime::{ActionId, LayoutNode};
-use crate::geometry::Affine;
+use crate::geometry::{Affine, Point, Rect};
 use crate::render::Scene;
 
 /// How long the hover highlight takes to fade in or out.
@@ -244,6 +246,93 @@ impl<'a> Drawn<'a> {
             }
         }
     }
+
+    /// Whether `shape`, a box with its corners rounded by `radius` in the
+    /// element's layout coordinates, shows whole when drawn
+    /// [`over`](Self::over) the element: no clip around the element cuts
+    /// it (a scroll container it is flush with, a rounded card's corner),
+    /// nor the edge of the scene, `scene` (in the tree's coordinates: the
+    /// window). Half a pixel over is still whole.
+    ///
+    /// The focus ring asks it, to be drawn inside its element's box where
+    /// it would be cut standing outside it.
+    pub(crate) fn shows_whole(&self, scene: Rect, shape: Rect, radius: f64) -> bool {
+        let (node, around) = self.path.split_last().expect("a path to the node");
+        // Points around the shape's outline, carried out through each
+        // layer to the coordinates of each clip on the way (all convex, so
+        // the outline inside is the shape inside).
+        let mut points = outline(shape, radius);
+        let out_of = |points: &mut Vec<Point>, n: &LayoutNode| {
+            if let Some(a) = n.affine() {
+                for p in points.iter_mut() {
+                    *p = a.apply(*p);
+                }
+            }
+        };
+        out_of(&mut points, node);
+        for n in around.iter().rev() {
+            if n.clip
+                && !points
+                    .iter()
+                    .all(|&p| inside(n.bounds, n.decoration.radius, p))
+            {
+                return false;
+            }
+            out_of(&mut points, n);
+        }
+        points.iter().all(|&p| inside(scene, 0.0, p))
+    }
+}
+
+/// How far past a clip a shape may reach and still count as whole: what
+/// anti-aliasing blurs anyway.
+const SLACK: f64 = 0.5;
+
+/// Points along the outline of `rect` with its corners rounded by `radius`
+/// (as [`Scene::push_round_clip`] clamps it): its corners, or points along
+/// each corner's arc.
+fn outline(rect: Rect, radius: f64) -> Vec<Point> {
+    let r = radius.max(0.0).min(rect.width().min(rect.height()) / 2.0);
+    let corners = [
+        (rect.min_x(), rect.min_y(), -1.0, -1.0),
+        (rect.max_x(), rect.min_y(), 1.0, -1.0),
+        (rect.max_x(), rect.max_y(), 1.0, 1.0),
+        (rect.min_x(), rect.max_y(), -1.0, 1.0),
+    ];
+    if r <= 0.0 {
+        return corners
+            .iter()
+            .map(|&(x, y, _, _)| Point::new(x, y))
+            .collect();
+    }
+    const STEPS: usize = 6;
+    let mut out = Vec::with_capacity(4 * (STEPS + 1));
+    for (x, y, sx, sy) in corners {
+        // The arc's center, `r` in from the corner both ways.
+        let (cx, cy) = (x - sx * r, y - sy * r);
+        for i in 0..=STEPS {
+            let a = std::f64::consts::FRAC_PI_2 * i as f64 / STEPS as f64;
+            out.push(Point::new(cx + sx * r * a.cos(), cy + sy * r * a.sin()));
+        }
+    }
+    out
+}
+
+/// Whether `p` is inside `rect` with its corners rounded by `radius` (as
+/// [`Scene::push_round_clip`] clamps it), give or take [`SLACK`].
+fn inside(rect: Rect, radius: f64, p: Point) -> bool {
+    let in_box = p.x >= rect.min_x() - SLACK
+        && p.x <= rect.max_x() + SLACK
+        && p.y >= rect.min_y() - SLACK
+        && p.y <= rect.max_y() + SLACK;
+    let r = radius.max(0.0).min(rect.width().min(rect.height()) / 2.0);
+    if !in_box || r <= 0.0 {
+        return in_box;
+    }
+    // In a corner's square, within its arc.
+    let cx = p.x.clamp(rect.min_x() + r, rect.max_x() - r);
+    let cy = p.y.clamp(rect.min_y() + r, rect.max_y() - r);
+    (p.x - cx).hypot(p.y - cy) <= r + SLACK
 }
 
 /// Open the layer `node` is painted in, if it has one (a transform, or a
@@ -405,5 +494,56 @@ mod tests {
         assert_eq!(out.pixel(98, 98), Some([0, 0, 0, 255]), "past the corner");
         assert_eq!(out.pixel(50, 1), Some([255, 255, 255, 255]), "the top edge");
         assert_eq!(out.pixel(50, 50), Some([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn a_shape_shows_whole_unless_a_clip_around_it_or_the_window_cuts_it() {
+        use crate::geometry::Transform;
+        let window = Rect::from_xywh(0.0, 0.0, 200.0, 200.0);
+        // A 100×100 list at (50, 50) rounded by 10, clipping a 100×40 row
+        // flush with its top: the row is at (50, 50).
+        let mut row = LayoutNode::container(Rect::from_xywh(50.0, 50.0, 100.0, 40.0), vec![]);
+        row.action = Some(ActionId(1));
+        let mut list = LayoutNode::container(Rect::from_xywh(50.0, 50.0, 100.0, 100.0), vec![row]);
+        list.clip = true;
+        let tree = LayoutNode::container(window, vec![list]);
+        let at = Drawn::find(&tree, &|n| n.action == Some(ActionId(1))).expect("the row");
+        let b = at.node().bounds;
+        let grown = |by: f64| {
+            Rect::from_xywh(
+                b.min_x() - by,
+                b.min_y() - by,
+                b.width() + 2.0 * by,
+                b.height() + 2.0 * by,
+            )
+        };
+        assert!(at.shows_whole(window, grown(-3.0), 7.0), "inside it");
+        // A ring standing 3 px off it is cut by the list's edges.
+        assert!(!at.shows_whole(window, grown(3.0), 0.0));
+        // Its square top corners are cut by the list's rounded ones, but
+        // a box rounded as the list is shows.
+        assert!(!at.shows_whole(window, grown(0.0), 0.0));
+        assert!(at.shows_whole(window, grown(0.0), 10.0));
+        // Under half a pixel over is still whole.
+        assert!(at.shows_whole(window, grown(0.4), 10.4));
+
+        // Unclipped, only the window's edge counts.
+        let mut free = tree.clone();
+        free.children[0].clip = false;
+        let at = Drawn::find(&free, &|n| n.action == Some(ActionId(1))).expect("the row");
+        assert!(at.shows_whole(window, grown(3.0), 0.0));
+        assert!(!at.shows_whole(Rect::from_xywh(0.0, 0.0, 151.0, 200.0), grown(3.0), 0.0));
+
+        // Through a transform: the row moved 20 px down within the list,
+        // its top edge clear of the list's now.
+        let mut moved = tree.clone();
+        moved.children[0].children[0].transform = Some(Transform::IDENTITY.translate(0.0, 20.0));
+        let at = Drawn::find(&moved, &|n| n.action == Some(ActionId(1))).expect("the row");
+        let top = Rect::from_xywh(b.min_x() + 3.0, b.min_y() - 3.0, b.width() - 6.0, 10.0);
+        assert!(at.shows_whole(window, top, 0.0), "moved clear of the top");
+        assert!(
+            !at.shows_whole(window, grown(3.0), 0.0),
+            "the sides still cut"
+        );
     }
 }

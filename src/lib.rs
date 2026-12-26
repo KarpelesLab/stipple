@@ -83,6 +83,8 @@ mod flow_tests;
 #[cfg(test)]
 mod focus_identity_tests;
 #[cfg(test)]
+mod focus_ring_clip_tests;
+#[cfg(test)]
 mod focus_tests;
 #[cfg(test)]
 mod focus_visible_tests;

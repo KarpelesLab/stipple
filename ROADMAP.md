@@ -119,7 +119,10 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   `Leave`) is taken again where the pointer is, and the highlight, focus
   ring, press tint and drop-target highlight are cut by the clips around
   their element (#123; `src/hover_scroll_tests.rs` checks the pixels
-  off-screen).
+  off-screen). A focus ring such a clip (or the window's edge) would cut is
+  drawn inside its element's box instead, following its corners, so it
+  always shows (`src/focus_ring_clip_tests.rs`: flush with a scroll
+  container, in a `swipe_row`, filled with the ring's color, and free).
 - ✅ **GPU present path (Phase 6 seam)**: `stipple::gpu` routes the software
   `Pixmap` through raw EGL + OpenGL ES 2 (texture upload → fullscreen-quad
   shader → offscreen FBO → readback). **CI-verified** on Mesa software GL

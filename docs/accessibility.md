@@ -628,7 +628,11 @@ a list's rows are part of a list that takes focus as a whole).
   control focus lands on is pressed too, and Tab stops at one control of the
   group only: the checked one, else the first.
 - The focus ring goes round it, a little outside its edge (so it shows on a
-  button filled with the ring's color).
+  button filled with the ring's color). Where a clip around the button
+  would cut a ring standing there (a button flush with a scroll list's edge,
+  a `swipe_row`'s content, the window's edge), the ring is drawn inside its
+  edge instead, so it always shows (see
+  [pointer events](pointer-events.md)).
 - The accessibility tree says it is focused, so each platform announces the
   move as it does for a field: UIA's focus-changed event (Windows),
   `AXFocusedUIElementChanged` (macOS), `object:state-changed:focused` and
