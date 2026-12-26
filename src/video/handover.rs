@@ -1,12 +1,15 @@
 //! A platform decoder that refuses the stream after it started, handed
 //! over to the software one. [`Handover`] wraps the platform's decoder
 //! where this build has a software decoder for the codec: it keeps the
-//! packets since the last sync sample, and when the platform's decoder
-//! fails on a packet, at the end or at a seek, it opens the software
-//! decoder, feeds it those packets again and goes on with it. Frames the
-//! platform's decoder gave already aren't given twice; frames it held
-//! (decoded, not given) come from the software decoder instead, and those
-//! it held from before the sync sample are lost.
+//! packets of the last two groups of pictures (from the sync sample before
+//! the last one), and when the platform's decoder fails on a packet, at
+//! the end or at a seek, it opens the software decoder, feeds it those
+//! packets again and goes on with it. It feeds them from the last sync
+//! sample, or from the one before where the platform's decoder hasn't
+//! given a frame of the last group yet: it may still have held the end of
+//! the group before (the reference frame a B-frame decoder gives once the
+//! next one comes), which would be lost. Frames the platform's decoder
+//! gave already aren't given twice.
 //!
 //! The player then says `"software"` ([`Video::decoder`](super::Video::decoder))
 //! from the next frame shown, and the reason is written to stderr, as a
@@ -16,10 +19,10 @@ use super::VideoError;
 use super::player::{Coded, Decoded, FrameDecoder};
 use std::time::Duration;
 
-/// The packets kept since the last sync sample, at most: past this (a
-/// stream that marks no sync sample, a very long group of pictures) they
-/// are let go of until the next one, and a failure meanwhile fails the
-/// video.
+/// The packets kept, at most: past this (a stream that marks no sync
+/// sample, very long groups of pictures) the older group is let go of,
+/// then the last one too until the next sync sample, and a failure
+/// meanwhile fails the video.
 const KEEP: usize = 64 << 20;
 
 /// Packets in a row a platform decoder couldn't decode (skipped, as
@@ -50,14 +53,19 @@ pub(super) struct Handover {
     decoder: Box<dyn FrameDecoder>,
     /// Until the stream is handed over: what opens the software decoder.
     software: Option<Software>,
-    /// The packets fed since the last sync sample (or the start, or the
-    /// last seek), and their size.
+    /// The packets fed since the sync sample before the last one (or the
+    /// start, or the last seek), where the last one is among them, and
+    /// their size.
     kept: Vec<Kept>,
+    last_key: usize,
     bytes: usize,
-    /// More than [`KEEP`] since then: nothing to hand over until the next.
+    /// More than [`KEEP`] in the last group: nothing to hand over until
+    /// the next.
     overflow: bool,
-    /// The times of the frames given since the last sync sample was fed.
+    /// The times of the frames given since the first packet kept was fed,
+    /// and where those given since the last sync sample was fed start.
     given: Vec<Duration>,
+    given_since_key: usize,
     /// Once handed over: the times of frames given already, which the
     /// software decoder gives again.
     repeated: Vec<Duration>,
@@ -78,9 +86,11 @@ impl Handover {
             decoder,
             software: Some(software),
             kept: Vec::new(),
+            last_key: 0,
             bytes: 0,
             overflow: false,
             given: Vec::new(),
+            given_since_key: 0,
             repeated: Vec::new(),
             out: Vec::new(),
         }
@@ -91,7 +101,9 @@ impl Handover {
     fn take(&mut self) {
         let mut frames = self.decoder.receive();
         if self.software.is_some() {
-            self.given.extend(frames.iter().map(|f| f.time));
+            if !self.overflow {
+                self.given.extend(frames.iter().map(|f| f.time));
+            }
         } else if !self.repeated.is_empty() {
             let repeated = &mut self.repeated;
             frames.retain(
@@ -107,22 +119,44 @@ impl Handover {
         self.out.extend(frames);
     }
 
-    /// Keep `packet` to feed again: from a sync sample on, the packets
-    /// before it let go of.
+    /// Let go of the group before the last one: the last starts the
+    /// packets kept.
+    fn drop_older(&mut self) {
+        let older = self.kept.drain(..self.last_key);
+        self.bytes -= older.map(|k| k.data.len()).sum::<usize>();
+        self.last_key = 0;
+        self.given.drain(..self.given_since_key);
+        self.given_since_key = 0;
+    }
+
+    /// Forget every packet kept (a seek, or more than [`KEEP`]).
+    fn forget(&mut self) {
+        self.kept = Vec::new();
+        self.last_key = 0;
+        self.bytes = 0;
+        self.given = Vec::new();
+        self.given_since_key = 0;
+    }
+
+    /// Keep `packet` to feed again: from a sync sample on, the group
+    /// before the last one let go of.
     fn keep(&mut self, packet: &Coded<'_>) {
         if packet.key {
-            self.kept.clear();
-            self.bytes = 0;
+            self.drop_older();
+            self.last_key = self.kept.len();
+            self.given_since_key = self.given.len();
             self.overflow = false;
-            self.given.clear();
         }
         if self.overflow {
             return;
         }
         self.bytes += packet.data.len();
         if self.bytes > KEEP {
+            self.drop_older();
+        }
+        if self.bytes > KEEP {
             self.overflow = true;
-            self.kept = Vec::new();
+            self.forget();
             return;
         }
         self.kept.push(Kept {
@@ -158,8 +192,18 @@ impl Handover {
             message(&e)
         );
         self.decoder = decoder;
+        // From the last sync sample once a frame of its group has come
+        // out (all of the group before has then: those come out in
+        // presentation order, or in decode order, before it); else from
+        // the one before.
+        let key = self.kept.get(self.last_key).and_then(|k| k.pts);
+        let since_key = &self.given[self.given_since_key..];
+        let from_last = key.is_some_and(|k| since_key.iter().any(|&t| t + SAME >= k));
+        let kept = std::mem::take(&mut self.kept);
+        let skip = if from_last { self.last_key } else { 0 };
         self.repeated = std::mem::take(&mut self.given);
-        for p in std::mem::take(&mut self.kept) {
+        self.forget();
+        for p in kept.iter().skip(skip) {
             self.decoder.send(Coded {
                 data: &p.data,
                 pts: p.pts,
@@ -167,7 +211,6 @@ impl Handover {
             })?;
             self.take();
         }
-        self.bytes = 0;
         Ok(())
     }
 }
@@ -203,10 +246,8 @@ impl FrameDecoder for Handover {
 
     fn reset(&mut self) -> Result<(), VideoError> {
         self.out.clear();
-        self.kept.clear();
-        self.bytes = 0;
+        self.forget();
         self.overflow = false;
-        self.given.clear();
         self.repeated.clear();
         if let Err(e) = self.decoder.reset() {
             // Nothing to feed again: the software decoder starts where

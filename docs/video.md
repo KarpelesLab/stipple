@@ -704,12 +704,16 @@ cargo add stipple --features video,h264,hevc,av1,vp9
 - A platform decoder that takes the stream and **refuses it partway** (a
   profile, a size change or a feature it turns out not to do, a device
   lost, a failing seek) hands it over to the software decoder, where the
-  feature is there: the player keeps the packets since the last sync
-  sample (up to 64 MB; past that, until the next one, a failure fails the
-  video), and when the platform's decoder fails on a packet, at the end
-  or at a seek, opens the software decoder, feeds it those packets again
-  and plays on. Frames the platform's decoder gave already aren't shown
-  twice; those it held from before the sync sample are lost.
+  feature is there: the player keeps the packets of the last two groups
+  of pictures (up to 64 MB; past that the older group goes, then the last
+  one until the next sync sample, a failure meanwhile failing the video),
+  and when the platform's decoder fails on a packet, at the end or at a
+  seek, opens the software decoder, feeds it those packets again and
+  plays on. It feeds them from the last sync sample, or from the one
+  before where no frame of the last group has come out yet: the platform's
+  decoder may still have held the end of the group before (a B-frame
+  decoder's last reference frame, given once the next one comes). Frames
+  the platform's decoder gave already aren't shown twice.
   `Video::decoder()` says `"software"` from the next frame shown, and the
   reason is written to stderr, as a failure's is. To refuse, the platform
   decoders that skip what they can't decode (as players skip bad data)
@@ -974,10 +978,11 @@ lime and yellow (the sound's tests follow):
   feature.
 - A platform decoder refusing the stream partway (`src/video/handover.rs`:
   a stand-in, the software MPEG-2 decoder failing every packet once it has
-  given a number of frames, from none to all ten) hands the clip over: every
-  frame once, in order, its right picture, from whichever point; a seek
-  after it; and a `Video` played on in software to its last frame, saying
-  `"software"`. `src/video/records.rs` checks the AV1 and VP9 records:
+  given a number of frames, from none to all ten; at three and seven it
+  fails at a key frame while holding the group before's last reference
+  frame) hands the clip over: every frame once, in order, its right
+  picture, from whichever point; a seek after it; and a `Video` played on
+  in software to its last frame, saying `"software"`. `src/video/records.rs` checks the AV1 and VP9 records:
   `av1C` and its OBUs, AV1 units framed with one temporal delimiter, VP9's
   layout from the pixel format, a `vpcC` taken from MP4 or made from a
   track (Matroska's features, the level from the size, the colors).

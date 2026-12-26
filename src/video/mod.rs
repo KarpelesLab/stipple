@@ -1079,9 +1079,10 @@ impl Video {
     /// A platform decoder that takes the stream and refuses it later (a
     /// profile, a size change or a feature it turns out not to do, a
     /// device lost) hands it over to the software decoder where this build
-    /// has one for the codec: playback goes on from the last sync sample,
-    /// and this says `"software"` from the next frame shown (the reason is
-    /// written to stderr). Without one, the video fails.
+    /// has one for the codec: the packets from the last sync sample (or
+    /// the one before) are decoded again and playback goes on, and this
+    /// says `"software"` from the next frame shown (the reason is written
+    /// to stderr). Without one, the video fails.
     pub fn decoder(&self) -> &'static str {
         self.inner.shared.lock().decoder
     }
