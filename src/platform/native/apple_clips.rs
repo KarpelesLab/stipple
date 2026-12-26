@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use super::objc::{CgRect, Id, Sel, class, msg, sel};
+use super::objc::{Bool, CgRect, Id, Sel, class, msg, sel};
 use super::{NativeClip, NativeView};
 use crate::geometry::Rect;
 
@@ -111,15 +111,15 @@ fn contains(r: CgRect, p: CgPoint) -> bool {
 /// subviews (a control, or a nested container's control), so a touch on
 /// the rest of it goes on to the app's view.
 #[cfg(target_os = "ios")]
-extern "C" fn point_inside(this: Id, _cmd: Sel, p: CgPoint, event: Id) -> bool {
+extern "C" fn point_inside(this: Id, _cmd: Sel, p: CgPoint, event: Id) -> Bool {
     unsafe {
         let bounds: CgRect = msg!(this, "bounds", () -> CgRect);
         if !contains(bounds, p) {
-            return false;
+            return Bool::NO;
         }
         let subs: Id = msg!(this, "subviews", () -> Id);
         let n: usize = msg!(subs, "count", () -> usize);
-        (0..n).rev().any(|i| {
+        Bool::from((0..n).rev().any(|i| {
             let sub: Id = msg!(subs, "objectAtIndex:", (i: usize) -> Id);
             let hidden: bool = msg!(sub, "isHidden", () -> bool);
             let takes: bool = msg!(sub, "isUserInteractionEnabled", () -> bool);
@@ -128,7 +128,7 @@ extern "C" fn point_inside(this: Id, _cmd: Sel, p: CgPoint, event: Id) -> bool {
             }
             let q: CgPoint = msg!(this, "convertPoint:toView:", (p: CgPoint, sub: Id) -> CgPoint);
             msg!(sub, "pointInside:withEvent:", (q: CgPoint, event: Id) -> bool)
-        })
+        }))
     }
 }
 
@@ -160,8 +160,8 @@ extern "C" fn hit_test(this: Id, _cmd: Sel, p: CgPoint) -> Id {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" fn yes(_this: Id, _cmd: Sel) -> bool {
-    true
+extern "C" fn yes(_this: Id, _cmd: Sel) -> Bool {
+    Bool::YES
 }
 
 fn cg(r: Rect) -> CgRect {

@@ -42,6 +42,7 @@ use super::{
 use crate::platform::event::{Event, Ime, KeyCode, Modifiers};
 use crate::platform::input;
 use crate::platform::input_hints::ios::{Traits, traits};
+use crate::platform::native::objc::Bool;
 use crate::platform::{Autofill, ImeState, InputHints};
 
 #[link(name = "objc", kind = "dylib")]
@@ -239,16 +240,16 @@ extern "C" fn range_end(this: Id, _cmd: Sel) -> Id {
     position(range_of(this).map_or(0, |r| r.1))
 }
 
-extern "C" fn range_is_empty(this: Id, _cmd: Sel) -> bool {
-    range_of(this).is_none_or(|(a, b)| a == b)
+extern "C" fn range_is_empty(this: Id, _cmd: Sel) -> Bool {
+    Bool::from(range_of(this).is_none_or(|(a, b)| a == b))
 }
 
 // ---- UIKeyInput --------------------------------------------------------------
 
 /// `hasText`: always, so Backspace on an empty-looking field still reaches the
 /// app (UIKit only sends `deleteBackward` when there's text).
-extern "C" fn has_text(_this: Id, _cmd: Sel) -> bool {
-    true
+extern "C" fn has_text(_this: Id, _cmd: Sel) -> Bool {
+    Bool::YES
 }
 
 /// Commit the marked text: it becomes part of the field's text.
@@ -667,8 +668,8 @@ extern "C" fn return_key_type(_this: Id, _cmd: Sel) -> isize {
     current_traits().return_key
 }
 
-extern "C" fn is_secure_text_entry(_this: Id, _cmd: Sel) -> bool {
-    current_traits().secure
+extern "C" fn is_secure_text_entry(_this: Id, _cmd: Sel) -> Bool {
+    Bool::from(current_traits().secure)
 }
 
 /// `textContentType`: UIKit's constant for what the field holds, or nil.

@@ -41,7 +41,7 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 
 use super::apple_clips as clips;
-use super::objc::{CgRect, Id, Sel, class, msg, nsstring, sel};
+use super::objc::{Bool, CgRect, Id, Sel, class, msg, nsstring, sel};
 use super::os_select as select;
 use super::{NativeControl, NativeView, NativeViewEvent, ViewBackend, ViewSet};
 
@@ -251,7 +251,7 @@ struct ActivateBlock {
     isa: *const c_void,
     flags: i32,
     reserved: i32,
-    invoke: unsafe extern "C" fn(*mut ActivateBlock) -> bool,
+    invoke: unsafe extern "C" fn(*mut ActivateBlock) -> Bool,
     descriptor: *const BlockDescriptor,
     id: u64,
 }
@@ -262,9 +262,9 @@ static ACTIVATE_DESCRIPTOR: BlockDescriptor = BlockDescriptor {
 };
 
 /// The block's body: VoiceOver double-tapped the button.
-unsafe extern "C" fn activate_invoke(block: *mut ActivateBlock) -> bool {
+unsafe extern "C" fn activate_invoke(block: *mut ActivateBlock) -> Bool {
     let id = unsafe { (*block).id };
-    crate::platform::backend::ios::activate_native_view(id)
+    Bool::from(crate::platform::backend::ios::activate_native_view(id))
 }
 
 /// Have VoiceOver's double tap on `button` (live control `id`, whose

@@ -17,6 +17,7 @@ use super::{
 };
 use crate::platform::event::Event;
 use crate::platform::menu::{DOCK_ID_BASE, MenuRole, NativeMenu};
+use crate::platform::native::objc::Bool;
 
 thread_local! {
     /// The Dock menu (retained), or null.
@@ -24,13 +25,12 @@ thread_local! {
 }
 
 /// `applicationShouldHandleReopen:hasVisibleWindows:`: report it, and let
-/// AppKit go on as it would (bringing a minimized window back). The `BOOL`
-/// comes as a byte: a `signed char` on x86_64, where YES needn't be 1.
-extern "C" fn should_handle_reopen(_this: Id, _cmd: Sel, _app: Id, visible: i8) -> bool {
-    let visible = visible != 0;
+/// AppKit go on as it would (bringing a minimized window back).
+extern "C" fn should_handle_reopen(_this: Id, _cmd: Sel, _app: Id, visible: Bool) -> Bool {
+    let visible = visible.is_yes();
     crate::platform::window::debug_window(format_args!("reopen, visible windows {visible}"));
     crate::platform::shell::post(Event::Reopen(visible));
-    true
+    Bool::YES
 }
 
 /// `applicationDockMenu:`: the app's menu, or none.
@@ -188,14 +188,15 @@ pub(super) unsafe fn self_test() {
     unsafe {
         let app = msg_id(class("NSApplication"), sel("sharedApplication"));
         let delegate = msg_id(app, sel("delegate"));
-        let reopen: unsafe extern "C" fn(Id, Sel, Id, bool) -> bool =
+        let reopen: unsafe extern "C" fn(Id, Sel, Id, Bool) -> Bool =
             std::mem::transmute(objc_msgSend as *const c_void);
         let handled = reopen(
             delegate,
             sel("applicationShouldHandleReopen:hasVisibleWindows:"),
             app,
-            false,
-        );
+            Bool::NO,
+        )
+        .is_yes();
         let folder = msg_id_id_class("NSURL", "fileURLWithPath:", nsstring("/tmp"));
         let link = msg_id_id_class(
             "NSURL",

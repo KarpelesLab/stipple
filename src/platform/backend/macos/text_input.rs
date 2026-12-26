@@ -19,6 +19,7 @@ use super::{
 use crate::platform::ImeState;
 use crate::platform::event::{Event, Ime};
 use crate::platform::input;
+use crate::platform::native::objc::Bool;
 use std::ffi::c_void;
 
 /// `NSRange`, two `NSUInteger`s.
@@ -158,8 +159,8 @@ extern "C" fn unmark_text(_this: Id, _cmd: Sel) {
     }
 }
 
-extern "C" fn has_marked_text(_this: Id, _cmd: Sel) -> bool {
-    CTX.with(|c| !c.borrow().marked.is_empty())
+extern "C" fn has_marked_text(_this: Id, _cmd: Sel) -> Bool {
+    Bool::from(CTX.with(|c| !c.borrow().marked.is_empty()))
 }
 
 /// The caret's position in the focused field's text, in UTF-16 units.
@@ -257,8 +258,8 @@ extern "C" fn do_command(_this: Id, _cmd: Sel, _selector: Sel) {
 /// does nothing (`NSView`'s would beep).
 extern "C" fn key_down_noop(_this: Id, _cmd: Sel, _event: Id) {}
 
-extern "C" fn accepts_first_responder(_this: Id, _cmd: Sel) -> bool {
-    true
+extern "C" fn accepts_first_responder(_this: Id, _cmd: Sel) -> Bool {
+    Bool::YES
 }
 
 /// Make the view class an `NSTextInputClient`.

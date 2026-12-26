@@ -68,6 +68,7 @@ use super::{
 };
 use crate::geometry::Point;
 use crate::platform::access::A11yNode;
+use crate::platform::native::objc::Bool;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
@@ -81,7 +82,7 @@ unsafe extern "C" {
     static UIAccessibilityAnnouncementNotification: u32;
     static UIAccessibilityPageScrolledNotification: u32;
     fn UIAccessibilityPostNotification(notification: u32, argument: Id);
-    fn UIAccessibilityIsVoiceOverRunning() -> bool;
+    fn UIAccessibilityIsVoiceOverRunning() -> Bool;
 }
 
 /// `NSNotFound`.
@@ -247,9 +248,9 @@ fn identity_of(s: &Elements, this: Id) -> Option<u64> {
 }
 
 /// `accessibilityActivate`: press the node (see [`press`]).
-extern "C" fn activate(this: Id, _cmd: Sel) -> bool {
+extern "C" fn activate(this: Id, _cmd: Sel) -> Bool {
     let identity = STATE.with(|s| identity_of(&*s.try_borrow().ok()?, this));
-    identity.is_some_and(press)
+    Bool::from(identity.is_some_and(press))
 }
 
 /// VoiceOver's double tap on the live control `id` stands for a node (its
@@ -329,7 +330,7 @@ extern "C" fn became_focused(this: Id, _cmd: Sel) {
 /// container around the element on the swipe's axis a page, after this call
 /// returns, and say which page it shows. `NO` when none can move that way,
 /// so UIKit tries the element's containers.
-extern "C" fn scroll(this: Id, _cmd: Sel, direction: i64) -> bool {
+extern "C" fn scroll(this: Id, _cmd: Sel, direction: i64) -> Bool {
     let found = STATE.with(|s| {
         let s = s.try_borrow().ok()?;
         let identity = identity_of(&s, this)?;
@@ -344,7 +345,7 @@ extern "C" fn scroll(this: Id, _cmd: Sel, direction: i64) -> bool {
         ))
     });
     let Some((container, sideways, forward, status)) = found else {
-        return false;
+        return Bool::NO;
     };
     // The container's page along that axis (its columns', sideways, for a
     // table scrolling both ways), from where it is when the scroll is
@@ -363,7 +364,7 @@ extern "C" fn scroll(this: Id, _cmd: Sel, direction: i64) -> bool {
     unsafe {
         UIAccessibilityPostNotification(UIAccessibilityPageScrolledNotification, nsstring(&status));
     }
-    true
+    Bool::YES
 }
 
 /// `accessibilityIncrement` / `…Decrement` (VoiceOver's swipe up and down
@@ -566,7 +567,7 @@ pub(super) fn set_tree(root: &A11yNode) {
         return;
     };
     let view = super::CTX.with(|c| c.borrow().view);
-    if unsafe { UIAccessibilityIsVoiceOverRunning() } {
+    if unsafe { UIAccessibilityIsVoiceOverRunning() }.is_yes() {
         sync(view);
     }
     unsafe {
@@ -590,8 +591,8 @@ pub(super) fn set_tree(root: &A11yNode) {
     }
 }
 
-extern "C" fn is_accessibility_element(_this: Id, _cmd: Sel) -> bool {
-    false
+extern "C" fn is_accessibility_element(_this: Id, _cmd: Sel) -> Bool {
+    Bool::NO
 }
 
 /// What is vended for item `i`: the live OS control that stands for its
@@ -1060,9 +1061,9 @@ pub(super) unsafe fn table_status(view: Id) -> String {
             .filter(|e| !e.is_null())
             .collect();
         let responds = |e: Id, name: &str| {
-            let f: unsafe extern "C" fn(Id, Sel, Sel) -> bool =
+            let f: unsafe extern "C" fn(Id, Sel, Sel) -> Bool =
                 std::mem::transmute(objc_msgSend as *const c_void);
-            f(e, sel("respondsToSelector:"), sel(name))
+            f(e, sel("respondsToSelector:"), sel(name)).is_yes()
         };
         let label = |e: Id| {
             if e.is_null() {

@@ -31,7 +31,7 @@ use crate::platform::menu::{
     DOCK_ID_BASE, MenuPopup, MenuRole, NativeMenu, NativeMenuBar, NativeMenuItem, NativeTray,
     TRAY_ID_BASE, mnemonic,
 };
-use crate::platform::native::objc::msg_send;
+use crate::platform::native::objc::{Bool, msg_send};
 use crate::platform::window::{CursorIcon, Window, WindowAttributes, WindowInfo, debug_window};
 use crate::render::{Pixmap, Surface};
 
@@ -226,12 +226,11 @@ unsafe fn msg_u16(obj: Id, s: Sel) -> u16 {
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(obj, s) }
 }
-/// A `BOOL` getter. `BOOL` is `bool` on arm64 and `signed char` on x86_64;
-/// both come back in the low byte of the return register, read here as `i8`.
+/// A `BOOL` getter, read as a [`Bool`].
 unsafe fn msg_bool(obj: Id, s: Sel) -> bool {
-    let f: unsafe extern "C" fn(Id, Sel) -> i8 =
+    let f: unsafe extern "C" fn(Id, Sel) -> Bool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    unsafe { f(obj, s) != 0 }
+    unsafe { f(obj, s) }.is_yes()
 }
 // NSPoint / NSRect are 2 / 4 doubles. An NSPoint comes back in registers
 // through `objc_msgSend`; an NSRect, over 16 bytes, through a hidden pointer
@@ -258,9 +257,9 @@ unsafe fn msg_void_u64(obj: Id, s: Sel, a: u64) {
 }
 /// `-respondsToSelector:` (a `BOOL`, read as in [`msg_bool`]).
 unsafe fn responds_to(obj: Id, s: Sel) -> bool {
-    let f: unsafe extern "C" fn(Id, Sel, Sel) -> i8 =
+    let f: unsafe extern "C" fn(Id, Sel, Sel) -> Bool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    unsafe { f(obj, sel("respondsToSelector:"), s) != 0 }
+    unsafe { f(obj, sel("respondsToSelector:"), s) }.is_yes()
 }
 
 /// The `NSCursor` for `icon`. AppKit has no public diagonal-resize or move
@@ -572,8 +571,8 @@ extern "C" fn draw_rect(this: Id, _cmd: Sel, _dirty: CgRect) {
 
 /// `isFlipped` => YES, so the view's coordinate origin is top-left and our
 /// top-row-first framebuffer draws upright.
-extern "C" fn is_flipped(_this: Id, _cmd: Sel) -> bool {
-    true
+extern "C" fn is_flipped(_this: Id, _cmd: Sel) -> Bool {
+    Bool::YES
 }
 
 /// `stippleAppearanceChanged:` — the view observes the system's appearance and
@@ -678,8 +677,8 @@ unsafe fn set_window_dark(window: Id, dark: bool) {
 // window's title as its label; exposing the full element tree builds on it.
 
 /// `isAccessibilityElement` => YES (the view is a real accessibility element).
-extern "C" fn acc_is_element(_this: Id, _cmd: Sel) -> bool {
-    true
+extern "C" fn acc_is_element(_this: Id, _cmd: Sel) -> Bool {
+    Bool::YES
 }
 
 /// `accessibilityRole` => `NSAccessibilityGroupRole` ("AXGroup"): a self-drawn
@@ -1012,21 +1011,21 @@ extern "C" fn context_action(_this: Id, _cmd: Sel, sender: Id) {
 
 /// `validateMenuItem:` — AppKit asks before showing (or key-matching) an item
 /// whether it is enabled; the check mark is refreshed at the same time.
-extern "C" fn validate_menu_item(_this: Id, _cmd: Sel, item: Id) -> bool {
+extern "C" fn validate_menu_item(_this: Id, _cmd: Sel, item: Id) -> Bool {
     let tag = unsafe { msg_i64(item, sel("tag")) };
     if tag == MENU_QUIT_TAG {
-        return true;
+        return Bool::YES;
     }
     let state = CTX.with(|c| c.borrow().menu_states.get(&tag).copied());
     let Some(MenuState {
         enabled, checked, ..
     }) = state
     else {
-        return false;
+        return Bool::NO;
     };
     let on = i64::from(checked == Some(true)); // NSControlStateValueOn = 1
     unsafe { msg_void_i64(item, sel("setState:"), on) };
-    enabled
+    Bool::from(enabled)
 }
 
 /// The `NSObject` subclass whose instance is the target of the menu bar's
@@ -2250,11 +2249,7 @@ where
         if std::env::var("STIPPLE_COCOA_A11Y").is_ok() {
             let role = nsstring_to_string(msg_id(view, sel("accessibilityRole")));
             let label = nsstring_to_string(msg_id(view, sel("accessibilityLabel")));
-            let is_el: bool = {
-                let f: unsafe extern "C" fn(Id, Sel) -> bool =
-                    std::mem::transmute(objc_msgSend as *const c_void);
-                f(view, sel("isAccessibilityElement"))
-            };
+            let is_el = msg_bool(view, sel("isAccessibilityElement"));
             println!("Cocoa a11y: element={is_el} role={role} label={label}");
             // CI captures just this window with `screencapture -l <number>`.
             let number: i64 = {

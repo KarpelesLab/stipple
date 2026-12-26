@@ -24,6 +24,7 @@ use super::{
     objc_msgSend, objc_msgSendSuper, objc_registerClassPair, sel,
 };
 use crate::platform::event::Event;
+use crate::platform::native::objc::Bool;
 use crate::platform::{EditAction, EditMenu};
 
 thread_local! {
@@ -72,16 +73,16 @@ pub(super) unsafe fn add_methods(cls: Class) {
 
 /// `canPerformAction:withSender:`: the edit actions the App's menu offers
 /// while it shows; anything else as `UIView` answers.
-extern "C" fn can_perform_action(this: Id, cmd: Sel, action: Sel, sender: Id) -> bool {
+extern "C" fn can_perform_action(this: Id, cmd: Sel, action: Sel, sender: Id) -> Bool {
     if let Some(a) = action_of(action) {
-        return MENU.with(|m| m.borrow().is_some_and(|m| m.offers(a)));
+        return Bool::from(MENU.with(|m| m.borrow().is_some_and(|m| m.offers(a))));
     }
     unsafe {
         let sup = ObjcSuper {
             receiver: this,
             super_class: class("UIView"),
         };
-        let f: unsafe extern "C" fn(*const ObjcSuper, Sel, Sel, Id) -> bool =
+        let f: unsafe extern "C" fn(*const ObjcSuper, Sel, Sel, Id) -> Bool =
             std::mem::transmute(objc_msgSendSuper as *const c_void);
         f(&sup, cmd, action, sender)
     }
@@ -226,7 +227,7 @@ pub(super) fn status() -> String {
         ("selectAll:", "select_all"),
     ] {
         let can = unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, Sel, Id) -> bool =
+            let f: unsafe extern "C" fn(Id, Sel, Sel, Id) -> Bool =
                 std::mem::transmute(objc_msgSend as *const c_void);
             f(
                 view,
@@ -234,6 +235,7 @@ pub(super) fn status() -> String {
                 sel(name),
                 std::ptr::null_mut(),
             )
+            .is_yes()
         };
         out.push_str(&format!(" {short}={can}"));
     }

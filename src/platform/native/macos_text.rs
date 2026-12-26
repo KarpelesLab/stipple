@@ -21,7 +21,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-use crate::platform::native::objc::{CgRect, Id, Sel, class, msg, nsstring, rust_string, sel};
+use crate::platform::native::objc::{
+    Bool, CgRect, Id, Sel, class, msg, nsstring, rust_string, sel,
+};
 use crate::platform::native::{
     Held, NativeKey, NativeText, NativeView, NativeViewEvent, TextMirror, TextPoke,
 };
@@ -159,18 +161,18 @@ extern "C" fn changed(_this: Id, _cmd: Sel, note: Id) {
     }
 }
 
-extern "C" fn field_command(_this: Id, _cmd: Sel, control: Id, _tv: Id, command: Sel) -> bool {
-    key_command(control, command)
+extern "C" fn field_command(_this: Id, _cmd: Sel, control: Id, _tv: Id, command: Sel) -> Bool {
+    Bool::from(key_command(control, command))
 }
 
-extern "C" fn area_command(_this: Id, _cmd: Sel, text_view: Id, command: Sel) -> bool {
+extern "C" fn area_command(_this: Id, _cmd: Sel, text_view: Id, command: Sel) -> Bool {
     let control = FIELDS.with(|f| {
         f.borrow()
             .iter()
             .find(|(_, field)| field.text_view == text_view)
             .map(|(c, _)| *c as Id)
     });
-    control.is_some_and(|c| key_command(c, command))
+    Bool::from(control.is_some_and(|c| key_command(c, command)))
 }
 
 /// A key the control would act on as a command: the app's, when it is one

@@ -47,6 +47,7 @@ use super::{
 };
 use crate::platform::access::{A11yChange, A11yNode};
 use crate::platform::event::Event;
+use crate::platform::native::objc::Bool;
 
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
@@ -600,28 +601,30 @@ extern "C" fn set_selected_range(this: Id, cmd: Sel, range: NsRange) {
 
 /// `isAccessibilitySelectorAllowed:`: only a field's value and selection,
 /// and a scroll bar's value, are a client's to set.
-extern "C" fn selector_allowed(this: Id, cmd: Sel, selector: Sel) -> bool {
+extern "C" fn selector_allowed(this: Id, cmd: Sel, selector: Sel) -> Bool {
     let value = selector == sel("setAccessibilityValue:");
     let range = selector == sel("setAccessibilitySelectedTextRange:");
     if value || range {
-        return with_node(this, |_, kind, root, path| {
-            let Some(node) = root.at_path(path) else {
-                return false;
-            };
-            match kind {
-                Kind::Bar | Kind::SideBar => value,
-                Kind::Node if value => {
-                    ax_plan::settable_text(node) || ax_plan::range_settable(node)
+        return Bool::from(
+            with_node(this, |_, kind, root, path| {
+                let Some(node) = root.at_path(path) else {
+                    return false;
+                };
+                match kind {
+                    Kind::Bar | Kind::SideBar => value,
+                    Kind::Node if value => {
+                        ax_plan::settable_text(node) || ax_plan::range_settable(node)
+                    }
+                    Kind::Node => ax_plan::text_value(node).is_some(),
                 }
-                Kind::Node => ax_plan::text_value(node).is_some(),
-            }
-        })
-        .unwrap_or(false);
+            })
+            .unwrap_or(false),
+        );
     }
     unsafe {
-        let f: unsafe extern "C" fn(Id, Sel, Sel) -> i8 =
+        let f: unsafe extern "C" fn(Id, Sel, Sel) -> Bool =
             std::mem::transmute(base("isAccessibilitySelectorAllowed:"));
-        f(this, cmd, selector) != 0
+        f(this, cmd, selector)
     }
 }
 
@@ -637,12 +640,12 @@ fn bar_page(this: Id, forward: bool) -> bool {
     .unwrap_or(false)
 }
 
-extern "C" fn bar_increment(this: Id, _cmd: Sel) -> bool {
-    bar_page(this, true)
+extern "C" fn bar_increment(this: Id, _cmd: Sel) -> Bool {
+    Bool::from(bar_page(this, true))
 }
 
-extern "C" fn bar_decrement(this: Id, _cmd: Sel) -> bool {
-    bar_page(this, false)
+extern "C" fn bar_decrement(this: Id, _cmd: Sel) -> Bool {
+    Bool::from(bar_page(this, false))
 }
 
 /// Give a freshly made element `el` for `node` (of identity `identity`,

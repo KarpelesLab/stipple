@@ -115,12 +115,11 @@ pub(crate) unsafe fn msg_send<F: MsgSendFn>() -> F {
 }
 
 /// Send a message with a fixed signature: `msg!(obj, "setX:", (x: f64) -> ())`.
-/// A `BOOL` result is read as a byte, nonzero for YES: `BOOL` is `bool` on
-/// arm64 but a `signed char` on x86_64, where YES needn't be 1.
+/// A `BOOL` result is read as a [`Bool`], a byte, and is YES when nonzero.
 macro_rules! msg {
     ($obj:expr, $sel:expr, ($($arg:ident : $ty:ty),*) -> bool) => {
-        $crate::platform::native::objc::is_yes(
-            $crate::platform::native::objc::msg!($obj, $sel, ($($arg: $ty),*) -> i8))
+        $crate::platform::native::objc::msg!(
+            $obj, $sel, ($($arg: $ty),*) -> $crate::platform::native::objc::Bool).is_yes()
     };
     ($obj:expr, $sel:expr, ($($arg:ident : $ty:ty),*) -> $ret:ty) => {{
         let f: unsafe extern "C" fn($crate::platform::native::objc::Id,
@@ -131,9 +130,32 @@ macro_rules! msg {
 }
 pub(crate) use msg;
 
-/// Whether a `BOOL` result, read as a byte, is YES.
-pub(crate) fn is_yes(b: i8) -> bool {
-    b != 0
+/// An Objective-C `BOOL` as it crosses a call: one byte, YES when nonzero.
+/// `BOOL` is `bool` on arm64 but a `signed char` on x86_64 macOS, where a
+/// method may answer YES with any nonzero byte (a masked flag, say) that a
+/// Rust `bool` can't hold. So a `BOOL` that comes in (a send's result, an
+/// argument to a method or block Stipple implements) is read as this or as
+/// its `i8`, never as a `bool`, and those methods and blocks return this:
+/// YES as 1 and NO as 0, which both conventions read alike. A `bool` passed
+/// out as an argument is 0 or 1 and needs nothing.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bool(i8);
+
+impl Bool {
+    pub(crate) const YES: Bool = Bool(1);
+    pub(crate) const NO: Bool = Bool(0);
+
+    /// Whether this is YES: any nonzero byte is.
+    pub(crate) const fn is_yes(self) -> bool {
+        self.0 != 0
+    }
+}
+
+impl From<bool> for Bool {
+    fn from(b: bool) -> Bool {
+        if b { Bool::YES } else { Bool::NO }
+    }
 }
 
 /// `[NSString stringWithUTF8String:s]`. Interior NULs end the string.
@@ -229,8 +251,8 @@ unsafe extern "C" fn once_invoke<A>(block: *mut OnceBlock<A>, arg: A) {
 
 /// A completion-handler block `^(A arg)` calling `f` the first time it's
 /// invoked, from whatever queue the framework answers on. `A` is the
-/// argument's C type: `u8` for a `BOOL`, `isize` for an `NSInteger`, [`Id`]
-/// for an object.
+/// argument's C type: [`Bool`] for a `BOOL`, `isize` for an `NSInteger`,
+/// [`Id`] for an object.
 pub fn once_block<A: 'static>(f: impl FnOnce(A) + Send + 'static) -> Id {
     const BLOCK_IS_GLOBAL: i32 = 1 << 28;
     let block = Box::leak(Box::new(OnceBlock::<A> {
@@ -284,4 +306,20 @@ pub fn symbol(framework: Framework, name: &std::ffi::CStr) -> *mut c_void {
     // SAFETY: only the address is taken; the caller gives it its type. The
     // framework stays loaded, so the address stays valid.
     unsafe { lib.get::<*mut c_void>(name) }.map_or(std::ptr::null_mut(), |s| s.as_ptr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Bool;
+
+    #[test]
+    fn any_nonzero_bool_byte_is_yes() {
+        assert!(!Bool(0).is_yes());
+        assert!(Bool(1).is_yes());
+        assert!(Bool(2).is_yes());
+        assert!(Bool(-1).is_yes());
+        assert!(Bool(0x40).is_yes());
+        assert!(Bool::from(true).is_yes());
+        assert!(!Bool::from(false).is_yes());
+    }
 }

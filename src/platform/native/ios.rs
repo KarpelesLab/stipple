@@ -1,6 +1,6 @@
 //! UIKit: real, offscreen `UIControl`s rendered through their layers.
 
-use super::objc::{CgRect, CgSize, Id, class, msg, with_pool};
+use super::objc::{Bool, CgRect, CgSize, Id, class, msg, with_pool};
 use super::{NativeControl, NativeDeco, SystemLook, unpremultiply};
 use crate::geometry::PhysicalSize;
 use crate::render::{Color, Pixmap};
@@ -35,7 +35,7 @@ unsafe extern "C" {
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
-    fn UIAccessibilityIsReduceMotionEnabled() -> bool;
+    fn UIAccessibilityIsReduceMotionEnabled() -> Bool;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -63,7 +63,7 @@ pub fn system_look() -> SystemLook {
 /// *Reduce Motion* (Settings › Accessibility › Motion), which
 /// `UIAccessibilityReduceMotionStatusDidChangeNotification` announces.
 pub fn motion_scale() -> f64 {
-    if unsafe { UIAccessibilityIsReduceMotionEnabled() } {
+    if unsafe { UIAccessibilityIsReduceMotionEnabled() }.is_yes() {
         0.0
     } else {
         1.0

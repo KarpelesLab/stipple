@@ -23,6 +23,7 @@ use super::{
 };
 use crate::platform::access::A11yRole;
 use crate::platform::event::Event;
+use crate::platform::native::objc::Bool;
 
 /// Whether a click activates a node of `role`, so its element has `AXPress`.
 pub(super) fn pressable(role: A11yRole) -> bool {
@@ -69,7 +70,7 @@ pub(super) fn press_class() -> Class {
 /// scroll container hides it (see `access::reveal`). `NO` when it isn't
 /// under a window any more or its node is gone, rather than pressing
 /// what is now where it was.
-extern "C" fn perform_press(this: Id, _cmd: Sel) -> bool {
+extern "C" fn perform_press(this: Id, _cmd: Sel) -> Bool {
     let label = super::nsstring_to_string(unsafe { msg_id(this, sel("accessibilityLabel")) });
     let pressed = super::ax_value::act_on_node(this, |root, path| {
         if root.scroll_into_view_events(path).is_some() {
@@ -85,14 +86,14 @@ extern "C" fn perform_press(this: Id, _cmd: Sel) -> bool {
         Some(events)
     });
     match pressed {
-        Some(true) => true,
+        Some(true) => Bool::YES,
         Some(false) => {
             println!("Cocoa a11y: AXPress {label:?} came while the event state was in use");
-            false
+            Bool::NO
         }
         None => {
             println!("Cocoa a11y: AXPress {label:?} on an element whose node is gone");
-            false
+            Bool::NO
         }
     }
 }

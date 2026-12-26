@@ -7,7 +7,7 @@
 use super::{Done, Permission, PermissionStatus};
 use crate::platform::PlatformError;
 use crate::platform::native::objc::{
-    Id, class, load_framework, msg, nsstring, once_block, with_pool,
+    Bool, Id, class, load_framework, msg, nsstring, once_block, with_pool,
 };
 
 /// `AVMediaTypeVideo` / `AVMediaTypeAudio`: the constants' values, which the
@@ -50,7 +50,7 @@ fn media_request(media: &'static str, done: Done) {
     }
     with_pool(|| {
         let cls = capture_device_class();
-        let block = once_block(move |_granted: u8| done(media_status(media)));
+        let block = once_block(move |_granted: Bool| done(media_status(media)));
         let media = nsstring(media);
         unsafe {
             msg!(cls, "requestAccessForMediaType:completionHandler:", (media: Id, block: Id) -> ())

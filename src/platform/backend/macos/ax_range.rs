@@ -16,6 +16,7 @@ use std::ffi::c_void;
 use super::{Class, Id, Sel, class, msg_void_id, nsstring, objc_msgSend, sel};
 use super::{ax_plan, ax_value};
 use crate::platform::access::A11yNode;
+use crate::platform::native::objc::Bool;
 
 /// `StippleAXRangeElement`: a slider's element.
 pub(super) fn range_class() -> Class {
@@ -42,12 +43,12 @@ fn step(this: Id, up: bool) -> bool {
         .unwrap_or(false)
 }
 
-extern "C" fn increment(this: Id, _cmd: Sel) -> bool {
-    step(this, true)
+extern "C" fn increment(this: Id, _cmd: Sel) -> Bool {
+    Bool::from(step(this, true))
 }
 
-extern "C" fn decrement(this: Id, _cmd: Sel) -> bool {
-    step(this, false)
+extern "C" fn decrement(this: Id, _cmd: Sel) -> Bool {
+    Bool::from(step(this, false))
 }
 
 fn number_f64(v: f64) -> Id {

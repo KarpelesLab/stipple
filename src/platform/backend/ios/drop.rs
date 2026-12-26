@@ -35,6 +35,7 @@ use super::{
 use crate::geometry::Point;
 use crate::platform::backend::mobile_drop::{self, Item, Read};
 use crate::platform::event::Event;
+use crate::platform::native::objc::Bool;
 
 /// `UIDropOperation`.
 const DROP_FORBIDDEN: usize = 1;
@@ -209,8 +210,8 @@ unsafe fn location(session: Id) -> Point {
     }
 }
 
-extern "C" fn can_handle(_this: Id, _cmd: Sel, _interaction: Id, session: Id) -> bool {
-    unsafe { providers(session).into_iter().any(|p| read_of(p).is_some()) }
+extern "C" fn can_handle(_this: Id, _cmd: Sel, _interaction: Id, session: Id) -> Bool {
+    Bool::from(unsafe { providers(session).into_iter().any(|p| read_of(p).is_some()) })
 }
 
 extern "C" fn did_enter(_this: Id, _cmd: Sel, _interaction: Id, session: Id) {

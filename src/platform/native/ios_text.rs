@@ -30,7 +30,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use crate::platform::input_hints::ios::traits;
-use crate::platform::native::objc::{CgRect, Id, Sel, class, msg, nsstring, rust_string, sel};
+use crate::platform::native::objc::{
+    Bool, CgRect, Id, Sel, class, msg, nsstring, rust_string, sel,
+};
 use crate::platform::native::{
     Held, NativeKey, NativeText, NativeView, NativeViewEvent, TextMirror, TextPoke,
 };
@@ -165,14 +167,14 @@ extern "C" fn ended(_this: Id, _cmd: Sel, control: Id) {
     read_changes(control, true);
 }
 
-extern "C" fn should_return(_this: Id, _cmd: Sel, control: Id) -> bool {
+extern "C" fn should_return(_this: Id, _cmd: Sel, control: Id) -> Bool {
     let id = FIELDS.with(|f| f.borrow().get(&(control as usize)).map(|f| f.id));
     crate::platform::native::text::trace(|| format!("return in {id:?}"));
     if let Some(id) = id {
         poll(control);
         send(id, NativeViewEvent::Key(NativeKey::Enter));
     }
-    false
+    Bool::NO
 }
 
 extern "C" fn field_may_change(
@@ -181,12 +183,12 @@ extern "C" fn field_may_change(
     control: Id,
     _range: NsRange,
     _text: Id,
-) -> bool {
-    FIELDS.with(|f| {
+) -> Bool {
+    Bool::from(FIELDS.with(|f| {
         f.borrow()
             .get(&(control as usize))
             .is_none_or(|f| !f.read_only)
-    })
+    }))
 }
 
 /// A text area's new line, when its action is Next, moves on instead.
@@ -196,23 +198,23 @@ extern "C" fn area_may_change(
     control: Id,
     _range: NsRange,
     text: Id,
-) -> bool {
+) -> Bool {
     let Some((id, read_only, next)) = FIELDS.with(|f| {
         f.borrow()
             .get(&(control as usize))
             .map(|f| (f.id, f.read_only, f.next))
     }) else {
-        return true;
+        return Bool::YES;
     };
     if read_only {
-        return false;
+        return Bool::NO;
     }
     if next && rust_string(text).as_deref() == Some("\n") {
         poll(control);
         send(id, NativeViewEvent::Key(NativeKey::Enter));
-        return false;
+        return Bool::NO;
     }
-    true
+    Bool::YES
 }
 
 /// Give the app's view class `cls` (being built) `keyCommands` and their

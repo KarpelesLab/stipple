@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::platform::PlatformError;
 use crate::platform::event::Event;
 use crate::platform::native::objc::{
-    CgRect, Id, Sel, class, msg, nsstring, objc_msgSend, on_main_thread, rust_string, sel,
+    Bool, CgRect, Id, Sel, class, msg, nsstring, objc_msgSend, on_main_thread, rust_string, sel,
     with_pool,
 };
 use crate::platform::shell::{Haptic, Notification, ScheduledNotification, Share, ShareOutcome};
@@ -100,7 +100,7 @@ static DESCRIPTOR: BlockDescriptor = BlockDescriptor {
     size: std::mem::size_of::<Block<usize>>(),
 };
 
-type AuthorizedFn = unsafe extern "C" fn(*const c_void, bool, Id);
+type AuthorizedFn = unsafe extern "C" fn(*const c_void, Bool, Id);
 
 /// `^(BOOL granted, NSError *error)`: the permission request's answer.
 static AUTHORIZED: Block<AuthorizedFn> = Block {
@@ -134,7 +134,8 @@ type PermissionFn = Box<dyn FnOnce(bool) + Send>;
 static ASKERS: Mutex<Vec<PermissionFn>> = Mutex::new(Vec::new());
 
 /// The answer to the permission request, on a queue of the framework's.
-unsafe extern "C" fn authorized(_block: *const c_void, granted: bool, _error: Id) {
+unsafe extern "C" fn authorized(_block: *const c_void, granted: Bool, _error: Id) {
+    let granted = granted.is_yes();
     ANSWER.store(if granted { ALLOWED } else { REFUSED }, Ordering::Release);
     let askers = std::mem::take(&mut *ASKERS.lock().unwrap_or_else(|e| e.into_inner()));
     for f in askers {
@@ -571,7 +572,7 @@ pub(crate) fn share(id: u32, share: &Share) -> bool {
     if !on_main_thread() {
         return false;
     }
-    type DoneFn = unsafe extern "C" fn(*mut ShareBlock, Id, bool, Id, Id);
+    type DoneFn = unsafe extern "C" fn(*mut ShareBlock, Id, Bool, Id, Id);
     #[repr(C)]
     struct ShareBlock {
         isa: *const c_void,
@@ -589,11 +590,11 @@ pub(crate) fn share(id: u32, share: &Share) -> bool {
     unsafe extern "C" fn done(
         block: *mut ShareBlock,
         _ty: Id,
-        completed: bool,
+        completed: Bool,
         _items: Id,
         _e: Id,
     ) {
-        let outcome = if completed {
+        let outcome = if completed.is_yes() {
             ShareOutcome::Shared
         } else {
             ShareOutcome::Cancelled

@@ -19,6 +19,7 @@ use std::ffi::c_void;
 
 use super::{Class, Id, Sel, class_addMethod, msg_id, objc_msgSend, sel, set_objects, string_of};
 use crate::platform::incoming_url;
+use crate::platform::native::objc::Bool;
 
 #[link(name = "UIKit", kind = "framework")]
 unsafe extern "C" {
@@ -53,20 +54,20 @@ unsafe fn activity_url(activity: Id) -> Option<String> {
 }
 
 /// `application:openURL:options:` (no scenes): a custom scheme's URL.
-extern "C" fn app_open_url(_this: Id, _cmd: Sel, _app: Id, url: Id, _options: Id) -> bool {
+extern "C" fn app_open_url(_this: Id, _cmd: Sel, _app: Id, url: Id, _options: Id) -> Bool {
     incoming_url::deliver_opened(unsafe { url_string(url) });
-    true
+    Bool::YES
 }
 
 /// `application:continueUserActivity:restorationHandler:` (no scenes): a
 /// universal link.
-extern "C" fn app_continue(_this: Id, _cmd: Sel, _app: Id, activity: Id, _handler: Id) -> bool {
+extern "C" fn app_continue(_this: Id, _cmd: Sel, _app: Id, activity: Id, _handler: Id) -> Bool {
     match unsafe { activity_url(activity) } {
         Some(url) => {
             incoming_url::deliver(url);
-            true
+            Bool::YES
         }
-        None => false,
+        None => Bool::NO,
     }
 }
 

@@ -34,7 +34,7 @@ use crate::platform::event::{
     ButtonState, Event, KeyCode, Modifiers, PointerButton, Touch, TouchPhase, WindowId,
 };
 use crate::platform::input;
-use crate::platform::native::objc::msg_send;
+use crate::platform::native::objc::{Bool, msg_send};
 use crate::platform::window::{Window, WindowAttributes};
 use crate::render::{Pixmap, Surface};
 
@@ -211,10 +211,11 @@ unsafe fn msg_rect(obj: Id, s: Sel) -> CgRect {
     let f: unsafe extern "C" fn(Id, Sel) -> CgRect = unsafe { msg_send() };
     unsafe { f(obj, s) }
 }
+/// A `BOOL` getter, read as a [`Bool`].
 unsafe fn msg_bool(obj: Id, s: Sel) -> bool {
-    let f: unsafe extern "C" fn(Id, Sel) -> i8 =
+    let f: unsafe extern "C" fn(Id, Sel) -> Bool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    unsafe { f(obj, s) != 0 }
+    unsafe { f(obj, s) }.is_yes()
 }
 unsafe fn msg_usize(obj: Id, s: Sel) -> usize {
     let f: unsafe extern "C" fn(Id, Sel) -> usize =
@@ -434,7 +435,7 @@ pub(crate) fn app_view() -> Id {
 /// `application:didFinishLaunchingWithOptions:` — without scenes, build the
 /// window + view, draw the first frame, and show it. With scenes, the scene
 /// delegate does when its scene connects ([`scene`]).
-extern "C" fn did_finish_launching(_this: Id, _cmd: Sel, _app: Id, opts: Id) -> bool {
+extern "C" fn did_finish_launching(_this: Id, _cmd: Sel, _app: Id, opts: Id) -> Bool {
     // Before launching ends, so a notification tap that launched the app
     // reaches the center's delegate.
     crate::platform::shell::ios::install_delegate();
@@ -449,7 +450,7 @@ extern "C" fn did_finish_launching(_this: Id, _cmd: Sel, _app: Id, opts: Id) -> 
             show_window(msg_alloc_init_frame(class("UIWindow"), bounds));
         }
     }
-    true
+    Bool::YES
 }
 
 /// Fill `window` (just created, not shown) with the root view and ours, draw
@@ -690,8 +691,8 @@ extern "C" fn touches_cancelled(this: Id, _cmd: Sel, touches: Id, event: Id) {
 
 /// `canBecomeFirstResponder`: the view takes the keyboard while a text input
 /// has focus.
-extern "C" fn can_become_first_responder(_this: Id, _cmd: Sel) -> bool {
-    true
+extern "C" fn can_become_first_responder(_this: Id, _cmd: Sel) -> Bool {
+    Bool::YES
 }
 
 fn key_tap(code: KeyCode, modifiers: Modifiers, win: &IosWindow) {
@@ -992,11 +993,11 @@ pub mod simulate {
                 let events: u64 = 1 << 6;
                 let send = sel("sendActionsForControlEvents:");
                 unsafe {
-                    let responds: unsafe extern "C" fn(Id, Sel, Sel) -> bool =
+                    let responds: unsafe extern "C" fn(Id, Sel, Sel) -> Bool =
                         std::mem::transmute(objc_msgSend as *const c_void);
                     let f: unsafe extern "C" fn(Id, Sel, u64) =
                         std::mem::transmute(objc_msgSend as *const c_void);
-                    if responds(hit, sel("respondsToSelector:"), send) {
+                    if responds(hit, sel("respondsToSelector:"), send).is_yes() {
                         f(hit, send, events);
                     }
                 }
