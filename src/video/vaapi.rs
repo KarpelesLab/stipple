@@ -66,6 +66,9 @@ pub(super) struct VaDecoder {
     current: Option<Duration>,
     last: Duration,
     out: Vec<Decoded>,
+    /// A software decoder takes the stream over if this one refuses it: a
+    /// picture the bridge can't decode is an error rather than skipped.
+    strict: bool,
 }
 
 // The display and session are libva handles used by one thread at a time
@@ -121,12 +124,25 @@ fn av1_config_obus(extradata: &[u8]) -> &[u8] {
     }
 }
 
+/// A picture the bridge can't decode (a feature of the stream it doesn't
+/// do): skipped, or where a software decoder takes over (`strict`), the
+/// decoder refusing the stream.
+fn skipped(strict: bool, why: String) -> Result<(), VideoError> {
+    if strict {
+        Err(VideoError::Unsupported(format!("VA-API: {why}")))
+    } else {
+        Ok(())
+    }
+}
+
 /// The end-of-sequence NAL unit: the picture after it starts a new coded
 /// video sequence (its RASL pictures skipped), as after a seek.
 const HEVC_EOS: [u8; 2] = [36 << 1, 1];
 
 impl VaDecoder {
-    pub(super) fn new(params: &CodecParameters) -> Result<Self, VideoError> {
+    /// `strict`: a software decoder takes the stream over if this one
+    /// refuses it.
+    pub(super) fn new(params: &CodecParameters, strict: bool) -> Result<Self, VideoError> {
         let codec = params.codec_id.as_str();
         let (front, sets, len_size) = match codec {
             "h264" => {
@@ -155,6 +171,7 @@ impl VaDecoder {
             current: None,
             last: Duration::ZERO,
             out: Vec::new(),
+            strict,
         };
         me.open()?;
         Ok(me)
@@ -282,7 +299,7 @@ fn av1_picture(p: oxideav_vaapi::av1::Av1Picture) -> Picture {
 impl FrameDecoder for VaDecoder {
     fn send(&mut self, packet: Coded<'_>) -> Result<(), VideoError> {
         let pts = packet.pts.unwrap_or(self.last + Duration::from_millis(33));
-        let len_size = self.len_size;
+        let (len_size, strict) = (self.len_size, self.strict);
         match &mut self.front {
             Front::H264(d) => {
                 self.times.push_back(pts);
@@ -290,8 +307,8 @@ impl FrameDecoder for VaDecoder {
                 match d.as_mut().ok_or_else(closed)?.decode(units) {
                     Ok(pictures) => self.take(h264_pictures(pictures), None),
                     // A picture this bridge can't decode (field coding) is
-                    // skipped.
-                    Err(DecodeError::Unsupported(_)) => Ok(()),
+                    // skipped, or handed to the software decoder.
+                    Err(DecodeError::Unsupported(m)) => skipped(strict, m),
                     Err(e) => Err(va_err(e)),
                 }
             }
@@ -302,14 +319,15 @@ impl FrameDecoder for VaDecoder {
                 let time = self.current.replace(pts).unwrap_or(pts);
                 match done {
                     Ok(pictures) => self.take(hevc_pictures(pictures), Some(time)),
-                    Err(DecodeError::Unsupported(_)) => Ok(()),
+                    Err(DecodeError::Unsupported(m)) => skipped(strict, m),
                     Err(e) => Err(va_err(e)),
                 }
             }
             Front::Av1(d) => match d.as_mut().ok_or_else(closed)?.decode(packet.data) {
                 // One temporal unit a packet, showing at most one frame.
                 Ok(Some(p)) => self.take(vec![av1_picture(p)], Some(pts)),
-                Ok(None) | Err(DecodeError::Unsupported(_)) => Ok(()),
+                Ok(None) => Ok(()),
+                Err(DecodeError::Unsupported(m)) => skipped(strict, m),
                 Err(e) => Err(va_err(e)),
             },
         }

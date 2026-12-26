@@ -22,6 +22,15 @@ use std::time::Duration;
 /// video.
 const KEEP: usize = 64 << 20;
 
+/// Packets in a row a platform decoder couldn't decode (skipped, as
+/// players skip bad data) that make it a decoder refusing the stream,
+/// where a software one takes over: it then fails rather than skip on.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
+    allow(dead_code)
+)]
+pub(super) const REFUSED_RUN: u32 = 8;
+
 /// A frame of the software decoder this close to one the platform's gave
 /// is that frame again (the decoders round times differently:
 /// microseconds, 100 ns).

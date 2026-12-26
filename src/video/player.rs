@@ -199,7 +199,7 @@ pub(super) fn make_decoder(
     let software = super::soft::decodes(codec);
     let mut why: Option<VideoError> = None;
     if hardware {
-        match platform_decoder(params, frame_time) {
+        match platform_decoder(params, frame_time, software) {
             Some(Ok(d)) if software => {
                 let params = params.clone();
                 let open: Software = Box::new(move || {
@@ -234,11 +234,14 @@ pub(super) fn make_decoder(
 
 /// The platform's decoder for `params`, where it has one for the codec
 /// (`None` where it hasn't: no hardware decoder in static fullrust builds,
-/// where VA-API would be loaded through the C library).
+/// where VA-API would be loaded through the C library). `strict`: a
+/// software decoder takes the stream over if it refuses it, so it says so
+/// rather than skip what it can't decode.
 #[allow(unused_variables)]
 fn platform_decoder(
     params: &CodecParameters,
     frame_time: Duration,
+    strict: bool,
 ) -> Option<Result<Box<dyn FrameDecoder>, VideoError>> {
     let codec = params.codec_id.as_str();
     #[cfg(test)]
@@ -252,15 +255,17 @@ fn platform_decoder(
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if matches!(codec, "h264" | "hevc" | "h265") {
-        return Some(super::vt::VtDecoder::new(params).map(|d| Box::new(d) as _));
+        return Some(super::vt::VtDecoder::new(params, strict).map(|d| Box::new(d) as _));
     }
     #[cfg(target_os = "linux")]
     if matches!(codec, "h264" | "hevc" | "h265" | "av1") {
-        return Some(super::vaapi::VaDecoder::new(params).map(|d| Box::new(d) as _));
+        return Some(super::vaapi::VaDecoder::new(params, strict).map(|d| Box::new(d) as _));
     }
     #[cfg(target_os = "windows")]
     if matches!(codec, "h264" | "hevc" | "h265") {
-        return Some(super::mf::MfDecoder::new(params, frame_time).map(|d| Box::new(d) as _));
+        return Some(
+            super::mf::MfDecoder::new(params, frame_time, strict).map(|d| Box::new(d) as _),
+        );
     }
     #[cfg(target_os = "android")]
     if matches!(codec, "h264" | "hevc" | "h265") {

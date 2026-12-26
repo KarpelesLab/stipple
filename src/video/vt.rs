@@ -13,6 +13,7 @@
 //! so it isn't used.)
 
 use super::VideoError;
+use super::handover::REFUSED_RUN;
 use super::nal::{parse_avcc, parse_hvcc};
 use super::player::{Coded, Decoded, FrameDecoder};
 use crate::platform::external::apple::{CFRelease, CFRetain};
@@ -191,13 +192,28 @@ enum Codec {
 #[derive(Default)]
 struct Output {
     frames: Vec<Decoded>,
+    /// The status of a frame that didn't decode, since the last packet.
+    failed: Option<i32>,
 }
+
+/// `kVTInvalidSessionErr`: the session is gone (the GPU reset).
+const INVALID_SESSION: i32 = -12903;
+/// `kVTVideoDecoderMalfunctionErr`, `kVTVideoDecoderNotAvailableNowErr`
+/// (an iOS app in the background): the decoder stopped.
+const MALFUNCTION: i32 = -12911;
+const NOT_AVAILABLE_NOW: i32 = -12913;
 
 pub(super) struct VtDecoder {
     session: Ref,
     format: Ref,
     /// Boxed so the callback's pointer to it stays put.
     output: Box<Mutex<Output>>,
+    /// A software decoder takes the stream over if this one refuses it:
+    /// a stopped decoder, or a run of packets that don't decode, is an
+    /// error rather than skipped.
+    strict: bool,
+    /// Packets in a row that didn't decode.
+    refused: u32,
 }
 
 // The session and format description are CF objects any thread may use;
@@ -205,7 +221,9 @@ pub(super) struct VtDecoder {
 unsafe impl Send for VtDecoder {}
 
 impl VtDecoder {
-    pub(super) fn new(params: &CodecParameters) -> Result<Self, VideoError> {
+    /// `strict`: a software decoder takes the stream over if this one
+    /// refuses it.
+    pub(super) fn new(params: &CodecParameters, strict: bool) -> Result<Self, VideoError> {
         let lib = lib().ok_or_else(|| VideoError::Unsupported("no VideoToolbox".into()))?;
         let codec = match params.codec_id.as_str() {
             "h264" => Codec::H264,
@@ -278,6 +296,8 @@ impl VtDecoder {
             session,
             format,
             output,
+            strict,
+            refused: 0,
         })
     }
 
@@ -340,7 +360,9 @@ unsafe extern "C" fn on_output(
     let output = unsafe { &*(refcon as *const Mutex<Output>) };
     let mut out = output.lock().unwrap_or_else(|e| e.into_inner());
     if status != 0 {
-        // A frame that didn't decode (bad data): skipped, as players do.
+        // A frame that didn't decode (bad data): skipped, as players do
+        // (unless they come in a run: see `send`).
+        out.failed = Some(status);
         return;
     }
     let Some(lib) = lib() else {
@@ -428,11 +450,34 @@ impl FrameDecoder for VtDecoder {
             let mut info = 0u32;
             let st = (lib.decode)(self.session, sample, DECODE_FLAGS, null, &mut info);
             CFRelease(sample);
-            // A bad frame (-12909 kVTVideoDecoderBadDataErr) is skipped, as
-            // players do; the session goes on.
-            if st == -12903 {
-                // kVTInvalidSessionErr: the session is gone (the GPU reset).
+            // (Decoded before it returned: the callback has said.)
+            let failed = self
+                .output
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .failed
+                .take();
+            if st == INVALID_SESSION {
                 return Err(VideoError::Decode("the VideoToolbox session ended".into()));
+            }
+            // A bad frame (-12909 kVTVideoDecoderBadDataErr) is skipped, as
+            // players do; the session goes on. Where a software decoder
+            // takes over, a stopped decoder or a run of frames that don't
+            // decode is the decoder refusing the stream.
+            let status = if st != 0 { Some(st) } else { failed };
+            self.refused = if status.is_some() {
+                self.refused + 1
+            } else {
+                0
+            };
+            if let Some(st) = status
+                && self.strict
+                && (matches!(st, MALFUNCTION | NOT_AVAILABLE_NOW) || self.refused >= REFUSED_RUN)
+            {
+                return Err(VideoError::Decode(format!(
+                    "VideoToolbox decoded none of the last {} frames (OSStatus {st})",
+                    self.refused
+                )));
             }
         }
         Ok(())
@@ -450,11 +495,10 @@ impl FrameDecoder for VtDecoder {
 
     fn reset(&mut self) -> Result<(), VideoError> {
         self.finish();
-        self.output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .frames
-            .clear();
+        let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        out.frames.clear();
+        out.failed = None;
+        self.refused = 0;
         Ok(())
     }
 

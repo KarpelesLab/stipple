@@ -29,6 +29,7 @@
 //! from the player's thread, which joins the MTA too. The Microsoft decoders
 //! are free-threaded (`ThreadingModel` Both).
 
+use super::handover::REFUSED_RUN;
 use super::nal::{annex_b, parse_avcc, parse_hvcc};
 use super::player::{Coded, Decoded, FrameDecoder};
 use super::{VideoError, nv12};
@@ -650,6 +651,11 @@ pub(super) struct MfDecoder {
     last: Duration,
     frame_time: Duration,
     out: Vec<Decoded>,
+    /// A software decoder takes the stream over if this one refuses it: a
+    /// run of packets it won't take is an error rather than skipped.
+    strict: bool,
+    /// Packets in a row it wouldn't take.
+    refused: u32,
 }
 
 // The transform and devices are free-threaded COM objects used by one
@@ -657,20 +663,30 @@ pub(super) struct MfDecoder {
 unsafe impl Send for MfDecoder {}
 
 impl MfDecoder {
-    pub(super) fn new(params: &CodecParameters, frame_time: Duration) -> Result<Self, VideoError> {
+    /// `strict`: a software decoder takes the stream over if this one
+    /// refuses it.
+    pub(super) fn new(
+        params: &CodecParameters,
+        frame_time: Duration,
+        strict: bool,
+    ) -> Result<Self, VideoError> {
         // On a thread of its own, in the MTA, leaving the caller's
         // apartment alone.
         std::thread::scope(|s| {
             s.spawn(|| {
                 enter_mta();
-                unsafe { Self::create(params, frame_time) }
+                unsafe { Self::create(params, frame_time, strict) }
             })
             .join()
             .unwrap_or_else(|_| Err(VideoError::Decode("Media Foundation panicked".into())))
         })
     }
 
-    unsafe fn create(params: &CodecParameters, frame_time: Duration) -> Result<Self, VideoError> {
+    unsafe fn create(
+        params: &CodecParameters,
+        frame_time: Duration,
+        strict: bool,
+    ) -> Result<Self, VideoError> {
         let lib = lib()
             .ok_or_else(|| VideoError::Unsupported("no Media Foundation (mfplat.dll)".into()))?;
         let codec = match params.codec_id.as_str() {
@@ -713,6 +729,8 @@ impl MfDecoder {
             last: Duration::ZERO,
             frame_time,
             out: Vec::new(),
+            strict,
+            refused: 0,
         };
         unsafe {
             if std::env::var_os("STIPPLE_VIDEO_NO_DXVA").is_none() {
@@ -1276,9 +1294,16 @@ impl FrameDecoder for MfDecoder {
                     self.drain()?;
                     continue;
                 }
-                // A packet it can't decode is skipped, as players do.
                 if hr >= 0 {
+                    self.refused = 0;
                     break;
+                }
+                // A packet it can't decode is skipped, as players do;
+                // where a software decoder takes over, a run of them is
+                // the decoder refusing the stream.
+                self.refused += 1;
+                if self.strict && self.refused >= REFUSED_RUN {
+                    return check(hr, "ProcessInput, packet after packet");
                 }
                 return Ok(());
             }
@@ -1303,6 +1328,7 @@ impl FrameDecoder for MfDecoder {
         enter_mta();
         self.out.clear();
         self.need_sets = true;
+        self.refused = 0;
         unsafe {
             self.message(MFT_MESSAGE_COMMAND_FLUSH)?;
             self.message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)
