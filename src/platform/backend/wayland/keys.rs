@@ -65,9 +65,16 @@ impl Keys {
         // and the key itself, at the level Shift and the locks pick.
         let sym = keymap.and_then(|m| m.sym(key + 8, mods, group));
         let ks = sym.and_then(keysym_value);
-        let logical_ks = keymap
+        let own_ks = keymap
             .and_then(|m| m.logical_sym(key + 8, mods, group))
             .and_then(keysym_value);
+        // With Control, Alt or the logo key held, a letter that isn't Latin
+        // in the group is the key's Latin letter in another group, so
+        // Ctrl+С under Russian copies as Ctrl+C does.
+        let latin = keymap
+            .filter(|_| modifiers.ctrl || modifiers.alt || modifiers.meta)
+            .and_then(|m| m.latin_sym(key + 8, mods, group));
+        let logical_ks = latin.and_then(keysym_value).or(own_ks);
         let state = if pressed {
             ButtonState::Pressed
         } else {
@@ -117,13 +124,13 @@ impl Keys {
                 _ => None,
             };
             raw.text = ks.map_or_else(|| no_keymap.clone(), keysym_text);
-            raw.text_ignoring_modifiers = logical_ks.map_or(no_keymap, keysym_text);
+            raw.text_ignoring_modifiers = own_ks.map_or(no_keymap, keysym_text);
         }
         let (used, flow) = crate::platform::key::deliver_raw(raw, &mut *handler);
         if used || flow == ControlFlow::Exit {
             return flow;
         }
-        let ev = match sym {
+        let ev = match latin.or(sym) {
             Some(sym) => keysym_name_to_event(sym, pressed, modifiers),
             None => no_keymap_event(key, pressed, mods),
         };
@@ -362,6 +369,7 @@ key <K4> {[0x62]};
     /// Q in a `us,ru` keymap with the Russian group current: the raw key's
     /// logical key and text are the group's й (Й with Shift), its physical
     /// key stays KeyQ, and the field gets й; back in the first group, q.
+    /// With Ctrl it's the shortcut Ctrl+Q, by the key's Latin letter.
     #[test]
     fn the_current_group_types_its_layout() {
         let map = super::super::parse_xkb(super::super::tests::US_RU_KEYMAP);
@@ -401,5 +409,27 @@ key <K4> {[0x62]};
             assert_eq!(raw.text_ignoring_modifiers.as_deref(), Some(text));
             assert_eq!(out.get(1), Some(&Event::Text(text.into())));
         }
+        // Ctrl+Q in Russian is the shortcut Ctrl+Q, though it types й.
+        let ctrl = super::super::XKB_CONTROL;
+        let mut out = Vec::new();
+        keys.key(Some(&map), (ctrl, 1), (16, Stroke::Press), t0, &mut |e| {
+            out.push(e);
+            ControlFlow::Wait
+        });
+        let Some(Event::RawKey(raw)) = out.first() else {
+            panic!("raw first: {out:?}")
+        };
+        assert_eq!(raw.logical, KeyCode::Char('q'));
+        assert!(raw.modifiers.ctrl);
+        assert_eq!(raw.text.as_deref(), Some("\u{439}"));
+        assert_eq!(raw.text_ignoring_modifiers.as_deref(), Some("\u{439}"));
+        assert!(matches!(
+            out.get(1),
+            Some(Event::Key {
+                code: KeyCode::Char('q'),
+                modifiers,
+                ..
+            }) if modifiers.ctrl
+        ));
     }
 }

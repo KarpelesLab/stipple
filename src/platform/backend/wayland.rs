@@ -620,10 +620,15 @@ impl XkbType {
     }
 }
 
+/// The character keysym name `name` types, if it types one.
+fn keysym_char(name: &str) -> Option<char> {
+    crate::platform::compose::keysym_to_char(keysym_value(name)?)
+}
+
 /// Whether keysym name `name` is a letter with a case: `Some(true)` for a
 /// capital, `Some(false)` for a lowercase one.
 fn letter_case(name: &str) -> Option<bool> {
-    let c = crate::platform::compose::keysym_to_char(keysym_value(name)?)?;
+    let c = keysym_char(name)?;
     if c.is_uppercase() {
         Some(true)
     } else if c.is_lowercase() {
@@ -719,6 +724,22 @@ impl XkbKeymap {
         let ignored =
             self.level3_mask | self.level5_mask | XKB_CONTROL | self.alt_mask | self.meta_mask;
         self.sym(keycode, mask & !ignored, group)
+    }
+
+    /// For a shortcut on a letter that isn't Latin in group `group` (`С`
+    /// under Russian): the key's identity ([`logical_sym`](Self::logical_sym))
+    /// in the first group where it's a Latin letter (`C`), as GTK and
+    /// browsers match shortcuts. `None` when the letter is Latin, the key
+    /// isn't a letter, or no group has a Latin one there.
+    fn latin_sym(&self, keycode: u32, mask: u32, group: u32) -> Option<&str> {
+        let own = self.logical_sym(keycode, mask, group)?;
+        if !keysym_char(own).is_some_and(|c| c.is_alphabetic() && !c.is_ascii()) {
+            return None;
+        }
+        let groups = self.keys.get(&keycode)?.groups.len() as u32;
+        (0..groups)
+            .filter_map(|g| self.logical_sym(keycode, mask, g))
+            .find(|s| keysym_char(s).is_some_and(|c| c.is_ascii_alphabetic()))
     }
 }
 
@@ -4564,6 +4585,14 @@ xkb_symbols \"pc+us+ru:2+inet(evdev)+group(alt_shift_toggle)\" {
         // The key's identity is the group's: й, Й with Shift.
         assert_eq!(map.logical_sym(24, XKB_SHIFT, 1), Some("Cyrillic_SHORTI"));
         assert_eq!(map.logical_sym(50, XKB_MOD1, 0), Some("Shift_L"));
+        // A shortcut on it goes by its Latin letter: Ctrl+Й is Ctrl+Q. Keys
+        // that are Latin already, or no letter in either group, have none.
+        assert_eq!(map.latin_sym(24, XKB_CONTROL, 1), Some("q"));
+        assert_eq!(map.latin_sym(24, XKB_CONTROL | XKB_SHIFT, 1), Some("Q"));
+        assert_eq!(map.latin_sym(38, XKB_MOD1, 1), Some("a"));
+        assert_eq!(map.latin_sym(24, XKB_CONTROL, 0), None);
+        assert_eq!(map.latin_sym(47, XKB_CONTROL, 1), None, "; isn't a letter");
+        assert_eq!(map.latin_sym(61, XKB_CONTROL, 1), None, ". isn't a letter");
         assert_eq!(
             keysym_name_to_event("Cyrillic_shorti", true, Modifiers::default()),
             Some(Event::Text("\u{439}".into()))
