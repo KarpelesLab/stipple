@@ -53,6 +53,8 @@ use std::sync::{Arc, Weak};
 mod dmabuf;
 // Transparent windows' surfaces.
 mod alpha;
+// Extended-range frames (HDR output).
+mod hdr;
 
 const GL_SCISSOR_TEST: GLenum = 0x0C11;
 const GL_STENCIL_TEST: GLenum = 0x0B90;
@@ -89,6 +91,7 @@ const GL_RED: GLenum = 0x1903;
 const GL_RG: GLenum = 0x8227;
 const GL_R16F: GLenum = 0x822D;
 const GL_RG16F: GLenum = 0x822F;
+const GL_RGBA16F: GLenum = 0x881A;
 const GL_HALF_FLOAT: GLenum = 0x140B;
 const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
 const GL_CULL_FACE: GLenum = 0x0B44;
@@ -372,11 +375,21 @@ struct Target {
     stencil: GLuint,
     w: i32,
     h: i32,
+    /// The color texture holds half floats (`RGBA16F`, an extended-range
+    /// frame's), else 8-bit values.
+    half: bool,
 }
 
 impl Target {
-    unsafe fn new(w: i32, h: i32) -> Result<Self, String> {
+    /// A `w`×`h` target, of half floats with `half` (GLES 3, where the
+    /// context renders to them).
+    unsafe fn new(w: i32, h: i32, half: bool) -> Result<Self, String> {
         unsafe {
+            let (internal, ty) = if half {
+                (GL_RGBA16F as GLint, GL_HALF_FLOAT)
+            } else {
+                (GL_RGBA as GLint, GL_UNSIGNED_BYTE)
+            };
             let mut tex = 0;
             glGenTextures(1, &mut tex);
             glBindTexture(GL_TEXTURE_2D, tex);
@@ -387,12 +400,12 @@ impl Target {
             glTexImage2D(
                 GL_TEXTURE_2D,
                 0,
-                GL_RGBA as GLint,
+                internal,
                 w,
                 h,
                 0,
                 GL_RGBA,
-                GL_UNSIGNED_BYTE,
+                ty,
                 core::ptr::null(),
             );
             let mut stencil = 0;
@@ -415,6 +428,7 @@ impl Target {
                 stencil,
                 w,
                 h,
+                half,
             };
             if glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE {
                 target.delete();
@@ -572,6 +586,19 @@ struct State {
     /// The windows whose surface has been swapped since it was made (a
     /// first swap shows all of it).
     swapped: std::collections::HashSet<usize>,
+    /// The windows whose surface is an extended-range one, and in which
+    /// extended sRGB (see `hdr`).
+    spaces: HashMap<usize, hdr::Space>,
+    /// The context was made without a config (`EGL_KHR_no_config_context`),
+    /// so it draws into surfaces of any config.
+    no_config: bool,
+    /// What it has for extended-range frames, once looked at (`hdr`).
+    hdr: Option<Option<hdr::Extended>>,
+    /// The last pass into a linear scRGB surface, once made (`hdr`).
+    decode: Option<Option<Program>>,
+    /// How many times SDR white the frame being drawn shows: its output's
+    /// headroom on an extended-range frame, 1 on an SDR one.
+    headroom: f32,
     /// Which window's frame `frame_target` holds.
     kept: KeptFrame,
     /// `eglSwapBuffersWithDamage{KHR,EXT}` on this display, once looked up.
@@ -662,14 +689,18 @@ impl State {
     }
 
     /// A context on the window system `layer` is on, with a config its
-    /// window surface takes, and that surface, current.
-    unsafe fn on_window(layer: &GpuLayer) -> Result<(Self, EGLSurface), String> {
+    /// window surface takes, and that surface, current. With `hdr` (its
+    /// frames are to be extended-range), the context is made without a
+    /// config where the display can make such a one and extended-range
+    /// surfaces (see `hdr`): it then draws into surfaces of any config.
+    unsafe fn on_window(layer: &GpuLayer, hdr: bool) -> Result<(Self, EGLSurface), String> {
         unsafe {
             let native = Native::of(layer).ok_or("not an EGL window")?;
             let dpy = window_display(native)?;
             if eglInitialize(dpy, core::ptr::null_mut(), core::ptr::null_mut()) == 0 {
                 return Err(format!("eglInitialize failed: {:#x}", eglGetError()));
             }
+            let no_config = hdr && hdr::display_takes_no_config(dpy);
             eglBindAPI(EGL_OPENGL_ES_API);
             // A config that makes pbuffers too where the context can't go
             // without a surface (the Android emulator's EGL), for drawing
@@ -699,7 +730,12 @@ impl State {
                 )
             })?;
             let ctx_attribs: [EGLint; 3] = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
-            let ctx = eglCreateContext(dpy, config, core::ptr::null_mut(), ctx_attribs.as_ptr());
+            let made_with = if no_config {
+                core::ptr::null_mut()
+            } else {
+                config
+            };
+            let ctx = eglCreateContext(dpy, made_with, core::ptr::null_mut(), ctx_attribs.as_ptr());
             if ctx.is_null() || eglMakeCurrent(dpy, surface, surface, ctx) == 0 {
                 let e = eglGetError();
                 eglDestroySurface(dpy, surface);
@@ -708,6 +744,7 @@ impl State {
             match Self::build(dpy, ctx, native, config) {
                 Ok(mut s) => {
                     s.window_configs[transparent as usize] = Some(config);
+                    s.no_config = no_config;
                     Ok((s, surface))
                 }
                 Err(e) => {
@@ -820,6 +857,11 @@ impl State {
                 idle: core::ptr::null_mut(),
                 windows: HashMap::new(),
                 swapped: std::collections::HashSet::new(),
+                spaces: HashMap::new(),
+                no_config: false,
+                hdr: None,
+                decode: None,
+                headroom: 1.0,
                 kept: KeptFrame::default(),
                 swap_damage: None,
                 quad_boxes,
@@ -1278,6 +1320,8 @@ impl State {
                 la,
                 convert,
             } = planes;
+            // A PQ or HLG picture's highlights at the frame's headroom.
+            let convert = convert.at(self.headroom);
             for (unit, tex, name) in [(2, v, "u_tex3"), (1, uv, "u_tex2"), (0, y, "u_tex")] {
                 glActiveTexture(GL_TEXTURE0 + unit);
                 glBindTexture(GL_TEXTURE_2D, tex);
@@ -1384,7 +1428,7 @@ impl State {
                 if let Some(old) = self.scratch.take() {
                     old.delete();
                 }
-                self.scratch = Some(Target::new(nw, nh)?);
+                self.scratch = Some(Target::new(nw, nh, false)?);
             }
             let scratch = self.scratch.as_ref().unwrap();
             glBindFramebuffer(GL_FRAMEBUFFER, scratch.fbo);
@@ -1535,26 +1579,27 @@ impl State {
         }
     }
 
-    /// Render `plan` into window `key`'s surface `surface` (current) at
-    /// `offset` in it, the rest `margin` (the background without one), and
-    /// swap. `dirty` is what changed since the window's last frame (see
+    /// Render `plan` into window `key`'s surface `surface` (current; in
+    /// `space`, an extended-range one, see `hdr`) at `offset` in it, the
+    /// rest `margin` (the background without one), and swap. `dirty` is
+    /// what changed since the window's last frame (see
     /// [`Executor::present`]).
     unsafe fn present(
         &mut self,
         plan: &mut Plan,
-        key: usize,
-        surface: EGLSurface,
+        (key, surface, space): (usize, EGLSurface, Option<hdr::Space>),
         (offset, margin): ((i32, i32), Option<crate::render::Color>),
         dirty: Option<[i32; 4]>,
     ) -> Result<(), String> {
         unsafe {
             // Only what changed, when the target holds the window's last
-            // frame (a new size makes a new target, which holds none).
+            // frame (a new size or kind makes a new target, which holds
+            // none).
             let size = (plan.size.width as i32, plan.size.height as i32);
             if self
                 .frame_target
                 .as_ref()
-                .is_some_and(|t| (t.w, t.h) == size)
+                .is_some_and(|t| (t.w, t.h) == size && t.half == plan.output.extended)
             {
                 self.kept.limit(key, plan, dirty);
             }
@@ -1577,18 +1622,26 @@ impl State {
             glColorMask(1, 1, 1, 1);
             let bg = margin.unwrap_or(plan.background);
             let a = bg.a as f32 / 255.0;
-            glClearColor(
-                bg.r as f32 / 255.0 * a,
-                bg.g as f32 / 255.0 * a,
-                bg.b as f32 / 255.0 * a,
-                a,
-            );
+            // A linear scRGB surface takes the colors decoded.
+            let linear = space == Some(hdr::Space::ScrgbLinear);
+            let c = |v: u8| {
+                let e = v as f32 / 255.0;
+                if linear { hdr::decode(e) } else { e }
+            };
+            glClearColor(c(bg.r) * a, c(bg.g) * a, c(bg.b) * a, a);
             glClear(GL_COLOR_BUFFER_BIT);
-            // The frame as one quad of the quad program: device pixels of
-            // the window to clip space with y up (the window's rows run
-            // bottom-up), sampling the frame target (premultiplied, whose
-            // row 0 is device row 0) nearest, its edges not antialiased.
-            let p = &self.quads;
+            // The frame as one quad of the quad program (or into a linear
+            // scRGB surface, the decoding one): device pixels of the window
+            // to clip space with y up (the window's rows run bottom-up),
+            // sampling the frame target (premultiplied, whose row 0 is
+            // device row 0) nearest, its edges not antialiased.
+            if linear && self.decode_program().is_none() {
+                return Err("the linear scRGB pass didn't build".into());
+            }
+            let p = match &self.decode {
+                Some(Some(decode)) if linear => decode,
+                _ => &self.quads,
+            };
             glUseProgram(p.id);
             glUniform4f(p.loc("u_xf"), 2.0 / sw as f32, -2.0 / sh as f32, -1.0, 1.0);
             // No rounded clip (the program keeps the last draw's).
@@ -1659,10 +1712,13 @@ impl State {
                     self.max_size
                 ));
             }
+            // An extended-range frame's targets hold half floats.
+            let half = plan.output.extended;
+            self.headroom = if half { plan.output.headroom } else { 1.0 };
             if self
                 .frame_target
                 .as_ref()
-                .is_none_or(|t| t.w != w || t.h != h)
+                .is_none_or(|t| t.w != w || t.h != h || t.half != half)
             {
                 if let Some(old) = self.frame_target.take() {
                     old.delete();
@@ -1671,7 +1727,7 @@ impl State {
                     old.delete();
                 }
                 self.kept.forget();
-                self.frame_target = Some(Target::new(w, h)?);
+                self.frame_target = Some(Target::new(w, h, half)?);
             }
             self.uploads = 0;
             self.draws = 0;
@@ -1835,7 +1891,7 @@ impl State {
                     Op::PushLayer { .. } | Op::PushResampled(_) => {
                         let index = levels.iter().filter(|l| l.layer.is_some()).count();
                         if self.layers.len() <= index {
-                            self.layers.push(Target::new(w, h)?);
+                            self.layers.push(Target::new(w, h, half)?);
                         }
                         let (opacity, resample) = match op {
                             Op::PushResampled(r) => (1.0, Some(*r)),
@@ -1986,6 +2042,26 @@ unsafe fn create_window_surface(
     }
 }
 
+/// A window surface on `layer`'s window with `config` and the attributes
+/// `attribs` (an Android window's; null on others), or null.
+unsafe fn create_window_surface_with(
+    dpy: EGLDisplay,
+    config: EGLConfig,
+    layer: &GpuLayer,
+    attribs: *const EGLint,
+) -> EGLSurface {
+    match *layer {
+        #[cfg(target_os = "android")]
+        GpuLayer::Android { window, .. } => unsafe {
+            eglCreateWindowSurface(dpy, config, window, attribs)
+        },
+        _ => {
+            let _ = (dpy, config, attribs);
+            core::ptr::null_mut()
+        }
+    }
+}
+
 /// Whether EGL can make surfaces on `layer`'s window system.
 fn can_present_to(layer: &GpuLayer) -> bool {
     match *layer {
@@ -2010,21 +2086,30 @@ fn can_present_to(layer: &GpuLayer) -> bool {
 
 /// Run `f` on the calling thread's GL state, current on `layer`'s window
 /// surface (moving the context to the window's display first if it isn't
-/// there).
+/// there), an extended-range one where `extended` asks for it and the
+/// context has one (see `hdr`): `f` is told which extended sRGB it is in,
+/// `None` for an SDR one.
 fn with_window<T>(
     layer: &GpuLayer,
-    f: impl FnOnce(&mut State, EGLSurface) -> Result<T, GpuError>,
+    extended: bool,
+    f: impl FnOnce(&mut State, EGLSurface, Option<hdr::Space>) -> Result<T, GpuError>,
 ) -> Result<T, GpuError> {
     let key = layer_key(layer).ok_or_else(|| GpuError::Unavailable("no window".into()))?;
     let native = Native::of(layer).ok_or_else(|| GpuError::Unavailable("no window".into()))?;
     STATE.with(|cell| {
         let mut slot = cell.borrow_mut();
         unsafe {
-            if slot.as_ref().is_none_or(|s| s.native != native) {
+            // A first extended-range frame moves the context to one made
+            // without a config, where the display makes one.
+            let no_config = slot
+                .as_ref()
+                .is_some_and(|s| s.native == native && hdr::wants_no_config(s, layer, extended));
+            if no_config || slot.as_ref().is_none_or(|s| s.native != native) {
                 if let Some(old) = slot.take() {
                     old.destroy();
                 }
-                let (mut state, surface) = State::on_window(layer).map_err(|e| {
+                let hdr = extended && hdr::may_extend(layer);
+                let (mut state, surface) = State::on_window(layer, hdr).map_err(|e| {
                     if alpha::layer_alpha(layer) {
                         alpha::refuse(layer, &e)
                     } else {
@@ -2035,37 +2120,18 @@ fn with_window<T>(
                 *slot = Some(state);
             }
             let state = slot.as_mut().unwrap();
-            let surface = match state.windows.get(&key) {
-                Some(&s) => s,
-                None => {
-                    let s = state.window_surface(layer);
-                    if s.is_null() && alpha::layer_alpha(layer) {
-                        return Err(alpha::refuse(layer, "no EGL config with alpha"));
-                    }
-                    if s.is_null() {
-                        return Err(GpuError::Unavailable(format!(
-                            "no EGL surface on the window: {:#x}",
-                            eglGetError()
-                        )));
-                    }
-                    state.windows.insert(key, s);
-                    state.swapped.remove(&key);
-                    s
-                }
-            };
+            let (surface, space) = state.surface_for(layer, key, extended)?;
             if eglMakeCurrent(state.dpy, surface, surface, state.ctx) == 0 {
                 let e = eglGetError();
                 // The window is gone or broken: its surface goes too.
-                state.windows.remove(&key);
-                state.make_current_offscreen();
-                eglDestroySurface(state.dpy, surface);
+                state.drop_surface(key, surface);
                 // A surface with alpha the context can't draw into.
                 if alpha::layer_alpha(layer) {
                     return Err(alpha::refuse(layer, &format!("eglMakeCurrent: {e:#x}")));
                 }
                 return Err(GpuError::Lost(format!("eglMakeCurrent failed: {e:#x}")));
             }
-            f(state, surface)
+            f(state, surface, space)
         }
     })
 }
@@ -2095,9 +2161,11 @@ impl Executor for GlExecutor {
         _scale: crate::geometry::ScaleFactor,
         dirty: Option<[i32; 4]>,
     ) -> Result<(), GpuError> {
-        // A Wayland window: through a dma-buf, on the offscreen context.
+        // A Wayland window: through a dma-buf, on the offscreen context
+        // (SDR: see `docs/video.md`, *HDR output*).
         #[cfg(target_os = "linux")]
         if let Some((surface, sink)) = crate::gpu::dmabuf_present::sink_of(layer) {
+            plan.output = crate::gpu::ops::Output::SDR;
             return with_state(|state| unsafe { state.present_dmabuf(plan, surface, sink, dirty) });
         }
         let place = match *layer {
@@ -2112,8 +2180,13 @@ impl Executor for GlExecutor {
             _ => ((0, 0), None),
         };
         let key = layer_key(layer).unwrap_or(0);
-        with_window(layer, |state, surface| {
-            unsafe { state.present(plan, key, surface, place, dirty) }.map_err(GpuError::Lost)
+        with_window(layer, plan.output.extended, |state, surface, space| {
+            // Drawn SDR where the surface isn't an extended-range one.
+            if space.is_none() {
+                plan.output = crate::gpu::ops::Output::SDR;
+            }
+            unsafe { state.present(plan, (key, surface, space), place, dirty) }
+                .map_err(GpuError::Lost)
         })
     }
 
@@ -2133,13 +2206,9 @@ impl Executor for GlExecutor {
         STATE.with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut()
                 && let Some(state) = slot.as_mut()
-                && let Some(surface) = state.windows.remove(&key)
+                && let Some(&surface) = state.windows.get(&key)
             {
-                state.swapped.remove(&key);
-                unsafe {
-                    state.make_current_offscreen();
-                    eglDestroySurface(state.dpy, surface);
-                }
+                unsafe { state.drop_surface(key, surface) };
             }
         });
     }
