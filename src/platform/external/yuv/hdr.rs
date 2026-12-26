@@ -648,8 +648,10 @@ mod tests {
         let gray = |e: f32, t, peak| map([e; 3], t, Bt2020, peak)[0];
         assert!(near(gray(PQ_PEAK, Pq, 0), 1.0, 1e-3));
         assert!(near(gray(PQ_PEAK, Pq, 1000), 1.0, 1e-3));
+        // From 4000 cd/m² a 1000 cd/m² gray is 95.4% of SDR white, 0.9796
+        // encoded (BT.2390 worked through in f64).
         assert!(
-            gray(PQ_PEAK, Pq, 4000) < 0.97,
+            near(gray(PQ_PEAK, Pq, 4000), 0.9796, 1e-3),
             "{}",
             gray(PQ_PEAK, Pq, 4000)
         );
