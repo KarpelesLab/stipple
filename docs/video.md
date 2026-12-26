@@ -495,9 +495,9 @@ Not yet:
   tag) isn't taken; an ADTS frame of several raw data blocks, or whose
   channels a program config element gives, is dropped. A PES packet is
   taken for one access unit (as HLS's segmenters write them). Timed ID3
-  metadata and captions in the stream are left out. A stream whose
-  33-bit clock wraps (after 26.5 hours) goes on where `at` says, as a
-  discontinuity the app didn't mark.
+  metadata is left out, and captions in the picture's SEI aren't shown. A
+  stream whose 33-bit clock wraps (after 26.5 hours) goes on where `at`
+  says, as a discontinuity the app didn't mark.
 - **Demuxed packets fed directly**, with their codec parameters, for an
   app that demuxes itself: it would expose oxideav's types, which the API
   doesn't.
