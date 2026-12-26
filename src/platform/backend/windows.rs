@@ -38,6 +38,9 @@ mod backdrop;
 mod dnd;
 /// Resize increments (`WM_SIZING`) and UTF-16 titles.
 mod geometry;
+/// How far past SDR white a window's display shows light (HDR output).
+#[cfg(feature = "d3d")]
+pub(crate) mod hdr;
 /// Input methods through IMM32, the fallback for TSF.
 mod ime;
 /// Raw key events (`Event::RawKey`).
@@ -122,6 +125,11 @@ const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_THEMECHANGED: u32 = 0x031A;
 const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 const WM_DPICHANGED: u32 = 0x02E0;
+/// The displays' mode changed (HDR turned on or off among what it covers).
+const WM_DISPLAYCHANGE: u32 = 0x007E;
+/// The window moved, was resized or restacked (`DefWindowProcW` sends
+/// `WM_MOVE` and `WM_SIZE` from it).
+const WM_WINDOWPOSCHANGED: u32 = 0x0047;
 const WM_QUIT: u32 = 0x0012;
 /// A menu item was picked (`HIWORD(wParam)` 0, `lParam` 0 for menus).
 const WM_COMMAND: u32 = 0x0111;
@@ -472,6 +480,13 @@ struct PerWin {
     /// premultiplied, and the GPU renderer's swap chain is a premultiplied
     /// one shown through DirectComposition.
     transparent: bool,
+    /// It asked for HDR output (`WindowAttributes::hdr`): it redraws when
+    /// its display's headroom may have changed ([`hdr`]).
+    #[cfg(feature = "d3d")]
+    hdr: bool,
+    /// The monitor it was last seen on (an `HMONITOR`), for such a window.
+    #[cfg(feature = "d3d")]
+    monitor: usize,
 }
 
 /// Per-thread state shared between the message loop, the [`WndProc`] and the
@@ -1440,11 +1455,28 @@ unsafe fn handle_message(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> Lresul
             snap_sizing(hwnd, wp as u32, unsafe { &mut *(lp as *mut Rect) });
             1
         }
+        // Moved, maybe onto another monitor: a window that asked for HDR
+        // output reads its headroom again there. (`DefWindowProcW` sends the
+        // `WM_MOVE` and `WM_SIZE` handled above.)
+        WM_WINDOWPOSCHANGED => {
+            #[cfg(feature = "d3d")]
+            hdr::moved(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        // A display's mode changed, or HDR was turned on or off: such a
+        // window reads its headroom again.
+        WM_DISPLAYCHANGE => {
+            #[cfg(feature = "d3d")]
+            hdr::displays_changed(hwnd);
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_DPICHANGED => {
             // wParam's low word is the new DPI; lParam is the suggested window
             // rectangle. Moving there sends the WM_SIZE that re-renders.
             let dpi = (wp & 0xffff) as u32;
             with_win(hwnd, |w| w.dpi = dpi);
+            #[cfg(feature = "d3d")]
+            hdr::moved(hwnd);
             let r = unsafe { &*(lp as *const Rect) };
             unsafe {
                 SetWindowPos(
@@ -1638,6 +1670,11 @@ unsafe fn handle_message(hwnd: Hwnd, msg: u32, wp: Wparam, lp: Lparam) -> Lresul
             // The region's formats (Settings > Time & language), as "intl".
             if msg == WM_SETTINGCHANGE && unsafe { names_setting(lp, "intl") } {
                 crate::platform::locale::note_changed();
+            }
+            // Maybe the displays' (the SDR white level among them).
+            #[cfg(feature = "d3d")]
+            if msg == WM_SETTINGCHANGE {
+                hdr::displays_changed(hwnd);
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
@@ -1937,6 +1974,11 @@ impl Window for WinWindow {
         })
     }
     #[cfg(feature = "d3d")]
+    fn headroom(&self) -> crate::platform::Headroom {
+        // Read only for a window that asked for HDR output.
+        hdr::headroom(self.hwnd)
+    }
+    #[cfg(feature = "d3d")]
     fn drop_gpu_layer(&self) {
         // The renderer (and its swap chain) is gone: paint the bitmap again.
         with_win(self.hwnd, |w| w.gpu = false);
@@ -2188,6 +2230,8 @@ fn create_window(attrs: &WindowAttributes) -> Result<Hwnd, PlatformError> {
         backdrop::make_transparent(hwnd, attrs.blur);
         with_win(hwnd, |w| w.transparent = true);
     }
+    #[cfg(feature = "d3d")]
+    with_win(hwnd, |w| w.hdr = attrs.hdr);
     // `CreateWindowExW` sizes the whole window: make the client area the
     // size asked for.
     let outer = outer_size(hwnd, attrs.logical_size);

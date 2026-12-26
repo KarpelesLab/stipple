@@ -17,6 +17,18 @@
 //! blends them; the swap chain is `UNORM`, which the desktop compositor takes
 //! as sRGB, as it does the CPU frames.
 //!
+//! A window that asked for HDR output, on an output in HDR mode with
+//! headroom ([`Output`](crate::gpu::ops::Output)), has a half-float swap
+//! chain in scRGB (linear light, 1 being 80 cd/m²) instead. Its frame is
+//! drawn into a half-float target the swap chain keeps, layers too, holding
+//! the same encoded sRGB values blended the same way, only a PQ or HLG
+//! picture's highlights past 1 (tone mapped to the display's headroom by
+//! `quad_yuv_ps`); then a last pass (`scrgb_ps`) decodes it into the swap
+//! chain's buffer, linear light times the display's SDR white level, so the
+//! UI shows at the user's SDR brightness and the highlights above it.
+//! Should the swap chain refuse half floats or scRGB, such frames are drawn
+//! SDR from then on.
+//!
 //! The device is a hardware one when there is one, WARP otherwise. All
 //! drawing goes through the immediate context: vertices into a dynamic
 //! vertex buffer used as a ring (`WRITE_NO_OVERWRITE`, `WRITE_DISCARD` when it
@@ -49,7 +61,7 @@ use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
-use crate::platform::backend::windows::vsync;
+use crate::platform::backend::windows::{hdr, vsync};
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -168,6 +180,8 @@ struct Target {
     stencil: Stencil,
     w: i32,
     h: i32,
+    /// The color texture's format.
+    format: u32,
 }
 
 /// A cached image texture.
@@ -222,6 +236,17 @@ struct Chain {
     /// [`back_buffer_age`]), and what they changed.
     presents: u64,
     log: DamageLog,
+    /// What its buffers show: 8-bit sRGB as made, or scRGB for an HDR
+    /// window's extended-range frames.
+    format: ChainFormat,
+    /// An scRGB swap chain's frame, drawn as SDR frames are drawn (encoded
+    /// sRGB in half floats) and decoded into the buffers; and whether it
+    /// holds the window's last frame, so the next redraws only what changed.
+    kept: Option<Target>,
+    holds: bool,
+    /// SDR white (in scRGB) the buffers were decoded at: a change of it
+    /// (the display's SDR white level) decodes them whole.
+    white: f32,
 }
 
 impl Drop for Chain {
@@ -278,7 +303,33 @@ struct Frame {
     w: i32,
     h: i32,
     on: Option<On>,
+    /// Its targets' format (the frame's and its layers'): `B8G8R8A8_UNORM`,
+    /// or an extended-range frame's half floats.
+    format: u32,
+    /// How many times SDR white its target shows: an extended-range frame's
+    /// display's headroom, 1 on an SDR one. What PQ and HLG pictures are
+    /// tone mapped to.
+    headroom: f32,
 }
+
+impl Frame {
+    /// An SDR frame drawing into `rtv`/`dsv`, `w`×`h`.
+    fn sdr(rtv: *mut c_void, dsv: *mut c_void, w: i32, h: i32) -> Frame {
+        Frame {
+            rtv,
+            dsv,
+            w,
+            h,
+            on: None,
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            headroom: 1.0,
+        }
+    }
+}
+
+/// A frame drawn for a swap chain: the region of it to present (`None`:
+/// all of it), and whether it was drawn.
+type Drawn = (Option<[i32; 4]>, Result<(), GpuError>);
 
 /// A pixel shader and the blend state it draws with.
 #[derive(Clone, Copy)]
@@ -310,6 +361,12 @@ pub(crate) struct D3dExecutor {
     quad_bound: bool,
     ps_flat: Com,
     ps_resolve: Com,
+    /// The decode of an extended-range frame into an scRGB swap chain,
+    /// compiled the first time a frame wants it.
+    ps_scrgb: Com,
+    /// The swap chain or the shader refused scRGB: extended-range frames
+    /// are drawn SDR from then on.
+    no_extended: bool,
     /// Premultiplied, one state per blend mode (in [`BLEND_MODES`]'
     /// order, source-over first); plain writes; no color writes.
     blend_premul: [Com; BLEND_MODES.len()],
@@ -461,6 +518,8 @@ impl D3dExecutor {
                 quad_bound: false,
                 ps_flat: Com::null(),
                 ps_resolve: Com::null(),
+                ps_scrgb: Com::null(),
+                no_extended: false,
                 blend_premul: [Com::null(), Com::null(), Com::null(), Com::null()],
                 blend_opaque: Com::null(),
                 blend_none: Com::null(),
@@ -558,23 +617,11 @@ impl D3dExecutor {
             )?;
             self.quad_layout = Com(layout);
 
-            let pixel = |entry: &core::ffi::CStr| -> Result<Com, GpuError> {
-                let blob = shader(entry, c"ps_4_0")?;
-                let (code, len) = blob_bytes(blob.ptr());
-                let mut ps = std::ptr::null_mut();
-                check(
-                    com!(dev, VT_DEVICE_CREATE_PIXEL_SHADER,
-                        (*const c_void, usize, *mut c_void, *mut *mut c_void) -> Hresult,
-                        code, len, std::ptr::null_mut(), &mut ps),
-                    "CreatePixelShader",
-                )?;
-                Ok(Com(ps))
-            };
-            self.ps_quadbox = pixel(c"quadbox_ps")?;
-            self.ps_quad = pixel(c"quad_ps")?;
-            self.ps_quad_yuv = pixel(c"quad_yuv_ps")?;
-            self.ps_flat = pixel(c"flat_ps")?;
-            self.ps_resolve = pixel(c"resolve_ps")?;
+            self.ps_quadbox = self.pixel_shader(c"quadbox_ps")?;
+            self.ps_quad = self.pixel_shader(c"quad_ps")?;
+            self.ps_quad_yuv = self.pixel_shader(c"quad_yuv_ps")?;
+            self.ps_flat = self.pixel_shader(c"flat_ps")?;
+            self.ps_resolve = self.pixel_shader(c"resolve_ps")?;
 
             // Blended on premultiplied colors with `mode`'s factors (the
             // alpha channel's named as alpha ones, as D3D wants them), or
@@ -696,6 +743,47 @@ impl D3dExecutor {
                 "the constant buffer",
             )?;
             Ok(())
+        }
+    }
+
+    /// The HLSL's pixel shader `entry`, compiled.
+    unsafe fn pixel_shader(&self, entry: &core::ffi::CStr) -> Result<Com, GpuError> {
+        unsafe {
+            let flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+            let blob = compile_source(HLSL.as_bytes(), entry, c"ps_4_0", flags)
+                .map(Com)
+                .map_err(|e| GpuError::Unavailable(format!("the HLSL didn't compile: {e}")))?;
+            let (code, len) = blob_bytes(blob.ptr());
+            let mut ps = std::ptr::null_mut();
+            check(
+                com!(self.device.ptr(), VT_DEVICE_CREATE_PIXEL_SHADER,
+                    (*const c_void, usize, *mut c_void, *mut *mut c_void) -> Hresult,
+                    code, len, std::ptr::null_mut(), &mut ps),
+                "CreatePixelShader",
+            )?;
+            Ok(Com(ps))
+        }
+    }
+
+    /// Whether frames can be shown in scRGB: the shader that decodes them
+    /// into the swap chain, compiled the first time a frame asks. Should it
+    /// not be made, such frames are drawn SDR from then on.
+    unsafe fn scrgb_ready(&mut self) -> bool {
+        if !self.ps_scrgb.is_null() {
+            return true;
+        }
+        if self.no_extended {
+            return false;
+        }
+        match unsafe { self.pixel_shader(c"scrgb_ps") } {
+            Ok(ps) => {
+                self.ps_scrgb = ps;
+                true
+            }
+            Err(_) => {
+                self.no_extended = true;
+                false
+            }
         }
     }
 
@@ -1242,7 +1330,7 @@ impl D3dExecutor {
             let both = [uv, v];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
                 (u32, u32, *const *mut c_void) -> (), 1, 2, both.as_ptr());
-            let u = quad_yuv_constants(xf, nearest, convert);
+            let u = quad_yuv_constants(xf, nearest, convert.at(f.headroom));
             let drawn = self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
             let none: [*mut c_void; 2] = [std::ptr::null_mut(); 2];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
@@ -1434,7 +1522,11 @@ impl D3dExecutor {
     unsafe fn encode(&mut self, f: &mut Frame, plan: &Plan) -> Result<(), GpuError> {
         unsafe {
             let (w, h) = (f.w, f.h);
-            if self.layers.first().is_some_and(|l| l.w != w || l.h != h) {
+            if self
+                .layers
+                .first()
+                .is_some_and(|l| l.w != w || l.h != h || l.format != f.format)
+            {
                 self.layers.clear();
             }
             self.uploads = 0;
@@ -1578,8 +1670,7 @@ impl D3dExecutor {
                     Op::PushLayer { .. } | Op::PushResampled(_) => {
                         let index = levels.iter().filter(|l| l.layer.is_some()).count();
                         if self.layers.len() <= index {
-                            let t =
-                                Target::new(self.device.ptr(), w, h, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                            let t = Target::new(self.device.ptr(), w, h, f.format)?;
                             self.layers.push(t);
                         }
                         let (opacity, resample) = match op {
@@ -1672,13 +1763,7 @@ impl D3dExecutor {
                 let t = self.frame.as_ref().unwrap();
                 (t.rtv.ptr(), t.stencil.dsv.ptr(), t.color.ptr())
             };
-            let mut f = Frame {
-                rtv,
-                dsv,
-                w,
-                h,
-                on: None,
-            };
+            let mut f = Frame::sdr(rtv, dsv, w, h);
             let encoded = self.encode(&mut f, plan);
             self.finish_frame(encoded)?;
 
@@ -1828,6 +1913,10 @@ impl D3dExecutor {
                     composition,
                     presents: 0,
                     log: DamageLog::default(),
+                    format: ChainFormat::Sdr,
+                    kept: None,
+                    holds: false,
+                    white: 1.0,
                 });
             }
             Err(GpuError::Unavailable(format!(
@@ -1882,22 +1971,19 @@ impl D3dExecutor {
                 let chain = self.create_chain(hwnd, w, h, alpha)?;
                 self.chains.insert(key, chain);
             }
-            let (resize, flags) = {
+            // What the frame shows: scRGB where the window asked for HDR
+            // output on an output in HDR mode (`plan.output`) and the swap
+            // chain takes it, 8-bit sRGB otherwise, as always.
+            if plan.output.extended {
+                self.scrgb_ready();
+            }
+            let (reshape, format) = {
                 let c = &self.chains[&key];
-                ((c.w, c.h) != (w, h), c.flags)
+                let format = ChainFormat::of(plan.output, c.effect, self.no_extended);
+                ((c.w, c.h) != (w, h) || c.format != format, format)
             };
-            if resize {
-                self.settle();
-                let swap = self.chains[&key].swap.ptr();
-                let hr = com!(swap, VT_SWAP_RESIZE_BUFFERS,
-                    (u32, u32, u32, u32, u32) -> Hresult,
-                    0, w as u32, h as u32, DXGI_FORMAT_UNKNOWN, flags);
-                check(hr, "IDXGISwapChain::ResizeBuffers")?;
-                let c = self.chains.get_mut(&key).unwrap();
-                (c.w, c.h) = (w, h);
-                // New buffers, holding no frame.
-                c.presents = 0;
-                c.log.clear();
+            if reshape {
+                self.reshape(key, w, h, format)?;
             }
             // Wait until the swap chain takes another frame (at most one is
             // queued), so the frame drawn now is the next one shown.
@@ -1912,16 +1998,7 @@ impl D3dExecutor {
             {
                 return Err(GpuError::Skipped);
             }
-            if self.chains[&key]
-                .stencil
-                .as_ref()
-                .is_none_or(|s| (s.w, s.h) != (w, h))
-            {
-                let s = Stencil::new(self.device.ptr(), w, h)?;
-                self.chains.get_mut(&key).unwrap().stencil = Some(s);
-            }
             let swap = self.chains[&key].swap.ptr();
-            let dsv = self.chains[&key].stencil.as_ref().unwrap().dsv.ptr();
             // Buffer 0 is always the one to draw into next.
             let mut back = std::ptr::null_mut();
             check(
@@ -1932,27 +2009,34 @@ impl D3dExecutor {
             )?;
             let back = Com(back);
             let rtv = view(self.device.ptr(), VT_DEVICE_CREATE_RTV, back.ptr())?;
-            let mut f = Frame {
-                rtv: rtv.ptr(),
-                dsv,
-                w,
-                h,
-                on: None,
-            };
-            // Only what changed since the frame the buffer holds (the one
-            // before last), when it holds one; then present just that.
-            let region = {
-                let c = &self.chains[&key];
-                let age = back_buffer_age(c.effect, c.presents);
-                let r = (plan.background.a == 255)
-                    .then(|| c.log.region(age, (w as u32, h as u32), dirty))
-                    .flatten();
-                if let Some(r) = r {
-                    plan.limit(r);
+            let format = self.chains[&key].format;
+            let (region, encoded) = match format {
+                // Only what changed since the frame the buffer holds (the
+                // one before last), when it holds one; then present just
+                // that.
+                ChainFormat::Sdr => {
+                    if self.chains[&key]
+                        .stencil
+                        .as_ref()
+                        .is_none_or(|s| (s.w, s.h) != (w, h))
+                    {
+                        let s = Stencil::new(self.device.ptr(), w, h)?;
+                        self.chains.get_mut(&key).unwrap().stencil = Some(s);
+                    }
+                    let dsv = self.chains[&key].stencil.as_ref().unwrap().dsv.ptr();
+                    let mut f = Frame::sdr(rtv.ptr(), dsv, w, h);
+                    let c = &self.chains[&key];
+                    let age = back_buffer_age(c.effect, c.presents);
+                    let r = (plan.background.a == 255)
+                        .then(|| c.log.region(age, (w as u32, h as u32), dirty))
+                        .flatten();
+                    if let Some(r) = r {
+                        plan.limit(r);
+                    }
+                    (r, self.encode(&mut f, plan))
                 }
-                r
+                ChainFormat::Scrgb => self.present_scrgb(key, hwnd, plan, rtv.ptr(), dirty)?,
             };
-            let encoded = self.encode(&mut f, plan);
             drop(rtv);
             drop(back);
             if encoded.is_err() {
@@ -1991,6 +2075,196 @@ impl D3dExecutor {
                 _ => Err(failed(hr, "IDXGISwapChain::Present")),
             }
         }
+    }
+
+    /// Give `key`'s swap chain `w`×`h` buffers showing `format`: resized,
+    /// or made the other format in its color space (scRGB only where the
+    /// swap chain says it presents it). Should scRGB be refused, the swap
+    /// chain stays sRGB and extended-range frames are drawn SDR from then
+    /// on. Its buffers hold no frame after.
+    unsafe fn reshape(
+        &mut self,
+        key: usize,
+        w: i32,
+        h: i32,
+        format: ChainFormat,
+    ) -> Result<(), GpuError> {
+        unsafe {
+            self.settle();
+            let c = self.chains.get_mut(&key).unwrap();
+            let (swap, flags) = (c.swap.ptr(), c.flags);
+            let resize = |dxgi: u32| {
+                com!(swap, VT_SWAP_RESIZE_BUFFERS,
+                    (u32, u32, u32, u32, u32) -> Hresult,
+                    0, w as u32, h as u32, dxgi, flags)
+            };
+            let mut now = c.format;
+            if format == now {
+                check(resize(DXGI_FORMAT_UNKNOWN), "IDXGISwapChain::ResizeBuffers")?;
+            } else {
+                let hr = resize(format.dxgi());
+                if hr >= 0 && show_color_space(swap, format) {
+                    now = format;
+                } else if format == ChainFormat::Sdr {
+                    check(hr, "IDXGISwapChain::ResizeBuffers")?;
+                } else {
+                    // Refused: sRGB, as made, from now on.
+                    self.no_extended = true;
+                    check(
+                        resize(ChainFormat::Sdr.dxgi()),
+                        "IDXGISwapChain::ResizeBuffers",
+                    )?;
+                    show_color_space(swap, ChainFormat::Sdr);
+                }
+            }
+            (c.w, c.h) = (w, h);
+            c.format = now;
+            // New buffers, holding no frame.
+            c.presents = 0;
+            c.log.clear();
+            c.holds = false;
+            if now == ChainFormat::Sdr {
+                c.kept = None;
+            }
+            Ok(())
+        }
+    }
+
+    /// Draw `plan` for `key`'s scRGB swap chain (`hwnd`'s): into the frame
+    /// the swap chain keeps (only what changed since the last frame, when
+    /// it holds that one), then decoded into the buffer `rtv` (only what
+    /// changed since the frame it holds, the one before last, when it holds
+    /// one and was decoded at the same SDR white). The region to present,
+    /// and whether the frame was drawn.
+    unsafe fn present_scrgb(
+        &mut self,
+        key: usize,
+        hwnd: *mut c_void,
+        plan: &mut Plan,
+        rtv: *mut c_void,
+        dirty: Option<[i32; 4]>,
+    ) -> Result<Drawn, GpuError> {
+        unsafe {
+            let (w, h) = (plan.size.width as i32, plan.size.height as i32);
+            let white = hdr::white(hwnd);
+            if self.chains[&key]
+                .kept
+                .as_ref()
+                .is_none_or(|t| (t.w, t.h) != (w, h))
+            {
+                let c = self.chains.get_mut(&key).unwrap();
+                c.kept = None;
+                c.holds = false;
+                let t = Target::new(self.device.ptr(), w, h, ChainFormat::Scrgb.dxgi())?;
+                self.chains.get_mut(&key).unwrap().kept = Some(t);
+            }
+            let (kept_region, region) = {
+                let c = &self.chains[&key];
+                let size = (w as u32, h as u32);
+                let opaque = plan.background.a == 255;
+                let kept = (opaque && c.holds)
+                    .then(|| c.log.region(1, size, dirty))
+                    .flatten();
+                let age = back_buffer_age(c.effect, c.presents);
+                let back = (opaque && c.white == white)
+                    .then(|| c.log.region(age, size, dirty))
+                    .flatten();
+                (kept, back)
+            };
+            let kept = self.chains.get_mut(&key).unwrap().kept.take().unwrap();
+            if let Some(r) = kept_region {
+                plan.limit(r);
+            }
+            let drawn = self.draw_scrgb(plan, &kept, rtv, region, white);
+            let c = self.chains.get_mut(&key).unwrap();
+            c.kept = Some(kept);
+            c.holds = drawn.is_ok();
+            c.white = white;
+            Ok((region, drawn))
+        }
+    }
+
+    /// Draw `plan` extended-range into `kept` (a half-float target: encoded
+    /// sRGB, PQ and HLG pictures tone mapped to the plan's headroom), then
+    /// decode it into the scRGB target `rtv` of the same size, only within
+    /// `region` when given, SDR white at `white`.
+    unsafe fn draw_scrgb(
+        &mut self,
+        plan: &Plan,
+        kept: &Target,
+        rtv: *mut c_void,
+        region: Option<[i32; 4]>,
+        white: f32,
+    ) -> Result<(), GpuError> {
+        unsafe {
+            let (w, h) = (kept.w, kept.h);
+            let mut f = Frame {
+                rtv: kept.rtv.ptr(),
+                dsv: kept.stencil.dsv.ptr(),
+                w,
+                h,
+                on: None,
+                format: kept.format,
+                headroom: plan.output.headroom,
+            };
+            self.encode(&mut f, plan)?;
+            let ctx = self.ctx.ptr();
+            // No stencil: the decode writes every pixel of the region.
+            com!(ctx, VT_CTX_OM_SET_RENDER_TARGETS,
+                (u32, *const *mut c_void, *mut c_void) -> (), 1, &rtv, std::ptr::null_mut());
+            let vp = Viewport {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: w as f32,
+                Height: h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            com!(ctx, VT_CTX_RS_SET_VIEWPORTS, (u32, *const Viewport) -> (), 1, &vp);
+            let r = region.unwrap_or([0, 0, w, h]);
+            let prog = Self::prog(&self.ps_scrgb, &self.blend_opaque);
+            self.state(prog, &Com::null(), 0, r);
+            self.bind_texture(kept.srv.ptr());
+            let (x0, y0, x1, y1) = (r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32);
+            #[rustfmt::skip]
+            let quad = [
+                x0, y0, 0.0, 0.0,  x1, y0, 0.0, 0.0,  x0, y1, 0.0, 0.0,
+                x0, y1, 0.0, 0.0,  x1, y0, 0.0, 0.0,  x1, y1, 0.0, 0.0,
+            ];
+            let u = scrgb_constants(device_to_clip(w, h), white);
+            let drawn = self.submit(&quad, &u, &NO_ROUNDS);
+            // Let go of both (the buffer is presented next).
+            let none: *mut c_void = std::ptr::null_mut();
+            com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
+                (u32, u32, *const *mut c_void) -> (), 0, 1, &none);
+            com!(ctx, VT_CTX_OM_SET_RENDER_TARGETS,
+                (u32, *const *mut c_void, *mut c_void) -> (), 0, std::ptr::null(), std::ptr::null_mut());
+            drawn
+        }
+    }
+}
+
+/// Have the swap chain `swap` show `format`'s color space
+/// (`IDXGISwapChain3::SetColorSpace1`, Windows 10): scRGB only where it says
+/// it presents it. Whether it shows it now: sRGB, what swap chains are made
+/// in, always does.
+unsafe fn show_color_space(swap: *mut c_void, format: ChainFormat) -> bool {
+    unsafe {
+        let mut swap3 = std::ptr::null_mut();
+        let hr = com!(swap, VT_QUERY_INTERFACE,
+            (*const Guid, *mut *mut c_void) -> Hresult, &IID_IDXGI_SWAP_CHAIN3, &mut swap3);
+        if hr < 0 || swap3.is_null() {
+            return format == ChainFormat::Sdr;
+        }
+        let swap3 = Com(swap3);
+        let space = format.color_space();
+        let mut support = 0u32;
+        let shown = com!(swap3.ptr(), VT_SWAP3_CHECK_COLOR_SPACE_SUPPORT,
+            (u32, *mut u32) -> Hresult, space, &mut support)
+            >= 0
+            && support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT != 0
+            && com!(swap3.ptr(), VT_SWAP3_SET_COLOR_SPACE1, (u32) -> Hresult, space) >= 0;
+        shown || format == ChainFormat::Sdr
     }
 }
 
@@ -2092,6 +2366,7 @@ impl Target {
                 stencil,
                 w,
                 h,
+                format,
             })
         }
     }
@@ -2205,5 +2480,166 @@ mod tests {
             }
             Err(e) => eprintln!("skipping: no Direct3D 11 executor: {e}"),
         }
+    }
+
+    /// The value of half float `bits`.
+    fn half(bits: u16) -> f32 {
+        let (exp, frac) = ((bits >> 10) & 0x1f, f32::from(bits & 0x3ff));
+        let v = match exp {
+            0 => frac * 2f32.powi(-24),
+            31 => f32::INFINITY,
+            e => (1.0 + frac / 1024.0) * 2f32.powi(i32::from(e) - 15),
+        };
+        if bits >> 15 == 1 { -v } else { v }
+    }
+
+    /// The `w`×`h` half-float texture `tex` (`R16G16B16A16_FLOAT`), read
+    /// back as floats, row by row.
+    unsafe fn read_halves(me: &D3dExecutor, tex: *mut c_void, w: i32, h: i32) -> Vec<[f32; 4]> {
+        unsafe {
+            let desc = Texture2dDesc::new(
+                w as u32,
+                h as u32,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                D3D11_USAGE_STAGING,
+                0,
+                D3D11_CPU_ACCESS_READ,
+            );
+            let staging = texture2d(me.device.ptr(), &desc, "the staging texture").unwrap();
+            let ctx = me.ctx.ptr();
+            com!(ctx, VT_CTX_COPY_RESOURCE, (*mut c_void, *mut c_void) -> (), staging.ptr(), tex);
+            let mut m = MappedSubresource {
+                pData: std::ptr::null_mut(),
+                RowPitch: 0,
+                DepthPitch: 0,
+            };
+            let hr = com!(ctx, VT_CTX_MAP,
+                (*mut c_void, u32, u32, u32, *mut MappedSubresource) -> Hresult,
+                staging.ptr(), 0, D3D11_MAP_READ, 0, &mut m);
+            assert!(hr >= 0 && !m.pData.is_null(), "Map (read-back) {hr:#x}");
+            let mut out = Vec::with_capacity(w as usize * h as usize);
+            for y in 0..h as usize {
+                let row = (m.pData as *const u8).add(y * m.RowPitch as usize) as *const u16;
+                for x in 0..w as usize {
+                    out.push(std::array::from_fn(|c| {
+                        half(row.add(x * 4 + c).read_unaligned())
+                    }));
+                }
+            }
+            com!(ctx, VT_CTX_UNMAP, (*mut c_void, u32) -> (), staging.ptr(), 0);
+            out
+        }
+    }
+
+    /// An 8×8 PQ picture in BT.2020 (limited range) whose every sample is
+    /// a little past PQ's nominal 1000 cd/m² peak: its tone curve's peak.
+    fn peak_picture() -> Arc<YuvImage> {
+        use crate::render::YuvFormat;
+        use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
+        let samples = |code: u16, n| -> Vec<u8> {
+            std::iter::repeat_n(code.to_le_bytes(), n)
+                .flatten()
+                .collect()
+        };
+        let planes = vec![
+            (samples(723, 64), 16),
+            (samples(512, 16), 8),
+            (samples(512, 16), 8),
+        ];
+        let size = PhysicalSize::new(8, 8);
+        let image = YuvImage::from_planes(YuvFormat::I010, size, planes).unwrap();
+        Arc::new(
+            image
+                .color_space(YuvColorSpace::Bt2020Limited)
+                .transfer(YuvTransfer::Pq)
+                .primaries(YuvPrimaries::Bt2020),
+        )
+    }
+
+    /// A window that asked for HDR output, on an output in HDR mode at an
+    /// SDR white level of 200 cd/m² (2.5 in scRGB) and a headroom of 4, off
+    /// screen: its frame drawn into a half-float target, then decoded into
+    /// another standing for its scRGB swap chain's buffer, read back. The
+    /// app's white comes out at SDR white, a PQ picture's peak at four times
+    /// that, the background as its sRGB values decode, and the peak in a
+    /// half-opaque layer kept past 1 there (layers are half floats too). An
+    /// SDR frame after it draws the picture's peak white, as always.
+    #[test]
+    fn an_scrgb_frame_shows_white_at_the_sdr_white_level_and_a_pq_peak_above() {
+        use crate::geometry::{Affine, Rect, Size};
+        use crate::gpu::ops::{Output, RasterCache, plan};
+        use crate::platform::external::hdr::{srgb_decode, srgb_encode};
+        use crate::render::{Color, Scene};
+        let mut me = match D3dExecutor::new() {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("skipping: no Direct3D 11 executor: {e}");
+                return;
+            }
+        };
+        assert!(unsafe { me.scrgb_ready() }, "the decoding shader is made");
+        let (w, h) = (64, 48);
+        let bg = Color::rgb(0x20, 0x40, 0x60);
+        let mut scene = Scene::new(Size::new(64.0, 48.0));
+        scene.fill_rect(
+            Rect::from_xywh(40.0, 8.0, 16.0, 16.0),
+            Color::rgb(255, 255, 255),
+        );
+        scene.draw_yuv_image(Rect::from_xywh(4.0, 4.0, 32.0, 32.0), &peak_picture());
+        scene.push_layer(Affine::IDENTITY, 0.5);
+        scene.draw_yuv_image(Rect::from_xywh(40.0, 28.0, 16.0, 16.0), &peak_picture());
+        scene.pop_layer();
+        let mut rasters = RasterCache::default();
+        let size = PhysicalSize::new(w as u32, h as u32);
+        let mut a = plan(&scene, bg, size, &mut rasters);
+        a.output = Output {
+            extended: true,
+            headroom: 4.0,
+        };
+        let white = sdr_white(Some(2500));
+        assert_eq!(white, 2.5);
+        let px = unsafe {
+            let dev = me.device.ptr();
+            let kept = Target::new(dev, w, h, ChainFormat::Scrgb.dxgi()).unwrap();
+            let out = Target::new(dev, w, h, ChainFormat::Scrgb.dxgi()).unwrap();
+            me.draw_scrgb(&a, &kept, out.rtv.ptr(), None, white)
+                .expect("an scRGB frame");
+            read_halves(&me, out.color.ptr(), w, h)
+        };
+        let at = |x: usize, y: usize| px[y * w as usize + x];
+        let near = |got: [f32; 4], want: [f32; 3], tolerance: f32, what: &str| {
+            for (g, v) in got.iter().zip(want) {
+                assert!((g - v).abs() < tolerance, "{what}: {got:?}, {want:?}");
+            }
+            assert_eq!(got[3], 1.0, "{what}: opaque");
+        };
+        near(
+            at(20, 20),
+            [10.0; 3],
+            0.2,
+            "the peak at four times SDR white",
+        );
+        near(at(48, 16), [2.5; 3], 0.01, "the app's white at SDR white");
+        let bg_e = [0x20u8, 0x40, 0x60].map(|v| f32::from(v) / 255.0);
+        near(
+            at(60, 44),
+            bg_e.map(|e| srgb_decode(e) * white),
+            0.01,
+            "the background",
+        );
+        let peak_e = srgb_encode(4.0);
+        near(
+            at(48, 36),
+            bg_e.map(|e| srgb_decode((peak_e + e) / 2.0) * white),
+            0.05,
+            "the peak half over the background, from a half-float layer",
+        );
+
+        // An SDR frame of the same scene: the peak at white, as always.
+        let b = plan(&scene, bg, size, &mut rasters);
+        let sdr = me.read_back(&b).expect("an SDR frame");
+        let i = (20 * w as usize + 20) * 4;
+        let peak = &sdr.as_bytes()[i..i + 4];
+        assert!(peak.iter().all(|&c| c >= 254), "{peak:?}");
     }
 }

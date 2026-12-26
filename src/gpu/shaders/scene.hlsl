@@ -289,3 +289,24 @@ float4 resolve_ps(VOut i) : SV_Target {
             + tex0.SampleLevel(smp_bilinear, (i.aux + float2( tap,  tap)) * inv, 0.0).r;
     return u1 * min(c * 0.25, rclip_cov(i.pos.xy));
 }
+
+// The last pass of a frame shown in scRGB (the half-float swap chain of a
+// window that asked for HDR output, on an output in HDR mode: linear light,
+// 1 being 80 cd/m2). The frame was drawn as every other, premultiplied
+// sRGB-encoded values (in half floats, past 1 where an HDR picture's light
+// is past SDR white), and is read here texel for texel from tex0:
+// unpremultiplied, decoded to linear light with the sRGB curve carried on
+// past 1, times u1.x (SDR white in scRGB: the display's SDR white level
+// over 80 cd/m2), premultiplied again. The app's white comes out at the
+// display's SDR white, a picture's highlights above it. Alpha past 1 (an
+// added layer's) is 1, as an 8-bit target saturates it.
+float4 scrgb_ps(VOut i) : SV_Target {
+    float4 c = tex0.Load(int3(int2(i.pos.xy), 0));
+    float a = saturate(c.a);
+    if (a <= 0.0) {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    float3 e = c.rgb / a;
+    float3 l = float3(srgb_decode(e.r), srgb_decode(e.g), srgb_decode(e.b)) * u1.x;
+    return float4(l * a, a);
+}
