@@ -756,11 +756,11 @@ is none among the committed clips.
 
 | | Containers | Codecs | Decoder | Frames |
 |---|---|---|---|---|
-| macOS, iOS | MP4, Matroska | H.264, HEVC; AV1 where the media engine has it (Apple's M3, A17 Pro and later); VP9 through the system's decoder (macOS 11, iOS 26.2) | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s: drawn by Metal without a copy, locked and converted by the software renderer |
+| macOS, iOS | MP4, Matroska | H.264, HEVC; AV1 where the media engine has it (Apple's M3, A17 Pro and later); VP9 through the system's decoder (macOS 11, iOS 26.2) | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s (a stream of more than 8 bits at 10: `x420`/`xf20`, P010's layout): drawn by Metal without a copy, locked and converted by the software renderer |
 | Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits), VP9 (profiles 0 and 2: 4:2:0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12, or P010) into a `YuvImage`: its planes uploaded and converted in the GPU renderer's shader, converted once by the software renderer |
 | Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed), VP9 (the system's VP9 decoder), AV1 (where the AV1 Video Extension is installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once into a `YuvImage`, its planes uploaded and converted in the shader |
 | Android | MP4, Matroska | H.264, HEVC, AV1, VP9, as the device has them | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer` (a picture smaller than its buffer as its crop), sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into a `YuvImage` (I420 where they're planar, NV12 where Cb and Cr are interleaved), uploaded and converted in the shader |
-| all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`), VP9 (`vp9`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream (at the start, or partway: [below](#software-decoding)), and for everything with `hardware(false)` | 8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020: the decoder's planes, moved into a `YuvImage` (not copied), uploaded and converted in the GPU renderer's shader; anything else (4:2:2, 4:4:4, 12 bits, gray, SMPTE 240M, FCC, GBR) RGBA pixels converted on the player's thread, uploaded |
+| all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`), VP9 (`vp9`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream (at the start, or partway: [below](#software-decoding)), and for everything with `hardware(false)` | 8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020: the decoder's planes, moved into a `YuvImage` (not copied), uploaded and converted in the GPU renderer's shader; anything else (4:2:2, 4:4:4, 12 bits, gray, SMPTE 240M, FCC, GBR) RGBA pixels converted on the player's thread (an HDR one tone mapped as the renderers do), uploaded |
 | Web | what the browser plays | what the browser plays | the browser, in a `<video>` | the `<video>` itself: imported each frame by WebGPU (`importExternalTexture`), handed to WebGL2's `texImage2D`, drawn into a 2D canvas and read back by the software renderer |
 
 Natively everything needs the **`video` feature**: oxideav's MP4 and
@@ -849,7 +849,11 @@ cargo add stipple --features video,h264,hevc,av1,vp9
   (4:2:2, 4:4:4, 12 bits, gray, FCC's or SMPTE 240M's matrix, G, B, R) is
   converted to RGBA on the player's thread (fixed point, a row at a time:
   the plane layouts above directly, anything else through oxideav's pixel
-  conversion) and handed over as pixels, which the renderers upload.
+  conversion) and handed over as pixels, which the renderers upload. An
+  HDR or wide-gamut one of those layouts, in BT.601's, BT.709's or
+  BT.2020's matrix, is converted at its full depth and through the same
+  tone mapping as the software renderer gives a `YuvImage`, so it looks
+  as the 4:2:0 frames do.
 
 Not yet:
 
@@ -875,19 +879,26 @@ Not yet:
   is, and fall back to software where the driver refuses the stream, but
   they have been compile-checked only (CI's runners have no VA-API).
 - **HDR, everywhere.** PQ and HLG are tone mapped ([HDR](#hdr)) where a
-  frame is a `YuvImage` or an NV12 image the renderers convert, but:
-  VideoToolbox hands a 10-bit stream over at 8 bits (`420v`; its 10-bit
-  `x420` surfaces aren't imported), so its HDR is tone mapped from 8-bit
-  samples; an `AHardwareBuffer` (`MediaCodec` while GLES or Vulkan import
-  YUV buffers) is converted by the driver as SDR, so an HDR stream's frames
-  are copied into a `YuvImage` instead; a software decoder's 4:2:2, 4:4:4
-  and 12-bit frames are converted to RGBA on the player's thread without
-  it. The peak is taken as 1000 cd/m², not read from the stream's
-  mastering metadata or content light level; Dolby Vision's and HDR10+'s
-  dynamic metadata aren't read. A GLES 2 context (no half-float textures)
-  draws 10-bit planes narrowed to 8 bits. The output is SDR: nothing is
-  shown on an HDR display as HDR. None of it has been seen on a real HDR
-  stream yet (the tests are made-up pictures).
+  frame is a `YuvImage`, an NV12 or P010 image the renderers convert, or
+  a software decoder's frame converted on the player's thread, but: an
+  `AHardwareBuffer` (`MediaCodec` while GLES or Vulkan import YUV
+  buffers) is converted by the driver as SDR, so an HDR stream's frames
+  are copied into a `YuvImage` instead; Media Foundation and `MediaCodec`
+  give 8-bit NV12 (or the device's 8-bit YUV) whatever the stream's
+  depth, so a 10-bit HDR stream there is tone mapped from 8-bit samples
+  (VA-API reads 10-bit pictures as P010, VideoToolbox gives them at 10
+  bits). A stream's peak
+  (MaxCLL, the mastering display's) is read from the SEI messages, AV1's
+  metadata OBUs and the containers' boxes as far as [HDR](#hdr) says, not
+  from a VP9 stream's own bitstream (it has none) nor an MPEG-TS stream's
+  descriptors; a stream that changes its light levels partway is taken at
+  its key frames, pictures already decoded keep theirs. Dolby Vision's
+  and HDR10+'s dynamic metadata aren't read. A GLES 2 context (no
+  half-float textures) draws 10-bit planes narrowed to 8 bits. The output
+  is SDR: nothing is shown on an HDR display as HDR. VideoToolbox's 10-bit
+  surfaces have been compile-checked only (CI's Macs decode the clips in
+  their tests at 8 bits), and none of it has been seen on a real HDR
+  stream yet (the tests are made-up pictures and a 64×48 clip).
 - **The output's latency, checked.** What the outputs say is subtracted
   as it is. Nobody has compared it with what is heard (ears, or a
   loopback), on any platform, and Core Audio's and WASAPI's have never
@@ -1091,9 +1102,14 @@ R′G′B′ through the same steps (`src/platform/external/yuv/hdr.rs`):
    white.
 2. Tone mapping: BT.2390's EETF, in PQ space, on the brightest of R, G and
    B (all three scaled by what it does to that one, so hue and saturation
-   hold), from a nominal 1000 cd/m² peak down to SDR white. Light below its
-   knee (about 88 cd/m²) is as it was; 203 cd/m² comes to 78% of white,
-   1000 cd/m² and anything brighter to white.
+   hold), from the stream's peak down to SDR white. A PQ stream's peak is
+   its MaxCLL, else its mastering display's peak luminance (below), else
+   a nominal 1000 cd/m²; an HLG stream's is its nominal display's 1000
+   cd/m². From 1000 cd/m², light below the knee (about 88 cd/m²) is as it
+   was, 203 cd/m² comes to 78% of white, 1000 cd/m² and anything brighter
+   to white; from 400 cd/m² the knee is at about 143 cd/m² and SDR white
+   comes to 90%, from 4000 at about 40 cd/m² and 63%. A peak at or under
+   SDR white leaves light as it is.
 3. BT.2020's primaries to BT.709's, in linear light (BT.2087's matrix).
 4. Gamut clipping, each channel to `0..=1`.
 5. The sRGB transfer, which the renderers' targets hold.
@@ -1101,6 +1117,37 @@ R′G′B′ through the same steps (`src/platform/external/yuv/hdr.rs`):
 An SDR stream in BT.2020's primaries takes steps 3 to 5 (linearized by the
 sRGB EOTF, so BT.709's colors come back as they were); an SDR stream in
 BT.709's takes none, drawn exactly as before.
+
+The peak goes on each picture (`YuvImage::peak_luminance`,
+`ExternalImage::peak_luminance`), from what the stream says of its light.
+The oxideav decoders don't hand that on (their `output_params` describe
+the color signal only; `oxideav-h265` and `oxideav-h264` parse the SEI
+messages without passing them out; `oxideav-mp4` leaves `mdcv` and `clli`
+unread), so the player reads it itself, wrapping whichever decoder plays
+the stream:
+
+- HEVC's and H.264's `mastering_display_colour_volume` (payload 137) and
+  `content_light_level_info` (144) SEI messages: in an `hvcC`'s SEI
+  arrays (x265 puts them there) and in each key frame's packet;
+- AV1's `METADATA_TYPE_HDR_CLL` and `HDR_MDCV` metadata OBUs: in an
+  `av1C`'s configuration OBUs and in each key frame's temporal unit;
+- MP4's `clli` and `mdcv` sample entry boxes (VP9's `CoLL` and `SmDm`):
+  from the `moov`, or a fed stream's init segment;
+- Matroska's `MaxCLL`, `MaxFALL` and `MasteringMetadata`, through
+  `oxideav-mkv`'s typed demuxer (`MkvDemuxer::video_colour`).
+
+The container is read again for these only where they matter: a stream of
+more than 8 bits, or one the container says is PQ or HLG. What a key
+frame says replaces what was said before it; the software decoder (for
+the frames it converts itself) and each picture given out without a peak
+take the latest.
+
+VideoToolbox gives a stream of more than 8 bits (its pixel format, else
+its `hvcC`, `av1C`, `vpcC` or `avcC` says so) as 10-bit `x420` surfaces
+(`xf20` for a full-range stream; `420v` should the decoder refuse them):
+Metal draws them from their 10 bits (`R16Unorm` and `RG16Unorm` planes),
+the software renderer locks and converts them at 10 bits, so an HDR
+stream's tone mapping starts from its own samples.
 
 ## Checking it
 
@@ -1187,14 +1234,27 @@ lime and yellow (the sound's tests follow):
   feature, `gray-pq-hevc10.mp4` (HEVC Main 10, 64×48, three frames of PQ
   grays at 100, 203 and 1000 cd/m², tagged BT.2020 and PQ in its VUI and
   `colr`; the ffmpeg command is in `soft.rs`) decodes into I010 pictures
-  that say PQ and BT.2020 and draw tone mapped. The tone mapping
-  itself is tested in `src/platform/external/yuv/hdr.rs` (PQ's and HLG's
-  known values, the EETF, the tables against the steps computed, every
-  shader carrying the same constants) and `src/render/yuv.rs` (PQ and HLG
-  grays drawn by the software renderer), and the GPU renderers against the
-  software one in the GPU corpus (`yuv-p010-pq`, `yuv-i010-hlg`,
-  `yuv-nv12-pq`, `yuv-i010-wide`). Not run yet when this was written (CI
-  runs them with the rest of the tests).
+  that say PQ and BT.2020 and draw tone mapped. Flat HDR frames in 4:4:4,
+  4:2:2 and 12 bits, converted on the player's thread, come to the pixels
+  their 10-bit 4:2:0 twins are drawn as, whatever the peak. The tone
+  mapping itself is tested in `src/platform/external/yuv/hdr.rs` (PQ's and
+  HLG's known values, the EETF and how the peak moves it, the tables
+  against the steps computed, every shader carrying the same constants)
+  and `src/render/yuv.rs` (PQ and HLG grays drawn by the software renderer,
+  from the nominal peak and from 400 and 4000 cd/m²), and the GPU
+  renderers against the software one in the GPU corpus (`yuv-p010-pq`,
+  `yuv-i010-hlg`, `yuv-nv12-pq`, `yuv-i010-wide`, `yuv-p010-pq-400`,
+  `yuv-i010-pq-4000`). `src/video/light.rs`'s tests read the light levels
+  from SEI messages (escaped), AV1 metadata OBUs, MP4's four boxes and a
+  Matroska file made by `oxideav-mkv`'s muxer; `gray-pq-hevc10-cll.mp4`
+  (the same grays, x265 told of a 4000 cd/m² mastering display and a
+  MaxCLL of 1000; the command is in `light.rs`) says them in its `hvcC`
+  and its key frame, and with the `hevc` feature plays into pictures
+  that say a peak of 1000 cd/m². `src/video/vt.rs` checks which pixel
+  format a stream is asked for (`x420` for 10 bits), `src/video/records.rs`
+  how its depth is read, and the Metal executor's tests how a P010
+  surface's planes are bound. Not run yet when this was written (CI runs
+  them with the rest of the tests).
 
 `src/video/sound_tests.rs` plays the `tones-*` clips: the same pictures
 with a mono audio track, 440 Hz for half a second then 880 Hz, so what is

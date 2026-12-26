@@ -375,21 +375,23 @@ A buffer that lives in another API's memory is drawn as an
 (Android) or, in a browser, a source the page holds (a `<video>`, a
 `VideoFrame`, an `ImageBitmap`, a canvas: `ExternalImage::web_source`), with
 its size, format (`Rgba8`, `Bgra8`, their `X` forms; `Nv12`, two-plane YUV
-4:2:0; and `Yuv420`, the YUV of an Android camera's `AHardwareBuffer`, laid
-out as only its driver knows), each plane's offset and stride and, for a
+4:2:0; `P010`, NV12 at 10 bits in 16-bit samples' high bits, an
+`IOSurface`'s only; and `Yuv420`, the YUV of an Android camera's
+`AHardwareBuffer`, laid out as only its driver knows), each plane's offset
+and stride and, for a
 `dma-buf`, the DRM format modifier. YUV is full range BT.601 (as cameras
 deliver) unless the image says otherwise: `ExternalImage::color_space`
 takes `YuvColorSpace::{Bt601Full, Bt601Limited, Bt709Full, Bt709Limited,
 Bt2020Full, Bt2020Limited}` (video decoders' limited range BT.709; an
-`IOSurface` of `420v` is `Bt601Limited` by itself), and every converter,
+`IOSurface` of `420v` or `x420` is `Bt601Limited` by itself), and every converter,
 the shaders and the CPU, uses the same 3×4 matrix for it. `Scene::draw_external(rect, &image)` and
 `draw_external_region(src, dst, &image, &options)` draw it where a
 `Pixmap` would go (rotated, mirrored, faded, as `draw_image_region`); an
 embedded viewport shows one with `App::set_viewport_external` /
 `AppHandle::set_viewport_external`, and the camera's preview hands its
 frames over this way (below), as a video does
-([video.md](video.md): VideoToolbox's NV12 `IOSurface`s, the page's
-`<video>`).
+([video.md](video.md): VideoToolbox's NV12 `IOSurface`s, P010 ones for a
+stream of more than 8 bits, the page's `<video>`).
 
 **A crop.** A buffer may hold more than its picture: a video decoder
 aligns its rows and lines (a 1920×1088 buffer for a 1080-line frame) and
@@ -421,7 +423,7 @@ identity as a `Pixmap`'s texture is:
 |---|---|---|---|
 | `dma-buf` | GLES (Linux) | `EGL_EXT_image_dma_buf_import`, an `EGLImage` per plane (the modifier echoed), `glEGLImageTargetTexture2DOES`; a layout the driver says it samples only as an external texture (`eglQueryDmaBufModifiersEXT`, NVIDIA's linear one) as a `GL_TEXTURE_EXTERNAL_OES` texture | all; NV12 as an `R8` and a `GR88` plane, converted in the shader, or (external only) as one image the driver converts, its color space and range given as hints (limited range only: NVIDIA's takes full range as limited) |
 | `dma-buf` | Vulkan (Linux) | `VK_EXT_external_memory_dma_buf` and `VK_KHR_external_memory_fd`, laid out with `VK_EXT_image_drm_format_modifier` (modifier, offset, pitch), the whole buffer imported into a dedicated allocation per plane; a plane whose rows the driver lays out otherwise (`vkGetImageSubresourceLayout`) is refused | all; NV12 as an `R8` and an `R8G8` image (each at its own offset and pitch), converted by `quad_yuv.frag` |
-| `IOSurface` | Metal | `newTextureWithDescriptor:iosurface:plane:`, a texture per plane | BGRA, RGBA, NV12 (`R8Unorm` + `RG8Unorm`, converted in the shader) |
+| `IOSurface` | Metal | `newTextureWithDescriptor:iosurface:plane:`, a texture per plane | BGRA, RGBA, NV12 (`R8Unorm` + `RG8Unorm`, converted in the shader), P010 (`x420`, `xf20`: `R16Unorm` + `RG16Unorm`, the formats Core Video's Metal texture cache makes of those planes, converted in the shader at 10 bits, the matrix scaled for a code times 64 over 65535) |
 | DXGI shared handle | Direct3D 11 | `ID3D11Device1::OpenSharedResource1` (NT handle) or `OpenSharedResource`, a view in the texture's format | all; a `DXGI_FORMAT_NV12` texture through an `R8_UNORM` and an `R8G8_UNORM` view, converted by `quad_yuv_ps` |
 | `AHardwareBuffer` | GLES (Android) | `eglGetNativeClientBufferANDROID`, `EGL_NATIVE_BUFFER_ANDROID` | `R8G8B8A8`, `R8G8B8X8`; `Y8Cb8Cr8_420` (`Yuv420`, the camera's) as a `GL_TEXTURE_EXTERNAL_OES` texture, which the driver converts as it samples (`samplerExternalOES`) |
 | `AHardwareBuffer` | Vulkan (Android) | `VK_ANDROID_external_memory_android_hardware_buffer`: the buffer's properties (`vkGetAndroidHardwareBufferPropertiesANDROID`), an image of its format (an external format through `VkExternalFormatANDROID` where it has no Vulkan one), its memory imported into a dedicated allocation, cached by buffer | `R8G8B8A8`, `R8G8B8X8` as they are; `Y8Cb8Cr8_420` (`Yuv420`) through a sampler YCbCr conversion with the model, range and chroma siting the driver suggests, its sampler immutable in a set layout (and pipeline) of its own |
@@ -659,21 +661,28 @@ bits as they go up, as every executor did before.
 
 A PQ or HLG picture, or one in BT.2020's primaries, then goes through the
 shader's `to_sdr` (`toSdr` in GLSL): linear light, BT.2390's EETF on the
-brightest channel from a nominal 1000 cd/m² down to SDR white (203 cd/m²),
+brightest channel from the picture's peak down to SDR white (203 cd/m²),
 BT.2020's primaries to BT.709's, clipped, sRGB-encoded; the steps and
 their constants are `src/platform/external/yuv/hdr.rs`'s, which the
 software renderer follows through tables, and a test checks every shader
 source carries the same constants ([video.md](video.md#hdr) has the steps).
-Two floats say which: the transfer (0 SDR, 1 PQ, 2 HLG) and whether the
-primaries are BT.2020's, beside `nearest` in Metal's and Direct3D 11's
-uniforms, a `u_hdr` uniform on GLES, `p1.xy` of the web's slot, and on
-Vulkan, whose push constants are full, in the two places the matrix always
-holds a zero (red's weight of Cb, blue's of Cr). Both 0, an SDR BT.709
-picture, skips it: drawn exactly as before. External NV12 images (an
-`IOSurface`, a `dma-buf`, a DXGI texture) carry a transfer and primaries
-too (`ExternalImage::transfer`, `primaries`) and go through the same
-shader; an `AHardwareBuffer` sampled through the driver's conversion
-doesn't.
+The peak is a PQ picture's `peak_luminance` (its stream's MaxCLL, else its
+mastering display's peak; 1000 cd/m² where it says none) and an HLG
+picture's nominal 1000 cd/m². Three floats say what: the transfer (0 SDR,
+1 PQ, 2 HLG), whether the primaries are BT.2020's, and the peak in PQ
+(`PQ⁻¹(peak)`, from which the shader works the EETF's knee out as the CPU
+does); beside `nearest` in Metal's and Direct3D 11's uniforms, a
+`u_hdr` uniform's `xyz` on GLES, `p1.xyz` of the web's slot, and on Vulkan, whose
+push constants are full, in the places the matrix needs no float of its
+own: the two that always hold a zero (red's weight of Cb, blue's of Cr)
+and blue's weight of Y, which is always red's (the three rows weigh Y
+alike; the shader takes red's for both). All 0, an SDR BT.709 picture,
+skips it: drawn exactly as before. The software renderer keeps the EETF
+sampled for each of the last few peaks it drew. External NV12 and P010
+images (an `IOSurface`, a `dma-buf`, a DXGI texture) carry a transfer,
+primaries and peak too (`ExternalImage::transfer`, `primaries`,
+`peak_luminance`) and go through the same shader; an `AHardwareBuffer`
+sampled through the driver's conversion doesn't.
 
 A picture past the texture size limit is left out, as a bitmap that size
 would be; one whose textures couldn't be made (Direct3D 11) or that has no
@@ -700,16 +709,21 @@ tinted and faded, at scales 1 and 2, within a mean of 1.5 of 255 of the
 software renderer; and a case per HDR kind (`yuv-p010-pq`, `yuv-i010-hlg`,
 `yuv-nv12-pq`, `yuv-i010-wide`: the same pictures in BT.2020, their luma
 running from near black past white, so PQ's light spans the tone curve's
-knee and its peak). `compare` draws them on Metal, Vulkan, GLES and
+knee and its peak; `yuv-p010-pq-400` and `yuv-i010-pq-4000` saying a peak
+of their own). `compare` draws them on Metal, Vulkan, GLES and
 Direct3D 11, the web's comparison page on WebGPU and WebGL2;
 `a_yuv_picture_uploads_only_the_planes_written` checks that a picture's
 planes (P010's half floats too) go up once, then only the plane written,
 and that the frame shows it. `render::yuv`'s tests convert known colors in
 each matrix and range, at 8 and 10 bits (10-bit codes at full precision),
 planar and interleaved, with padded strides, and PQ and HLG grays to the
-sRGB the steps give; `platform::external::yuv::hdr`'s check PQ's and HLG's
-known values, the EETF, the tables against the steps computed, and that
-every shader carries the same constants. CI checks the SPIR-V against
+sRGB the steps give, from the nominal peak and from 400 and 4000 cd/m²;
+`platform::external::yuv::hdr`'s check PQ's and HLG's known values, the
+EETF and how the peak moves it, the tables against the steps computed, and
+that every shader carries the same constants; the Vulkan recorder's that
+the push constants carry the whole matrix and the peak; the Metal
+executor's that a P010 surface's planes bind as `R16Unorm` and
+`RG16Unorm` and read at the matrix's scale. CI checks the SPIR-V against
 `quad_yuv.frag`; the MSL, the HLSL (compiled by `D3DCompile` at run time),
 the WGSL and the GLSL ES are checked by hand when they change
 (`MTLDevice.makeLibrary(source:)`, glslang's HLSL front end, naga,

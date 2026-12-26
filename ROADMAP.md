@@ -1139,17 +1139,24 @@ abstraction is frozen at the end of Phase 2.
   conversion they replaced) not run yet. 10-bit planes go up as half-float
   textures of their codes, converted at full precision (narrowed to 8 bits
   on GLES 2 only), and the software renderer converts them at 10 bits. HDR:
-  a `YuvImage` (and an NV12 `ExternalImage`) says its `YuvTransfer` (PQ,
-  HLG) and `YuvPrimaries` (BT.2020), carried from the decoders' and
-  containers' color signals, and every renderer tone maps it the same way
-  (linear light, BT.2390's EETF on the brightest channel from a nominal
-  1000 cd/m² to SDR white at 203 cd/m², BT.2020 to BT.709, clipped, sRGB;
+  a `YuvImage` (and an NV12 or P010 `ExternalImage`) says its
+  `YuvTransfer` (PQ, HLG), `YuvPrimaries` (BT.2020) and `peak_luminance`,
+  carried from the decoders' and containers' color signals and the
+  streams' light levels (MaxCLL, else the mastering display's peak: HEVC's
+  and H.264's SEI, AV1's metadata OBUs, MP4's `clli`/`mdcv`, Matroska's
+  `MaxCLL`/`MasteringMetadata`, read by `video::light`), and every renderer
+  tone maps it the same way (linear light, BT.2390's EETF on the brightest
+  channel from that peak, else a nominal 1000 cd/m², to SDR white at 203
+  cd/m², BT.2020 to BT.709, clipped, sRGB;
   `src/platform/external/yuv/hdr.rs`, [`docs/video.md`](docs/video.md#hdr)),
   in the GPU corpus (`yuv-p010-pq`, `yuv-i010-hlg`, `yuv-nv12-pq`,
-  `yuv-i010-wide`), not run yet. Not done: 4:2:2 and 4:4:4 (a software
-  decoder's still converted to RGBA on the player's thread, HDR ones
-  without tone mapping), VideoToolbox's 10-bit surfaces (an HDR stream
-  arrives at 8 bits), the streams' mastering metadata.*
+  `yuv-i010-wide`, `yuv-p010-pq-400`, `yuv-i010-pq-4000`), not run yet.
+  VideoToolbox gives a 10-bit stream as 10-bit `x420` surfaces, which Metal
+  draws from 16-bit planes; a software decoder's 4:2:2, 4:4:4 and 12-bit
+  HDR frames are tone mapped as the 4:2:0 ones. Not done: Media
+  Foundation's and `MediaCodec`'s 10-bit output (an HDR stream arrives
+  there at 8 bits), Dolby Vision's and HDR10+'s dynamic metadata, HDR
+  output.*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and
