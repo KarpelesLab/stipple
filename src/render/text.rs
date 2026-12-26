@@ -2142,8 +2142,9 @@ impl Scene {
                     pen += g.x_advance;
                     let gface = chain.face(g.face_idx);
                     // An emoji in its own colors: drawn as it is (an outline
-                    // or shadow pass draws a vector one's silhouette, and
-                    // skips a bitmap).
+                    // or shadow pass draws a vector one's silhouette, its
+                    // outlines stroked, or, for layers that aren't plain
+                    // outlines, where they ink, grown; and skips a bitmap).
                     if let Some(art) = super::color_glyph::color_glyph(
                         font,
                         g.face_idx,
@@ -2162,7 +2163,19 @@ impl Scene {
                                 let node = match solid {
                                     Some(s) => {
                                         key = salted(key, s.salt);
-                                        embolden(node, fill, s.stroke)
+                                        // Composites, sweeps and clips
+                                        // aren't outlines to stroke: the
+                                        // alpha they ink, grown by half
+                                        // the stroke, as it grows each
+                                        // side.
+                                        super::color_glyph::silhouette(
+                                            &node,
+                                            self.scale(),
+                                            s.stroke / 2.0,
+                                            fill,
+                                            key,
+                                        )
+                                        .unwrap_or_else(|| embolden(node, fill, s.stroke))
                                     }
                                     None => node,
                                 };

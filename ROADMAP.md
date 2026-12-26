@@ -907,8 +907,11 @@ abstraction is frozen at the end of Phase 2.
   `TextPaint`; cached as glyph rasters on the GPU path. The game
   `DialogueBox` typewriter still reveals plain text.*
 - ✅ **Color emoji, default ligatures, ellipsis** (#76, #93, #95): *`sbix`
-  (Apple Color Emoji) and `COLR`/`CPAL` v0 and v1 glyphs drawn in color;
-  only default-on ligature features (no `dlig`/`hlig`); `max_lines` and
+  (Apple Color Emoji) and `COLR`/`CPAL` v0 and v1 glyphs drawn in color
+  (v1's 28 composite modes, and its sweep gradients as the spec draws
+  them, an image in the glyph's pixels; an outline or a shadow of a glyph
+  with composites or sweeps is its layers' silhouette, grown); only
+  default-on ligature features (no `dlig`/`hlig`); `max_lines` and
   `ellipsis` (end, middle) on text, read in full by screen readers. Emoji
   sequences (skin tones, flags, keycaps, ZWJ, tags) drawn as one glyph:
   each sequence shaped in the color font that has it, joined by its `GSUB`

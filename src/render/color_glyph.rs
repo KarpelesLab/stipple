@@ -8,9 +8,13 @@
 //! a vector glyph becomes `oxideav-core` paths in their own paints (and a
 //! version 1 composite the scene graph can't draw, a blend mode or most of
 //! Porter-Duff's, an image of its two sides drawn into layers and combined
-//! as the spec says, in the pixels the glyph is drawn into), a bitmap glyph
-//! a [`Pixmap`] resampled to the pixels it covers. Both are cached, like
-//! outlines, so a screen of emoji isn't rebuilt every frame.
+//! as the spec says, in the pixels the glyph is drawn into; a sweep
+//! gradient, which `oxideav-raster` doesn't draw from the scene graph, an
+//! image of its colors in those pixels), a bitmap glyph a [`Pixmap`]
+//! resampled to the pixels it covers. Both are cached, like outlines, so a
+//! screen of emoji isn't rebuilt every frame. An outline or a shadow of a
+//! vector glyph that isn't plain outlines is drawn from its
+//! [`silhouette`]: where its layers ink, grown by the outline's width.
 
 use super::lower::{Bounds, invert, map_bounds, path_bounds};
 use super::{Color, Font, Pixmap};
@@ -60,6 +64,18 @@ const MAX_DEPTH: usize = 48;
 /// The widest and tallest layer a `PaintComposite` is drawn into, in
 /// device pixels.
 const MAX_LAYER: u32 = 4096;
+
+/// The widest and tallest image of a sweep gradient, in its pixels: a
+/// sweep wider than that is drawn on a coarser grid and scaled up (its
+/// colors change smoothly round its center; the outlines clipping it stay
+/// sharp).
+const MAX_SWEEP: u32 = 1024;
+
+/// Silhouettes of color glyphs ([`silhouette`]): the caller's key (glyph,
+/// size, color, pass) and the scale (1/64).
+type SilhouetteKey = (u64, u32);
+static SILHOUETTES: Mutex<Option<HashMap<SilhouetteKey, Node>>> = Mutex::new(None);
+const MAX_SILHOUETTES: usize = 1024;
 
 fn lock<T>(m: &Mutex<Option<T>>) -> std::sync::MutexGuard<'_, Option<T>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -341,6 +357,153 @@ pub(crate) fn resample(src: &Pixmap, size: PhysicalSize) -> Pixmap {
     Pixmap::from_rgba8(size, data)
 }
 
+/// What an outline or a shadow pass draws for vector color glyph `node`
+/// (as [`color_glyph`] gives it: logical pixels, the pen at the origin) at
+/// `scale` device pixels per logical one: its silhouette, where its layers
+/// ink (the alpha it is drawn with, composites' and sweeps' images
+/// included), grown by `grow` logical pixels all round, in `color`, as an
+/// image in device pixels. `key` names the glyph, its size and colors and
+/// the pass (the image is cached under it and the scale).
+///
+/// `None` for a glyph of plain outlines (paths, in groups that only move
+/// them), which the pass strokes as vectors instead (`text::embolden`),
+/// and for one too big to draw so.
+pub(crate) fn silhouette(
+    node: &Node,
+    scale: f64,
+    grow: f32,
+    color: Color,
+    key: u64,
+) -> Option<Node> {
+    if plain(node) || scale <= 0.0 {
+        return None;
+    }
+    let cache_key = (key, (scale * 64.0).round() as u32);
+    if let Some(n) = lock(&SILHOUETTES).as_ref().and_then(|m| m.get(&cache_key)) {
+        return Some(n.clone());
+    }
+    let s = scale as f32;
+    let t = Transform2D::scale(s, s);
+    let b = reach(std::slice::from_ref(node), &t);
+    // (Written so that a NaN box draws nothing.)
+    if !(b[0] < b[2] && b[1] < b[3]) {
+        return Some(Node::Group(Group::new()));
+    }
+    if !b.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    // Room to grow into, and a pixel more for antialiasing.
+    let r = (grow * s).max(0.0);
+    let pad = (r + 1.0).ceil() + 1.0;
+    let (x0, y0) = (b[0].floor() - pad, b[1].floor() - pad);
+    let (x1, y1) = (b[2].ceil() + pad, b[3].ceil() + pad);
+    if x1 - x0 > MAX_LAYER as f32 || y1 - y0 > MAX_LAYER as f32 {
+        return None;
+    }
+    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let shift = Transform2D::translate(-x0, -y0).compose(&t);
+    // A one-off render: no need for the bitmap cache.
+    let frame = oxideav_raster::Renderer::with_cache_capacity(w as u32, h as u32, 1)
+        .render_node(node, shift);
+    let plane = &frame.planes[0];
+    let alpha: Vec<f32> = (0..h)
+        .flat_map(|y| {
+            let row = &plane.data[y * plane.stride..];
+            (0..w).map(move |x| row[x * 4 + 3] as f32 / 255.0)
+        })
+        .collect();
+    let grown = grow_alpha(&alpha, w, h, r);
+    let data = grown
+        .iter()
+        .flat_map(|&a| [color.r, color.g, color.b, (a * 255.0).round() as u8])
+        .collect();
+    let out = Node::Image(ImageRef {
+        frame: Box::new(VideoFrame {
+            pts: None,
+            planes: vec![VideoPlane {
+                stride: w * 4,
+                data,
+            }],
+        }),
+        bounds: OxRect {
+            x: x0,
+            y: y0,
+            width: w as f32,
+            height: h as f32,
+        },
+        transform: Transform2D::scale(1.0 / s, 1.0 / s),
+    });
+    let mut cache = lock(&SILHOUETTES);
+    let map = cache.get_or_insert_with(HashMap::new);
+    if map.len() >= MAX_SILHOUETTES {
+        map.clear();
+    }
+    map.insert(cache_key, out.clone());
+    Some(out)
+}
+
+/// Whether `node` is plain outlines: paths, in groups that only move them
+/// (no clip, no opacity), whose silhouette is their outlines.
+fn plain(node: &Node) -> bool {
+    match node {
+        Node::Path(_) => true,
+        Node::Group(g) => g.clip.is_none() && g.opacity >= 1.0 && g.children.iter().all(plain),
+        _ => false,
+    }
+}
+
+/// `alpha` (`w`×`h`, each `0.0..=1.0`) grown by `r` pixels all round, as a
+/// round-joined stroke grows an outline: each pixel takes, from each inked
+/// pixel near it, that pixel's alpha plus `r` less the distance between
+/// them (an edge pixel's alpha read as how far into it the ink reaches),
+/// the most of those, at most 1. `r` 0 leaves it as it is.
+fn grow_alpha(alpha: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
+    if r <= 0.0 {
+        return alpha.to_vec();
+    }
+    // The offsets an inked pixel reaches (its alpha is at most 1), and how
+    // far each is.
+    let span = (r + 1.0).ceil() as isize;
+    let offsets: Vec<(isize, isize, f32)> = (-span..=span)
+        .flat_map(|dy| (-span..=span).map(move |dx| (dx, dy)))
+        .map(|(dx, dy)| (dx, dy, ((dx * dx + dy * dy) as f32).sqrt()))
+        .filter(|&(_, _, d)| d < r + 1.0)
+        .collect();
+    let at = |x: isize, y: isize| -> Option<usize> {
+        (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h)
+            .then(|| y as usize * w + x as usize)
+    };
+    let mut out = vec![0.0f32; w * h];
+    for y in 0..h as isize {
+        for x in 0..w as isize {
+            let i = y as usize * w + x as usize;
+            let a = alpha[i];
+            if a <= 0.0 {
+                continue;
+            }
+            out[i] = out[i].max(a + r);
+            // A pixel none of whose neighbors has less alpha reaches no
+            // pixel further than the neighbor a step nearer it does.
+            let lower = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                .iter()
+                .any(|&(dx, dy)| at(x + dx, y + dy).is_none_or(|n| alpha[n] < a));
+            if !lower {
+                continue;
+            }
+            for &(dx, dy, d) in &offsets {
+                let v = a + (r - d);
+                if let Some(n) = at(x + dx, y + dy).filter(|_| v > 0.0) {
+                    out[n] = out[n].max(v);
+                }
+            }
+        }
+    }
+    for v in &mut out {
+        *v = v.min(1.0);
+    }
+    out
+}
+
 /// Where a paint is drawn: the transform from its units to the device
 /// pixels the glyph is drawn into, and the box of them its clips (its
 /// glyph's clip box, the outlines it is painted inside) leave it.
@@ -378,6 +541,107 @@ impl Place {
 struct Cover {
     outline: Option<Path>,
     alpha: f32,
+}
+
+/// A sweep (conic) gradient, as `PaintSweepGradient` and
+/// `PaintVarSweepGradient` have it (OpenType's `COLR`, "Sweep gradients"):
+/// around `center`, the color line laid along the angles from `start` (its
+/// 0) to `end` (its 1), in degrees counter-clockwise from the x axis of the
+/// glyph's y-up grid (`oxideav-ttf` has turned the font's F2DOT14 values,
+/// 180° each and biased by one, into these, its variations folded in).
+/// Each ray from the center has the color of its angle, taken in
+/// `0.0..360.0`; past the line's first and last stops the colors extend
+/// as `extend` says.
+struct Sweep {
+    /// The center, in font units.
+    center: (f32, f32),
+    start: f32,
+    end: f32,
+    /// The color line's stops in offset order: each offset, and its color
+    /// (straight alpha).
+    stops: Vec<(f32, [u8; 4])>,
+    extend: Extend,
+}
+
+impl Sweep {
+    /// Whether it draws anything: it has a stop, and its ends aren't one
+    /// ray unless padded ("If the color line's extend mode is reflect or
+    /// repeat and start and end angle are equal, nothing shall be drawn").
+    fn draws(&self) -> bool {
+        !self.stops.is_empty() && (self.start != self.end || matches!(self.extend, Extend::Pad))
+    }
+
+    /// The color at `(x, y)` (font units, y up): its ray's.
+    fn at(&self, x: f32, y: f32) -> [u8; 4] {
+        let (dx, dy) = (
+            x as f64 - self.center.0 as f64,
+            y as f64 - self.center.1 as f64,
+        );
+        // Counter-clockwise from the x axis, in 0..360 (the center's ray is
+        // the axis).
+        let mut angle = dy.atan2(dx).to_degrees();
+        if angle < 0.0 {
+            angle += 360.0;
+        }
+        if angle >= 360.0 {
+            angle -= 360.0;
+        }
+        self.at_angle(angle as f32)
+    }
+
+    /// The color of the ray `angle` degrees counter-clockwise from the x
+    /// axis.
+    fn at_angle(&self, angle: f32) -> [u8; 4] {
+        let t = if self.end != self.start {
+            (angle - self.start) / (self.end - self.start)
+        } else if angle < self.start {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        };
+        line_color(&self.stops, t, self.extend)
+    }
+}
+
+/// The color at `t` along a color line of `stops` (in offset order),
+/// extended past its first and last stops by `extend`: padded with their
+/// colors, or the stretch between them repeated or reflected. Between two
+/// stops, their colors mixed straight, as `oxideav-raster` mixes the linear
+/// and radial gradients' (two stops at one offset: the first before it, the
+/// second from it on). Transparent without a stop.
+fn line_color(stops: &[(f32, [u8; 4])], t: f32, extend: Extend) -> [u8; 4] {
+    let (Some(&(first, first_color)), Some(&(last, last_color))) = (stops.first(), stops.last())
+    else {
+        return [0; 4];
+    };
+    let span = last - first;
+    let t = match extend {
+        _ if span <= 0.0 || span.is_nan() || !t.is_finite() => t,
+        Extend::Pad => t,
+        Extend::Repeat => first + (t - first).rem_euclid(span),
+        Extend::Reflect => {
+            let u = ((t - first) / span).rem_euclid(2.0);
+            first + span * if u > 1.0 { 2.0 - u } else { u }
+        }
+    };
+    if t <= first || t.is_nan() {
+        return first_color;
+    }
+    if t >= last {
+        return last_color;
+    }
+    for pair in stops.windows(2) {
+        let ((a, from), (b, to)) = (pair[0], pair[1]);
+        if t >= a && t < b {
+            let k = (t - a) / (b - a);
+            return std::array::from_fn(|i| {
+                (from[i] as f32 + (to[i] as f32 - from[i] as f32) * k)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            });
+        }
+    }
+    last_color
 }
 
 /// Turns a COLR v1 paint graph into nodes, in font units (y up).
@@ -476,15 +740,88 @@ impl Painter<'_, '_> {
                 g.spread = Self::spread(color_line);
                 Paint::RadialGradient(g)
             }
-            // No sweep gradients in the scene graph: the color halfway
-            // round.
-            ColrPaint::SweepGradient { color_line, .. } => {
-                let stops = &color_line.stops;
-                let mid = stops.get(stops.len() / 2)?;
-                Paint::Solid(self.color(mid.palette_index, mid.alpha))
-            }
+            // A sweep gradient isn't a fill the scene graph draws: see
+            // `sweep`.
             _ => return None,
         })
+    }
+
+    /// A sweep gradient's geometry and colors, if `paint` is one.
+    fn sweep_of(&self, paint: &ColrPaint) -> Option<Sweep> {
+        let ColrPaint::SweepGradient {
+            color_line,
+            center_x,
+            center_y,
+            start_angle_degrees,
+            end_angle_degrees,
+        } = paint
+        else {
+            return None;
+        };
+        Some(Sweep {
+            center: (*center_x, *center_y),
+            start: *start_angle_degrees,
+            end: *end_angle_degrees,
+            stops: color_line
+                .stops
+                .iter()
+                .map(|s| {
+                    let c = self.color(s.palette_index, s.alpha);
+                    (s.stop_offset, [c.r, c.g, c.b, c.a])
+                })
+                .collect(),
+            extend: color_line.extend,
+        })
+    }
+
+    /// `sweep` filling the device pixels `place` leaves it, as an image:
+    /// each pixel the color of the ray through its middle (taken back into
+    /// the paint's units, where the angles are), drawn back through the
+    /// paint's transform so it lands on those pixels. The scene graph has
+    /// no sweep gradient `oxideav-raster` draws.
+    fn sweep(sweep: &Sweep, place: Place) -> Vec<Node> {
+        let b = place.clip;
+        // (Written so that a NaN box draws nothing.)
+        if !sweep.draws() || !(b[0] < b[2] && b[1] < b[3]) || !b.iter().all(|v| v.is_finite()) {
+            return Vec::new();
+        }
+        let Some(back) = invert(&place.to_device) else {
+            return Vec::new();
+        };
+        // A pixel more each side, for the clips' antialiased edges.
+        let (x0, y0) = (b[0].floor() - 1.0, b[1].floor() - 1.0);
+        let (x1, y1) = (b[2].ceil() + 1.0, b[3].ceil() + 1.0);
+        // Device pixels per pixel of the image: one, unless there are more
+        // than it holds.
+        let step = ((x1 - x0).max(y1 - y0) / MAX_SWEEP as f32).max(1.0);
+        let (w, h) = (
+            ((x1 - x0) / step).ceil() as usize,
+            ((y1 - y0) / step).ceil() as usize,
+        );
+        let mut data = Vec::with_capacity(w * h * 4);
+        for j in 0..h {
+            for i in 0..w {
+                let device = P::new(x0 + (i as f32 + 0.5) * step, y0 + (j as f32 + 0.5) * step);
+                let p = back.apply(device);
+                data.extend_from_slice(&sweep.at(p.x, p.y));
+            }
+        }
+        vec![Node::Image(ImageRef {
+            frame: Box::new(VideoFrame {
+                pts: None,
+                planes: vec![VideoPlane {
+                    stride: w * 4,
+                    data,
+                }],
+            }),
+            bounds: OxRect {
+                x: x0,
+                y: y0,
+                width: w as f32 * step,
+                height: h as f32 * step,
+            },
+            transform: back,
+        })]
     }
 
     /// A rectangle wide enough to stand for the whole plane.
@@ -558,7 +895,7 @@ impl Painter<'_, '_> {
             } => self.composite(source, mode, backdrop, depth, seen, place),
             // A transform; or a fill with no outline around it (under a
             // transform inside a glyph): the whole plane, clipped by the
-            // glyph above.
+            // glyph above; a sweep gradient, as much of it as shows.
             other => {
                 if let Some((t, child)) = transform_of(&other) {
                     let children = self.paint(child, depth + 1, seen, place.transformed(&t));
@@ -568,6 +905,9 @@ impl Painter<'_, '_> {
                     return vec![Node::Group(
                         Group::new().with_transform(t).with_children(children),
                     )];
+                }
+                if let Some(sweep) = self.sweep_of(&other) {
+                    return Self::sweep(&sweep, place);
                 }
                 match self.fill(&other) {
                     Some(fill) => vec![Node::Path(PathNode::new(self.plane()).with_fill(fill))],
@@ -750,8 +1090,18 @@ impl Painter<'_, '_> {
                 palette_index,
                 alpha,
             } => everywhere(self.color(palette_index, alpha).a),
-            ColrPaint::LinearGradient { color_line, .. }
-            | ColrPaint::SweepGradient { color_line, .. } => everywhere(one_alpha(&color_line)?),
+            ColrPaint::LinearGradient { color_line, .. } => everywhere(one_alpha(&color_line)?),
+            // A sweep whose ends are one ray and which repeats draws
+            // nothing.
+            sweep @ ColrPaint::SweepGradient { .. } => {
+                let sweep = self.sweep_of(&sweep)?;
+                if !sweep.draws() {
+                    return everywhere(0);
+                }
+                let first = sweep.stops.first()?.1[3];
+                sweep.stops.iter().all(|s| s.1[3] == first).then_some(())?;
+                everywhere(first)
+            }
             ColrPaint::Glyph { paint, glyph_id } => {
                 let fill = self.cover(paint, depth + 1, seen)?;
                 if fill.outline.is_some() {
@@ -1333,6 +1683,121 @@ mod tests {
         assert_eq!(out, [0, 0, 255, 128, 255, 0, 0, 255, 0, 0, 0, 0]);
         assert_eq!(combine(SrcOut, Some(&src[4..]), None, 2), None);
         assert_eq!(combine(Clear, Some(&src), Some(&dst), 3), None);
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    /// A sweep from red to blue around the origin, from `start` to `end`
+    /// degrees.
+    fn red_to_blue(start: f32, end: f32, extend: Extend) -> Sweep {
+        Sweep {
+            center: (0.0, 0.0),
+            start,
+            end,
+            stops: vec![(0.0, RED), (1.0, BLUE)],
+            extend,
+        }
+    }
+
+    /// Red mixed with blue by `k` (straight, rounded).
+    fn mix(k: f32) -> [u8; 4] {
+        let c = |v: f32| v.round() as u8;
+        [c(255.0 * (1.0 - k)), 0, c(255.0 * k), 255]
+    }
+
+    /// A sweep's color line runs from its start angle to its end angle,
+    /// counter-clockwise on the glyph's y-up grid: a quarter of the way
+    /// round a full turn from the x axis is straight up, a quarter of the
+    /// way from red to blue.
+    #[test]
+    fn a_sweep_colors_each_ray_by_its_angle() {
+        let full = red_to_blue(0.0, 360.0, Extend::Pad);
+        for (angle, k) in [(0.0, 0.0), (45.0, 0.125), (90.0, 0.25), (270.0, 0.75)] {
+            assert_eq!(full.at_angle(angle), mix(k), "{angle}°");
+        }
+        // Up (y up) is 90°, down 270°, left 180°: counter-clockwise.
+        assert_eq!(full.at(0.0, 10.0), mix(0.25));
+        assert_eq!(full.at(0.0, -10.0), mix(0.75));
+        assert_eq!(full.at(-10.0, 0.0), mix(0.5));
+        assert_eq!(full.at(10.0, 10.0), mix(0.125));
+        // Ends the other way round run the line clockwise: from blue at
+        // 90° back to red at 180°.
+        let back = red_to_blue(180.0, 90.0, Extend::Pad);
+        assert_eq!(back.at_angle(135.0), mix(0.5));
+        assert_eq!(back.at_angle(112.5), mix(0.75));
+        // Angles past 360° and below 0°: a quarter turn from -90° to 0°.
+        let low = red_to_blue(-90.0, 0.0, Extend::Pad);
+        assert_eq!(low.at_angle(0.0), BLUE);
+        assert_eq!(low.at_angle(300.0), BLUE, "past the end: padded");
+    }
+
+    /// Past its stops a sweep's colors are padded, repeated or reflected:
+    /// a quarter turn from 90° to 180°, 1.25 of the way at 202.5° and
+    /// -0.5 at 45°.
+    #[test]
+    fn a_sweeps_extend_modes() {
+        let pad = red_to_blue(90.0, 180.0, Extend::Pad);
+        let repeat = red_to_blue(90.0, 180.0, Extend::Repeat);
+        let reflect = red_to_blue(90.0, 180.0, Extend::Reflect);
+        assert_eq!(pad.at_angle(202.5), BLUE);
+        assert_eq!(repeat.at_angle(202.5), mix(0.25));
+        assert_eq!(reflect.at_angle(202.5), mix(0.75));
+        assert_eq!(pad.at_angle(45.0), RED);
+        assert_eq!(repeat.at_angle(45.0), mix(0.5));
+        assert_eq!(reflect.at_angle(45.0), mix(0.5));
+        // Twice the line's length from its start: repeated, its start
+        // again; reflected, its start too (there and back).
+        assert_eq!(repeat.at_angle(270.0), RED);
+        assert_eq!(reflect.at_angle(270.0), RED);
+        assert_eq!(reflect.at_angle(225.0), mix(0.5));
+        // Stops inside the line: the stretch between them repeats.
+        let inner = Sweep {
+            stops: vec![(0.25, RED), (0.75, BLUE)],
+            ..red_to_blue(0.0, 360.0, Extend::Repeat)
+        };
+        assert_eq!(inner.at_angle(90.0), RED);
+        assert_eq!(inner.at_angle(180.0), mix(0.5));
+        assert_eq!(inner.at_angle(315.0), mix(0.25), "0.875: 0.375 again");
+        // Both ends on one ray: padded, the first color before it and the
+        // last from it on; repeated or reflected, nothing.
+        let ray = red_to_blue(90.0, 90.0, Extend::Pad);
+        assert!(ray.draws());
+        assert_eq!(ray.at_angle(45.0), RED);
+        assert_eq!(ray.at_angle(135.0), BLUE);
+        assert!(!red_to_blue(90.0, 90.0, Extend::Repeat).draws());
+        assert!(!red_to_blue(90.0, 90.0, Extend::Reflect).draws());
+        // Two stops at one offset: a hard edge there.
+        let edge = Sweep {
+            stops: vec![(0.0, RED), (0.5, RED), (0.5, BLUE), (1.0, BLUE)],
+            ..red_to_blue(0.0, 360.0, Extend::Pad)
+        };
+        assert_eq!(edge.at_angle(179.0), RED);
+        assert_eq!(edge.at_angle(181.0), BLUE);
+    }
+
+    /// Growing alpha by a radius moves a straight edge out by it, keeping
+    /// how far the ink reaches into the edge pixel; a lone dot grows into
+    /// a disc; a radius of 0 changes nothing.
+    #[test]
+    fn growing_alpha_moves_its_edges_out() {
+        // A row: inked to x = 3, half of x = 4.
+        let row = [1.0, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(grow_alpha(&row, 10, 1, 0.0), row);
+        let grown = grow_alpha(&row, 10, 1, 2.0);
+        assert_eq!(grown, [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.0, 0.0, 0.0]);
+        // A dot in the middle of 9×9, grown by 3: inked within 3, not 4.
+        let mut dot = vec![0.0; 81];
+        dot[4 * 9 + 4] = 1.0;
+        let disc = grow_alpha(&dot, 9, 9, 3.0);
+        assert_eq!(disc[4 * 9 + 1], 1.0, "3 left");
+        assert_eq!(disc[4 * 9 + 8], 0.0, "4 right");
+        assert_eq!(disc[2 * 9 + 2], 1.0, "2 each way: 2.8 away");
+        assert!(disc[9 + 1] < 0.2, "3 each way: 4.2 away: {}", disc[9 + 1]);
+        // Faint ink grows as far, and opaque: the silhouette is where the
+        // ink is, whatever its alpha.
+        let faint = [0.0, 0.3, 0.3, 0.3, 0.0];
+        assert_eq!(grow_alpha(&faint, 5, 1, 1.0), [0.3, 1.0, 1.0, 1.0, 0.3]);
     }
 
     /// Shrinking averages the area each pixel covers, weighting colors by

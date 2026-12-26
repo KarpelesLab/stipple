@@ -3,9 +3,12 @@
 //! square, glyph 2 an arch, mapped from two characters.
 
 use super::cff_tests::ttf_with;
-use crate::geometry::{Point, ScaleFactor, Size};
+use crate::geometry::{Point, ScaleFactor, Size, Vec2};
 use crate::render::color_glyph::{composite_px, premultiplied};
-use crate::render::{Color, Font, Pixmap, Scene, SoftwareRenderer, TextDirection, TextPaint};
+use crate::render::{
+    Color, Font, Pixmap, Scene, SoftwareRenderer, TextDirection, TextLayout, TextOutline,
+    TextPaint, TextShadow,
+};
 use oxideav_ttf::CompositeMode;
 
 fn be16(v: impl Into<i32>) -> [u8; 2] {
@@ -376,6 +379,227 @@ fn a_flag_soft_lit_by_its_shading_keeps_its_colors() {
     for (x, y) in [(5.0, 35.0), (100.0, 35.0), (40.0, 80.0)] {
         assert!(near(at(x, y), [255, 255, 255]), "({x}, {y}) {:?}", at(x, y));
     }
+}
+
+/// A `PaintSweepGradient` (format 8; with `var`, `PaintVarSweepGradient`,
+/// format 9, varying nothing) around (400, 350), the square's middle, from
+/// `start` to `end` degrees counter-clockwise, red (entry 0) at its color
+/// line's 0 and blue (1) at its 1, extended by `extend` (0 pad, 1 repeat, 2
+/// reflect). The angles go in as a font has them: F2DOT14, 180° each, less
+/// one (OpenType 1.9.1's bias).
+fn sweep(var: bool, start: f64, end: f64, extend: u8) -> Vec<u8> {
+    let angle = |degrees: f64| be16(((degrees / 180.0 - 1.0) * 16384.0).round() as i32);
+    let no_variation = u32::MAX.to_be_bytes();
+    // The color line right after the paint (12 bytes, 16 with its
+    // varIndexBase).
+    let mut p = vec![if var { 9 } else { 8 }, 0, 0, if var { 16 } else { 12 }];
+    p.extend(be16(400));
+    p.extend(be16(350));
+    p.extend(angle(start));
+    p.extend(angle(end));
+    if var {
+        p.extend(no_variation);
+    }
+    p.push(extend);
+    p.extend(be16(2));
+    for (offset, entry) in [(0, 0), (16384, 1)] {
+        p.extend(be16(offset));
+        p.extend(be16(entry));
+        p.extend(be16(16384)); // opaque
+        if var {
+            p.extend(no_variation);
+        }
+    }
+    p
+}
+
+/// A font whose glyph 1 is the square filled with the sweep `sweep`.
+fn swept_square(sweep: &[u8]) -> Font {
+    let paints = [&paint_glyph(1)[..], sweep].concat();
+    Font::from_bytes(ttf_with(
+        "Colr Sweep",
+        ['X', 'Y'],
+        colr_v1(&[&paints], None),
+    ))
+    .unwrap()
+}
+
+/// Red mixed with blue, `k` of the way.
+fn red_blue(k: f64) -> [u8; 3] {
+    let c = |v: f64| v.round() as u8;
+    [c(255.0 * (1.0 - k)), 0, c(255.0 * k)]
+}
+
+/// Whether `p` is `want`, each channel within `tolerance`.
+fn close(p: Option<[u8; 4]>, want: [u8; 3], tolerance: i32) -> bool {
+    p.is_some_and(|p| (0..3).all(|i| (p[i] as i32 - want[i] as i32).abs() <= tolerance))
+}
+
+/// The pixel `radius` px from the square's middle (40 px across, 35 over
+/// the baseline), `degrees` counter-clockwise from the right (up the
+/// screen is up the glyph's grid).
+fn around(px: &Pixmap, base: f64, scale: f64, degrees: f64, radius: f64) -> Option<[u8; 4]> {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (x, y) = (40.0 + radius * cos, base - 35.0 - radius * sin);
+    px.pixel((x * scale) as u32, (y * scale) as u32)
+}
+
+/// A sweep gradient colors each ray from its center by its angle,
+/// counter-clockwise on the glyph's y-up grid (counter-clockwise on screen
+/// too): a full turn from the right, red to blue, is an eighth of the way
+/// at 45° (up and to the right), and so on round. The variable form draws
+/// as the plain one; both are clipped to the square they fill, at 1x and
+/// 2x.
+#[test]
+fn a_sweep_gradient_colors_each_ray_by_its_angle() {
+    for var in [false, true] {
+        let font = swept_square(&sweep(var, 0.0, 360.0, 0));
+        for scale in [1.0, 2.0] {
+            let (px, base) = render(&font, "X", Color::BLACK, scale);
+            for degrees in [45.0, 100.0, 135.0, 225.0, 260.0, 315.0] {
+                let p = around(&px, base, scale, degrees, 22.0);
+                let want = red_blue(degrees / 360.0);
+                assert!(
+                    close(p, want, 12),
+                    "{degrees}° (format {}) at {scale}x: {p:?}, not {want:?}",
+                    if var { 9 } else { 8 }
+                );
+            }
+            // Outside the square: nothing.
+            let at = |x: f64, y: f64| px.pixel((x * scale) as u32, ((base - y) * scale) as u32);
+            for (x, y) in [(5.0, 35.0), (80.0, 35.0), (40.0, 80.0)] {
+                assert!(
+                    near(at(x, y), [255, 255, 255]),
+                    "({x}, {y}): {:?}",
+                    at(x, y)
+                );
+            }
+        }
+    }
+}
+
+/// Past its color line a sweep's colors are padded, repeated or
+/// reflected: a quarter turn from 0° to 90°, at 112.5° (1.25 of the way)
+/// blue, a quarter from red to blue again, or three quarters; at 45°
+/// halfway in each.
+#[test]
+fn a_sweep_gradient_extends_past_its_line() {
+    for (extend, want) in [(0, red_blue(1.0)), (1, red_blue(0.25)), (2, red_blue(0.75))] {
+        let font = swept_square(&sweep(false, 0.0, 90.0, extend));
+        let (px, base) = render(&font, "X", Color::BLACK, 1.0);
+        let p = around(&px, base, 1.0, 112.5, 22.0);
+        assert!(close(p, want, 12), "extend {extend}: {p:?}, not {want:?}");
+        let p = around(&px, base, 1.0, 45.0, 22.0);
+        assert!(close(p, red_blue(0.5), 12), "extend {extend} at 45°: {p:?}");
+    }
+    // Both ends on one ray (90°), repeated: nothing drawn.
+    let font = swept_square(&sweep(false, 90.0, 90.0, 1));
+    let (px, base) = render(&font, "X", Color::BLACK, 1.0);
+    for degrees in [45.0, 135.0] {
+        let p = around(&px, base, 1.0, degrees, 22.0);
+        assert!(near(p, [255, 255, 255]), "{degrees}°: {p:?}");
+    }
+}
+
+/// Only `pass` (an outline or a shadow, no fill) of "X" in `font` at 100
+/// px, at `scale`, over white; and the baseline.
+fn render_pass(
+    font: &Font,
+    scale: f64,
+    pass: impl Fn(&mut Scene, &TextLayout<'_>),
+) -> (Pixmap, f64) {
+    let mut scene = Scene::new(Size::new(120.0, 120.0));
+    scene.set_scale(scale);
+    let layout = font.layout("X", 100.0, TextDirection::Auto, None);
+    pass(&mut scene, &layout);
+    let px = SoftwareRenderer::new()
+        .background(Color::WHITE)
+        .render(scene, ScaleFactor::new(scale));
+    (px, font.baseline(100.0))
+}
+
+/// A color glyph built of composites (drawn as an image of their layers
+/// combined) or filled with a sweep (an image too, clipped to the
+/// outline) gets a shadow and an outline of its shape: where any of its
+/// layers inks, in the pass's color, not in the glyph's own colors; an
+/// outline grown by its width all round, at 1x and 2x. Here a red square
+/// moved 300 units right multiplied onto a blue one: both squares and
+/// where they overlap, 10 to 100 px across and up to 70 over the baseline.
+#[test]
+fn a_composite_glyphs_outline_and_shadow_take_its_layers_shape() {
+    const MULTIPLY: u8 = 23;
+    let red = [
+        &[14, 0, 0, 8][..],
+        &be16(300),
+        &be16(0),
+        &paint_glyph(1),
+        RED_FILL,
+    ]
+    .concat();
+    let blue = [&paint_glyph(1)[..], BLUE_FILL].concat();
+    let paints = [&composite(MULTIPLY, 8, 27)[..], &red, &blue];
+    let composite =
+        Font::from_bytes(ttf_with("Colr Shadow", ['X', 'Y'], colr_v1(&paints, None))).unwrap();
+    let green = Color::rgb(0, 160, 0);
+    let shadow = TextShadow::new(Vec2::new(0.0, 0.0), green);
+    let outline = TextOutline::new(4.0, green);
+    for scale in [1.0, 2.0] {
+        // The shadow: the composite's shape, all of it green.
+        let (px, base) = render_pass(&composite, scale, |s, l| {
+            s.shadow_layout(l, Point::new(0.0, 0.0), &shadow)
+        });
+        let at =
+            |px: &Pixmap, x: f64, y: f64| px.pixel((x * scale) as u32, ((base - y) * scale) as u32);
+        for x in [15.0, 55.0, 95.0] {
+            let p = at(&px, x, 35.0);
+            assert!(close(p, [0, 160, 0], 6), "shadow at {x} ({scale}x): {p:?}");
+        }
+        for (x, y) in [(5.0, 35.0), (105.0, 35.0), (55.0, 75.0)] {
+            let p = at(&px, x, y);
+            assert!(
+                close(p, [255, 255, 255], 6),
+                "no shadow at ({x}, {y}) ({scale}x): {p:?}"
+            );
+        }
+        // The outline: that shape, 4 px wider all round.
+        let (px, _) = render_pass(&composite, scale, |s, l| {
+            s.outline_layout(l, Point::new(0.0, 0.0), &outline)
+        });
+        for (x, y) in [
+            (55.0, 35.0),
+            (8.0, 35.0),
+            (102.0, 35.0),
+            (55.0, 72.0),
+            (12.0, 72.0),
+        ] {
+            let p = at(&px, x, y);
+            assert!(
+                close(p, [0, 160, 0], 6),
+                "outline at ({x}, {y}) ({scale}x): {p:?}"
+            );
+        }
+        for (x, y) in [(3.0, 35.0), (107.0, 35.0), (55.0, 77.0)] {
+            let p = at(&px, x, y);
+            assert!(
+                close(p, [255, 255, 255], 6),
+                "no outline at ({x}, {y}) ({scale}x): {p:?}"
+            );
+        }
+    }
+    // A sweep in the square: its shadow is the square, green.
+    let swept = swept_square(&sweep(false, 0.0, 360.0, 0));
+    let (px, base) = render_pass(&swept, 1.0, |s, l| {
+        s.shadow_layout(l, Point::new(0.0, 0.0), &shadow)
+    });
+    for degrees in [45.0, 135.0, 225.0, 315.0] {
+        let p = around(&px, base, 1.0, degrees, 22.0);
+        assert!(
+            close(p, [0, 160, 0], 6),
+            "sweep's shadow at {degrees}°: {p:?}"
+        );
+    }
+    let p = px.pixel(80, (base - 35.0) as u32);
+    assert!(close(p, [255, 255, 255], 6), "beside the square: {p:?}");
 }
 
 /// An sbix bitmap fills its box (strike pixels scaled to the text size),

@@ -1020,7 +1020,19 @@ mirrored, for its people facing right), `CBDT` bitmaps (Noto Color Emoji),
 and `COLR`/`CPAL` layers (Segoe UI Emoji, Twemoji), both version 0's flat
 layers and version 1's paint graphs (gradients, transforms, composites;
 Noto Color Emoji from Android 13). A version 1 glyph is clipped to its clip
-box (its `ClipList` entry). Its composites combine their two sides in each
+box (its `ClipList` entry). Its sweep (conic) gradients, `PaintSweepGradient`
+and `PaintVarSweepGradient`, follow the spec: the color line runs from the
+start angle to the end angle (in the font, 180° to each 1.0 of an F2DOT14,
+biased by one), counter-clockwise on the glyph's y-up grid, so
+counter-clockwise on screen too; each ray from the center takes the color
+of its angle (0° to 360° from the x axis), padded, repeated or reflected
+past the line's ends as its extend mode says, and both ends on one ray
+draw nothing unless padded. `oxideav-raster` draws no sweep from the
+scene graph, so a sweep is an image of its colors in the pixels the glyph
+is drawn into, clipped by the outlines around it. `oxideav-ttf` folds a
+`PaintVarSweepGradient`'s deltas in at the font's instance, as it does
+the other `PaintVar*` paints', so the variable form draws as the plain
+one. A version 1 glyph's composites combine their two sides in each
 of the spec's 28 modes, Porter-Duff's and the blend modes, as the W3C's
 Compositing and Blending defines them: the source and the backdrop are each
 drawn into a layer of their own, in the pixels the glyph is drawn into,
@@ -1034,9 +1046,17 @@ map; 34 emoji), and a gradient inside a flag. Soft light shades the flag
 with that gradient, the wave's light and shadow (England's, Scotland's and
 Wales's in Android's build, every flag in the build on GitHub). A bitmap
 is resampled to the pixels it covers at the window's scale; a layered
-glyph stays vector but for its composites' images. Layers in the text's
-color take the color it is drawn in. Both are cached, so a screen of emoji
-isn't rebuilt every frame.
+glyph stays vector but for its composites' and sweeps' images. Layers in
+the text's color take the color it is drawn in. Both are cached, so a
+screen of emoji isn't rebuilt every frame. An outline (`TextOutline`) or a
+shadow (`TextShadow`) of a color glyph takes its shape: a glyph of plain
+outlines (version 0's layers; version 1 outlines each filled with a solid
+or a linear or radial gradient, and no clip box) has each outline stroked
+as text's are; one with composites, sweeps, a clip box or other clipped
+fills has its silhouette, where any of its
+layers inks (the alpha it is drawn with), grown by the outline's width all
+round, as a round-joined stroke grows an outline, in the pass's color.
+An `sbix` bitmap glyph has no outline or shadow.
 An `sbix` glyph comes from the smallest strike at least as big as the
 pixels per em it is drawn at that has it, else from the biggest that has
 it, as Core Text picks (Apple Color Emoji lacks some glyphs in most of its
@@ -1336,12 +1356,17 @@ Emoji 17.0.
   approximated with ranges where shaping picks the color font for a sequence
   and where Backspace takes a cluster whole (`intl` 0.4 has Unicode's emoji
   properties but keeps them to itself); the clusters themselves are exact.
-- In a `COLR` version 1 glyph, sweep gradients draw as one color. A
-  composite drawn in layers is an image at the window's scale: drawn at a
-  fraction of a pixel, or scaled, it is resampled, a little softer than the
-  vectors around it, and an outline or shadow pass, which draws a color
-  glyph's silhouette, draws it in its own colors. Layers over 4096 pixels
-  across draw the source over the backdrop.
+- In a `COLR` version 1 glyph, a composite drawn in layers and a sweep
+  gradient are images at the window's scale: drawn at a fraction of a
+  pixel, or scaled, they are resampled, a little softer than the vectors
+  around them, and a sweep's edge where its colors jump (its line's ends
+  on one ray) isn't antialiased. Layers over 4096 pixels across draw the
+  source over the backdrop; a sweep over 1024 pixels across is drawn on a
+  coarser grid and scaled up. Its colors mix straight between stops, as
+  the linear and radial gradients' do in `oxideav-raster`. The silhouette
+  an outline or shadow pass draws of such a glyph is an image too, and a
+  glyph whose silhouette would be over 4096 pixels across has its outlines
+  stroked instead.
 - A font whose `GDEF` classes no glyph has its glyphs classed glyph by
   glyph, where HarfBuzz classes each character: a glyph the `cmap` gives a
   mark and another character is a base (Hiragino's and AquaKana's accents),
