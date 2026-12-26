@@ -639,7 +639,7 @@ mod tests {
             let image = Arc::new(
                 ExternalImage::from_pixels(pixels)
                     .with_format(format)
-                    .with_crop(CropRect::new(4, 2, 12, 10)),
+                    .crop(CropRect::xywh(4, 2, 12, 10)),
             );
             let mut s = Scene::new(Size::new(100.0, 100.0));
             s.draw_external(Rect::from_xywh(0.0, 0.0, 24.0, 20.0), &image);

@@ -395,8 +395,9 @@ stream of more than 8 bits, the page's `<video>`).
 
 **A crop.** A buffer may hold more than its picture: a video decoder
 aligns its rows and lines (a 1920×1088 buffer for a 1080-line frame) and
-says which part shows. `ExternalImage::with_crop(CropRect::new(x, y, w,
-h))` gives that part (clipped to the buffer; `crop()` reads it back); the
+says which part shows. `ExternalImage::crop(CropRect::new(x, y,
+PhysicalSize::new(w, h)))` gives that part (clipped to the buffer;
+`crop_rect()` reads it back); the
 image's `size()` is then the crop's (`buffer_size()` is the buffer's), a
 region drawn is of the crop, and `pixmap()` is the crop of the buffer's
 pixels (`cpu_pixels` still takes the whole buffer's). Every executor still

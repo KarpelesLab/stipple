@@ -243,7 +243,7 @@ fn inside(crop: CropRect, x: usize, y: usize) -> bool {
 }
 
 /// The crop of the cropped buffers: 16×12 of 24×16, from (4, 2).
-const CROP: CropRect = CropRect::new(4, 2, 16, 12);
+const CROP: CropRect = CropRect::xywh(4, 2, 16, 12);
 
 /// A 24×16 NV12 buffer whose picture is [`CROP`] of it (luma rising gently,
 /// chroma reddish), the rest loud (white luma, saturated green chroma) as
@@ -285,7 +285,7 @@ fn nv12_cropped() -> Option<Arc<ExternalImage>> {
     )
     .unwrap()
     .color_space(YuvColorSpace::Bt709Limited)
-    .with_crop(CROP);
+    .crop(CROP);
     Some(Arc::new(image))
 }
 
@@ -317,7 +317,7 @@ fn bgra_cropped() -> Option<Arc<ExternalImage>> {
         vec![DmaBufPlane::new(fd, 0, stride as u32)],
     )
     .unwrap()
-    .with_crop(CROP);
+    .crop(CROP);
     Some(Arc::new(image))
 }
 

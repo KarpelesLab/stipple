@@ -503,10 +503,9 @@ pub(crate) fn external_crops() -> Scene {
         }
     }
     let buffer = Arc::new(Pixmap::from_rgba8(PhysicalSize::new(bw, bh), data));
-    let crop = CropRect::new(cx, cy, 16, 16);
-    let image = Arc::new(ExternalImage::from_pixels(buffer.clone()).with_crop(crop));
-    let corner =
-        Arc::new(ExternalImage::from_pixels(buffer).with_crop(CropRect::new(0, 0, 13, 12)));
+    let crop = CropRect::xywh(cx, cy, 16, 16);
+    let image = Arc::new(ExternalImage::from_pixels(buffer.clone()).crop(crop));
+    let corner = Arc::new(ExternalImage::from_pixels(buffer).crop(CropRect::xywh(0, 0, 13, 12)));
     let mut s = Scene::new(Size::new(160.0, 120.0));
     s.fill_rect(
         Rect::from_xywh(0.0, 60.0, 160.0, 60.0),

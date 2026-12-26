@@ -993,7 +993,7 @@ and a seek flushes them.
   the camera), the image's `AHardwareBuffer` is the frame and the `AImage`
   stays out of the reader until the frame goes: a picture smaller than the
   buffer (`AImage_getCropRect`) is the buffer with that part as its crop
-  (`ExternalImage::with_crop`), which the renderers sample within.
+  (`ExternalImage::crop`), which the renderers sample within.
   Otherwise (and for an HDR stream) its planes are copied at once into a
   `YuvImage` (converted as it's drawn): I420 where they're planar (the
   emulator's buffers), NV12 where Cb and Cr are interleaved (row by row as

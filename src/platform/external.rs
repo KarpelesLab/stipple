@@ -33,7 +33,7 @@
 //!
 //! **The visible part.** A buffer may hold more than its picture: a decoder
 //! that aligns its rows and lines (a 1920×1088 buffer for a 1080-line
-//! frame) says which part shows. [`with_crop`](ExternalImage::with_crop)
+//! frame) says which part shows. [`crop`](ExternalImage::crop)
 //! gives that part (a [`CropRect`]); the image's
 //! [`size`](ExternalImage::size) is then the crop's, the regions a scene
 //! draws are of it, and the renderers sample the buffer only inside it. The
@@ -233,11 +233,12 @@ pub struct PlaneLayout {
 }
 
 /// The part of an [`ExternalImage`]'s buffer that is its picture
-/// ([`ExternalImage::with_crop`]): `width`×`height` pixels from (`x`, `y`),
+/// ([`ExternalImage::crop`]): `width`×`height` pixels from (`x`, `y`),
 /// the buffer's top left being (0, 0). A decoder that aligns its rows and
 /// lines says so (Android's `AImage_getCropRect`, `MediaFormat`'s
 /// `crop-*` keys, a pixel buffer's clean aperture).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct CropRect {
     pub x: u32,
     pub y: u32,
@@ -246,8 +247,13 @@ pub struct CropRect {
 }
 
 impl CropRect {
+    /// `size` pixels from (`x`, `y`).
+    pub const fn new(x: u32, y: u32, size: PhysicalSize) -> Self {
+        Self::xywh(x, y, size.width, size.height)
+    }
+
     /// `width`×`height` pixels from (`x`, `y`).
-    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> Self {
+    pub(crate) const fn xywh(x: u32, y: u32, width: u32, height: u32) -> Self {
         Self {
             x,
             y,
@@ -268,8 +274,8 @@ impl CropRect {
         let y0 = self.y.min(size.height);
         let x1 = self.x.saturating_add(self.width).min(size.width);
         let y1 = self.y.saturating_add(self.height).min(size.height);
-        let crop = CropRect::new(x0, y0, x1 - x0, y1 - y0);
-        let whole = CropRect::new(0, 0, size.width, size.height);
+        let crop = CropRect::xywh(x0, y0, x1 - x0, y1 - y0);
+        let whole = CropRect::xywh(0, 0, size.width, size.height);
         (crop.width > 0 && crop.height > 0 && crop != whole).then_some(crop)
     }
 }
@@ -368,7 +374,7 @@ type ReleaseFn = Box<dyn FnOnce() + Send>;
 /// CPU once ([`pixmap`](Self::pixmap)). `docs/gpu.md` has the details.
 ///
 /// A buffer whose picture is only part of it (rows and lines a decoder
-/// aligned) is drawn as that part: [`with_crop`](Self::with_crop).
+/// aligned) is drawn as that part: [`crop`](Self::crop).
 ///
 /// It owns its handle, released when the last `Arc` goes, after the
 /// [`on_release`](Self::on_release) callback. Renderers hold the images a
@@ -835,26 +841,26 @@ impl ExternalImage {
     /// from inside too (as Android's own `GLConsumer` keeps a YUV buffer's
     /// crop). The software renderer reads the buffer and draws the crop of
     /// it. A crop of nothing, or of the whole buffer, is none.
-    pub fn with_crop(mut self, crop: CropRect) -> Self {
+    pub fn crop(mut self, crop: CropRect) -> Self {
         self.crop = crop.within(self.size);
         self.cropped = OnceLock::new();
         self
     }
 
-    /// The part of the buffer that shows ([`with_crop`](Self::with_crop));
+    /// The part of the buffer that shows ([`crop`](Self::crop));
     /// `None` when all of it does.
-    pub fn crop(&self) -> Option<CropRect> {
+    pub fn crop_rect(&self) -> Option<CropRect> {
         self.crop
     }
 
-    /// Its size in pixels: its [`crop`](Self::crop)'s where it has one,
+    /// Its size in pixels: its [`crop_rect`](Self::crop_rect)'s where it has one,
     /// else the buffer's.
     pub fn size(&self) -> PhysicalSize {
         self.crop.map_or(self.size, CropRect::size)
     }
 
     /// The size of its whole buffer (its [`size`](Self::size) unless it
-    /// has a [`crop`](Self::crop)).
+    /// has a [`crop_rect`](Self::crop_rect)).
     pub fn buffer_size(&self) -> PhysicalSize {
         self.size
     }
@@ -2048,8 +2054,8 @@ mod tests {
             *p = [(i % 6) as u8, (i / 6) as u8, 0, 255];
         }
         let px = Arc::new(px);
-        let img = ExternalImage::from_pixels(px.clone()).with_crop(CropRect::new(1, 2, 4, 9));
-        assert_eq!(img.crop(), Some(CropRect::new(1, 2, 4, 2)), "clipped");
+        let img = ExternalImage::from_pixels(px.clone()).crop(CropRect::xywh(1, 2, 4, 9));
+        assert_eq!(img.crop_rect(), Some(CropRect::xywh(1, 2, 4, 2)), "clipped");
         assert_eq!(img.size(), PhysicalSize::new(4, 2));
         assert_eq!(img.buffer_size(), PhysicalSize::new(6, 4));
         let shown = img.pixmap().unwrap();
@@ -2062,15 +2068,15 @@ mod tests {
             img.buffer_region(Rect::from_xywh(-1.0, 1.0, 3.0, 5.0)),
             Rect::from_xywh(1.0, 3.0, 2.0, 1.0)
         );
-        let none = |crop| ExternalImage::from_pixels(px.clone()).with_crop(crop);
+        let none = |crop| ExternalImage::from_pixels(px.clone()).crop(crop);
         for crop in [
-            CropRect::new(0, 0, 6, 4),
-            CropRect::new(0, 0, 60, 40),
-            CropRect::new(2, 1, 0, 3),
-            CropRect::new(6, 0, 2, 2),
+            CropRect::xywh(0, 0, 6, 4),
+            CropRect::xywh(0, 0, 60, 40),
+            CropRect::xywh(2, 1, 0, 3),
+            CropRect::xywh(6, 0, 2, 2),
         ] {
             let img = none(crop);
-            assert_eq!(img.crop(), None, "{crop:?}");
+            assert_eq!(img.crop_rect(), None, "{crop:?}");
             assert_eq!(img.size(), PhysicalSize::new(6, 4));
             assert!(Arc::ptr_eq(&img.pixmap().unwrap(), &px));
             let r = Rect::from_xywh(-1.0, 1.0, 3.0, 5.0);
@@ -2091,7 +2097,7 @@ mod tests {
         let check = |format: ExternalFormat, crop: CropRect, want: [f32; 4]| {
             let img = ExternalImage::from_pixels(Arc::new(Pixmap::new(PhysicalSize::new(20, 16))))
                 .with_format(format)
-                .with_crop(crop);
+                .crop(crop);
             let c = img.crop_clamp().unwrap();
             let got = [c[0] * 20.0, c[1] * 16.0, c[2] * 20.0, c[3] * 16.0];
             assert!(
@@ -2099,19 +2105,19 @@ mod tests {
                 "{format:?} {crop:?}: {got:?}, not {want:?}"
             );
         };
-        let inside = CropRect::new(4, 2, 12, 10);
+        let inside = CropRect::xywh(4, 2, 12, 10);
         check(ExternalFormat::Rgba8, inside, [4.5, 2.5, 15.5, 11.5]);
         check(ExternalFormat::Nv12, inside, [5.0, 3.0, 15.0, 11.0]);
         check(ExternalFormat::Yuv420, inside, [5.0, 3.0, 14.5, 10.5]);
         // 12 of 16 lines, as 1080 of 1088: only the bottom is inside.
-        let lines = CropRect::new(0, 0, 20, 12);
+        let lines = CropRect::xywh(0, 0, 20, 12);
         check(ExternalFormat::Yuv420, lines, [0.5, 0.5, 19.5, 10.5]);
         // Odd edges: their chroma samples straddle them.
-        let odd = CropRect::new(3, 1, 10, 12);
+        let odd = CropRect::xywh(3, 1, 10, 12);
         check(ExternalFormat::Nv12, odd, [3.5, 1.5, 12.5, 12.5]);
         check(ExternalFormat::Yuv420, odd, [3.5, 1.5, 12.5, 12.5]);
         // Too narrow to keep off both edges: its middle.
-        let thin = CropRect::new(4, 4, 2, 1);
+        let thin = CropRect::xywh(4, 4, 2, 1);
         check(ExternalFormat::Yuv420, thin, [5.0, 4.5, 5.0, 4.5]);
         assert!(
             ExternalImage::from_pixels(Arc::new(Pixmap::new(PhysicalSize::new(4, 4))))

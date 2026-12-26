@@ -283,7 +283,7 @@ mod tests {
     #[test]
     fn a_cropped_shared_nv12_texture_is_drawn_as_its_crop() {
         let (w, h) = (32u32, 16u32);
-        let crop = CropRect::new(4, 2, 20, 10);
+        let crop = CropRect::xywh(4, 2, 20, 10);
         let inside = |x: u32, y: u32| {
             (crop.x..crop.x + crop.width).contains(&x)
                 && (crop.y..crop.y + crop.height).contains(&y)
@@ -349,7 +349,7 @@ mod tests {
                 .unwrap()
                 .cpu_pixels(Arc::new(pixels));
         if let Some(crop) = crop {
-            image = image.with_crop(crop);
+            image = image.crop(crop);
         }
         let image = Arc::new(image);
         // At its size, nearest; a crop scaled up smoothly beside it too.

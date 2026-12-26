@@ -186,8 +186,8 @@ fn external_scene(id: u32, w: u32, h: u32) -> Scene {
         .flip_y(true);
     let dst = Rect::from_xywh(fw * 1.5, fh * 0.5, fw * 2.0, fh * 2.0);
     scene.draw_external_region(src, dst, &image, &opts);
-    let crop = CropRect::new(w / 8, h / 8, w * 5 / 8, h * 5 / 8);
-    let cropped = std::sync::Arc::new(ExternalImage::web(id, size, false).with_crop(crop));
+    let crop = CropRect::xywh(w / 8, h / 8, w * 5 / 8, h * 5 / 8);
+    let cropped = std::sync::Arc::new(ExternalImage::web(id, size, false).crop(crop));
     let below = Rect::from_xywh(4.0, fh + 12.0, fw * 1.25, fh * 1.25);
     scene.draw_external(below, &cropped);
     scene

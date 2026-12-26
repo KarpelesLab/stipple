@@ -1507,7 +1507,7 @@ CPU elsewhere, and the CPU is always the fallback.
   WARP-only runner: software decoding, D3D11 drawing the textures);
   `MediaCodec`'s (Android; AV1 and VP9 compile-checked) are an `AImageReader`'s `AHardwareBuffer`s
   while the GPU renderer imports them (a picture smaller than its buffer as
-  the buffer's crop, `ExternalImage::with_crop`, which every renderer
+  the buffer's crop, `ExternalImage::crop`, which every renderer
   samples within), else `YuvImage`s copied once (I420 or NV12), with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
   decodes in software (oxideav) into `YuvImage`s, and with the `h264`, `hevc`,

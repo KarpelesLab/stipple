@@ -379,7 +379,7 @@ fn nv12_surface(
 #[test]
 fn a_cropped_nv12_io_surface_matches_the_software_renderer() {
     use crate::render::external::CropRect;
-    let crop = CropRect::new(4, 2, 20, 12);
+    let crop = CropRect::xywh(4, 2, 20, 12);
     let inside = |x: usize, y: usize| (4..24).contains(&x) && (2..14).contains(&y);
     let Some(image) = nv12_surface(
         32,
@@ -401,7 +401,7 @@ fn a_cropped_nv12_io_surface_matches_the_software_renderer() {
     ) else {
         return;
     };
-    let image = std::sync::Arc::new(image.with_crop(crop));
+    let image = std::sync::Arc::new(image.crop(crop));
     assert_eq!(image.size(), crate::geometry::PhysicalSize::new(20, 12));
     let mut scene = Scene::new(Size::new(80.0, 40.0));
     scene.draw_external(Rect::from_xywh(2.0, 2.0, 20.0, 12.0), &image);

@@ -1015,7 +1015,7 @@ mod tests {
         // A 10×8 buffer, magenta but for its 6×5 picture from (3, 1): a
         // ramp of reds across and greens down.
         let (bw, bh) = (10u32, 8u32);
-        let crop = CropRect::new(3, 1, 6, 5);
+        let crop = CropRect::xywh(3, 1, 6, 5);
         let mut buffer = Pixmap::new(PhysicalSize::new(bw, bh));
         let mut picture = Pixmap::new(crop.size());
         for y in 0..bh {
@@ -1035,7 +1035,7 @@ mod tests {
                 buffer.as_bytes_mut()[at..at + 4].copy_from_slice(&px);
             }
         }
-        let image = Arc::new(ExternalImage::from_pixels(Arc::new(buffer)).with_crop(crop));
+        let image = Arc::new(ExternalImage::from_pixels(Arc::new(buffer)).crop(crop));
         let picture = Arc::new(picture);
         let scene = |draw: &dyn Fn(&mut Scene, Rect, Rect, &ImageOptions)| {
             let mut s = Scene::new(Size::new(64.0, 40.0));
@@ -1066,8 +1066,7 @@ mod tests {
         yuv.write(&[(&luma, 8), (&[128; 12], 4), (&[128; 12], 4)])
             .unwrap();
         let yuv = Arc::new(yuv);
-        let image =
-            Arc::new(ExternalImage::from_yuv(yuv.clone()).with_crop(CropRect::new(2, 2, 4, 2)));
+        let image = Arc::new(ExternalImage::from_yuv(yuv.clone()).crop(CropRect::xywh(2, 2, 4, 2)));
         let dst = Rect::from_xywh(0.0, 0.0, 8.0, 4.0);
         let mut a = Scene::new(Size::new(8.0, 4.0));
         a.draw_external(dst, &image);

@@ -19,7 +19,7 @@
 //! copied. A picture whose visible part is smaller than its buffer (a
 //! decoder that aligns its rows and lines: 1088 for 1080) is the buffer
 //! with that part as its crop (`AImage_getCropRect`,
-//! [`ExternalImage::with_crop`]), which the renderers sample within.
+//! [`ExternalImage::crop`]), which the renderers sample within.
 //! Otherwise (and for an HDR picture, which the drivers' conversion would
 //! take as SDR) its planes are copied once into a YUV picture in memory,
 //! converted as it's drawn: I420 where they're planar, NV12 where Cb and Cr
@@ -250,7 +250,7 @@ fn codec_err(what: &str, status: impl std::fmt::Display) -> VideoError {
 /// right and bottom edges past its last column and row) inside the image,
 /// or all of it where it has none or an empty one.
 fn visible(crop: Option<ImageCrop>, w: u32, h: u32) -> CropRect {
-    let whole = CropRect::new(0, 0, w, h);
+    let whole = CropRect::xywh(0, 0, w, h);
     let Some(c) = crop else {
         return whole;
     };
@@ -260,7 +260,7 @@ fn visible(crop: Option<ImageCrop>, w: u32, h: u32) -> CropRect {
     if r <= l || b <= t {
         return whole;
     }
-    CropRect::new(l, t, r - l, b - t)
+    CropRect::xywh(l, t, r - l, b - t)
 }
 
 impl CodecDecoder {
@@ -557,7 +557,7 @@ impl CodecDecoder {
                     let (keep, held) = (reader.clone(), image as usize);
                     return Some(Arc::new(
                         external
-                            .with_crop(crop)
+                            .crop(crop)
                             .color_space(self.color.space)
                             .on_release(move || {
                                 keep.lib.image_delete(held as P);
@@ -744,20 +744,20 @@ mod tests {
         // A 1080-line picture in a buffer of 1088.
         assert_eq!(
             visible(crop(0, 0, 1920, 1080), 1920, 1088),
-            CropRect::new(0, 0, 1920, 1080)
+            CropRect::xywh(0, 0, 1920, 1080)
         );
         assert_eq!(
             visible(crop(2, 4, 162, 124), 176, 128),
-            CropRect::new(2, 4, 160, 120)
+            CropRect::xywh(2, 4, 160, 120)
         );
         assert_eq!(
             visible(crop(-3, 0, 400, 130), 176, 128),
-            CropRect::new(0, 0, 176, 128)
+            CropRect::xywh(0, 0, 176, 128)
         );
-        assert_eq!(visible(None, 160, 120), CropRect::new(0, 0, 160, 120));
+        assert_eq!(visible(None, 160, 120), CropRect::xywh(0, 0, 160, 120));
         assert_eq!(
             visible(crop(10, 10, 10, 20), 160, 120),
-            CropRect::new(0, 0, 160, 120)
+            CropRect::xywh(0, 0, 160, 120)
         );
     }
 }
