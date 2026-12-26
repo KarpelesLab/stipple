@@ -24,7 +24,7 @@
 //! from its pixels read on the CPU.
 
 use super::*;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::YuvConvert;
 use crate::render::{ExternalFormat, ExternalImage};
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -86,8 +86,8 @@ struct Import {
 pub(super) enum Planes {
     /// One RGBA texture.
     One(GLuint),
-    /// Luma and chroma, converted by the YUV program in this color space.
-    Yuv(GLuint, GLuint, YuvColorSpace),
+    /// Luma and chroma, converted by the YUV program so.
+    Yuv(GLuint, GLuint, YuvConvert),
     /// One `GL_TEXTURE_EXTERNAL_OES` texture (converted as it's sampled).
     External(GLuint),
 }
@@ -250,7 +250,7 @@ impl Imports {
             match i.textures[..] {
                 [t] if i.external => Some(Planes::External(t)),
                 [t] => Some(Planes::One(t)),
-                [y, uv] => Some(Planes::Yuv(y, uv, image.yuv_color_space())),
+                [y, uv] => Some(Planes::Yuv(y, uv, image.yuv_color().convert(1.0))),
                 _ => None,
             }
         }
@@ -469,12 +469,16 @@ unsafe fn free(dpy: EGLDisplay, destroy: Option<DestroyImage>, i: &mut Import) {
 }
 
 /// The YUV program's body: NV12 from a luma (`.r`) and a chroma (`.rg`:
-/// Cb, Cr) texture, turned into RGB by the image's color space's matrix
-/// (`u_m0`..`u_m2`: rows taking `[y, cb, cr, 1]` to r, g and b), as the CPU
-/// converts it. A YUV picture uploaded from memory is in `LUMINANCE` and
+/// Cb, Cr) texture, turned into RGB by the image's matrix (`u_m0`..`u_m2`:
+/// rows taking `[y, cb, cr, 1]` to r, g and b), as the CPU converts it. A
+/// YUV picture uploaded from memory is in `LUMINANCE` and
 /// `LUMINANCE_ALPHA` textures (GLES2 has no red or red-green ones), its
-/// chroma in `.ra` (`u_la`); a quad of mode 3 (`MODE_TEX_PLANAR`: Cb and Cr
-/// in planes of their own) takes its Cr from `u_tex3`.
+/// chroma in `.ra` (`u_la`), or a 10-bit one's in `R16F` and `RG16F` ones
+/// (GLES 3), in `.rg`; a quad of mode 3 (`MODE_TEX_PLANAR`: Cb and Cr in
+/// planes of their own) takes its Cr from `u_tex3`. A PQ or HLG picture,
+/// or one in BT.2020's primaries (`u_hdr`: `YuvColor::hdr`), then goes
+/// through `toSdr`: the steps and constants of
+/// `src/platform/external/yuv/hdr.rs`.
 pub(super) const QUAD_YUV_MAIN: &str = "uniform sampler2D u_tex;\n\
 uniform sampler2D u_tex2;\n\
 uniform sampler2D u_tex3;\n\
@@ -482,6 +486,56 @@ uniform float u_la;\n\
 uniform vec4 u_m0;\n\
 uniform vec4 u_m1;\n\
 uniform vec4 u_m2;\n\
+uniform vec2 u_hdr;\n\
+// PQ's EOTF, to light in units of SDR white (203 cd/m2), and its inverse.\n\
+float pqEotf(float e) {\n\
+  float p = pow(max(e, 0.0), 0.012683314);\n\
+  return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 6.2773946) * 49.261084;\n\
+}\n\
+float pqInverse(float l) {\n\
+  float y = pow(max(l / 49.261084, 0.0), 0.15930176);\n\
+  return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);\n\
+}\n\
+float hlgInverse(float e) {\n\
+  e = clamp(e, 0.0, 1.0);\n\
+  return e <= 0.5 ? e * e / 3.0 : (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;\n\
+}\n\
+float srgbDecode(float c) {\n\
+  return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);\n\
+}\n\
+float srgbEncode(float c) {\n\
+  return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666667) - 0.055;\n\
+}\n\
+vec3 toSdr(vec3 e, vec2 hdr) {\n\
+  bool wide = hdr.y > 0.5;\n\
+  vec3 l;\n\
+  if (hdr.x > 1.5) {\n\
+    vec3 s = vec3(hlgInverse(e.r), hlgInverse(e.g), hlgInverse(e.b));\n\
+    float ys = dot(s, wide ? vec3(0.2627, 0.678, 0.0593) : vec3(0.2126, 0.7152, 0.0722));\n\
+    l = s * (4.9261084 * pow(max(ys, 0.0), 0.2));\n\
+  } else if (hdr.x > 0.5) {\n\
+    l = vec3(pqEotf(e.r), pqEotf(e.g), pqEotf(e.b));\n\
+  } else {\n\
+    l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));\n\
+  }\n\
+  float m = max(l.r, max(l.g, l.b));\n\
+  if (hdr.x > 0.5 && m > 0.43269097) {\n\
+    float e1 = min(pqInverse(m) / 0.7518271, 1.0);\n\
+    float t = (e1 - 0.65855537) / 0.34144463;\n\
+    float t2 = t * t;\n\
+    float t3 = t2 * t;\n\
+    float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463\n\
+             + (3.0 * t2 - 2.0 * t3) * 0.77237025;\n\
+    l *= pqEotf(e2 * 0.7518271) / m;\n\
+  }\n\
+  if (wide) {\n\
+    l = vec3(dot(l, vec3(1.660491, -0.5876411, -0.0728499)),\n\
+             dot(l, vec3(-0.1245505, 1.1328999, -0.0083494)),\n\
+             dot(l, vec3(-0.0181508, -0.1005789, 1.1187297)));\n\
+  }\n\
+  l = clamp(l, 0.0, 1.0);\n\
+  return vec3(srgbEncode(l.r), srgbEncode(l.g), srgbEncode(l.b));\n\
+}\n\
 void main() {\n\
   float clipped = clipcov();\n\
   if (v_mode < 0.5) {\n\
@@ -492,8 +546,11 @@ void main() {\n\
     vec2 c = u_la > 0.5 ? t2.ra : t2.rg;\n\
     float c3 = texture2D(u_tex3, uv).r;\n\
     vec4 yuv = vec4(texture2D(u_tex, uv).r, c.x, v_mode > 2.5 ? c3 : c.y, 1.0);\n\
-    vec4 t = vec4(clamp(vec3(dot(u_m0, yuv), dot(u_m1, yuv), dot(u_m2, yuv)), 0.0, 1.0), 1.0);\n\
-    t *= v_a3;\n\
+    vec3 rgb = clamp(vec3(dot(u_m0, yuv), dot(u_m1, yuv), dot(u_m2, yuv)), 0.0, 1.0);\n\
+    if (u_hdr.x > 0.5 || u_hdr.y > 0.5) {\n\
+      rgb = toSdr(rgb, u_hdr);\n\
+    }\n\
+    vec4 t = vec4(rgb, 1.0) * v_a3;\n\
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)\n\
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);\n\
     gl_FragColor = t * min(cov, clipped);\n\

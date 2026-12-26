@@ -40,7 +40,7 @@ use crate::gpu::ops::{
 };
 use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::platform::GpuLayer;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::{HALF_CODE_SCALE, YuvConvert};
 use crate::render::{BlendMode, YuvImage};
 use oxideav_core::Transform2D;
 use std::cell::RefCell;
@@ -84,6 +84,12 @@ const GL_STREAM_DRAW: GLenum = 0x88E0;
 const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_LUMINANCE: GLenum = 0x1909;
 const GL_LUMINANCE_ALPHA: GLenum = 0x190A;
+const GL_VERSION: GLenum = 0x1F02;
+const GL_RED: GLenum = 0x1903;
+const GL_RG: GLenum = 0x8227;
+const GL_R16F: GLenum = 0x822D;
+const GL_RG16F: GLenum = 0x822F;
+const GL_HALF_FLOAT: GLenum = 0x140B;
 const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
 const GL_CULL_FACE: GLenum = 0x0B44;
 const EGL_NO_CONTEXT: EGLContext = core::ptr::null_mut();
@@ -437,11 +443,15 @@ struct Texture {
 
 /// A YUV picture's textures, one a plane (`LUMINANCE`, or
 /// `LUMINANCE_ALPHA` for NV12's chroma: GLES2 has neither red nor
-/// red-green textures), each holding its plane as of `versions`.
+/// red-green textures; a 10-bit picture's `R16F` and `RG16F`, holding its
+/// codes, where the context is GLES 3), each holding its plane as of
+/// `versions`.
 struct YuvTex {
     image: Weak<YuvImage>,
     tex: Vec<GLuint>,
     versions: Vec<u64>,
+    /// Half floats (10-bit samples' codes), else 8-bit.
+    half: bool,
     used: u64,
     bytes: usize,
 }
@@ -456,7 +466,7 @@ struct YuvPlanes {
     v: GLuint,
     /// The chroma is in `.ra` (`LUMINANCE_ALPHA`), else in `.rg`.
     la: bool,
-    color: YuvColorSpace,
+    convert: YuvConvert,
 }
 
 /// An atlas page's texture, holding `version` of it.
@@ -526,6 +536,16 @@ impl Native {
     }
 }
 
+/// The major version in a GLES `GL_VERSION` string ("OpenGL ES 3.2
+/// Mesa …"); 0 if it isn't one.
+fn gles_major(version: &str) -> u32 {
+    version
+        .strip_prefix("OpenGL ES ")
+        .and_then(|v| v.split('.').next())
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0)
+}
+
 /// The key of a window's EGL surface.
 fn layer_key(layer: &GpuLayer) -> Option<usize> {
     match *layer {
@@ -571,6 +591,10 @@ struct State {
     resolve: Program,
     vbo: GLuint,
     max_size: i32,
+    /// The context is GLES 3 or later: `R16F` and `RG16F` textures, which
+    /// it filters, take a 10-bit YUV picture's planes (else they're
+    /// narrowed to 8 bits).
+    half_float: bool,
     /// `GL_RENDERER`.
     renderer: String,
     frame_target: Option<Target>,
@@ -745,7 +769,7 @@ impl State {
                 QUAD_ATTRIBS,
                 &format!("{CLIP_FS}{QUAD_BOX}{}", external::QUAD_YUV_MAIN),
                 &[
-                    "u_tex", "u_tex2", "u_tex3", "u_la", "u_m0", "u_m1", "u_m2", "u_clip",
+                    "u_tex", "u_tex2", "u_tex3", "u_la", "u_m0", "u_m1", "u_m2", "u_hdr", "u_clip",
                 ],
             )?;
             // Android's YUV buffers, and dma-bufs a driver samples no other
@@ -775,14 +799,18 @@ impl State {
             let (mut max_tex, mut max_rb) = (0, 0);
             glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mut max_tex);
             glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &mut max_rb);
-            let name = glGetString(GL_RENDERER);
-            let renderer = if name.is_null() {
-                String::new()
-            } else {
-                std::ffi::CStr::from_ptr(name as *const std::ffi::c_char)
-                    .to_string_lossy()
-                    .into_owned()
+            let string = |name: GLenum| {
+                let s = glGetString(name);
+                if s.is_null() {
+                    String::new()
+                } else {
+                    std::ffi::CStr::from_ptr(s as *const std::ffi::c_char)
+                        .to_string_lossy()
+                        .into_owned()
+                }
             };
+            let renderer = string(GL_RENDERER);
+            let half_float = gles_major(&string(GL_VERSION)) >= 3;
             Ok(State {
                 dpy,
                 ctx,
@@ -803,6 +831,7 @@ impl State {
                 resolve,
                 vbo,
                 max_size: max_tex.min(max_rb).max(64),
+                half_float,
                 renderer,
                 frame_target: None,
                 layers: Vec::new(),
@@ -956,7 +985,9 @@ impl State {
 
     /// The textures of `image`'s planes, each brought up to its plane's
     /// version (`glTexSubImage2D` into the texture it has, rows packed:
-    /// GLES2 has no `GL_UNPACK_ROW_LENGTH`); `None` past the size limit.
+    /// GLES2 has no `GL_UNPACK_ROW_LENGTH`); `None` past the size limit. A
+    /// 10-bit picture's planes go up as half floats of their codes where
+    /// the context is GLES 3, else narrowed to 8 bits.
     unsafe fn yuv_textures(&mut self, image: &Arc<YuvImage>) -> Option<YuvPlanes> {
         unsafe {
             let key = Arc::as_ptr(image) as usize;
@@ -977,17 +1008,20 @@ impl State {
             {
                 return None;
             }
-            let format = |channels: u32| {
-                if channels == 2 {
-                    GL_LUMINANCE_ALPHA
-                } else {
-                    GL_LUMINANCE
-                }
+            let half = image.deep() && self.half_float;
+            // (internal format, format, type) of a plane of `channels`.
+            let format = |channels: u32| match (channels, half) {
+                (2, false) => (GL_LUMINANCE_ALPHA, GL_LUMINANCE_ALPHA, GL_UNSIGNED_BYTE),
+                (_, false) => (GL_LUMINANCE, GL_LUMINANCE, GL_UNSIGNED_BYTE),
+                (2, true) => (GL_RG16F, GL_RG, GL_HALF_FLOAT),
+                (_, true) => (GL_R16F, GL_RED, GL_HALF_FLOAT),
             };
+            let bytes_per = if half { 2 } else { 1 };
             if !self.yuvs.contains_key(&key) {
                 let mut tex = vec![0; planes.len()];
                 glGenTextures(tex.len() as GLsizei, tex.as_mut_ptr());
                 for (&t, &(w, h, channels)) in tex.iter().zip(&planes) {
+                    let (internal, format, kind) = format(channels);
                     glBindTexture(GL_TEXTURE_2D, t);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -996,22 +1030,26 @@ impl State {
                     glTexImage2D(
                         GL_TEXTURE_2D,
                         0,
-                        format(channels) as GLint,
+                        internal as GLint,
                         w as GLsizei,
                         h as GLsizei,
                         0,
-                        format(channels),
-                        GL_UNSIGNED_BYTE,
+                        format,
+                        kind,
                         std::ptr::null(),
                     );
                 }
-                let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+                let bytes = planes
+                    .iter()
+                    .map(|&(w, h, c)| (w * h * c) as usize * bytes_per)
+                    .sum();
                 self.yuvs.insert(
                     key,
                     YuvTex {
                         image: Arc::downgrade(image),
                         versions: vec![u64::MAX; tex.len()],
                         tex,
+                        half,
                         used: self.frame,
                         bytes,
                     },
@@ -1026,7 +1064,12 @@ impl State {
                 if t.versions[i] == v {
                     continue;
                 }
-                let rows = read.packed8(i);
+                let rows = if t.half {
+                    std::borrow::Cow::Owned(read.packed_half(i))
+                } else {
+                    read.packed8(i)
+                };
+                let (_, format, kind) = format(channels);
                 glBindTexture(GL_TEXTURE_2D, t.tex[i]);
                 glTexSubImage2D(
                     GL_TEXTURE_2D,
@@ -1035,8 +1078,8 @@ impl State {
                     0,
                     w as GLsizei,
                     h as GLsizei,
-                    format(channels),
-                    GL_UNSIGNED_BYTE,
+                    format,
+                    kind,
                     rows.as_ptr() as *const c_void,
                 );
                 t.versions[i] = v;
@@ -1044,12 +1087,13 @@ impl State {
             }
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
             let uv = t.tex[1];
+            let scale = if t.half { HALF_CODE_SCALE } else { 1.0 };
             Some(YuvPlanes {
                 y: t.tex[0],
                 uv,
                 v: t.tex.get(2).copied().unwrap_or(uv),
-                la: true,
-                color: image.yuv_color_space(),
+                la: !t.half,
+                convert: image.yuv_color().convert(scale),
             })
         }
     }
@@ -1232,7 +1276,7 @@ impl State {
                 uv,
                 v,
                 la,
-                color,
+                convert,
             } = planes;
             for (unit, tex, name) in [(2, v, "u_tex3"), (1, uv, "u_tex2"), (0, y, "u_tex")] {
                 glActiveTexture(GL_TEXTURE0 + unit);
@@ -1242,11 +1286,12 @@ impl State {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
             }
             glUniform1f(p.loc("u_la"), if la { 1.0 } else { 0.0 });
-            let m = color.rows();
+            let m = convert.rows;
             for (i, name) in ["u_m0", "u_m1", "u_m2"].into_iter().enumerate() {
                 let r = &m[i * 4..i * 4 + 4];
                 glUniform4f(p.loc(name), r[0], r[1], r[2], r[3]);
             }
+            glUniform2f(p.loc("u_hdr"), convert.hdr[0], convert.hdr[1]);
             self.vertices(p, verts);
             glDrawArrays(GL_TRIANGLES, 0, (verts.len() / QUAD_FLOATS) as GLsizei);
             self.draws += 1;
@@ -1683,13 +1728,13 @@ impl State {
                             Some(TexRef::External(image)) => {
                                 match self.externals.get(self.dpy, image, self.frame) {
                                     Some(Planes::One(t)) => Some(t),
-                                    Some(Planes::Yuv(y, uv, color)) => {
+                                    Some(Planes::Yuv(y, uv, convert)) => {
                                         chroma = Some(YuvPlanes {
                                             y,
                                             uv,
                                             v: uv,
                                             la: false,
-                                            color,
+                                            convert,
                                         });
                                         Some(y)
                                     }
@@ -2126,5 +2171,21 @@ impl Executor for GlExecutor {
                         .sum::<usize>()
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gles_major;
+
+    /// GLES 3 contexts take a 10-bit picture's planes as half floats; the
+    /// version string says which a context is.
+    #[test]
+    fn the_context_version_is_read_from_its_string() {
+        assert_eq!(gles_major("OpenGL ES 3.2 Mesa 24.0.5"), 3);
+        assert_eq!(gles_major("OpenGL ES 3.0 V@0502.0 (GIT@...)"), 3);
+        assert_eq!(gles_major("OpenGL ES 2.0 build 1.13@4925219"), 2);
+        assert_eq!(gles_major("OpenGL ES-CM 1.1"), 0);
+        assert_eq!(gles_major(""), 0);
     }
 }
