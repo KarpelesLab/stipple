@@ -538,10 +538,12 @@ fn a_fullscreen_window_puts_the_bar_away_off_apple_hosts() {
     // F10: the bar, over the view, which stays where it was.
     assert!(app.press_key_code(KeyCode::F10, none));
     app.render_once();
-    assert_eq!(nodes(&app, Role::MenuBar).len(), 1);
+    let bar = nodes(&app, Role::MenuBar);
+    assert_eq!(bar.len(), 1);
+    assert!(bar[0].bounds.min_y() < 1.0, "the bar at the top");
     let file = find(&app, Role::MenuItem, "File");
     assert_eq!(find(&app, Role::Text, "Body").bounds.min_y(), top);
-    assert!(file.bounds.min_y() < 1.0, "the bar at the top");
+    assert!(top < file.bounds.max_y(), "over the view");
     // Escape leaves it: put away.
     assert!(app.press_key_code(KeyCode::Escape, none));
     app.render_once();
