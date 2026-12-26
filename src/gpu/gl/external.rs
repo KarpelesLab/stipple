@@ -6,7 +6,9 @@
 //! color space; an Android camera's YUV buffer (`ExternalFormat::Yuv420`,
 //! a layout only its driver knows) is one `GL_TEXTURE_EXTERNAL_OES`
 //! texture, which converts as it samples (`samplerExternalOES`,
-//! `GL_OES_EGL_image_external`).
+//! `GL_OES_EGL_image_external`), and so is a 10-bit decoder's P010 one
+//! (`ExternalFormat::P010`, said to be imported where the system makes P010
+//! buffers the GPU samples).
 //!
 //! A `dma-buf` whose layout the driver samples only as an external texture
 //! (`eglQueryDmaBufModifiersEXT` says "external only": NVIDIA's for the
@@ -184,6 +186,14 @@ impl Imports {
         }
         #[cfg(target_os = "android")]
         if self.client_buffer.is_some() {
+            if self.oes && crate::platform::external::ahb::p010_sampled() {
+                return &[
+                    ExternalFormat::Rgba8,
+                    ExternalFormat::Rgbx8,
+                    ExternalFormat::Yuv420,
+                    ExternalFormat::P010,
+                ];
+            }
             if self.oes {
                 return &[
                     ExternalFormat::Rgba8,
@@ -276,8 +286,9 @@ impl Imports {
         {
             return import;
         }
-        // A driver-laid YUV buffer is sampled as an external texture, as is
-        // a dma-buf the driver samples no other way.
+        // A driver-converted YUV buffer (a camera's, a 10-bit decoder's
+        // P010) is sampled as an external texture, as is a dma-buf the
+        // driver samples no other way.
         let whole = unsafe { self.external_only(dpy, image) };
         // The driver converts a whole NV12 image with the color space it's
         // told but, on NVIDIA's, always as limited range: a full-range frame
@@ -285,7 +296,7 @@ impl Imports {
         if whole && image.yuv_color_space().full_range() && image.format() == ExternalFormat::Nv12 {
             return import;
         }
-        let kind = if image.format() == ExternalFormat::Yuv420 || whole {
+        let kind = if image.driver_converted() || whole {
             if !self.oes {
                 return import;
             }

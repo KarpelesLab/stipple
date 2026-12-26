@@ -18,6 +18,11 @@
 //! imported once. Every frame that draws one takes it over from the
 //! producer (`VK_QUEUE_FAMILY_FOREIGN_EXT`) before sampling it.
 //!
+//! A 10-bit decoder's P010 buffer is imported the same way, and the
+//! executor says it imports P010 (so the decoder hands such buffers over)
+//! only where the device samples `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`
+//! through a conversion and the system makes P010 buffers the GPU samples.
+//!
 //! A device without the extension or the conversion feature, or a buffer
 //! it won't import, is drawn from its pixels read on the CPU, as before.
 
@@ -66,6 +71,8 @@ pub(super) struct Ahb {
     imports: HashMap<usize, Entry>,
     /// A failed import was reported.
     warned: bool,
+    /// P010 buffers are imported (said so to their producers).
+    pub(super) p010: bool,
 }
 
 /// Whether to import hardware buffers on `phys`: on Android, where the
@@ -158,9 +165,22 @@ pub(super) fn feature() -> SamplerYcbcrConversionFeatures {
     }
 }
 
+/// Whether to say P010 buffers are imported on `phys`: where it samples
+/// P010 through a conversion ([`samples_p010`]) and the system makes P010
+/// buffers the GPU samples.
+unsafe fn imports_p010(vk: &Fns, phys: VkPhysicalDevice) -> bool {
+    let mut props = VkFormatProperties::default();
+    unsafe { (vk.vkGetPhysicalDeviceFormatProperties)(phys, FORMAT_P010, &mut props) };
+    #[cfg(target_os = "android")]
+    let system = crate::platform::external::ahb::p010_sampled();
+    #[cfg(not(target_os = "android"))]
+    let system = false;
+    samples_p010(&props) && system
+}
+
 impl Ahb {
     /// The device's entry points for it, if it has them all.
-    pub(super) unsafe fn load(vk: &Fns, device: VkDevice) -> Option<Ahb> {
+    pub(super) unsafe fn load(vk: &Fns, phys: VkPhysicalDevice, device: VkDevice) -> Option<Ahb> {
         unsafe {
             let gdpa = vk.vkGetDeviceProcAddr?;
             let f = |name: &CStr| {
@@ -186,6 +206,7 @@ impl Ahb {
                 conversions: HashMap::new(),
                 imports: HashMap::new(),
                 warned: false,
+                p010: imports_p010(vk, phys),
             })
         }
     }

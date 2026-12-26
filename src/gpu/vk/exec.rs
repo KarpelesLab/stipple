@@ -598,7 +598,7 @@ impl VkExecutor {
                     1
                 },
                 ahb: if hardware_buffers {
-                    ahb::Ahb::load(&vk, device)
+                    ahb::Ahb::load(&vk, phys, device)
                 } else {
                     None
                 },

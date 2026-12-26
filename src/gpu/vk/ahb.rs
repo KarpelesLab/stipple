@@ -14,10 +14,19 @@
 //! chroma siting the driver suggests, and filters linearly where the format
 //! allows it; the sampler built on it is immutable in its descriptor set
 //! layout, and the shader samples RGB from it like any texture.
+//!
+//! A 10-bit decoder's buffer (`AHARDWAREBUFFER_FORMAT_YCbCr_P010`) is
+//! imported the same way, its Vulkan format
+//! `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16` (or an external
+//! one): the executor says it imports P010 buffers only where the device
+//! samples that format through a conversion ([`samples_p010`]).
 
 #![allow(non_snake_case, dead_code)]
 
-use super::sys::{FILTER_LINEAR, FILTER_NEAREST, FORMAT_UNDEFINED, VkComponentMapping, VkImage};
+use super::sys::{
+    FILTER_LINEAR, FILTER_NEAREST, FORMAT_UNDEFINED, VkComponentMapping, VkFormatProperties,
+    VkImage,
+};
 use std::ffi::c_void;
 
 pub(crate) const ST_PHYSICAL_DEVICE_FEATURES_2: i32 = 1_000_059_000;
@@ -38,6 +47,16 @@ pub(crate) const HANDLE_ANDROID_HARDWARE_BUFFER: u32 = 0x400;
 pub(crate) const QUEUE_FAMILY_FOREIGN: u32 = !2;
 /// `VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT`.
 pub(crate) const FEATURE_YCBCR_LINEAR_FILTER: u32 = 0x0004_0000;
+/// `VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT`, and the chroma sitings a YCbCr
+/// conversion samples a format at (`_MIDPOINT_CHROMA_SAMPLES_BIT`,
+/// `_COSITED_CHROMA_SAMPLES_BIT`): a format with neither can't be
+/// converted.
+const FEATURE_SAMPLED_IMAGE: u32 = 0x1;
+const FEATURE_MIDPOINT_CHROMA: u32 = 0x0002_0000;
+const FEATURE_COSITED_CHROMA: u32 = 0x0080_0000;
+/// `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`: P010, two planes
+/// of 10 bits at the top of 16.
+pub(crate) const FORMAT_P010: u32 = 1_000_156_013;
 /// The multi-planar and other YCbCr formats (`VK_FORMAT_G8B8G8R8_422_UNORM`
 /// through `VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM`): sampled through a
 /// conversion, as an external format is.
@@ -310,6 +329,14 @@ pub(crate) fn memory_chain(
     (import as *const ImportHardwareBufferInfo).cast()
 }
 
+/// Whether a device whose properties for [`FORMAT_P010`] are `props`
+/// samples P010 through a YCbCr conversion (optimally tiled, as an
+/// imported buffer is): sampled, at a chroma siting it can convert.
+pub(crate) fn samples_p010(props: &VkFormatProperties) -> bool {
+    let f = props.optimalTilingFeatures;
+    f & FEATURE_SAMPLED_IMAGE != 0 && f & (FEATURE_MIDPOINT_CHROMA | FEATURE_COSITED_CHROMA) != 0
+}
+
 /// The lowest memory type in `bits`.
 pub(crate) fn memory_type(bits: u32) -> Option<u32> {
     (bits != 0).then(|| bits.trailing_zeros())
@@ -496,6 +523,27 @@ mod tests {
         assert_eq!(dedicated.sType, ST_MEMORY_DEDICATED_ALLOCATE_INFO);
         assert_eq!(dedicated.image, 77);
         assert!(dedicated.pNext.is_null());
+    }
+
+    /// A P010 buffer is imported where the device samples P010 through a
+    /// conversion: sampled, at a chroma siting; a format that's only
+    /// sampled, or only linearly tiled, isn't.
+    #[test]
+    fn p010_is_imported_where_the_device_converts_it() {
+        let props = |linear, optimal| VkFormatProperties {
+            linearTilingFeatures: linear,
+            optimalTilingFeatures: optimal,
+            bufferFeatures: 0,
+        };
+        let sampled = FEATURE_SAMPLED_IMAGE | FEATURE_YCBCR_LINEAR_FILTER;
+        assert!(samples_p010(&props(0, sampled | FEATURE_MIDPOINT_CHROMA)));
+        assert!(samples_p010(&props(0, sampled | FEATURE_COSITED_CHROMA)));
+        assert!(!samples_p010(&props(0, sampled)));
+        assert!(!samples_p010(&props(0, FEATURE_MIDPOINT_CHROMA)));
+        assert!(!samples_p010(&props(sampled | FEATURE_MIDPOINT_CHROMA, 0)));
+        assert!(YCBCR_FORMATS.contains(&FORMAT_P010), "converted, as YUV is");
+        // vulkan_core.h: VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.
+        assert_eq!(FORMAT_P010, 1_000_156_013);
     }
 
     #[test]

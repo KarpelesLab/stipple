@@ -206,8 +206,12 @@ impl Imports {
                 ExternalFormat::Bgrx8,
                 ExternalFormat::Nv12,
             ]
-        } else if self.ahb.is_some() {
-            &[ExternalFormat::Yuv420]
+        } else if let Some(ahb) = &self.ahb {
+            if ahb.p010 {
+                &[ExternalFormat::Yuv420, ExternalFormat::P010]
+            } else {
+                &[ExternalFormat::Yuv420]
+            }
         } else {
             &[]
         }
