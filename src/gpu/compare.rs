@@ -272,7 +272,13 @@ fn nv12_surface(
     chroma: impl Fn(usize, usize) -> (u8, u8),
 ) -> Option<crate::render::ExternalImage> {
     use std::ffi::c_void;
-    // `gpu::metal` declares these with its own callback type.
+    /// The opaque callbacks type `gpu::metal`, `video::vt` and the secure
+    /// store declare `CFDictionaryCreate` with: the declarations agree,
+    /// whichever the compiler meets first.
+    #[repr(C)]
+    struct CFCallbacks {
+        _opaque: [u8; 0],
+    }
     #[allow(clashing_extern_declarations)]
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -281,8 +287,8 @@ fn nv12_surface(
             keys: *const *const c_void,
             values: *const *const c_void,
             n: isize,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
+            key_callbacks: *const CFCallbacks,
+            value_callbacks: *const CFCallbacks,
         ) -> *const c_void;
         fn CFRelease(cf: *const c_void);
         static kCFTypeDictionaryKeyCallBacks: [usize; 6];
