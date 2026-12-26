@@ -1227,6 +1227,10 @@ fn annex_b_units_and_adts_headers() {
     let (b0, b1) = ([1u8, 2, 3], [4u8, 5]);
     let two = adts_with_crc(&frame, &[&b0, &b1]);
     assert_eq!(audio::adts(&two).unwrap().blocks, [&b0[..], &b1[..]]);
+    // One whose length (8 bytes) ends within its CRC part: left out.
+    let mut short = two.clone();
+    (short[3], short[4], short[5]) = (short[3] & 0xfc, 1, short[5] & 0x1f);
+    assert!(audio::adts(&short).is_none());
     // Without a CRC nothing says where the second starts: not written.
     let mut blocks = frame;
     blocks[6] |= 1;

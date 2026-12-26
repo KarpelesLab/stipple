@@ -172,7 +172,7 @@ pub(crate) struct Remuxed {
 /// Remux `bytes` (an MPEG-TS segment, or packed audio), the picture's
 /// settings `video` and the sound's `audio` where it has none of its own
 /// (those of the segment before).
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))] // (stream_tests.rs's)
 pub(crate) fn remux(
     bytes: Arc<[u8]>,
     want: Want,

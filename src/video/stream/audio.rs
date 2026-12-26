@@ -113,7 +113,7 @@ impl AudioConfig {
         self.rate
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))] // (stream_tests.rs's)
     pub(crate) fn channels(&self) -> u16 {
         self.channels
     }
@@ -123,7 +123,7 @@ impl AudioConfig {
     }
 
     /// The AudioSpecificConfig (AAC), the `dac3` or the `dec3` body.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))] // (stream_tests.rs's)
     pub(crate) fn config(&self) -> &[u8] {
         match &self.codec {
             Codec::Aac(c) | Codec::Eac3(c) => c,
