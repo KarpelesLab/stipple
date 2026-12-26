@@ -1133,7 +1133,8 @@ abstraction is frozen at the end of Phase 2.
   `draw_external` draws as the picture): the software decoders' 8- and
   10-bit 4:2:0 in BT.601, BT.709 or BT.2020, their planes moved, not
   copied, and the NV12 and P010 VA-API reads back, Media Foundation's
-  without Direct3D 11 and `MediaCodec`'s planes (copied as NV12); written
+  without Direct3D 11 and `MediaCodec`'s planes (copied once: I420 where
+  planar, NV12 where interleaved); written
   and compile-checked, its tests (the committed clips against the RGBA
   conversion they replaced) not run yet. 10-bit planes go up as half-float
   textures of their codes, converted at full precision (narrowed to 8 bits
@@ -1498,7 +1499,9 @@ CPU elsewhere, and the CPU is always the fallback.
   NV12 textures while Direct3D 11 draws, else NV12 `YuvImage`s (run on CI's
   WARP-only runner: software decoding, D3D11 drawing the textures);
   `MediaCodec`'s (Android; AV1 and VP9 compile-checked) are an `AImageReader`'s `AHardwareBuffer`s
-  while the GPU renderer imports them, else NV12 `YuvImage`s, with a `ByteBuffer`
+  while the GPU renderer imports them (a picture smaller than its buffer as
+  the buffer's crop, `ExternalImage::with_crop`, which every renderer
+  samples within), else `YuvImage`s copied once (I420 or NV12), with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
   decodes in software (oxideav) into `YuvImage`s, and with the `h264`, `hevc`,
   `av1` and `vp9` features so do H.264, HEVC, AV1 and VP9 (`oxideav-h264`, `-h265`,

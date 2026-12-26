@@ -391,6 +391,29 @@ frames over this way (below), as a video does
 ([video.md](video.md): VideoToolbox's NV12 `IOSurface`s, the page's
 `<video>`).
 
+**A crop.** A buffer may hold more than its picture: a video decoder
+aligns its rows and lines (a 1920×1088 buffer for a 1080-line frame) and
+says which part shows. `ExternalImage::with_crop(CropRect::new(x, y, w,
+h))` gives that part (clipped to the buffer; `crop()` reads it back); the
+image's `size()` is then the crop's (`buffer_size()` is the buffer's), a
+region drawn is of the crop, and `pixmap()` is the crop of the buffer's
+pixels (`cpu_pixels` still takes the whole buffer's). Every executor still
+imports the whole buffer: the walker moves and scales the quads' texture
+coordinates into the crop (`gpu/ops.rs`, the same for every executor and
+the web), and the sample clamp each quad carries (`gpu/batch.rs`, which
+keeps a region's samples half a texel inside it) keeps them inside the
+crop too. Half a texel in for RGBA; for YUV, at an edge inside the buffer,
+a texel in, so the chroma (a sample for each 2×2 pixels, read between its
+samples) is the crop's as well: NV12's planes, which the shaders sample at
+one point with the chroma sited between its pixels, and a texel and a half
+at the right and bottom edges for an Android `Yuv420` buffer, which the
+driver converts (GLES's external texture, Vulkan's sampler YCbCr
+conversion at its suggested siting) and may site with the even pixels. It
+is what Android's own `GLConsumer` does to a YUV buffer's crop (a texel
+in). No shader changed: the clamp was there. The software renderer draws
+the crop of the pixels it reads, its filter's taps never leaving the
+region. `MediaCodec`'s padded pictures use it ([video.md](video.md)).
+
 Each GPU executor imports the buffer as a texture, cached by the image's
 identity as a `Pixmap`'s texture is:
 
@@ -482,8 +505,22 @@ renders a buffer on the GPU itself, exports it through GBM (tiled, with a
 vendor modifier) and imports it back. The buffers' rows are padded (to 96
 bytes, 32 for NV12, which also changes down its rows, so a wrong pitch
 shows), and one more has an 80-byte pitch, drawn right whether imported
-or not. `STIPPLE_REQUIRE_UDMABUF` makes the
-first two fail instead of skipping without `/dev/udmabuf`.
+or not. Two more are cropped (16×12 of 24×16, the bytes around it
+magenta, or white and green for NV12), drawn at their size, scaled up
+smoothly and in part, against the CPU drawing the crop of what it maps.
+`STIPPLE_REQUIRE_UDMABUF` makes them fail instead of skipping without
+`/dev/udmabuf`.
+
+A crop is checked on each backend too: the `external-crop` case of the
+GPU corpus (`gpu/corpus.rs`: pixels in memory, so every executor and the
+web draw the buffer's pixels through the crop's texture coordinates and
+clamp, scaled, mirrored, turned), a cropped NV12 `IOSurface` (made through
+a `CVPixelBuffer`) on Metal and a cropped shared NV12 texture on Direct3D
+11 (`gpu::compare`, `gpu::d3d::scene::external::tests`), a crop of the
+page's source in `gpucompare`'s external cases, and the texture
+coordinates and clamps themselves, per format, in `gpu::batch`'s and
+`platform::external`'s unit tests. Written and compile-checked; CI runs
+them.
 
 ```sh
 cargo test --features gl --lib external   # GLES

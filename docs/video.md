@@ -753,7 +753,7 @@ is none among the committed clips.
 | macOS, iOS | MP4, Matroska | H.264, HEVC; AV1 where the media engine has it (Apple's M3, A17 Pro and later); VP9 through the system's decoder (macOS 11, iOS 26.2) | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s: drawn by Metal without a copy, locked and converted by the software renderer |
 | Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits), VP9 (profiles 0 and 2: 4:2:0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12, or P010) into a `YuvImage`: its planes uploaded and converted in the GPU renderer's shader, converted once by the software renderer |
 | Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed), VP9 (the system's VP9 decoder), AV1 (where the AV1 Video Extension is installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once into a `YuvImage`, its planes uploaded and converted in the shader |
-| Android | MP4, Matroska | H.264, HEVC, AV1, VP9, as the device has them | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer`, sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into an NV12 `YuvImage`, uploaded and converted in the shader |
+| Android | MP4, Matroska | H.264, HEVC, AV1, VP9, as the device has them | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer` (a picture smaller than its buffer as its crop), sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into a `YuvImage` (I420 where they're planar, NV12 where Cb and Cr are interleaved), uploaded and converted in the shader |
 | all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`), VP9 (`vp9`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream (at the start, or partway: [below](#software-decoding)), and for everything with `hardware(false)` | 8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020: the decoder's planes, moved into a `YuvImage` (not copied), uploaded and converted in the GPU renderer's shader; anything else (4:2:2, 4:4:4, 12 bits, gray, SMPTE 240M, FCC, GBR) RGBA pixels converted on the player's thread, uploaded |
 | Web | what the browser plays | what the browser plays | the browser, in a `<video>` | the `<video>` itself: imported each frame by WebGPU (`importExternalTexture`), handed to WebGL2's `texImage2D`, drawn into a 2D canvas and read back by the software renderer |
 
@@ -909,11 +909,15 @@ Not yet:
   a texture of its own (the decoder's are an array it reuses, not shared),
   and a software-decoded one uploaded; a pool of shared textures opened
   once by the renderer would spare the opening of a new one per frame.
-- **Android buffers with padding.** A picture whose visible part is
-  smaller than its buffer (a decoder that aligns its rows, crops the rest)
-  isn't drawn from its `AHardwareBuffer`: its visible planes are copied on
-  the CPU into an NV12 `YuvImage` (converted on the GPU, no longer on the
-  CPU), as the external image has no crop rectangle yet.
+- **Crops, seen on a phone.** A picture smaller than its
+  `AHardwareBuffer` (a decoder that aligns its rows and lines: 1088 for
+  1080) is drawn from the buffer with its crop
+  ([gpu.md](gpu.md#external-images-without-a-copy)), which every
+  renderer's tests draw from made-up buffers. No phone's hardware decoder
+  has been seen through it, nor Vulkan drawing a cropped hardware buffer
+  (the emulator's video tests draw with GLES), and whether the emulator's
+  decoder pads the test clip's 120 lines hasn't been looked at.
+  VideoToolbox's clean aperture isn't read as a crop.
 - **MPEG-1.** A pure MPEG-1 stream (no MPEG-2 extensions) doesn't decode
   yet. (MPEG-2 in MP4 plays: `oxideav-mp4` 0.1 reads an `mp4v` track of an
   MPEG-2 object type as MPEG-2; `bars-mpeg2.mp4` in the stream tests.)
@@ -970,12 +974,19 @@ and a seek flushes them.
   the next is rendered (the decoder's surface drops a queued picture for a
   newer one). While the renderer imports `ExternalFormat::Yuv420` (as for
   the camera), the image's `AHardwareBuffer` is the frame and the `AImage`
-  stays out of the reader until the frame goes; otherwise its planes are
-  copied at once into an NV12 `YuvImage` (converted as it's drawn) and the
-  image given back. Without a reader (older
-  systems, a decoder that won't render into one; `STIPPLE_VIDEO_NO_SURFACE`
-  forces it) the decoder writes into its own buffers, planar or semi-planar
-  as its output format says, copied the same way. A native executable
+  stays out of the reader until the frame goes: a picture smaller than the
+  buffer (`AImage_getCropRect`) is the buffer with that part as its crop
+  (`ExternalImage::with_crop`), which the renderers sample within.
+  Otherwise (and for an HDR stream) its planes are copied at once into a
+  `YuvImage` (converted as it's drawn): I420 where they're planar (the
+  emulator's buffers), NV12 where Cb and Cr are interleaved (row by row as
+  they are; NV21's gathered into pairs), and the image given back. Without
+  a reader (older systems, a decoder that won't render into one;
+  `STIPPLE_VIDEO_NO_SURFACE` forces it) the decoder writes into its own
+  buffers, planar or semi-planar as its output format's keys say, or for
+  flexible YUV its `image-data` (a `MediaImage2`: each plane's offset and
+  strides), copied the same way: planar output once into I420, not
+  interleaved first. A native executable
   has no binder threads for the media service to call back on:
   `ABinderProcess_startThreadPool` starts them (a no-op in an app).
 
@@ -1145,7 +1156,8 @@ lime and yellow (the sound's tests follow):
   uploaded) with the right colors.
 - On Android, while the renderer imports YUV buffers, every frame is an
   `AHardwareBuffer` with the right colors when its planes are read, and
-  with the `gl` feature GLES draws them (nothing uploaded).
+  with the `gl` feature GLES draws them (nothing uploaded); every frame
+  shows 160×120, a buffer the decoder aligned past it drawn as its crop.
 - `src/video/soft.rs`'s tests: every frame of the committed clips the
   software decoders take (MPEG-2; H.264, HEVC and AV1 with their features)
   is a `YuvImage` (I420, BT.601 limited range: 160×120, nothing signaled),
@@ -1161,8 +1173,11 @@ lime and yellow (the sound's tests follow):
   and the container's. `src/video/nv12.rs`'s: NV12 lent by a platform
   decoder is copied packed into a `YuvImage` that converts within 1 of 255
   of the CPU conversion it replaced, and planes handed over whole are taken
-  without a copy; a container's and an Android output format's color
-  signals give the matrix, range, transfer and primaries. With the `hevc`
+  without a copy; a decoder's planar planes are copied once into I420 and
+  its interleaved ones into NV12 (an `AImage`'s, a `ByteBuffer`'s cropped,
+  laid out by a made-up `MediaImage2` too); a container's and an Android
+  output format's color signals give the matrix, range, transfer and
+  primaries. With the `hevc`
   feature, `gray-pq-hevc10.mp4` (HEVC Main 10, 64×48, three frames of PQ
   grays at 100, 203 and 1000 cd/m², tagged BT.2020 and PQ in its VUI and
   `colr`; the ffmpeg command is in `soft.rs`) decodes into I010 pictures
