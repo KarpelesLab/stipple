@@ -15,16 +15,37 @@
 //! and `bars-h264-frag.mp4`; `bars-av1.mp4` and `tones-aac-frag.mp4` were
 //! fragmented already.
 //!
+//! The MPEG-TS segments are HLS's, as ffmpeg's `hls` muxer cuts them (at
+//! the GOPs, from 0 and 0.5 s; their times start at 1.4 s, as ffmpeg's
+//! MPEG-TS does):
+//!
+//! ```text
+//! ffmpeg -i tones-aac.mp4 -c copy -f hls -hls_time 0.5 -hls_playlist_type vod \
+//!     -hls_segment_filename 'tones-aac-%d.ts' tones.m3u8
+//! ffmpeg -i bars-hevc.mp4 -c copy -f hls -hls_time 0.5 -hls_playlist_type vod \
+//!     -hls_segment_filename 'bars-hevc-%d.ts' hevc.m3u8
+//! ```
+//!
+//! `tones-aac-*.ts` carry `tones-aac.mp4`'s H.264 (its SPS and PPS before
+//! each IDR picture, an access unit delimiter before each picture, as the
+//! muxer writes them) and its AAC in ADTS; `bars-hevc-*.ts` the HEVC alone
+//! (its VPS, SPS, PPS and the encoder's SEI before each IRAP picture).
+//! `tones-aac-1-bare.ts` is `tones-aac-1.ts` with its SPS and PPS
+//! overwritten in place by filler data (NAL type 12) of their length: a
+//! segment that has no parameter sets of its own.
+//!
 //! Every test here is on trial (`#[ignore]`d, so the steps that run all of
 //! `video::` skip them): CI's on-trial steps run them with `--ignored`
 //! until they have passed on the runners.
 
 use super::mp4box;
+use super::stream::ts::{self, Want};
 use super::stream::{Timeline, covered, intersect, merge, run_end, wanted};
 use super::*;
 use crate::audio::Audio;
 use crate::geometry::{Rect, ScaleFactor, Size};
 use crate::render::{Color, Pixmap, Scene, SoftwareRenderer};
+use oxideav_core::{MediaType, Packet, StreamInfo};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -1012,4 +1033,392 @@ fn a_streams_audio_track_is_the_rendition_fed() {
     let plain = cut(PCM);
     feed.audio().init(plain.init).unwrap();
     assert_eq!(video.audio_tracks()[0].language, None);
+}
+
+// --- MPEG-TS segments ----------------------------------------------------
+
+const TONES_AAC: &[u8] = include_bytes!("testdata/tones-aac.mp4");
+const TS_H264: [&[u8]; 2] = [
+    include_bytes!("testdata/tones-aac-0.ts"),
+    include_bytes!("testdata/tones-aac-1.ts"),
+];
+const TS_H264_BARE: &[u8] = include_bytes!("testdata/tones-aac-1-bare.ts");
+const TS_HEVC: [&[u8]; 2] = [
+    include_bytes!("testdata/bars-hevc-0.ts"),
+    include_bytes!("testdata/bars-hevc-1.ts"),
+];
+
+const BOTH: Want = Want {
+    video: true,
+    audio: true,
+};
+
+/// Segments remuxed in turn, each with the settings of the one before.
+fn remux_all(files: &[&[u8]], want: Want) -> Vec<ts::Remuxed> {
+    let (mut video, mut audio) = (None, None);
+    let mut out = Vec::new();
+    for (i, file) in files.iter().enumerate() {
+        let r = ts::remux(
+            Arc::from(*file),
+            want,
+            video.as_ref(),
+            audio.as_ref(),
+            i as u32 + 1,
+        )
+        .unwrap();
+        video = r.video.clone();
+        audio = r.audio;
+        out.push(r);
+    }
+    out
+}
+
+/// The track of `kind` of a whole MP4 file, and its packets.
+fn mp4_track(file: &[u8], kind: MediaType) -> (StreamInfo, Vec<Packet>) {
+    let ctx = super::player::context();
+    let mut d = ctx
+        .containers
+        .open_demuxer(
+            "mp4",
+            Box::new(std::io::Cursor::new(file.to_vec())),
+            &ctx.codecs,
+        )
+        .unwrap();
+    let s = d
+        .streams()
+        .iter()
+        .find(|s| s.params.media_type == kind)
+        .unwrap()
+        .clone();
+    let mut packets = Vec::new();
+    while let Ok(p) = d.next_packet() {
+        if p.stream_index == s.index {
+            packets.push(p);
+        }
+    }
+    (s, packets)
+}
+
+/// Remuxed segments read as a fed stream's are: the init segment's
+/// streams, and each stream's packets.
+fn read_remuxed(r: &[ts::Remuxed]) -> (Vec<StreamInfo>, Vec<Vec<Packet>>) {
+    let reader = super::fragment::open(r[0].init.clone().into()).unwrap();
+    let streams = reader.streams().to_vec();
+    let mut packets = vec![Vec::new(); streams.len()];
+    for r in r {
+        for p in reader.read(&r.segment).unwrap() {
+            packets[p.stream_index as usize].push(p);
+        }
+    }
+    (streams, packets)
+}
+
+/// A packet's time, `pts` or `dts`, in nanoseconds.
+fn nanos(p: &Packet, t: Option<i64>) -> i128 {
+    let tb = p.time_base.0;
+    i128::from(t.unwrap()) * i128::from(tb.num) * 1_000_000_000 / i128::from(tb.den)
+}
+
+/// A remuxed picture's samples are the file's: the same units, keyframes,
+/// steps between decode times and composition offsets.
+fn assert_same_pictures(got: &[Packet], want: &[Packet], units: impl Fn(&[u8]) -> Vec<Vec<u8>>) {
+    assert_eq!(got.len(), want.len());
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
+        assert_eq!(units(&a.data), units(&b.data), "sample {i}'s units");
+        assert_eq!(a.flags.keyframe, b.flags.keyframe, "sample {i}'s sync");
+        assert_eq!(
+            nanos(a, a.pts) - nanos(a, a.dts),
+            nanos(b, b.pts) - nanos(b, b.dts),
+            "sample {i}'s composition offset"
+        );
+    }
+    let steps = |p: &[Packet]| -> Vec<i128> {
+        p.windows(2)
+            .map(|w| nanos(&w[1], w[1].dts) - nanos(&w[0], w[0].dts))
+            .collect()
+    };
+    assert_eq!(steps(got), steps(want));
+}
+
+/// What Annex B splits into, and what an ADTS header says.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn annex_b_units_and_adts_headers() {
+    let es = [
+        0, 0, 0, 1, 9, 0xf0, // a delimiter after a 4-byte start code
+        0, 0, 1, 0x67, 1, 0, 0, 3, 0, // an SPS with an emulation prevention byte
+        0, 0, 1, 0x65, 7, 0, 0, // an IDR slice, trailing zeros
+    ];
+    assert_eq!(
+        ts::units(&es),
+        [&[9, 0xf0][..], &[0x67, 1, 0, 0, 3, 0], &[0x65, 7]]
+    );
+    assert!(ts::units(&[1, 2, 3]).is_empty());
+    // AAC-LC, 16 kHz (index 8), mono, a 10-byte frame with no CRC.
+    let frame = [0xff, 0xf1, 0x60, 0x40, 0x01, 0x5f, 0xfc, 1, 2, 3];
+    let (config, raw) = ts::adts(&frame, *b"und").unwrap();
+    assert_eq!(raw, [1, 2, 3]);
+    // With a CRC: two more bytes of header.
+    let mut crc = frame;
+    crc[1] = 0xf0;
+    assert_eq!(ts::adts(&crc, *b"und").unwrap().1, [3]);
+    assert_eq!(ts::adts(&crc, *b"und").unwrap().0, config);
+    // Two raw data blocks, no channels said, not ADTS: not written.
+    let mut blocks = frame;
+    blocks[6] |= 1;
+    assert!(ts::adts(&blocks, *b"und").is_none());
+    let mut pce = frame;
+    pce[3] &= 0x3f;
+    assert!(ts::adts(&pce, *b"und").is_none());
+    assert!(ts::adts(&frame[..6], *b"und").is_none());
+    assert!(ts::adts(&[0x47; 10], *b"und").is_none());
+}
+
+/// H.264 and AAC in MPEG-TS remuxed: an init segment that names them as
+/// the MP4 file's does, the same for both segments, and the file's samples
+/// at their times.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn ts_segments_remux_into_fragmented_mp4() {
+    let r = remux_all(&TS_H264, BOTH);
+    // The same settings: the init segment is fed once.
+    assert_eq!(r[0].init, r[1].init);
+    let tracks = mp4box::init_tracks(&r[0].init).unwrap();
+    assert_eq!(
+        mp4box::mime(&tracks, &[mp4box::Kind::Video, mp4box::Kind::Audio]).as_deref(),
+        Some("video/mp4; codecs=\"avc1.4D400A,mp4a.40.2\"")
+    );
+    assert_eq!((tracks[0].id, tracks[0].timescale), (1, 90_000));
+    assert_eq!(
+        (
+            tracks[1].id,
+            tracks[1].timescale,
+            tracks[1].channels,
+            tracks[1].sample_rate
+        ),
+        (2, 16_000, Some(1), Some(16_000))
+    );
+    assert_eq!(tracks[1].language.as_deref(), Some("und"));
+    // Each segment's first picture decodes at its time on the 90 kHz clock
+    // (1.4 s, then 1.9 s); its first sound at 1.536 s, at 16 kHz.
+    assert_eq!(mp4box::decode_time(&r[0].segment, 1), Some(126_000));
+    assert_eq!(mp4box::decode_time(&r[1].segment, 1), Some(171_000));
+    assert_eq!(mp4box::decode_time(&r[0].segment, 2), Some(24_576));
+    assert_eq!(mp4box::decode_time(&r[1].segment, 2), Some(30_720));
+
+    let (streams, packets) = read_remuxed(&r);
+    let (video, file_video) = mp4_track(TONES_AAC, MediaType::Video);
+    // Its avcC is the file's.
+    assert_eq!(streams[0].params.extradata, video.params.extradata);
+    assert_eq!(
+        (streams[0].params.width, streams[0].params.height),
+        (Some(160), Some(120))
+    );
+    assert_same_pictures(&packets[0], &file_video, |d| {
+        super::nal::split_units(d, 4)
+            .into_iter()
+            .map(<[u8]>::to_vec)
+            .collect()
+    });
+    assert!(packets[0][0].flags.keyframe && packets[0][5].flags.keyframe);
+    let (_, file_audio) = mp4_track(TONES_AAC, MediaType::Audio);
+    // AAC-LC, 16 kHz, mono.
+    assert_eq!(streams[1].params.extradata, [0x14, 0x08]);
+    let frames = |p: &[Packet]| p.iter().map(|p| p.data.clone()).collect::<Vec<_>>();
+    assert_eq!(frames(&packets[1]), frames(&file_audio));
+    let at: Vec<i64> = packets[1].iter().map(|p| p.dts.unwrap()).collect();
+    assert_eq!(at[0], 24_576);
+    assert!(at.windows(2).all(|w| w[1] - w[0] == 1024), "{at:?}");
+}
+
+/// HEVC in MPEG-TS remuxed: an `hvcC` that says what the file's does
+/// (its parameter sets; the encoder's SEI stays in the IRAP samples it came
+/// with), and the file's samples.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn hevc_ts_segments_remux_into_fragmented_mp4() {
+    let r = remux_all(&TS_HEVC, BOTH);
+    assert_eq!(r[0].init, r[1].init);
+    let tracks = mp4box::init_tracks(&r[0].init).unwrap();
+    assert_eq!(tracks.len(), 1, "no sound in these");
+    assert_eq!(tracks[0].codec.as_deref(), Some("hvc1.1.6.L30.90"));
+    let (streams, packets) = read_remuxed(&r);
+    let (video, file_video) = mp4_track(include_bytes!("testdata/bars-hevc.mp4"), MediaType::Video);
+    // Everything before the arrays, and the VPS, SPS and PPS.
+    let (ours, theirs) = (&streams[0].params.extradata, &video.params.extradata);
+    assert_eq!(ours[..22], theirs[..22]);
+    assert_eq!(
+        super::nal::parse_hvcc(ours).unwrap(),
+        super::nal::parse_hvcc(theirs).unwrap()
+    );
+    assert_eq!(
+        (streams[0].params.width, streams[0].params.height),
+        (Some(160), Some(120))
+    );
+    // (The prefix SEI the TS repeats before each IRAP picture left out.)
+    assert_same_pictures(&packets[0], &file_video, |d| {
+        super::nal::split_units(d, 4)
+            .into_iter()
+            .filter(|u| u.first().map(|b| (b >> 1) & 0x3f) != Some(39))
+            .map(<[u8]>::to_vec)
+            .collect()
+    });
+}
+
+/// A segment without parameter sets of its own is written with the last
+/// segment's: the same init segment, the same samples as when it has them.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_ts_segment_without_parameter_sets_has_the_last_ones() {
+    let first = ts::remux(Arc::from(TS_H264[0]), BOTH, None, None, 1).unwrap();
+    let (video, audio) = (first.video.as_ref(), first.audio.as_ref());
+    let whole = ts::remux(Arc::from(TS_H264[1]), BOTH, video, audio, 2).unwrap();
+    let bare = ts::remux(Arc::from(TS_H264_BARE), BOTH, video, audio, 2).unwrap();
+    assert_eq!(bare.init, first.init);
+    assert_eq!(bare.segment, whole.segment);
+    // Alone, nothing says how to read it.
+    assert!(matches!(
+        ts::remux(Arc::from(TS_H264_BARE), BOTH, None, None, 1),
+        Err(VideoError::Decode(_))
+    ));
+}
+
+/// A track takes the streams that are its own: the sound's segments their
+/// sound alone, the picture's (its sound separate) their picture alone.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_tracks_ts_segments_give_it_its_own_streams() {
+    let sound = Want {
+        video: false,
+        audio: true,
+    };
+    let r = remux_all(&TS_H264, sound);
+    let tracks = mp4box::init_tracks(&r[0].init).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!((tracks[0].kind, tracks[0].id), (mp4box::Kind::Audio, 1));
+    assert_eq!(mp4box::decode_time(&r[0].segment, 1), Some(24_576));
+    let (_, packets) = read_remuxed(&r);
+    assert_eq!(packets[0].len(), 17);
+    let picture = Want {
+        video: true,
+        audio: false,
+    };
+    let r = remux_all(&TS_H264, picture);
+    let tracks = mp4box::init_tracks(&r[0].init).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].kind, mp4box::Kind::Video);
+    // No sound in them: nothing for the sound's track.
+    assert!(matches!(
+        ts::remux(Arc::from(TS_HEVC[0]), sound, None, None, 1),
+        Err(VideoError::Decode(_))
+    ));
+}
+
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn what_isnt_a_ts_segment_is_refused() {
+    let (_video, feed) = Video::open_stream(StreamOptions::new(), VideoOptions::new()).unwrap();
+    // A fragmented MP4 segment, and too little to be anything.
+    assert!(matches!(
+        feed.video()
+            .ts_segment(Duration::ZERO, cut(MPEG2).segments[0].1.clone()),
+        Err(VideoError::Decode(_))
+    ));
+    assert!(matches!(
+        feed.video().ts_segment(Duration::ZERO, vec![0x47; 100]),
+        Err(VideoError::Decode(_))
+    ));
+    // The sound is the video segments' own unless it's separate.
+    assert!(matches!(
+        feed.audio().ts_segment(Duration::ZERO, TS_H264[0]),
+        Err(VideoError::Unsupported(_))
+    ));
+    // No parameter sets, and none fed before.
+    assert!(matches!(
+        feed.video().ts_segment(ms(500), TS_H264_BARE),
+        Err(VideoError::Decode(_))
+    ));
+}
+
+/// H.264 and AAC in MPEG-TS segments (an HLS playlist's without
+/// `EXT-X-MAP`): the picture and its sound play together.
+#[cfg(all(feature = "h264", feature = "audio"))]
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn ts_segments_play_with_their_sound() {
+    let rig = Rig::new(StreamOptions::new(), VideoOptions::new().hardware(false));
+    // The first segment's first picture decodes at 0 on the timeline, and
+    // shows two B-frames later: the picture from 0.2 s, the sound with it
+    // (its tones change at 0.7 s, where the picture does).
+    rig.start(ms(200));
+    for (i, ts) in TS_H264.iter().enumerate() {
+        rig.feed
+            .video()
+            .ts_segment(ms(500 * i as u64), *ts)
+            .unwrap();
+    }
+    rig.feed.end();
+    assert_eq!(
+        rig.video.sound(),
+        VideoSound::Plays {
+            codec: "aac".into()
+        }
+    );
+    assert_eq!(rig.video.size(), PhysicalSize::new(160, 120));
+    assert_eq!(rig.video.buffered_ranges(), [ms(200)..ms(1200)]);
+    reached(&rig.video, "the first frame", || {
+        rig.video.frame().is_some() && rig.video.status() == VideoStatus::Paused
+    });
+    assert_eq!(rig.video.position(), ms(200));
+    assert_halves(
+        &rig.video.frame().unwrap().image,
+        RED,
+        BLUE,
+        "the first frame",
+    );
+    rig.video.play();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    let out = rig.render(ms(350));
+    assert_pitch(part(&out, 0.05, 0.3), 440.0, "the start");
+    let out = rig.render(ms(400));
+    assert_pitch(part(&out, 0.2, 0.35), 880.0, "the second half");
+    reached(&rig.video, "the frame at 0.9 s", || {
+        rig.video.position() == ms(900)
+    });
+    assert_halves(
+        &rig.video.frame().unwrap().image,
+        LIME,
+        YELLOW,
+        "the second half",
+    );
+    rig.assert_never_ahead();
+}
+
+/// HEVC in MPEG-TS segments plays, a frame per picture, in order.
+#[cfg(feature = "hevc")]
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn hevc_ts_segments_play() {
+    let (video, feed) = Video::open_stream(
+        StreamOptions::new(),
+        VideoOptions::new().hardware(false).autoplay(true),
+    )
+    .unwrap();
+    let shown = record(&video);
+    for (i, ts) in TS_HEVC.iter().enumerate() {
+        feed.video().ts_segment(ms(500 * i as u64), *ts).unwrap();
+    }
+    feed.end();
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    let shown = shown.lock().unwrap();
+    assert_played(&shown, 200, 1100);
+    assert_halves(&shown[0].image, RED, BLUE, "the first frame");
+    assert_halves(
+        &shown[shown.len() - 1].image,
+        LIME,
+        YELLOW,
+        "the last frame",
+    );
 }
