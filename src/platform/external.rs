@@ -285,7 +285,7 @@ pub(crate) enum Handle {
 type ReleaseFn = Box<dyn FnOnce() + Send>;
 
 /// An image in another API's memory, drawn without a copy: a `dma-buf`
-/// ([`dma_buf`](Self::dma_buf)), an `IOSurface`, a DXGI shared handle or an
+/// (`dma_buf`, on Linux and Android), an `IOSurface`, a DXGI shared handle or an
 /// `AHardwareBuffer`, with its size, [`ExternalFormat`], planes and DRM
 /// format modifier.
 ///

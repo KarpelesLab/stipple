@@ -7,7 +7,7 @@
 //! imitation:
 //!
 //! - **Linux**: `org.freedesktop.portal.FileChooser` over D-Bus
-//!   (`xdg-desktop-portal`), driven by the hand-written client in [`crate::platform::a11y`].
+//!   (`xdg-desktop-portal`), driven by the hand-written D-Bus client in `platform::a11y`.
 //!   Works inside sandboxes and across desktops without linking GTK/Qt.
 //! - **Windows**: the shell's `IFileOpenDialog` / `IFileSaveDialog` (COM, with
 //!   hand-written vtables), `FOS_PICKFOLDERS` for folders. The dialog is modal
