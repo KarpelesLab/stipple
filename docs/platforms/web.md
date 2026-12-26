@@ -467,6 +467,15 @@ attributes, style and listeners) for the 2D context; `app.canvas` is always
 the current one. A GPU canvas can't be read back after the frame is shown:
 `app.snapshot()` gives a 2D copy of the last frame.
 
+An app that asked for HDR output (`App::hdr(true)`) on a display matching
+`(dynamic-range: high)` draws on WebGPU into an `rgba16float` canvas with
+`toneMapping: { mode: "extended" }` (where the browser confirms it through
+`getConfiguration()`), a PQ or HLG picture's
+highlights past SDR white, everything else as in SDR. The headroom is the
+screen's (`ScreenDetailed.headroom`) where the page already has the
+window-management permission (it is never asked for), else taken as twice
+SDR white. WebGL2 stays SDR. See [video.md](../video.md#hdr-output).
+
 ### Speed
 
 `auto` puts an app on the GPU where the browser has a real one; out of view
@@ -530,8 +539,10 @@ has), `gpu_texture(id, ptr, w, h)`, `gpu_texture_sub` and `gpu_free(id)`
 (image textures), `gpu_plane(id, ptr, w, h, channels)` (a YUV picture's
 plane, `R8` or `RG8`) and `gpu_plane16` (a 10-bit one's, half floats:
 `R16F` or `RG16F`),
-`gpu_frame(ptr, words)` (draw the op buffer: shown, lost, pending or failed)
-and `gpu_release()` (the app draws on the CPU again); see `src/gpu/web.rs`.
+`gpu_frame(ptr, words)` (draw the op buffer: shown, lost, pending or failed),
+`gpu_release()` (the app draws on the CPU again) and `gpu_headroom()` (how
+far past SDR white the canvas shows light, for HDR output); see
+`src/gpu/web.rs`.
 
 `std::time::Instant::now` panics on `wasm32-unknown-unknown`, so Stipple's
 timers and frame clock use `stipple::platform::time::Instant`, which is std's

@@ -902,20 +902,36 @@ Not yet:
   Macs decode the clips in their tests at 8 bits), and none of it has been
   seen on a real HDR stream yet (the tests are made-up pictures and a
   64×48 clip).
-- **HDR output beyond Apple's EDR and Windows, and seen.**
-  [HDR output](#hdr-output) is Metal's (macOS, and iOS 16 and later) and
-  Direct3D 11's (Windows), and it hasn't been seen on an HDR display:
-  CI's Macs and Windows runners have none, so the tests hold the tone
-  curve at a headroom, the option's way to the renderer, an extended Metal
-  frame's layer and the values in it, a Direct3D 11 frame decoded into
-  scRGB on WARP off screen, and the headroom worked out from made-up DXGI
-  output descriptions. Elsewhere a window that asks gets SDR frames, as
-  before: its backend reports an SDR display (`Window::headroom`), and
-  every executor's YUV shader already takes a headroom (1 there). Android
-  (`Window.setColorMode(COLOR_MODE_HDR)` and a half-float or 10-bit
-  surface), Wayland (the color-management protocol) and the web (CSS's
-  `dynamic-range: high`, WebGPU's `toneMapping: { mode: "extended" }` on
-  an `rgba16float` canvas) aren't done either.
+- **HDR output elsewhere, and seen.** [HDR output](#hdr-output) is
+  Metal's (macOS, and iOS 16 and later), Direct3D 11's (Windows),
+  Vulkan's and OpenGL ES's on Android, and WebGPU's in a browser, and it
+  hasn't been seen on an HDR display: CI has none, so the tests hold the
+  tone curve at a headroom, the option's way to the renderer, an extended
+  Metal frame's layer and the values in it, a Direct3D 11 frame decoded
+  into scRGB on WARP off screen, the headroom worked out from made-up
+  DXGI output descriptions, and elsewhere the choices (the display's
+  headroom by Android release, the swapchain format and the EGL
+  extensions, what the page says of the canvas) as plain functions;
+  Android's and the web's output sides are compile-checked only. Whether
+  Android's compositor shows a `NativeActivity` window's extended-range
+  buffer past SDR white, and raises the display's HDR/SDR ratio for it,
+  takes an HDR phone to see. Elsewhere a window that asks gets SDR
+  frames, as before: its backend reports an SDR display
+  (`Window::headroom`), and every executor's YUV shader already takes a
+  headroom (1 there). Wayland would take the color-management protocol
+  (`wp_color_manager_v1`, with its parametric image descriptions): the
+  window's surface given a description in sRGB's primaries with the
+  extended sRGB transfer (`ext_srgb`, the frame's encoded values as they
+  are) or extended linear (`ext_linear`, decoded at the end as Vulkan
+  does for a linear swapchain), its reference luminance SDR white
+  (`wp_color_management_surface_v1.set_image_description`), the frames
+  handed over as half-float `dma-buf`s (`DRM_FORMAT_ABGR16161616F`, where
+  the compositor's `linux-dmabuf` feedback offers it, which both
+  renderers' exports would have to make), and the headroom read from the
+  surface's preferred description (`wp_color_management_surface_feedback_v1`:
+  its target luminance's peak over its reference luminance), a
+  `preferred_changed` redrawing the frame. X11 has no way to show light
+  past SDR white, and neither has WebGL2 (above).
 - **The output's latency, checked.** What the outputs say is subtracted
   as it is. Nobody has compared it with what is heard (ears, or a
   loopback), on any platform, and Core Audio's and WASAPI's have never
@@ -1221,8 +1237,10 @@ let app = App::new((), |_: &(), cx: &mut Cx<()>| label(cx, "Hello"))
 
 On a display that shows light past SDR white (Apple's extended dynamic
 range, EDR: a MacBook Pro's or an iPhone's XDR display, an HDR monitor on
-a Mac; on Windows, a display with HDR turned on) and with the GPU
-renderer (Metal, Direct3D 11), the window's frames then go to an
+a Mac; on Windows, a display with HDR turned on; an Android phone's HDR
+display; a browser's on an HDR display) and with the GPU renderer (Metal
+on macOS and iOS, Direct3D 11 on Windows, Vulkan or OpenGL ES on Android,
+WebGPU in a browser), the window's frames then go to an
 extended-range target, and a PQ or HLG picture is tone mapped to the
 display's headroom, how many times SDR white it shows now, rather than to
 SDR white: step 2 takes the stream's peak to `headroom × SDR white` (in
@@ -1265,13 +1283,60 @@ window went to a display without HDR) puts the swap chain back to
 scRGB, the window is drawn SDR from then on
 ([gpu.md](gpu.md#hdr-output-in-scrgb)).
 
+On Android the window's color mode is set to HDR
+(`Window.setColorMode(ActivityInfo.COLOR_MODE_HDR)`, Android 8 and later)
+on a display that says it is HDR (`Display.isHdr()`), and the frames are
+drawn the same way, into half-float targets holding the encoded values,
+then presented in extended sRGB (scRGB, where 1 is SDR white). Vulkan
+makes the window's swapchain `R16G16B16A16_SFLOAT` in
+`VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT` (`VK_EXT_swapchain_colorspace`),
+which takes the frame as it is; where the surface offers only
+`EXTENDED_SRGB_LINEAR` (older Android releases), one more pass decodes the
+frame (the sRGB transfer undone, carried on past 1) before it is copied
+in. OpenGL ES makes the window surface with a half-float config
+(`EGL_EXT_pixel_format_float`) in `EGL_GL_COLORSPACE_SCRGB_EXT`, else
+`SCRGB_LINEAR_EXT` with the same decode in its last pass, its context
+made without a config (`EGL_KHR_no_config_context`) where the display has
+it so it draws into that surface. Should any piece be missing (the
+extension, a format or config the surface takes, pipelines or targets of
+half floats), the window's frames are drawn SDR, as without the option. A
+translucent window's always are.
+
+In a browser, WebGPU draws such frames into `rgba16float` targets and
+configures the canvas `rgba16float` with
+`toneMapping: { mode: "extended" }`, the canvas's color space staying
+`srgb`: the values are the encoded ones, carried on past 1, as on Metal.
+It does so where the display matches `(dynamic-range: high)` and the
+browser confirms the extended tone mapping (`getConfiguration()`; one
+that doesn't is taken as not having it). WebGL2 frames stay SDR: no
+shipped API shows a WebGL drawing buffer past SDR white
+(`drawingBufferStorage` takes `RGBA16F`, but the canvas is tone mapped
+to SDR white; the color group's proposed
+`drawingBufferToneMapping({ mode: "extended" })` would lift that, the
+WebGL2 renderer then drawing into an `RGBA16F` buffer and layers as
+WebGPU does).
+
 The headroom is the window's screen's: on macOS `NSScreen`'s
 `maximumPotentialExtendedDynamicRangeColorComponentValue` (whether it can
 show more than SDR white at all) and
 `maximumExtendedDynamicRangeColorComponentValue` (what it shows now:
 1 until a window on it asks for EDR, then rising with the brightness), on
-iOS `UIScreen`'s `potentialEDRHeadroom` and `currentEDRHeadroom`. It is read
-before each of the window's frames and taken in 64ths of SDR white (the
+iOS `UIScreen`'s `potentialEDRHeadroom` and `currentEDRHeadroom`. On
+Android it is, at most, the display's desired peak
+(`HdrCapabilities.getDesiredMaxLuminance()`) over BT.2408's 203 cd/m²
+SDR white, or twice SDR white where the display says no peak; now, on
+Android 14 and later, the display's HDR/SDR ratio
+(`Display.getHdrSdrRatio()`, 1 until HDR content shows, then rising),
+followed with `registerHdrSdrRatioChangedListener`, and before (or where
+the ratio isn't available) that most. The display is read when a window
+comes and when the configuration changes. The web has no exact headroom:
+it is the screen's where the page may read it without asking
+(`ScreenDetailed.headroom`, a base-2 logarithm, behind the
+window-management permission: read once it was granted, never asked for),
+else twice SDR white, which every display matching `(dynamic-range: high)`
+shows; a change of that query (the window moved to another display) or of
+the screen's headroom redraws the frame. It is read before each of the
+window's frames and taken in 64ths of SDR white (the
 display's small moves, its brightness following the room's light, aren't
 each a new frame); a change redraws the frame whole, and
 asks for one more frame to read it again, until it holds still (a display
@@ -1298,8 +1363,9 @@ monitor (`WM_WINDOWPOSCHANGED`, `WM_DPICHANGED`).
 The option changes nothing on an SDR display, on the CPU renderer
 (`Renderer::Software`, or `Renderer::Auto` drawing on the CPU), on iOS
 before 16 (the layer can't want EDR there: it shows within SDR white), on
-Windows before 10 1703 (no `IDXGIOutput6`: every display reads as SDR), or
-on the other platforms yet (*HDR output beyond Apple's EDR* under
+Windows before 10 1703 (no `IDXGIOutput6`: every display reads as SDR),
+on Android before 8, in a browser on WebGL2, or on the other platforms
+yet (*HDR output elsewhere, and seen* under
 [What plays where](#what-plays-where)'s *Not yet*).
 
 ## Checking it

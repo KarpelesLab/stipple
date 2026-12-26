@@ -840,6 +840,31 @@ example built for `x86_64-linux-android` and run from `adb shell`, passed
 hardware decoder, HEVC, Vulkan, and what an interruption (a call) does to
 a playing video; nothing was listened to.
 
+## HDR output
+
+`App::hdr(true)` (with `gl` or `vk`, the GPU renderer) shows HDR video as
+HDR on a display that says it is HDR (`Display.isHdr()`, Android 8 and
+later): the main thread sets the window's color mode to HDR
+(`Window.setColorMode(ActivityInfo.COLOR_MODE_HDR)`) and the renderer
+presents half floats in extended sRGB, a PQ or HLG picture's highlights
+past SDR white at the display's headroom, everything else as in SDR.
+Vulkan makes the swapchain `R16G16B16A16_SFLOAT` in
+`EXTENDED_SRGB_NONLINEAR` (or `EXTENDED_SRGB_LINEAR`, decoded by a last
+pass), through `VK_EXT_swapchain_colorspace`; OpenGL ES makes the window
+surface with a half-float config in scRGB (`EGL_EXT_gl_colorspace_scrgb`,
+else `_scrgb_linear`), its context made without a config
+(`EGL_KHR_no_config_context`). The headroom is, on Android 14 and later,
+the display's HDR/SDR ratio (`Display.getHdrSdrRatio()`), followed with
+`registerHdrSdrRatioChangedListener` (a `java.util.function.Consumer`
+proxy on the run-time `Invoke` handler) so a change redraws the frame;
+before, the display's desired peak (`HdrCapabilities`) over 203 cd/m²,
+or twice SDR white. The display is read when a window comes and when the
+configuration changes. Where a piece is missing (an extension, a format
+the surface takes), or the window is translucent, the frames stay SDR.
+None of it has run on an HDR phone (the emulator's display is SDR, so
+CI's runs draw SDR): the choices are tested as plain functions on every
+host, the rest compile-checked. See [video.md](../video.md#hdr-output).
+
 ## Translucent windows
 
 `App::transparent(true)` makes the activity's window translucent at run

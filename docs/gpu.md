@@ -798,6 +798,10 @@ layer that never wanted EDR is left as it was made. Should the
 extended-range pipelines fail to be made, such windows are drawn SDR.
 The headroom comes from the window's screen through the backend
 (`Window::headroom`); [video.md](video.md#hdr-output) has the rest.
+Vulkan and OpenGL ES on Android and WebGPU in a browser draw such frames
+the same way, into half-float targets holding the encoded values, each
+presenting them its own way: see [Presenting](#presenting),
+[OpenGL ES on a window](#opengl-es-on-a-window) and [The web](#the-web).
 
 ### How fast
 
@@ -977,6 +981,20 @@ set up again once, as natively, and a second loss leaves the app on the CPU.
 So does a WebGPU validation error, which also asks for a new frame right
 away so the one it spoiled is drawn on the CPU.
 
+For a window that asked for [HDR output](#hdr-output) the module asks the
+page how far past SDR white the canvas shows light (`gpu_headroom`): SDR
+unless the renderer is WebGPU, the display matches
+`(dynamic-range: high)` and the canvas takes extended tone mapping
+(configured `rgba16float` with `toneMapping: { mode: "extended" }` once,
+which `getConfiguration()` must confirm). An extended-range frame says so
+in the op buffer's header; WebGPU then draws it into `rgba16float`
+targets, with pipelines made for that format the first time (the path
+scratch's shared), and configures the canvas for it, putting it back to
+the preferred format for an SDR frame. The query, and the screen's
+headroom where the page may read it, are watched from the first time the
+module asks, a change asking for a whole frame. WebGL2 frames stay SDR
+([video.md](video.md#hdr-output) says why).
+
 ### Checking it
 
 `examples/webdemo/gpucompare.html` loads `gpucompare.wasm` (the cdylib
@@ -1098,6 +1116,19 @@ With `VK_GOOGLE_display_timing`, a new swapchain's refresh
   the system bars are, see [android.md](platforms/android.md)). When the window goes away the backend has
   the swapchain destroyed before it hands the window back.
 - **Wayland**: as `dma-buf`s, see [below](#wayland).
+- **HDR output** ([above](#hdr-output), Android): an extended-range frame
+  is drawn into `R16G16B16A16_SFLOAT` targets, the frame's and its
+  layers', through a render pass and pipelines made for that format the
+  first time one is wanted (a hardware buffer's own pipeline too, when it
+  is first drawn into one), and the window's swapchain is made in half
+  floats and extended sRGB (`VK_EXT_swapchain_colorspace`, which the
+  instance turns on where it is offered): encoded
+  (`EXTENDED_SRGB_NONLINEAR`), the frame copied as it is, or linear
+  (`EXTENDED_SRGB_LINEAR`), the frame decoded by one more pass
+  (`decode.frag` over `scene.vert`, into a target of its own) and copied
+  from there. A change of the window's output makes the swapchain again.
+  A surface that offers neither, or pipelines that aren't made, leave the
+  window's frames SDR from then on; a transparent window's are always SDR.
 - **macOS**, for working on the executor: `vk` also builds there and runs on
   MoltenVK (the Vulkan SDK's, or Homebrew's `molten-vk` and `vulkan-loader`),
   presenting to the window's `CAMetalLayer` through `VK_EXT_metal_surface`.
@@ -1447,6 +1478,20 @@ pbuffers too; everything is still drawn into framebuffer objects. CI's API
 34 emulator starts `androiddemo` built with `gl` and checks it presents with
 GLES (required; it passes locally with `-gpu swiftshader_indirect` too).
 
+On Android a window's extended-range frame ([HDR output](#hdr-output)) is
+drawn into `RGBA16F` targets (a GLES 3 context that renders to them) and
+presented to a window surface of a half-float config
+(`EGL_EXT_pixel_format_float`) in scRGB (`EGL_GL_COLORSPACE_SCRGB_EXT`,
+the frame's values as they are) or, failing that, linear scRGB, the last
+quad then decoding them (the sRGB transfer undone, carried on past 1). A
+context draws into such a surface where it was made without a config
+(`EGL_KHR_no_config_context`, as Android's own renderer does for its
+wide-color windows): the first extended-range frame moves it to one where
+the display makes it, its caches starting over once. The window takes one
+surface at a time, so the other kind is let go of before one is made.
+Should any piece be missing, the window's frames are drawn SDR from then
+on; a transparent window's, and an X11 window's, always are.
+
 ## How close it is to the software renderer
 
 Unit tests (`src/gpu/compare.rs`) draw the same scenes both ways, on GLES2,
@@ -1669,13 +1714,15 @@ Today:
 - On iOS the Metal executor runs the corpus in the simulator (locally and
   in CI's required `gpu-ios-sim`), but presenting to a window's Metal
   layer is compile-checked only, and nothing has run on an iPhone.
-- [HDR output](#hdr-output) is Metal's and Direct3D 11's, and hasn't
-  been seen on an HDR display: a test presents an extended-range frame to
-  an off-screen Metal layer and reads its half floats back, and one on
-  WARP draws an scRGB frame off screen and reads back what the decode
-  wrote; Direct3D 11's switch of a window's swap chain to half floats in
-  scRGB has run nowhere. Vulkan, GLES and the web draw a window that asks
-  for it in SDR.
+- [HDR output](#hdr-output) hasn't been seen on an HDR display: a test
+  presents an extended-range frame to an off-screen Metal layer and reads
+  its half floats back, and one on WARP draws an scRGB frame off screen
+  and reads back what the decode wrote; Direct3D 11's switch of a
+  window's swap chain to half floats in scRGB has run nowhere, and
+  Vulkan's and GLES's (Android) and WebGPU's output sides are
+  compile-checked only, their choices (the swapchain format, the EGL
+  extensions, what the page says) tested as plain functions. A Wayland or
+  X11 window, and WebGL2, draw a window that asks for it in SDR.
 - Only frames presented to a window are redrawn in part; a frame that is
   read back (`render_once`, the native benchmark's GPU runs, a Wayland
   window that can't take `dma-buf`s) is

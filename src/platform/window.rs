@@ -383,9 +383,10 @@ pub struct WindowAttributes {
     /// are tone mapped to the display's headroom rather than to SDR white.
     /// The rest of the frame, SDR pictures and everything the app draws,
     /// shows as it does on an SDR display. `false` by default. It takes the
-    /// GPU renderer on macOS or iOS (Metal) or Windows (Direct3D 11) and
-    /// changes nothing elsewhere, on an SDR display, or on the CPU; see
-    /// `docs/video.md`, *HDR output*.
+    /// GPU renderer on macOS or iOS (Metal), Windows (Direct3D 11), Android
+    /// (Vulkan or OpenGL ES) or in a browser (WebGPU), and changes nothing
+    /// elsewhere, on an SDR display, or on the CPU; see `docs/video.md`,
+    /// *HDR output*.
     pub hdr: bool,
     /// Bring the window back where the user left it, under this key (see
     /// [`App::remember_window`](crate::App::remember_window)): the App
