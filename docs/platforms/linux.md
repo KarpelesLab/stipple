@@ -210,12 +210,15 @@ types digits with Num Lock on and, with it off, gives the navigation keys
 it is marked with as the main block's (`KP_Prior` is PageUp, `KP_Home`
 Home, `KP_Begin` `KeyCode::Clear`, which edits nothing). Num Lock is Mod2
 and AltGr Mod5 on X11; on Wayland they are whichever modifiers the
-keymap's `modifier_map` binds `Num_Lock` and `ISO_Level3_Shift` to (Mod2
-and Mod5 unless it says otherwise), and Caps Lock goes by each key's type,
-as xkb's does (on German's Q, whose @ is at level 3, only at levels 1 and
-2). Home and End move to a line's start and end, PageUp and PageDown move
-the caret a page in a text area, its lines scrolling as much, and scroll a
-page elsewhere; see [keyboard.md](../keyboard.md#per-platform) (and
+keymap binds `Num_Lock` and `ISO_Level3_Shift` to (Mod2 and Mod5 unless it
+says otherwise), the level is the one each key's type selects by its map
+in the keymap, as xkb's does (Caps Lock on German's Q, whose @ is at level
+3, acts only at levels 1 and 2, and a layout's own types work too), and
+the layout is the group the compositor reports: with `us,ru` switched to
+Russian, Q types `й`, and with Ctrl it is still the shortcut Ctrl+Q. Home
+and End move to a line's start and end, PageUp and PageDown move the caret
+a page in a text area, its lines scrolling as much, and scroll a page
+elsewhere; see [keyboard.md](../keyboard.md#per-platform) (and
 [the keypad](../keyboard.md#the-keypad)) and
 [text-editing.md](../text-editing.md#keyboard-shortcuts).
 
@@ -232,11 +235,9 @@ GApplication.
 
 ## Known gaps
 
-- On Wayland, typed text comes from the keymap's first group only (a second
-  layout the compositor switches to isn't typed), and its standard key
-  types are known by name: a custom type's own level map isn't read. Dead
-  keys and compose sequences work, from the locale's Compose file (see
-  [ime.md](../ime.md)).
+- On Wayland, a keymap level of several keysyms (`{ a, b }`, which a few
+  layouts have) counts as an empty level. Dead keys and compose sequences
+  work, from the locale's Compose file (see [ime.md](../ime.md)).
 - Input methods (fcitx5, IBus) are wired up on Wayland through `text-input-v3`
   (not yet tried with a real IME in CI), but not yet on X11.
 - On Wayland, CI turns a wheel and types modified keys under sway (a

@@ -67,10 +67,13 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   keyboard if the capability toggles (calling `get_keyboard` unconditionally is
   a protocol error on a device-less headless seat). Keys decode through the
   compositor's **xkb keymap** — captured as an fd via `recvmsg`/`SCM_RIGHTS`,
-  `mmap`-ed, and parsed (keycode → keysym at the level Shift, Caps Lock, Num
-  Lock, AltGr and Level 5 select, by each key's type, without libxkbcommon) —
-  so text works for any layout, AltGr's characters included, with a
-  layout-independent evdev table as fallback. `wl_pointer` motion/buttons
+  `mmap`-ed, and parsed (keycode → keysym in the group the compositor
+  reports, at the level each key's type selects by its map in the keymap,
+  from Shift, Caps Lock, Num Lock, AltGr, Level 5 or a layout's own
+  modifiers, without libxkbcommon) — so text works for any layout and a
+  second one switched to (`us,ru`), AltGr's characters included, shortcuts
+  going by the Latin letter, with a layout-independent evdev table as
+  fallback. `wl_pointer` motion/buttons
   decode `wl_fixed` coordinates and BTN_LEFT/RIGHT/MIDDLE. Mappings are
   unit-tested; **CI-verified end to end** under headless `sway` — `wtype` types
   "stipple wl" into a focused field (`docs/screenshots/stipple-wayland-input.png`).

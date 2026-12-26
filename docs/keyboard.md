@@ -161,19 +161,31 @@ an app make the same choice itself.
   keyboard such as `wtype`'s numbers its own keycodes in the order it first
   types the keys, so there the physical key is unidentified
   (`PhysicalKey::UNIDENTIFIED`) rather than wrong. Stipple reads the
-  keymap's text itself (no libxkbcommon): every level of a key's first
-  group, the type a key names, and which modifiers its `modifier_map` binds
-  Num Lock, AltGr (`ISO_Level3_Shift`, Mod5 unless it says otherwise) and
-  Level 5 (`ISO_Level5_Shift`) to. The text comes from the level the
-  modifiers and locks select, as xkb's standard types have it: AltGr picks
-  levels 3 and 4 (AltGr+Q is `@` on a German layout), Level 5 levels 5 to
-  8, Shift the second of each pair, Caps Lock inverts Shift on letters as
-  the key's type says (a semi-alphabetic key such as German's Q only at
-  levels 1 and 2), and Num Lock picks the keypad's digit. A key with no
-  type named gets the one xkb would give it from its symbols. The logical
-  key and `text_ignoring_modifiers` come from the level without AltGr or
-  Level 5, as on X11. Sides are tracked from the modifier keys' own
-  events.
+  keymap's text itself (no libxkbcommon): every level of every group of a
+  key, the type each group names, the key types (`xkb_types`), and which
+  real modifiers the virtual ones stand for, as the compat section's
+  interprets bind them through the `modifier_map` (when it binds them to
+  none, Num Lock is Mod2, Alt Mod1, the logo key Mod4 and AltGr
+  (`ISO_Level3_Shift`) Mod5; Level 5 is wherever `ISO_Level5_Shift` is).
+  The group `wl_keyboard.modifiers` reports picks the layout: with
+  `us,ru` switched to Russian, Q types `й`. A key with fewer groups goes
+  around its own, unless it clamps or redirects the group (`groupsClamp`,
+  `groupsRedirect`). The text comes from the level the group's type
+  selects by its map in the keymap: AltGr picks levels 3 and 4 (AltGr+Q is
+  `@` on a German layout), Level 5 levels 5 to 8, Shift the second of each
+  pair, Caps Lock inverts Shift on letters as the type says (a
+  semi-alphabetic key such as German's Q only at levels 1 and 2), Num Lock
+  picks the keypad's digit, and a layout's own type selects as it is
+  written (Control picking a level, say). A type the keymap names without
+  defining it selects as xkb's standard types do, and a key with no type
+  named gets the one xkb would give it from its symbols. The logical key
+  and `text_ignoring_modifiers` come from the group's level without AltGr
+  or Level 5 (nor Control, Alt or the logo key), as on X11. With Control,
+  Alt or the logo key held, a letter that isn't Latin in the group is the
+  key's Latin letter in another group (Ctrl+С under Russian is
+  `Char('c')`), so shortcuts work in either layout, as in GTK and
+  browsers; its text stays the group's. Sides are tracked from the
+  modifier keys' own events.
 - **Windows.** The physical key comes from the scan code and the extended-key
   flag. Sides come from `GetKeyState(VK_LSHIFT…)`. The text comes from
   `ToUnicode` with flag 4, which leaves a pending dead key alone (Windows 10
@@ -312,7 +324,15 @@ Unit tests cover:
 - Wayland's levels in a German keymap as xkbcommon serializes it: AltGr+Q
   `@`, Shift+AltGr+Q `Ω`, AltGr+E `€`, Caps Lock on semi-alphabetic,
   alphabetic and `TWO_LEVEL` keys, a key of eight levels under Level 5,
-  and the raw key's logical key and text for AltGr+Q and AltGr+E.
+  and the raw key's logical key and text for AltGr+Q and AltGr+E;
+- Wayland's groups in a `us,ru` keymap as xkbcommon serializes it: Q `й`
+  in the Russian group, `Й` with Shift or Caps Lock by the type's map,
+  keys with one group typing it in either, the virtual modifiers bound by
+  the compat section's interprets, the raw key and the field's text, and
+  Ctrl+Q the shortcut Ctrl+Q there; a group a key hasn't wrapped, clamped
+  or redirected, in the compact `[ … ], [ … ]` form too; and a keymap's own
+  types: Control selecting a level, a redefined `TWO_LEVEL`, and a Level 5
+  entry that selects only once Level 5 is bound.
 
 In CI, on X11, `xdotool` types F-keys, Ctrl+letters, Tab, Shift+Tab, Escape
 and Page Up into `examples/rawkeys`, and holds a key. The job checks what
@@ -389,9 +409,8 @@ on Linux.
   used, because the window procedure runs before the app answers.
 - On macOS, with Option as Meta set but the raw handler passing the key on,
   the usual path still types the composed character.
-- Stipple reads only the first group of the Wayland xkb keymap (a second
-  layout switched to by the compositor's group isn't typed), and the
-  standard key types by name: a custom type's own level map isn't read.
+- On Wayland, a keymap level of several keysyms (`{ a, b }`, which a few
+  layouts have) counts as an empty level.
 - On X11 and Wayland, Stipple's dead keys and Compose sequences take their
   keys before the raw handler, as an IME would.
 - Modifiers pressed while another window had focus are only known by side
