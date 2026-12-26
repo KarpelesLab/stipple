@@ -147,12 +147,14 @@ image(&state.frame).fit(ImageFit::Contain)
 - **HDR.** `.transfer(YuvTransfer::Pq)` (or `Hlg`) and
   `.primaries(YuvPrimaries::Bt2020)`, as the stream signals them (H.273's
   transfer characteristics 16 and 18, colour primaries 9), tone map the
-  picture to the SDR range as it's drawn: BT.2390's EETF from a nominal
-  1000 cd/m² down to SDR white at 203 cd/m², BT.2020's primaries mapped to
-  BT.709's in linear light, the same on every renderer (the steps are in
-  [video.md](video.md#hdr)). An SDR picture in BT.2020's primaries is only
-  mapped to BT.709; one in BT.709's (the default) is drawn as its matrix
-  gives it.
+  picture to the SDR range as it's drawn: BT.2390's EETF from the
+  picture's peak down to SDR white at 203 cd/m², BT.2020's primaries
+  mapped to BT.709's in linear light, the same on every renderer (the
+  steps are in [video.md](video.md#hdr)). `.peak_luminance(nits)` gives a
+  PQ picture's peak, its stream's MaxCLL (else its mastering display's
+  peak luminance); without it, a nominal 1000 cd/m². An SDR picture in
+  BT.2020's primaries is only mapped to BT.709; one in BT.709's (the
+  default) is drawn as its matrix gives it.
 - **On the CPU** (the software renderer, `render_once`) the picture is
   converted to RGBA once per version (fixed point at the samples' depth,
   each 2×2 block's chroma; an HDR one's tone mapping through tables) and
@@ -430,8 +432,9 @@ they're shown at, and their cache is bounded in bytes: see
   texture cached by its `Arc`, so keeping the `Arc` also saves the upload. See
   [gpu.md](gpu.md).
 - A `YuvImage` is 4:2:0 only (not 4:2:2 or 4:4:4). An HDR picture is
-  tone mapped to SDR from a nominal 1000 cd/m² peak (its mastering
-  metadata isn't taken), and drawn as SDR on an HDR display too.
+  tone mapped to SDR from the peak it says (a nominal 1000 cd/m² where it
+  says none; dynamic metadata, Dolby Vision's or HDR10+'s, isn't taken),
+  and drawn as SDR on an HDR display too.
 - Animated GIF / APNG / WebP show their first frame.
 - A JPEG's EXIF orientation isn't applied (by `Pixmap::decode` nor by a
   remote image).
