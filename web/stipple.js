@@ -433,7 +433,7 @@ export async function start(canvas, wasmUrl, options = {}) {
     return v;
   };
   // Tell the module what a stream's SourceBuffer `track` holds (-1: all of
-  // them), and the <video>'s own (track 2).
+  // them), and the <video>'s own (track 2), with where it plays.
   const streamReport = (v, track) => {
     const s = v.stream;
     if (!s || v.closed || !e?.stipple_video_buffered) return;
@@ -443,7 +443,7 @@ export async function start(canvas, wasmUrl, options = {}) {
         for (let i = 0; i < ranges.length; i++) pairs.push(ranges.start(i), ranges.end(i));
       } catch (err) { return; }
       const [ptr, len] = pass(new Uint8Array(new Float64Array(pairs).buffer));
-      e.stipple_video_buffered(videoId(v), t, ptr, len);
+      e.stipple_video_buffered(videoId(v), t, v.video.currentTime, ptr, len);
     };
     for (let t = 0; t < s.tracks; t++) {
       if ((track < 0 || track === t) && s.sbs[t]) tell(t, s.sbs[t].buffered);

@@ -183,8 +183,8 @@ pub(crate) fn waiting(id: u32) {
 
 /// What a stream's `SourceBuffer` `track` holds now (2: the `<video>`'s
 /// own, where all of them have data): `bytes` is pairs of little-endian
-/// `f64` seconds, start and end.
-pub(crate) fn buffered(id: u32, track: u32, bytes: &[u8]) {
+/// `f64` seconds, start and end. The `<video>` is at `seconds`.
+pub(crate) fn buffered(id: u32, track: u32, seconds: f64, bytes: &[u8]) {
     let spans: Vec<Span> = bytes
         .as_chunks::<16>()
         .0
@@ -196,6 +196,12 @@ pub(crate) fn buffered(id: u32, track: u32, bytes: &[u8]) {
         })
         .collect();
     let spans = merge(spans);
+    if let Some(feed) = feed(id)
+        && seconds.is_finite()
+    {
+        feed.st.lock().unwrap_or_else(|e| e.into_inner()).position =
+            Some((seconds.max(0.0) * 1e9) as i64);
+    }
     if track == 2 {
         if let Some(shared) = shared(id) {
             shared.lock().buffered = ranges(&spans);
@@ -231,13 +237,15 @@ fn check(id: u32) {
     let (Some(feed), Some(shared)) = (feed(id), shared(id)) else {
         return;
     };
-    let position = {
+    // A seek the app asked for, else where the `<video>` said it is (its
+    // own seeks too: a loop's), else its frame's time.
+    let (target, frame) = {
         let st = shared.lock();
-        st.target
-            .or_else(|| st.frame.as_ref().map(|f| f.timestamp))
-            .unwrap_or(Duration::ZERO)
+        (st.target, st.frame.as_ref().map(|f| f.timestamp))
     };
-    feed.check(ns(position));
+    let said = feed.st.lock().unwrap_or_else(|e| e.into_inner()).position;
+    let position = target.map(ns).or(said).or(frame.map(ns)).unwrap_or(0);
+    feed.check(position);
 }
 
 /// A stream the page plays: its `MediaSource`, a `SourceBuffer` per track
@@ -263,6 +271,8 @@ struct WebFeedState {
     /// The furthest end each has held.
     reach: [Option<i64>; 2],
     ended: bool,
+    /// Where the `<video>` last said it is.
+    position: Option<i64>,
 }
 
 impl WebFeed {

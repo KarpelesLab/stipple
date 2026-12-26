@@ -98,6 +98,25 @@ jobs:
         run: "cargo test --features video video::"
       - name: videoplayer selftest (the MPEG-2 clip decoded in software, off-screen)
         run: cargo run --example videoplayer --features video -- --selftest
+      # Video::open_stream: the committed clips cut into init and media
+      # segments and fed (src/video/stream_tests.rs: playing them, buffering
+      # and asking for more, a seek to where nothing is fed, a rendition
+      # switch, a segment fed over others, the separate sound on an offline
+      # mixer running out and going on, an audio rendition switch), then
+      # videostream's self-test off screen (a 30 s stream fetched as it
+      # asks: a discontinuity, the small rendition, a seek, a network
+      # stall). On trial (the tests are #[ignore]d until then): they don't
+      # fail the job.
+      - name: test (streams fed segment by segment; on trial)
+        continue-on-error: true
+        run: |
+          cargo test --lib --features video video::stream_tests -- --ignored \
+            || { echo "::error title=video streams (on trial)::the stream tests failed"; exit 1; }
+      - name: videostream selftest (a stream fed as it asks, off-screen; on trial)
+        continue-on-error: true
+        run: |
+          STIPPLE_AUDIO=null cargo run --example videostream --features video -- --selftest \
+            || { echo "::error title=videostream (on trial)::the selftest failed"; exit 1; }
       # oxideav's software decoders (the h264, hevc and av1 features) and AAC
       # sound (the audio feature): the committed clips decoded frame by frame
       # (src/video/tests.rs) and their sound tracks, AAC-LC and HE-AAC in MP4,
@@ -115,6 +134,13 @@ jobs:
             || { echo "::error title=video codecs (on trial)::the software decoders' or AAC's tests failed"; exit 1; }
       - name: videoplayer selftest (H.264 decoded in software, off-screen)
         run: STIPPLE_AUDIO=null cargo run --example videoplayer --features video,audio,h264,hevc,av1 -- --selftest
+      # The stream tests again with the codecs: AAC as the separate sound,
+      # an AV1 rendition followed by an H.264 one.
+      - name: test (streams with the codecs and AAC; on trial)
+        continue-on-error: true
+        run: |
+          cargo test --lib --features video,audio,h264,hevc,av1 video::stream_tests -- --ignored \
+            || { echo "::error title=video streams (on trial)::the stream tests with the codecs failed"; exit 1; }
       - name: gamedemo selftest (a seeded game played by script, its score and saves checked)
         run: STIPPLE_AUDIO=null cargo run --example gamedemo -- --selftest
       # The runners have no sound card: ALSA's dummy driver (a card that plays

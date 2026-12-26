@@ -382,10 +382,11 @@ macro_rules! web_app {
             pub unsafe extern "C" fn stipple_video_buffered(
                 id: u32,
                 track: u32,
+                seconds: f64,
                 ptr: *mut u8,
                 len: usize,
             ) {
-                glue::video_buffered(id, track, unsafe { glue::take_bytes(ptr, len) });
+                glue::video_buffered(id, track, seconds, unsafe { glue::take_bytes(ptr, len) });
             }
 
             /// # Safety

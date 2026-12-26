@@ -4532,6 +4532,19 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 .github/scripts/media-session-web.py site --chrome google-chrome --out visual_output/media-session
 
+      # Video::open_stream on the web: videostream in headless Chrome, its
+      # segments (H.264 and AAC) through Media Source Extensions: the
+      # <video>'s MediaSource fed from the start, its duration, playing
+      # across a discontinuity as the app feeds what the video asks for, and
+      # a seek to where nothing was fed (.github/scripts/video-stream-web.py).
+      # On trial until it has passed here: it doesn't fail the job.
+      - name: Video stream in Chrome (Media Source Extensions; on trial)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          python3 .github/scripts/video-stream-web.py site --chrome google-chrome --out visual_output/video-stream \
+            || { echo "::error title=video stream on the web (on trial)::the Media Source Extensions check failed"; exit 1; }
+
       - name: Upload the wheel and keys screenshots
         uses: actions/upload-artifact@v4
         if: always()
