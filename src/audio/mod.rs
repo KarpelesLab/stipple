@@ -40,8 +40,9 @@
 //! channels there, and is folded down to stereo on a stereo device.
 //! [`AudioOptions::stereo`] keeps it to stereo.
 //!
-//! Formats: PCM and float WAV always; Ogg Vorbis, MP3, FLAC, Opus and AAC
-//! (ADTS, M4A) with the `audio` feature, which brings oxideav's decoders. Output stops while a
+//! Formats: PCM and float WAV always; Ogg Vorbis, MP3, FLAC, Opus, AAC
+//! (ADTS, M4A), AC-3 and E-AC-3 (their elementary streams, MP4) with the
+//! `audio` feature, which brings oxideav's decoders. Output stops while a
 //! phone app is in the background or interrupted (a call, another app's
 //! playback), and starts again afterwards: see [`session`]. See
 //! `docs/audio.md`.

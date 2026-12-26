@@ -16,7 +16,8 @@
 //! Where none opens, a null output plays silence at real-time pace.
 //!
 //! Each asks the device what speakers it has: Core Audio its preferred
-//! channel layout (macOS), WASAPI its mix format's channel mask, ALSA its
+//! channel layout (macOS) or the `AVAudioSession`'s route for its channels
+//! and their labels (iOS), WASAPI its mix format's channel mask, ALSA its
 //! channel maps, AAudio the channel count and mask it opens with, Web
 //! Audio the destination's channel count. Where it has more than two
 //! (and a front left and right among them), the mixer fills them all;

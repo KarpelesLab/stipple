@@ -1512,8 +1512,10 @@ CPU elsewhere, and the CPU is always the fallback.
   `stipple::audio` (PCM in Matroska and MP4; with the `audio` feature AAC
   (#118: AAC-LC, HE-AAC, HE-AAC v2, at the decoder's rate and channels,
   its priming cut; also `play_music`'s M4A and ADTS), Opus, MP3 and FLAC
-  in both and Vorbis in Matroska; more than two channels on a surround
-  device's own, folded down to stereo on a stereo one), the picture
+  in both, Vorbis in Matroska and AC-3 and E-AC-3 (`oxideav-ac3`, their
+  dependent substreams' channels too) in both and MPEG-TS; more than two
+  channels on a surround device's own, folded down to stereo on a stereo
+  one, a stream's sound as a file's), the picture
   following what the output has played of it, a seek going on in the same
   voice (its thread handed the track opened there, what it decoded ahead
   dropped) and a loop too, without a gap (the track decoded pass after
@@ -1571,9 +1573,10 @@ CPU elsewhere, and the CPU is always the fallback.
   samples against ffmpeg's MP4, H.264 with its AAC or MP3, HEVC and
   MPEG-2 played in software, MPEG-2 in MP4 played),
   `examples/videostream`'s self-test (with an MPEG-TS pass) and a
-  headless-Chrome check, all on trial on CI; nothing run yet. Left: AC-3
-  and E-AC-3 decoded natively (the published oxideav-ac3), ADTS frames of
-  several blocks without a CRC, demuxed packets fed directly. See
+  headless-Chrome check, all on trial on CI; nothing run yet. AC-3 and
+  E-AC-3 decode natively with the `audio` feature (`oxideav-ac3`). Left:
+  ADTS frames of several blocks without a CRC, demuxed packets fed
+  directly. See
   [docs/video.md](docs/video.md#streams-the-app-feeds).*
 - 🚧 Subtitles over a video (#120).
   *`Subtitles::parse` (the `subtitles` feature, which `video` turns on:
@@ -3895,7 +3898,8 @@ game needs on top:
   Web Audio on the web.
   *`stipple::audio::Audio`: `f32` at the device's rate through a render
   callback, of the device's channels where it says it has more than two
-  (macOS's preferred channel layout, WASAPI's mix format mask, ALSA's
+  (macOS's preferred channel layout, the iOS session's route, asked for
+  them, and its channels' labels, WASAPI's mix format mask, ALSA's
   channel maps, AAudio's count and mask, Web Audio's `maxChannelCount`;
   `AudioOptions::stereo` keeps two), stereo otherwise; default output
   unit / RemoteIO, WASAPI shared event-driven (COM
@@ -3915,9 +3919,9 @@ game needs on top:
   (a worker thread decodes into a lock-free ring, loop points), `Group`s with
   volumes and pauses, `pause_all`. Commands reach the audio thread through a
   `try_lock`ed queue; gains ramp per 256 frames. WAV built in; Ogg Vorbis,
-  MP3, FLAC and Opus behind the `audio` feature. More than two channels
-  stand where the decoder, a WAVE file's channel mask or the codec's order
-  says, and play on the device's own (folded into the nearest where it
+  MP3, FLAC, Opus, AAC, AC-3 and E-AC-3 behind the `audio` feature. More
+  than two channels stand where the decoder, the stream's headers (AC-3),
+  a WAVE file's channel mask or the codec's order says, and play on the device's own (folded into the nearest where it
   lacks one), folded down to stereo on a stereo device as ITU-R BS.775
   has it, not scaled down; a limiter turns down what would go past full
   scale. `Audio::offline` renders

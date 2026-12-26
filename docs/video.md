@@ -106,12 +106,16 @@ a video with a track this build decodes opens `Audio::shared()` and plays.
 | Vorbis | silent | ✅ | Matroska |
 | MP3 | silent | ✅ | Matroska, MP4 |
 | FLAC | silent | ✅ | Matroska, MP4 |
-| AC-3 and the rest | silent | silent | |
+| AC-3, E-AC-3 | silent | ✅ | Matroska, MP4, MPEG-TS (and its packed audio) |
+| DTS and the rest | silent | silent | |
 | Web | whatever the browser plays | | |
 
 The compressed codecs are the `audio` feature's oxideav decoders
 (`oxideav-aac` 0.2 takes the bare access units MP4 and Matroska carry, its
-configuration from the track's `AudioSpecificConfig`); PCM is read here.
+configuration from the track's `AudioSpecificConfig`; `oxideav-ac3`
+decodes every channel of AC-3's and E-AC-3's first program, E-AC-3's
+dependent substreams included, where they stand read from the
+syncframes' headers, since its frames don't say); PCM is read here.
 Mono and stereo play as they are. More channels (up to eight) play on
 the device's own where it has them, a 5.1 track on a 5.1 receiver as it
 is, and fold down where it hasn't: on a stereo device as ITU-R BS.775 has
@@ -119,8 +123,9 @@ it (the centre and the surrounds at −3 dB into their side, the LFE
 dropped, not scaled down), by the layout the decoder states (AAC's), else
 the codec's order: Vorbis's for Vorbis and Opus, WAVE's for PCM, FLAC
 and the rest (see [audio.md](audio.md#channels)). A stream's sound (the
-app feeds it, [below](#streams-the-app-feeds)) is folded down to stereo
-as it's decoded. The
+app feeds it, [below](#streams-the-app-feeds)) plays the same way: its
+voice takes the first rendition's channels (mono as stereo), and a later
+rendition's are placed among them where they stand. The
 rate and the channels are the decoder's, from the first frame it decodes
 when the track opens, not the container's: HE-AAC comes out at twice its
 core's rate, and HE-AAC v2 in stereo from a mono core, which is all an
@@ -129,7 +134,8 @@ the decoder reads the stereo with the stream's next SBR header; the sound
 follows.) AAC's priming (the encoder's first frame,
 which an MP4 edit list puts before zero) is cut, so the sound starts with
 the picture; Matroska's `CodecDelay` isn't read, so there it is heard,
-a frame late (64 ms at 16 kHz). A track that can't be decoded doesn't stop the
+a frame late (64 ms at 16 kHz). AC-3's (256 samples) is cut where an
+edit list or Matroska's negative times put it before zero. A track that can't be decoded doesn't stop the
 video: it plays silently, and `Video::sound()` says why
 (`VideoSound::Silent { reason }`; `Plays { codec }` when it plays, `None`
 without a track).
@@ -315,7 +321,7 @@ video.set_audio_track(1).unwrap(); // the second, crossfaded in
   code: `"fr"`, `"fra"`, `"fre"` and `"fr-CA"` all match a track tagged
   `fre`; a region or script the track has too wins), else the default,
   else the first. Tracks this build can't decode are passed over: a file
-  whose first track is AC-3 and second AAC plays the AAC. `Video::sound()`
+  whose first track is DTS and second AAC plays the AAC. `Video::sound()`
   says what the one playing does.
 - **Switching** with `set_audio_track(index)` while playing opens the file
   again for that track at the position the output has got to (being
@@ -426,9 +432,9 @@ feed.on_need(move |track, from| {
   What isn't an init or a media segment, a segment before its track's
   init, or one cut short, is `VideoError::Decode`. An MPEG-TS segment or
   packed audio of a codec that can't play is `Unsupported` the same way
-  (natively the sound's own segments of AC-3 or E-AC-3: nothing decodes
-  them; in the video's segments the picture plays without them,
-  `VideoSound::Silent` saying why); one that's neither, has no picture
+  (natively without the `audio` feature the sound's own segments of AC-3
+  or E-AC-3: nothing decodes them; in the video's segments the picture
+  plays without them, `VideoSound::Silent` saying why); one that's neither, has no picture
   (the video's) or no sound (the sound's), has no parameter sets with none
   fed before, or is packed audio without its timestamp or fed as the
   video's, is `Decode`.
@@ -536,9 +542,9 @@ long as its codec says), each fragment's `tfdt` where its first sample
 decodes, without an edit list. Natively the decoders then get what a
 fragmented MP4 gives them: the record or sequence header as their
 configuration, length-prefixed units, raw AAC with its
-AudioSpecificConfig, MP3's frames. Nothing decodes AC-3 or E-AC-3
-natively (no oxideav decoder for them is among Stipple's dependencies),
-so there they play on the web only, where the browser has them.
+AudioSpecificConfig, MP3's frames, AC-3's syncframes and E-AC-3's access
+units (`oxideav-ac3`, with the `audio` feature; on the web, where the
+browser has them).
 
 **Packed audio** goes the same way: what isn't MPEG-TS is read for ID3
 tags (v2.3 and v2.4) at its start, whose `PRIV` frame
@@ -575,18 +581,18 @@ a browser takes.
 
 Not yet:
 
-- **More of MPEG-TS.** AC-3 and E-AC-3 decode on the web only (natively
-  there's no decoder for them yet: the published `oxideav-ac3` would
-  bring one). An ADTS frame of several raw data blocks without a CRC is
-  left out (nothing but its whole syntax says where its blocks start), as
-  is one whose channels a program config element gives that isn't its
-  first element (with no element before it to go by). MPEG
+- **More of MPEG-TS.** An ADTS frame of several raw data blocks without
+  a CRC is left out (nothing but its whole syntax says where its blocks
+  start), as is one whose channels a program config element gives that
+  isn't its first element (with no element before it to go by). MPEG
   audio Layer I and II, DTS, LPCM and AAC in LATM aren't taken. A PES
   packet is taken for one access unit (as HLS's segmenters write them).
   Timed ID3 metadata is left out (in the transport stream, and an ID3 tag
   amid packed audio's frames), and captions in the picture's SEI aren't
   shown. E-AC-3's dependent substreams' channel locations come from their
-  channel maps as the specification says them, but no clip here has one.
+  channel maps as the specification says them (in the `dec3`, and where
+  the decoded channels stand), but no clip here has one: ffmpeg's encoder
+  writes none, so only made-up headers test them.
   A stream whose 33-bit clock wraps (after 26.5 hours) goes on where `at`
   says, as a discontinuity the app didn't mark.
 - **Demuxed packets fed directly**, with their codec parameters, for an
@@ -897,9 +903,9 @@ Not yet:
   stopped one; ALSA's `snd_pcm_rewind` would also need the other voices
   mixed again); not done.
 - **Surround, run.** The outputs ask their devices for their channels
-  ([audio.md](audio.md#channels)) and the mixer fills them, but nothing
-  has played on a surround device; iOS stays stereo, and a stream's sound
-  is folded down to stereo as it's decoded.
+  ([audio.md](audio.md#channels)), iOS its session's route, and the mixer
+  fills them, but nothing has played on a surround device (nor through an
+  iOS route of more than two channels).
 - **The stretch, heard.** The playback rate's time-stretch is tested on
   sines (length, pitch, joins); nobody has listened to speech or music
   through it, nor compared it with a browser's.
@@ -1203,8 +1209,9 @@ against how much sound was rendered.
   AAC: AAC-LC in Matroska, MP4 and fragmented MP4, HE-AAC and HE-AAC v2 in
   MP4 (from fdkaac at 32 kHz; the v2 clip's configuration and sample entry
   rewritten to say AAC-LC at 16 kHz in one channel, as an implicitly
-  signalled file's do). HE-AAC opens at 32 kHz and HE-AAC v2 in stereo,
-  the tone in both channels.
+  signalled file's do), AC-3 in Matroska and E-AC-3 in MP4 (ffmpeg's, at
+  32 kHz). HE-AAC opens at 32 kHz and HE-AAC v2 in stereo, the tone in
+  both channels.
 - Paused, nothing is heard and the mix going by moves nothing. Playing,
   no frame is ever shown before the sound rendered has reached it, and the
   frame at the sound's time shows once it has: through a pause (the sound
@@ -1223,10 +1230,13 @@ against how much sound was rendered.
   little shorter, one not started yet waited for, the last heard when the
   picture is far longer.
 - `surround-pcm.mkv` and `surround-flac.mkv` (5.1 alone in Matroska, a
-  440 Hz sine at a different level in each channel) keep their six
-  channels where they stand; through a 5.1 mixer each plays on its own,
-  through a stereo one they fold down with BS.775's gains, the LFE
-  dropped.
+  440 Hz sine at a different level in each channel), and
+  `surround-ac3.mkv` and `surround-eac3.mp4` (the same at 48 kHz, its LFE
+  at 110 Hz, through ffmpeg's AC-3 and E-AC-3 encoders, whose bitstream
+  codes them L C R Ls Rs LFE) keep their six channels where they stand;
+  through a 5.1 mixer each plays on its own, through a stereo one they
+  fold down with BS.775's gains, the LFE dropped. An AC-3 track plays
+  with its picture.
 - A seek keeps the voice: the sound from the new time heard at once
   (a 5 ms crossfade, no silence), the time heard reading the new time at
   once and moving on from it, held and resumed (a seek while paused), at
@@ -1336,9 +1346,13 @@ remuxed into fragmented MP4 a fragment per GOP: segments from 0, 0.4 and
   given the picture alone;
 - MPEG-2 in MPEG-TS played across a rendition switch, H.264 with its AAC
   and with its MP3 heard on the offline mixer (the `h264` and `audio`
-  features), HEVC played; AC-3's picture played natively without it, its
-  sound saying why, and the sound's E-AC-3 segments refused; MPEG-2 in a
-  whole MP4 file (`bars-mpeg2.mp4`) played from 0 to its last frame.
+  features), HEVC played; with `audio`, AC-3 heard with its picture and
+  the sound's own E-AC-3 segments beside the MPEG-2 picture's, and 5.1
+  E-AC-3 as packed audio keeping its channels where they stand on a 5.1
+  offline mixer and folded down on a stereo one; without it, AC-3's
+  picture played alone, its sound saying why, and the sound's E-AC-3
+  segments refused; MPEG-2 in a whole MP4 file (`bars-mpeg2.mp4`) played
+  from 0 to its last frame.
 
 They're on trial (`#[ignore]`d, so the steps that run all of `video::`
 skip them): CI's `check` job runs them with `--ignored` (the `video`

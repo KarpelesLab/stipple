@@ -263,11 +263,12 @@ script processor takes 1024 frames at a time).
 | FLAC | ❌ | ✅ |
 | Ogg Opus | ❌ | ✅ (always 48 kHz) |
 | AAC: ADTS (`.aac`), MP4 (`.m4a`); AAC-LC, HE-AAC, HE-AAC v2 | ❌ | ✅ |
+| AC-3 and E-AC-3: their elementary streams (`.ac3`, `.ec3`), MP4 | ❌ | ✅ |
 
 The `audio` Cargo feature brings oxideav's pure-Rust decoders
-(`oxideav-basic`, `-ogg`, `-vorbis`, `-mp3`, `-flac`, `-opus`, `-aac`) and
-its MP4 demuxer (`oxideav-mp4`, for `.m4a`, which may hold the others'
-codecs too). It's off by
+(`oxideav-basic`, `-ogg`, `-vorbis`, `-mp3`, `-flac`, `-opus`, `-aac`,
+`-ac3`) and its MP4 demuxer (`oxideav-mp4`, for `.m4a`, which may hold the
+others' codecs too). It's off by
 default since they add compile time; the output, the mixer, the synthesizer
 and plain WAV need nothing (with the feature, a WAV file the built-in reader
 turns down goes to oxideav-basic's). Compressed WAV encodings (ADPCM, µ-law)
@@ -275,8 +276,14 @@ aren't decoded. The format is recognized from the bytes, not a file name. The ra
 HE-AAC comes out at twice the rate of its core, which is what an
 implicitly signalled file's header says, and HE-AAC v2 in stereo from a
 mono core (a stream whose channels change partway is decoded in stereo).
-An M4A's edit list cuts the AAC encoder's priming from the start
-(ADTS has none to say how much). Decoding a format the build can't is an
+An M4A's edit list cuts the AAC or AC-3 encoder's priming from the start
+(ADTS and AC-3's elementary streams have none to say how much). AC-3 and
+E-AC-3 decode every channel of the stream's first program, E-AC-3's
+dependent substreams included (7.1's back pair), to `f32`: their decoder
+mixes nothing down (Stipple folds them down as it does the others'
+channels, below), and applies the stream's dynamic range words (A/52's
+line mode, as ffmpeg's decoder does by default), not its dialogue
+normalization. Decoding a format the build can't is an
 `AudioError::Unsupported`, damaged data an `AudioError::Decode`.
 
 **More than two channels** keep their places: streamed music (and a
@@ -285,8 +292,11 @@ speaker of the same place where it has one, and folds the rest down
 ([Channels](#channels)). A `Sound` is mono or stereo, so `Sound::decode`
 folds them down to stereo as it decodes. Where the channels stand is the
 decoder's word where it gives one (AAC's layout, from its configuration
-or its program config element), a WAVE file's channel mask
-(`WAVE_FORMAT_EXTENSIBLE`), else the order the codec puts them in:
+or its program config element), the stream's own (AC-3's: its
+syncframes' headers, the coding mode and the LFE, and E-AC-3's dependent
+substreams' channel maps, read as the decoder is sent them; its frames
+don't say), a WAVE file's channel mask (`WAVE_FORMAT_EXTENSIBLE`), else
+the order the codec puts them in:
 Vorbis's for Vorbis and Opus (L C R, then the surrounds, the LFE last),
 WAVE's for the rest (L R C LFE Ls Rs Lb Rb; 3.0, quad, 5.0 and 6.1 for
 three, four, five and seven channels). Up to eight are kept; more are
@@ -307,7 +317,7 @@ receiver's six, a 7.1 one's eight. Each output asks its own way:
 | Output | Asks | Where it says nothing |
 |---|---|---|
 | Core Audio, macOS | the device's `kAudioDevicePropertyPreferredChannelLayout` (its channel descriptions, a channel bitmap or an MPEG layout tag), in the device's channel order; unused channels after the last known one dropped | stereo |
-| Core Audio, iOS | nothing yet (the `AVAudioSession` route's channels would have to be asked for) | stereo |
+| Core Audio, iOS | where the `AVAudioSession`'s route takes more than two (`maximumOutputNumberOfChannels`: HDMI, AirPlay to a receiver), the session asked for as many, up to eight (`setPreferredOutputNumberOfChannels:error:`), then the channels it gives (`outputNumberOfChannels`) as the route's outputs label them (their channel descriptions' `channelLabel`), in order; unlabelled channels after the last labelled one dropped | stereo, the preference given back |
 | WASAPI | the mix format's channel mask (`WAVEFORMATEXTENSIBLE`), the stream then opened with it | stereo |
 | ALSA | `snd_pcm_query_chmaps`: the map with the most speakers known; the PCM opened with that many channels must then say it has them (`snd_pcm_get_chmap`), else it's opened again in stereo (a plugin between, `plug` into a stereo `dmix`, would mix them down its own way). Not in a static fullrust build | stereo |
 | AAudio | a stream opened without a channel count (AAudio picks the device's), its count and, from API 32, its channel mask (Android's 5.1 or 7.1 with back surrounds before); the stream is opened with them and must say it has them | stereo |
@@ -350,7 +360,12 @@ fewer); AAudio opens its stream again with them; macOS's output unit
 follows the system's default output, handing it the channels in order,
 so while that is a device without the same speakers the mix is folded
 into its first two channels, a stereo device's left and right (a
-listener on the default output says when). None of this has run on a
+listener on the default output says when). iOS's RemoteIO unit is
+handed them in order the same way whatever the route becomes, so while
+the route lacks those speakers (the receiver unplugged) the mix is folded
+into the first two; the route change notification says when, and asks
+the session for the channels again where a new device takes as many (a
+reset of the media services asks again too). None of this has run on a
 surround device: it compiles for every target, and what each API's
 answer is read into is tested (`src/audio/output/layout.rs`).
 
@@ -602,11 +617,18 @@ channel mask), through a WAVE file, a stream the app writes and ffmpeg's
 crate's own, as a 5.1 device's) plays a mono and a stereo sound in the
 fronts, 5.1 streams and music on their own channels and 7.1's back pair
 in the sides, exactly; the routes onto quad, 5.1 and 7.1 and what each
-output API's answer is read into (Core Audio's layouts, a Windows mix
-format, ALSA's channel maps, AAudio's count and mask, Web Audio's channel
-count) are checked on their own, and so is the limiter (a mix within full
+output API's answer is read into (Core Audio's layouts, an iOS route's
+labels, a Windows mix format, ALSA's channel maps, AAudio's count and
+mask, Web Audio's channel count) are checked on their own, and so is the limiter (a mix within full
 scale exactly as it was, an over brought to full scale smoothly and the
-gain back, the channels together). Streams the app writes are tested the
+gain back, the channels together). AC-3 and E-AC-3 (ffmpeg's encoders,
+the commands beside the tests): their headers read into places (5.1, 3/1,
+2/0 with an LFE, 7.1 by a dependent substream's channel map, substreams
+that replace channels and that extend the program, a map that doesn't
+fit), a frame fitted by its channel count, an AC-3 stream decoded at its
+level and pitch, 5.1 E-AC-3 folded down by where its channels stand and
+played as music on a 5.1 mixer, each channel on its own (the LFE at its
+own pitch). Streams the app writes are tested the
 same way:
 exact playback, back-pressure, the end, starting held, the clock across
 rates and pauses, flushes while playing, while held and before the first

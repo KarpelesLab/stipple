@@ -334,7 +334,7 @@ pub enum VideoSound {
     None,
     /// Its audio track plays, at the video's volume unless muted. `codec`
     /// is its name (`"aac"`, `"opus"`, `"vorbis"`, `"mp3"`, `"flac"`,
-    /// `"pcm_s16le"`),
+    /// `"ac3"`, `"eac3"`, `"pcm_s16le"`),
     /// or `"browser"` on the web, where the browser plays whatever the file
     /// has.
     Plays {
@@ -342,9 +342,9 @@ pub enum VideoSound {
         codec: String,
     },
     /// It has an audio track that doesn't play: a codec this build has no
-    /// decoder for (AC-3 and the rest; AAC, Vorbis, Opus, MP3 and FLAC
-    /// without the `audio` feature), or no audio output. The picture plays
-    /// on, by the clock.
+    /// decoder for (DTS and the rest; AAC, Vorbis, Opus, MP3, FLAC, AC-3
+    /// and E-AC-3 without the `audio` feature), or no audio output. The
+    /// picture plays on, by the clock.
     Silent {
         /// Why.
         reason: String,
