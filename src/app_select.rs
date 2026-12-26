@@ -357,6 +357,24 @@ impl<S: 'static> Pane<S> {
         }
     }
 
+    /// Whether the focused element moves a caret of its own through text:
+    /// it edits text ([`focus_edits`](Self::focus_edits)) and is text entry
+    /// by what it is ([`is_text_entry`](crate::core::is_text_entry)). The
+    /// keys that move a caret to the text's ends or by a page go to it as
+    /// they are. Text that is only read and selected (a `text_view`, whose
+    /// lines take the pointer) edits in that its selection takes the
+    /// editing keys (Ctrl/Cmd+C), but has no caret: there those keys are
+    /// Home, End and the page keys, which scroll it.
+    pub(crate) fn focus_moves_caret(&self) -> bool {
+        let entry = match (self.focused, self.tree.as_ref()) {
+            (Some(id), Some(tree)) => {
+                crate::core::find_focus(tree, id).is_some_and(crate::core::is_text_entry)
+            }
+            _ => false,
+        };
+        entry && self.focus_edits()
+    }
+
     /// Whether there is a selection in read-only text that editing keys
     /// (Ctrl/Cmd+C, Shift+arrows) go to.
     pub(crate) fn has_read_selection(&self) -> bool {

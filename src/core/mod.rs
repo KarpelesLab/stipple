@@ -83,7 +83,7 @@ pub use handle::runtime;
 pub(crate) use handle::{AlertInput, AlertView};
 pub use handle::{AppHandle, StoreHandle, TimerId};
 pub(crate) use ime::{
-    entry_leaf, focused_caret, ime_state, input_hints, paint_preedit, secure_focused,
+    entry_leaf, focused_caret, ime_state, input_hints, is_text_entry, paint_preedit, secure_focused,
 };
 pub use interact::{ElementKey, Interaction};
 pub use keys::{FocusGroup, Handled, RawKeyId};

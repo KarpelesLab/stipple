@@ -2736,9 +2736,10 @@ impl<S: 'static> Pane<S> {
         let Some(id) = self.focused else {
             return self.enter_spatial(&document_as_line(input));
         };
-        // Ctrl+Home and its kin go to the ends of text that edits; any
-        // other element takes them as Home and End.
-        let input = if self.focus_edits() {
+        // Ctrl+Home and its kin go to the ends of text whose caret they
+        // move; any other element (a log, which only selects) takes them as
+        // Home and End.
+        let input = if self.focus_moves_caret() {
             input
         } else {
             document_as_line(input)
@@ -2831,11 +2832,13 @@ impl<S: 'static> Pane<S> {
     }
 
     /// Scroll a page for page key `input` while `focused` has focus, if the
-    /// key moves no caret: in an element that edits text only
+    /// key moves no caret: in an element that moves a caret through text
+    /// ([`focus_moves_caret`](Self::focus_moves_caret)) only
     /// [`ScrollPageUp`](KeyInput::ScrollPageUp) and
     /// [`ScrollPageDown`](KeyInput::ScrollPageDown) do (an Apple host's
-    /// PageUp and PageDown), and in any other every page key, which there
-    /// moves nothing else; [`ScrollToStart`](KeyInput::ScrollToStart) and
+    /// PageUp and PageDown), and in any other (a list, a log that only
+    /// selects) every page key, which there moves nothing else;
+    /// [`ScrollToStart`](KeyInput::ScrollToStart) and
     /// [`ScrollToEnd`](KeyInput::ScrollToEnd) (an Apple host's Home and End
     /// in text) scroll to the top and the end instead. What scrolls is the
     /// vertical scroll container the element is or holds (a text area's
@@ -2862,7 +2865,7 @@ impl<S: 'static> Pane<S> {
         {
             return false;
         }
-        let edits = self.focus_edits();
+        let edits = self.focus_moves_caret();
         // Which way, and whether all the way (to the top or the end).
         let (forward, edge) = match input {
             KeyInput::ScrollPageUp => (false, false),

@@ -1334,19 +1334,7 @@ fn paint_focus_node(
         .is_some_and(|n| crate::platform::native::draws_focus(n.control));
     // Only text entry shows a caret: not a focusable that also takes taps (a
     // select's button), nor a list, table or tree taking focus as a whole.
-    let entry = node
-        .semantics
-        .as_ref()
-        .and_then(|s| s.role)
-        .is_none_or(|r| {
-            matches!(
-                r,
-                crate::core::a11y::Role::TextField
-                    | crate::core::a11y::Role::SpinButton
-                    | crate::core::a11y::Role::PasswordField
-            )
-        })
-        && node.action.is_none();
+    let entry = crate::core::is_text_entry(node);
     // A field being typed in (placing its caret with the pointer) shows its
     // ring whatever moved the focus there.
     if !os_focus && (visible || (entry && node.text_pos.is_some())) {

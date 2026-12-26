@@ -7,10 +7,13 @@ use crate::geometry::Rect;
 use crate::platform::ImeState;
 use crate::render::{Color, Font, Scene};
 
-/// The focused node's editable text leaf, if the focused element is text
-/// entry (the same test the focus overlay uses to draw a caret).
-pub(crate) fn entry_leaf(tree: &LayoutNode, focused: FocusId) -> Option<&LayoutNode> {
-    let node = find_focus(tree, focused)?;
+/// Whether focusable `node` is text entry by what it is: it has no role of
+/// its own or a field's (a text field, a spin button, a password field),
+/// not read-only text's (a `text_view`, whose lines take the pointer to
+/// select) nor a list's, a table's or a tree's taking focus as a whole, and
+/// it takes no tap (a select's button). The same test the focus overlay
+/// uses to draw a caret.
+pub(crate) fn is_text_entry(node: &LayoutNode) -> bool {
     let entry = node
         .semantics
         .as_ref()
@@ -23,7 +26,14 @@ pub(crate) fn entry_leaf(tree: &LayoutNode, focused: FocusId) -> Option<&LayoutN
                     | crate::core::a11y::Role::PasswordField
             )
         });
-    if node.action.is_some() || !entry {
+    entry && node.action.is_none()
+}
+
+/// The focused node's editable text leaf, if the focused element is text
+/// entry ([`is_text_entry`]).
+pub(crate) fn entry_leaf(tree: &LayoutNode, focused: FocusId) -> Option<&LayoutNode> {
+    let node = find_focus(tree, focused)?;
+    if !is_text_entry(node) {
         return None;
     }
     let leaf = first_text(node)?;
