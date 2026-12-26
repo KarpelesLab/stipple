@@ -280,7 +280,8 @@ transforms and opacity, and inside the clips of the elements around it, as
 the element itself is. A row scrolled partly out of its list is lit only where
 it shows, never over the header above the list. A focus ring that stands off
 an element flush with a clipping container (a scroll list's edge, a
-`swipe_row`) is cut there too.
+`swipe_row`) is cut there too, and a container with a `radius` cuts them to
+its rounded corners, as it cuts its children.
 
 ## Buttons per platform
 
