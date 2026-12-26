@@ -111,14 +111,31 @@ impl From<YuvColorSpace> for YuvColor {
 }
 
 /// What a YUV shader converts the samples it reads with: the matrix's
-/// rows (taking `[y, cb, cr, 1]` as the textures hold them to R′G′B′), and
-/// the HDR parameters ([`YuvColor::hdr`]: all 0 for a picture drawn as the
-/// matrix gives it).
+/// rows (taking `[y, cb, cr, 1]` as the textures hold them to R′G′B′), the
+/// HDR parameters ([`YuvColor::hdr`]: all 0 for a picture drawn as the
+/// matrix gives it), and the headroom of the target it draws on.
 #[allow(dead_code)] // for the GPU executors built in
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct YuvConvert {
     pub(crate) rows: [f32; 12],
     pub(crate) hdr: [f32; 3],
+    /// How many times SDR white the target shows: what a PQ or HLG
+    /// picture's tone curve takes its peak to ([`hdr::target_peak`]). 1
+    /// (what [`YuvColor::convert`] gives) on an SDR target, as every
+    /// executor's is but an extended-range one's ([`at`](Self::at)).
+    pub(crate) headroom: f32,
+}
+
+#[allow(dead_code)] // for the GPU executors built in
+impl YuvConvert {
+    /// Drawn on a target that shows `headroom` times SDR white (an
+    /// extended-range one; 1 or less, or NaN, is an SDR target).
+    pub(crate) fn at(self, headroom: f32) -> YuvConvert {
+        YuvConvert {
+            headroom: if headroom > 1.0 { headroom } else { 1.0 },
+            ..self
+        }
+    }
 }
 
 /// How a texture of 10-bit samples holds each one: its code (`0..=1023`)
@@ -169,11 +186,12 @@ impl YuvColor {
     }
 
     /// What a shader converts samples read from textures that hold them
-    /// at `scale` with (see [`rows`](Self::rows)).
+    /// at `scale` with (see [`rows`](Self::rows)), on an SDR target.
     pub(crate) fn convert(self, scale: f32) -> YuvConvert {
         YuvConvert {
             rows: self.rows(scale),
             hdr: self.hdr(),
+            headroom: 1.0,
         }
     }
 

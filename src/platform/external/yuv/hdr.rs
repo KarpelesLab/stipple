@@ -1,11 +1,21 @@
-//! HDR and wide-gamut pictures drawn on an SDR, BT.709 target: a YUV
-//! picture's R′G′B′ (what its matrix gives, `0..=1`) taken to linear
-//! light, tone mapped, mapped to BT.709's primaries and encoded with the
-//! sRGB transfer the renderers' targets hold. Every renderer does the same
-//! steps with the same constants: the shaders in floating point (`toSdr`
-//! in `quad_yuv.frag`, the GLES and WebGL programs, `to_sdr` in the MSL
-//! and HLSL and WGSL), the software renderer through the tables here
-//! ([`ToSdr`]); `map`, the steps computed, is what the tests hold them to.
+//! HDR and wide-gamut pictures drawn on a BT.709 target: a YUV picture's
+//! R′G′B′ (what its matrix gives, `0..=1`) taken to linear light, tone
+//! mapped, mapped to BT.709's primaries and encoded with the sRGB transfer
+//! the renderers' targets hold. Every renderer does the same steps with the
+//! same constants: the shaders in floating point (`toSdr` in
+//! `quad_yuv.frag`, the GLES and WebGL programs, `to_sdr` in the MSL and
+//! HLSL and WGSL), the software renderer through the tables here
+//! ([`ToSdr`]); `map_at`, the steps computed, is what the tests hold them
+//! to.
+//!
+//! The target is SDR (its white, 1, the brightest it shows) unless it has
+//! headroom: an extended-range target a window that asked for HDR output
+//! draws into on a display that shows light past SDR white (EDR), its
+//! headroom being how many times SDR white the display shows now. Its
+//! colors are encoded as an SDR target's, the sRGB transfer carried on past
+//! 1, so everything else drawn on it is what it is on an SDR one; only a PQ
+//! or HLG picture's light goes past 1, tone mapped to the headroom rather
+//! than to SDR white. A headroom of 1 is an SDR target, step for step.
 //!
 //! 1. Linear light, in units of SDR white (BT.2408's HDR reference white,
 //!    203 cd/m², is 1): PQ (SMPTE ST 2084) through its EOTF, over 203; HLG
@@ -15,21 +25,25 @@
 //!    for its BT.2020 primaries) through the sRGB EOTF.
 //! 2. Tone mapping, PQ and HLG: BT.2390's EETF on the brightest of R, G
 //!    and B (all three scaled by what it does to that one, so hue and
-//!    saturation hold and no channel ends past white), in PQ space, from
-//!    the source's peak down to SDR white. A PQ picture's peak is the one
-//!    its stream says ([`source_peak`]: its MaxCLL, else its mastering
-//!    display's), else a nominal 1000 cd/m²; an HLG picture's is its
-//!    nominal display's 1000 cd/m². Below the knee (about 88 cd/m² from a
-//!    1000 cd/m² peak) light is as it was; above, a Hermite spline takes
-//!    the peak, and anything brighter, to white. A peak at or under SDR
-//!    white leaves light as it was.
+//!    saturation hold and no channel ends past the target's peak), in PQ
+//!    space, from the source's peak down to the target's: SDR white, or on
+//!    a target with headroom, the headroom times SDR white
+//!    ([`target_peak`]). A PQ picture's peak is the one its stream says
+//!    ([`source_peak`]: its MaxCLL, else its mastering display's), else a
+//!    nominal 1000 cd/m²; an HLG picture's is its nominal display's 1000
+//!    cd/m². Below the knee (about 88 cd/m² from a 1000 cd/m² peak to SDR
+//!    white) light is as it was; above, a Hermite spline takes the peak,
+//!    and anything brighter, to the target's. A peak at or under the
+//!    target's leaves light as it was.
 //! 3. BT.2020's primaries to BT.709's, in linear light (BT.2087's matrix).
-//! 4. Gamut clipping: each channel clamped to `0..=1`.
-//! 5. The sRGB OETF.
+//! 4. Gamut clipping: each channel clamped to `0..=1`, or for a PQ or HLG
+//!    picture to `0..=headroom`.
+//! 5. The sRGB OETF (carried on past 1 on a target with headroom).
 //!
 //! The shaders take the source peak in PQ (`PQ⁻¹(peak)`, what
-//! [`source_peak`] gives and `YuvColor::hdr` passes on) and work the EETF's
-//! knee out from it as [`eetf`] does.
+//! [`source_peak`] gives and `YuvColor::hdr` passes on) and the headroom
+//! (`YuvConvert::headroom`, 1 on an SDR target), and work the EETF's target
+//! and knee out from them as [`target_peak`] and [`eetf_to`] do.
 //!
 //! An SDR picture in BT.709's primaries takes none of these: it is drawn
 //! as its matrix gives it, as it always was.
@@ -132,23 +146,63 @@ pub(crate) fn source_peak(transfer: YuvTransfer, peak: u16) -> f32 {
     }
 }
 
-/// The EETF's knee for source peak `src` (in PQ): `KS = 1.5 × maxLum −
-/// 0.5`, `maxLum` being SDR white over the peak in PQ. At or past 1 (a
-/// peak at or under SDR white) there's nothing to compress.
+/// The EETF's target peak in PQ on a target that shows `headroom` times
+/// SDR white: SDR white itself ([`PQ_WHITE`], exactly) for a headroom of 1
+/// or less (an SDR target), else `PQ⁻¹(headroom)` (within PQ's 10000
+/// cd/m²).
+#[cfg_attr(not(test), allow(dead_code))] // the shaders' step, as the tests hold it
+pub(crate) fn target_peak(headroom: f32) -> f32 {
+    if headroom > 1.0 {
+        pq_inverse(headroom.min(PQ_WHITES))
+    } else {
+        PQ_WHITE
+    }
+}
+
+/// The brightest light a picture in `transfer` is drawn with on a target
+/// that shows `headroom` times SDR white, in units of SDR white: the
+/// headroom for a PQ or HLG picture, SDR white for an SDR one (and on an
+/// SDR target).
+#[cfg_attr(not(test), allow(dead_code))] // the shaders' step, as the tests hold it
+pub(crate) fn top(transfer: YuvTransfer, headroom: f32) -> f32 {
+    if transfer == YuvTransfer::Sdr {
+        1.0
+    } else {
+        headroom.max(1.0)
+    }
+}
+
+/// The EETF's knee for source peak `src` and target peak `dst` (both in
+/// PQ): `KS = 1.5 × maxLum − 0.5`, `maxLum` being the target's peak over
+/// the source's. At or past 1 (a source peak at or under the target's)
+/// there's nothing to compress.
+fn knee_to(src: f32, dst: f32) -> f32 {
+    1.5 * dst / src - 0.5
+}
+
+/// [`knee_to`] SDR white.
 fn knee(src: f32) -> f32 {
-    1.5 * PQ_WHITE / src - 0.5
+    knee_to(src, PQ_WHITE)
 }
 
 /// BT.2390's EETF on light `m` (units of SDR white) from source peak `src`
 /// (in PQ: [`source_peak`]) to SDR white: itself up to the knee, then the
 /// spline to white at the peak (and past it).
 pub(crate) fn eetf(m: f32, src: f32) -> f32 {
-    let ks = knee(src);
+    eetf_to(m, src, PQ_WHITE)
+}
+
+/// BT.2390's EETF on light `m` (units of SDR white) from source peak `src`
+/// to target peak `dst` (both in PQ: [`source_peak`], [`target_peak`]):
+/// itself up to the knee, then the spline to the target's peak at the
+/// source's (and past it).
+pub(crate) fn eetf_to(m: f32, src: f32, dst: f32) -> f32 {
+    let ks = knee_to(src, dst);
     let e1 = (pq_inverse(m) / src).min(1.0);
     if e1 <= ks {
         return m;
     }
-    let max_lum = PQ_WHITE / src;
+    let max_lum = dst / src;
     let t = (e1 - ks) / (1.0 - ks);
     let (t2, t3) = (t * t, t * t * t);
     let e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
@@ -166,8 +220,14 @@ fn weights(primaries: YuvPrimaries) -> [f32; 3] {
 }
 
 /// Steps 2 to 4 on linear light `l`, the EETF `eetf` (on the brightest
-/// channel, `None` where nothing is compressed).
-fn finish(mut l: [f32; 3], primaries: YuvPrimaries, eetf: Option<impl Fn(f32) -> f32>) -> [f32; 3] {
+/// channel, `None` where nothing is compressed), clipped to `0..=top`
+/// ([`top`]).
+fn finish(
+    mut l: [f32; 3],
+    primaries: YuvPrimaries,
+    eetf: Option<impl Fn(f32) -> f32>,
+    top: f32,
+) -> [f32; 3] {
     if let Some(eetf) = eetf {
         let m = l[0].max(l[1]).max(l[2]);
         if m > 0.0 {
@@ -178,12 +238,13 @@ fn finish(mut l: [f32; 3], primaries: YuvPrimaries, eetf: Option<impl Fn(f32) ->
     if primaries == YuvPrimaries::Bt2020 {
         l = TO_BT709.map(|row| dot(row, l));
     }
-    l.map(|c| c.clamp(0.0, 1.0))
+    l.map(|c| c.clamp(0.0, top))
 }
 
 /// R′G′B′ `rgb` of a picture in `transfer` and `primaries` whose stream
 /// says its peak is `peak` cd/m² (0: it doesn't) as the sRGB values drawn
-/// (`0..=1`), each step computed: what the shaders do.
+/// on an SDR target (`0..=1`), each step computed: [`map_at`] a headroom
+/// of 1.
 #[cfg(test)]
 pub(crate) fn map(
     rgb: [f32; 3],
@@ -191,15 +252,31 @@ pub(crate) fn map(
     primaries: YuvPrimaries,
     peak: u16,
 ) -> [f32; 3] {
+    map_at(rgb, transfer, primaries, peak, 1.0)
+}
+
+/// R′G′B′ `rgb` of a picture in `transfer` and `primaries` whose stream
+/// says its peak is `peak` cd/m² (0: it doesn't) as the values drawn on a
+/// target that shows `headroom` times SDR white (the sRGB transfer's
+/// encoding, past 1 for light past SDR white), each step computed: what
+/// the shaders do.
+#[cfg(test)]
+pub(crate) fn map_at(
+    rgb: [f32; 3],
+    transfer: YuvTransfer,
+    primaries: YuvPrimaries,
+    peak: u16,
+    headroom: f32,
+) -> [f32; 3] {
     let e = rgb.map(|c| c.clamp(0.0, 1.0));
     let l = match transfer {
         YuvTransfer::Pq => e.map(pq_eotf),
         YuvTransfer::Hlg => hlg_ootf(e.map(hlg_inverse), weights(primaries)),
         YuvTransfer::Sdr => e.map(srgb_decode),
     };
-    let src = source_peak(transfer, peak);
-    let eetf = (transfer != YuvTransfer::Sdr).then_some(|m| eetf(m, src));
-    finish(l, primaries, eetf).map(srgb_encode)
+    let (src, dst) = (source_peak(transfer, peak), target_peak(headroom));
+    let eetf = (transfer != YuvTransfer::Sdr).then_some(|m| eetf_to(m, src, dst));
+    finish(l, primaries, eetf, top(transfer, headroom)).map(srgb_encode)
 }
 
 /// Samples in a table over `0..=1`.
@@ -320,7 +397,7 @@ impl ToSdr {
             YuvTransfer::Sdr => rgb.map(|c| lookup(&t.srgb, c)),
         };
         let eetf = self.curve.as_deref().map(|c| |m| c.at(m));
-        finish(l, self.primaries, eetf).map(|c| (lookup(&t.encode, c) * 255.0 + 0.5) as u8)
+        finish(l, self.primaries, eetf, 1.0).map(|c| (lookup(&t.encode, c) * 255.0 + 0.5) as u8)
     }
 }
 
@@ -624,6 +701,136 @@ mod tests {
         let green = map([0.0, 1.0, 0.0], Sdr, Bt2020, 0);
         assert_eq!((green[0], green[2]), (0.0, 0.0), "{green:?}");
         assert!(near(green[1], 1.0, 1e-6), "{green:?}");
+    }
+
+    /// A headroom of 1 (or less, or none said) is an SDR target, step for
+    /// step: the EETF aims at SDR white's own constant, every picture is
+    /// clipped at 1, and its colors come out bit for bit as on an SDR
+    /// target (which the tests above hold to their values).
+    #[test]
+    fn a_headroom_of_one_is_sdr_exactly() {
+        use YuvPrimaries::*;
+        use YuvTransfer::*;
+        for h in [1.0f32, 0.5, 0.0, -2.0, f32::NAN] {
+            assert_eq!(target_peak(h).to_bits(), PQ_WHITE.to_bits(), "{h}");
+            for t in [Sdr, Pq, Hlg] {
+                assert_eq!(top(t, h), 1.0, "{t:?} at {h}");
+            }
+        }
+        for src in [PQ_PEAK, source_peak(Pq, 400), source_peak(Pq, 4000)] {
+            for m in [0.0f32, 0.3, 0.9, 1.0, 3.0, 20.0, PQ_WHITES] {
+                let sdr = eetf(m, src);
+                assert_eq!(eetf_to(m, src, target_peak(1.0)).to_bits(), sdr.to_bits());
+                assert!(sdr <= 1.0 + 1e-4, "{m} from {src}: {sdr}");
+            }
+        }
+        for (t, p, peak) in [
+            (Pq, Bt2020, 0),
+            (Pq, Bt709, 4000),
+            (Hlg, Bt2020, 0),
+            (Sdr, Bt2020, 0),
+        ] {
+            for e in [0.0f32, 0.25, 0.5, 0.6, 0.75, 0.9, 1.0] {
+                for rgb in [[e; 3], [e, 0.2, 0.9], [1.0, e, 0.0]] {
+                    let sdr = map(rgb, t, p, peak);
+                    for h in [1.0f32, 0.25] {
+                        let at = map_at(rgb, t, p, peak, h);
+                        assert_eq!(
+                            at.map(f32::to_bits),
+                            sdr.map(f32::to_bits),
+                            "{rgb:?} at {h}"
+                        );
+                    }
+                    assert!(sdr.iter().all(|&c| (0.0..=1.0).contains(&c)), "{sdr:?}");
+                }
+            }
+        }
+    }
+
+    /// On a target with headroom the tone curve takes a picture's peak to
+    /// the headroom times SDR white rather than to SDR white: at a headroom
+    /// of 4, a 1000 cd/m² PQ peak (and anything brighter, and a 4000 cd/m²
+    /// stream's peak) comes to 4, encoded past 1 as the sRGB transfer goes
+    /// on. Light under the knee, which is higher now (about 730 cd/m²), is
+    /// as it was, so SDR white is SDR white (where an SDR target has it at
+    /// 78%) and 300 cd/m² is 300; a stream whose peak the display shows as
+    /// it is (600 cd/m², under 4 × 203) isn't compressed at all. HLG's
+    /// peak comes to the headroom too and its reference white stays SDR
+    /// white; an SDR picture stays within SDR white. The headroom stops at
+    /// PQ's 10000 cd/m².
+    #[test]
+    fn the_peak_comes_to_the_headroom() {
+        use YuvPrimaries::*;
+        use YuvTransfer::*;
+        let near_rel = |a: f32, b: f32, rel: f32| (a - b).abs() <= rel * b.abs().max(1.0);
+        let light = |e: f32, t, peak, h| srgb_decode(map_at([e; 3], t, Bt2020, peak, h)[0]);
+        let four = 4.0f32;
+        let dst = target_peak(four);
+        assert!(near(pq_eotf(dst), four, 1e-3), "{}", pq_eotf(dst));
+        assert_eq!(top(Pq, four), four);
+        assert_eq!(top(Hlg, four), four);
+        assert_eq!(top(Sdr, four), 1.0);
+        // The peak, past it, and a brighter stream's peak: 4.
+        assert!(
+            near_rel(light(PQ_PEAK, Pq, 0, four), four, 2e-3),
+            "{}",
+            light(PQ_PEAK, Pq, 0, four)
+        );
+        assert!(near_rel(light(1.0, Pq, 0, four), four, 2e-3));
+        let p4000 = source_peak(Pq, 4000);
+        assert!(near_rel(light(p4000, Pq, 4000, four), four, 2e-3));
+        assert!(
+            map_at([1.0; 3], Pq, Bt709, 0, four)[0] > 1.5,
+            "encoded past 1"
+        );
+        // The knee: about 730 cd/m² from a 1000 cd/m² peak.
+        let knee_nits = pq_eotf(knee_to(PQ_PEAK, dst) * PQ_PEAK) * WHITE_NITS;
+        assert!(near(knee_nits, 731.6, 1.0), "{knee_nits}");
+        for nits in [50.0f32, 203.0, 300.0, 600.0] {
+            let m = nits / WHITE_NITS;
+            assert_eq!(eetf_to(m, PQ_PEAK, dst), m, "{nits} under the knee");
+            let got = light(pq_inverse(m), Pq, 0, four);
+            assert!(near_rel(got, m, 2e-3), "{nits}: {got}");
+        }
+        assert!(near(eetf(1.0, PQ_PEAK), 0.7835, 0.002), "SDR white on SDR");
+        // A 600 cd/m² stream on a 812 cd/m² display: as it is.
+        let p600 = source_peak(Pq, 600);
+        assert!(knee_to(p600, dst) >= 1.0);
+        for m in [0.5f32, 1.0, 2.0, 600.0 / WHITE_NITS] {
+            assert_eq!(eetf_to(m, p600, dst), m);
+        }
+        // Steady, and never past the headroom.
+        let mut last = 0.0;
+        for i in 0..=200 {
+            let m = PQ_WHITES * i as f32 / 200.0;
+            let v = eetf_to(m, PQ_PEAK, dst);
+            assert!(
+                v >= last - 1e-5 && v <= four + 2e-3,
+                "{m}: {v} after {last}"
+            );
+            last = v;
+        }
+        // HLG: the peak to 4, reference white (75%) to SDR white.
+        assert!(near_rel(light(1.0, Hlg, 0, four), four, 2e-3));
+        assert!(
+            near(light(0.75, Hlg, 0, four), 1.0, 3e-3),
+            "{}",
+            light(0.75, Hlg, 0, four)
+        );
+        // SDR, in BT.2020's primaries: as on an SDR target.
+        for rgb in [[0.8f32, 0.3, 0.1], [0.0, 1.0, 0.0], [1.0; 3]] {
+            assert_eq!(map_at(rgb, Sdr, Bt2020, 0, four), map(rgb, Sdr, Bt2020, 0));
+        }
+        // A saturated color keeps its hue: its channels scale together
+        // below the headroom, the brightest at it.
+        let red = map_at([1.0, 0.4, 0.4], Pq, Bt709, 0, four).map(srgb_decode);
+        assert!(
+            near_rel(red[0], four, 2e-3) && near(red[1], red[2], 1e-4),
+            "{red:?}"
+        );
+        // Past PQ's top: 10000 cd/m².
+        assert!(near(target_peak(1000.0), 1.0, 1e-5));
+        assert_eq!(target_peak(1000.0), target_peak(PQ_WHITES));
     }
 
     /// The tables agree with the steps computed, to within one 8-bit step,
