@@ -70,7 +70,12 @@ impl Limiter {
             g = if want < g {
                 want
             } else {
-                let up = g + (want - g) * self.release;
+                // At least a step of an f32 near 1 each frame: close to
+                // unity the part of the way back is less than half of one,
+                // and the gain would stay where it is.
+                let up = (g + (want - g) * self.release)
+                    .max(g + f32::EPSILON)
+                    .min(want);
                 // (Close enough to unity to be at it.)
                 if up > 0.9999 && want >= 1.0 { 1.0 } else { up }
             };
