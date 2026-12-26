@@ -7841,6 +7841,7 @@ jobs:
           grep -q "Class descriptor  : 'Lorg/stipple/android/Alarm;'" receiver.txt
           grep -q "Class descriptor  : 'Lorg/stipple/android/Files;'" receiver.txt
           grep -q "Class descriptor  : 'Lorg/stipple/android/Link;'" receiver.txt
+          grep -q "Class descriptor  : 'Lorg/stipple/android/MediaPlayback;'" receiver.txt
           grep -q "invoke-static {v0}, Ljava/lang/System;.loadLibrary" receiver.txt
 
       - name: Enable KVM
@@ -7946,6 +7947,40 @@ jobs:
           echo "$S" | grep -q 'style(1)@5\.\.9'
           echo "$S" | grep -q 'url(https://stipple.rs)@10\.\.14'
           echo "$S" | grep -q 'underline@10\.\.14'
+
+      # platform::MediaSession on the emulator: examples/mediasession as an
+      # APK whose manifest declares Stipple's media playback service. Its
+      # session read back from dumpsys media_session, its MediaStyle
+      # notification from dumpsys notification and the shade (uiautomator),
+      # the media keys dispatched to it (cmd media_session dispatch) in the
+      # foreground and the background, its service in the foreground while it
+      # plays, and all of it gone once it drops the session
+      # (.github/scripts/media-session-android.sh). On API 34 (the system's
+      # controls drawn from the session) and 30 (from the notification's own
+      # buttons), on an emulator of its own. On trial: non-blocking
+      # (continue-on-error), its failures as ::error:: lines, until it has
+      # passed on the runner.
+      - name: Build mediasession as an APK
+        id: mediasession-apk
+        if: matrix.api-level == 34 || matrix.api-level == 30
+        continue-on-error: true
+        env:
+          STIPPLE_APK_EXAMPLE: mediasession_android
+          STIPPLE_APK_MANIFEST: examples/mediasession/AndroidManifest.xml
+        run: bash examples/androiddemo/build-apk.sh x86_64 mediasession.apk
+
+      - name: Media session on the emulator (dumpsys, the notification, the media keys)
+        if: steps.mediasession-apk.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 20
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: true
+          disable-animations: true
+          script: bash .github/scripts/media-session-android.sh mediasession.apk visual_output
 
       - name: Upload screenshots
         uses: actions/upload-artifact@v4

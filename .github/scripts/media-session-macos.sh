@@ -11,6 +11,12 @@
 # shows the second title. Since macOS 15.4 MediaRemote answers only entitled
 # processes: an empty answer there is reported as such (an ::error:: too, the
 # step being on trial until a runner shows what it can see).
+#
+# Then the media keys: a second run posts Play/Pause into the app's own event
+# queue as the keyboard's NSEventTypeSystemDefined events
+# (STIPPLE_COCOA_MEDIA_KEYS, 2 and 6 seconds in; nothing outside the app sees
+# them) and drops its session 4 seconds in: the first press goes to the
+# session, the second, with no session, to the app as a key.
 set -uo pipefail
 
 app=$(realpath "$1")
@@ -60,8 +66,21 @@ check "next reaches the app" heard "command Next"
 sleep 1
 "$work/nowplaying" info | tee "$out/nowplaying-2.txt"
 check "Now Playing shows the next title" grep -qx "Title=Second Movement" "$out/nowplaying-2.txt"
+kill $APP 2>/dev/null || true
+wait $APP 2>/dev/null || true
 echo "----- mediasession log"
 cat "$log"
+
+keys="$out/mediasession-macos-keys.log"
+STIPPLE_COCOA_MEDIA_KEYS=2,6 perl -e 'alarm 60; exec @ARGV' "$app" --seconds 9 --drop 4 > "$keys" 2>&1 &
+APP=$!
+check "the media keys' run ends" until_true "grep -qF 'mediasession: done' '$keys'" 30
+pressed() { grep -qF "Cocoa media key: MediaPlayPause $1 repeat=false to $2" "$keys"; }
+check "with a session, Play/Pause goes to the session" pressed Pressed "the session"
+check "without one, Play/Pause goes to the app as a key" pressed Pressed "the app"
+check "and so does its release" pressed Released "the app"
+echo "----- mediasession media keys log"
+cat "$keys"
 if [ "$failed" -gt 0 ]; then
   echo "media session (macOS): $failed checks failed"
   exit 1
