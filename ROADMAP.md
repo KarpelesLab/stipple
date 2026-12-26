@@ -1094,6 +1094,25 @@ abstraction is frozen at the end of Phase 2.
   done: prefetching beyond the list's overscan, a load under way stopped
   for a blocking fetch, a closed window's last build still counting as on
   screen, EXIF orientation.*
+- ✅ **YUV pictures an app decodes itself** (#120): an app's own video
+  decoder hands its frames over as YUV, drawn without a CPU conversion on
+  the GPU. *`YuvImage` (I420, NV12, I010, P010; strides; BT.601, BT.709 or
+  BT.2020, full or limited range) written in place frame after frame
+  (`write`, `write_plane`, `update`, `write_video_frame`), each write
+  moving its version and the planes it touched; `Scene::draw_yuv_image`,
+  `draw_yuv_image_region` and `image(&frame)` (`ImageSource::Yuv` holds the
+  version, so a new frame repaints). Every GPU executor (GLES, Vulkan,
+  Metal, Direct3D 11, WebGPU, WebGL2) keeps a texture per plane and uploads
+  only the planes whose version moved, into the textures it has, converted
+  in the YUV shaders the external images' NV12 goes through (a third
+  texture for I420's Cr); the software renderer converts once per version.
+  In the GPU corpus (`yuv-i420`, `yuv-nv12`, `yuv-i010`, `yuv-p010`) and
+  its upload test, which CI's GPU jobs run. See
+  [`docs/images.md`](docs/images.md#frames-an-app-decodes-itself) and
+  [`docs/gpu.md`](docs/gpu.md#yuv-pictures-in-memory). Not done: 10-bit
+  planes as 16-bit textures (they're narrowed to 8 bits as they go up),
+  4:2:2 and 4:4:4, and `stipple::video`'s software-decoded frames, still
+  converted to RGBA on the player's thread, drawn through it.*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and

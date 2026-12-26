@@ -80,6 +80,71 @@ come in as a `VideoFrame`:
 
 The `oxideav` types are re-exported in `stipple::render::oxideav_bridge`.
 
+## Frames an app decodes itself
+
+A video an app decodes itself (its own decoder, a stream `stipple::video`
+doesn't play) hands over a YUV picture each frame. Converting each to an
+RGBA `Pixmap` costs a pass over every pixel on the CPU and, at 1080p, an
+8 MB upload; a `YuvImage` is drawn from its planes instead. It holds a
+4:2:0 picture in memory, `YuvFormat::I420` (Y, Cb, Cr planes), `Nv12` (Y,
+then Cb and Cr interleaved) or their 10-bit forms `I010` and `P010` (16-bit
+samples, the bits low and high), each plane with its stride, in a
+`YuvColorSpace`: BT.601, BT.709 or BT.2020, full or limited ("video")
+range.
+
+```rust
+use std::sync::Arc;
+use stipple::prelude::*;
+use stipple::render::external::YuvColorSpace;
+use stipple::render::{YuvFormat, YuvImage};
+
+struct Player {
+    frame: Arc<YuvImage>,
+}
+
+// Made once, at the stream's size and in its color space:
+let frame = Arc::new(
+    YuvImage::new(YuvFormat::I420, PhysicalSize::new(1920, 1080))
+        .color_space(YuvColorSpace::Bt709Limited),
+);
+
+// On the decoder's thread, each picture written in place, then a new view:
+frame.write(&[(y, y_stride), (u, u_stride), (v, v_stride)])?;
+handle.update(|_| {});
+
+// In the view:
+image(&state.frame).fit(ImageFit::Contain)
+```
+
+- **Writing.** `write` copies a picture in (each plane's bytes and the
+  bytes between its rows; the image keeps its own strides), `write_plane`
+  one plane, `update` hands the planes over to be written in place (a
+  decoder that writes into a buffer it's given), `write_video_frame` takes
+  an `oxideav` `VideoFrame` (`YuvFormat::from_pixel_format` maps its
+  `PixelFormat`). `YuvImage::from_planes` makes one of the app's own
+  buffers, without a copy. A plane shorter than its rows need is an error,
+  and nothing is written.
+- **Versions.** Each write moves `version()` on, and each plane remembers
+  the version it last changed at. An `ImageSource` made of the image
+  (`image(&frame)` makes one) holds the version it had, so a view built
+  after a new frame compares unequal and repaints the element: write, then
+  ask for a view (`AppHandle::update`).
+- **Drawing.** `image(...)` takes it like a bitmap (fit, padding, rounded
+  corners); `Scene::draw_yuv_image(rect, &frame)` and
+  `draw_yuv_image_region(src, dst, &frame, &options)` draw it in a canvas
+  or a scene (a part of it, rotated, mirrored, tinted, faded, as
+  `draw_image_region`).
+- **On the GPU** (`App::render_with` with `stipple::gpu`) the planes are
+  textures (`R8`, and `RG8` for NV12's chroma), kept by the image's
+  identity, and only a plane whose version moved goes up again, into the
+  texture it has: 1.5 bytes a pixel, 3 MB a 1080p frame, converted to RGB
+  in the shader by the color space's matrix. 10-bit planes go up narrowed
+  to 8 bits (a pass over the samples, no matrix). See
+  [gpu.md](gpu.md#yuv-pictures-in-memory).
+- **On the CPU** (the software renderer, `render_once`) the picture is
+  converted to RGBA once per version (fixed point, each 2×2 block's
+  chroma) and drawn as a bitmap; `to_pixmap()` gives that bitmap.
+
 ## Size and fit
 
 An image sizes to its natural size in logical pixels: one logical pixel per
@@ -351,6 +416,10 @@ they're shown at, and their cache is bounded in bytes: see
 - On the GPU path (`App::render_with` with `stipple::gpu`), each bitmap is a
   texture cached by its `Arc`, so keeping the `Arc` also saves the upload. See
   [gpu.md](gpu.md).
+- A `YuvImage` is 4:2:0 only (not 4:2:2 or 4:4:4), and its 10-bit samples
+  are drawn at 8 bits. Only the color space's matrix and range are applied:
+  BT.2020's wider primaries and HDR transfer functions aren't mapped to the
+  display's.
 - Animated GIF / APNG / WebP show their first frame.
 - A JPEG's EXIF orientation isn't applied (by `Pixmap::decode` nor by a
   remote image).

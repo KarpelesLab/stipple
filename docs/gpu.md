@@ -379,10 +379,10 @@ its size, format (`Rgba8`, `Bgra8`, their `X` forms; `Nv12`, two-plane YUV
 out as only its driver knows), each plane's offset and stride and, for a
 `dma-buf`, the DRM format modifier. YUV is full range BT.601 (as cameras
 deliver) unless the image says otherwise: `ExternalImage::color_space`
-takes `YuvColorSpace::{Bt601Full, Bt601Limited, Bt709Full, Bt709Limited}`
-(video decoders' limited range BT.709; an `IOSurface` of `420v` is
-`Bt601Limited` by itself), and every converter, the shaders and the CPU,
-uses the same 3×4 matrix for it. `Scene::draw_external(rect, &image)` and
+takes `YuvColorSpace::{Bt601Full, Bt601Limited, Bt709Full, Bt709Limited,
+Bt2020Full, Bt2020Limited}` (video decoders' limited range BT.709; an
+`IOSurface` of `420v` is `Bt601Limited` by itself), and every converter,
+the shaders and the CPU, uses the same 3×4 matrix for it. `Scene::draw_external(rect, &image)` and
 `draw_external_region(src, dst, &image, &options)` draw it where a
 `Pixmap` would go (rotated, mirrored, faded, as `draw_image_region`); an
 embedded viewport shows one with `App::set_viewport_external` /
@@ -405,11 +405,12 @@ identity as a `Pixmap`'s texture is:
 | web source | WebGPU | a `<video>` or `VideoFrame` imported each frame (`importExternalTexture`, a `texture_external` sampled by `quad_ext_fs`); an `ImageBitmap` or canvas copied on the GPU (`copyExternalImageToTexture`) | what the browser decodes |
 | web source | WebGL2 | `texImage2D` from the source each frame (the browser copies a video on the GPU) | what the browser decodes |
 
-The three shaders that convert NV12 (GLES, Vulkan, Direct3D 11, and Metal's
-`quad_yuv_fs`) sample the luma's `.r` and the chroma's `.rg` (Cb, Cr) and
-take the image's color space as three rows of a matrix (uniforms, push
-constants, the constant buffer), so BT.709 and limited range cost nothing
-more.
+The shaders that convert NV12 (GLES, Vulkan, Direct3D 11, Metal's
+`quad_yuv_fs`, and the web's) sample the luma's `.r` and the chroma's `.rg`
+(Cb, Cr) and take the image's color space as three rows of a matrix
+(uniforms, push constants, the constant buffer), so BT.709 and limited
+range cost nothing more. They take a third texture too, for a YUV picture
+in memory whose Cb and Cr are planes of their own (below).
 
 On Vulkan a hardware buffer's import (image, memory, view, and its
 descriptor set through the conversion) is kept by the buffer, not the
@@ -574,6 +575,66 @@ Run so far:
   camera to the CPU conversion unless `debug.stipple.vk_ahb` is `1` (CI
   sets it, to run the path); on a device's driver, which knows its own
   gralloc's layout, it imports. Not yet run on a device.
+
+## YUV pictures in memory
+
+A `YuvImage` (`stipple::render`, [images.md](images.md#frames-an-app-decodes-itself))
+is a 4:2:0 picture an app decodes itself, in memory: I420 (three planes),
+NV12 (two: the luma, then Cb and Cr interleaved), or their 10-bit forms
+I010 and P010, each plane with its stride, in a `YuvColorSpace`. The app
+writes each frame into it in place; each write moves its version on, and
+each plane keeps the version it last changed at. `Scene::draw_yuv_image`
+and `draw_yuv_image_region` draw it, lowered to an `Op::Image` of
+`Source::Yuv` and batched as a texture of its own (`TexRef::Yuv`).
+
+Each executor keeps a texture per plane, by the picture's identity, and
+uploads a plane only when its version moved, into the texture it has
+(with the picture locked, so the planes it reads are of one write):
+
+| Executor | Textures | Upload |
+|---|---|---|
+| GLES | `LUMINANCE`, and `LUMINANCE_ALPHA` for NV12's chroma (GLES2 has neither red nor red-green textures; the shader reads that chroma's `.ra`, `u_la`) | `glTexSubImage2D`, rows packed |
+| Vulkan | `R8_UNORM`, `R8G8_UNORM` | copied from a staging buffer of its own in the frame's command buffer |
+| Metal | `R8Unorm`, `RG8Unorm`, private | a blit from a shared buffer at the start of the frame's command buffer, after the frames in flight that read it |
+| Direct3D 11 | `R8_UNORM`, `R8G8_UNORM` | `UpdateSubresource` |
+| WebGPU | `r8unorm`, `rg8unorm` | `writeTexture` (`gpu_plane`) |
+| WebGL2 | `R8`, `RG8` | `texSubImage2D` (`gpu_plane`) |
+
+They are converted by the YUV shaders above. NV12's quads read Cb and Cr
+from the chroma texture's two channels, as an external image's are; I420's
+quads are of mode 3 (`MODE_TEX_PLANAR`, a vertex attribute: Vulkan's push
+constants have no room left) and read Cb from the chroma texture and Cr
+from a third. The external NV12 images bind their chroma as the third
+texture too, unread. The web's op buffer carries them as op 14 (the
+planes' textures, the matrix, the quads). 10-bit samples are narrowed to 8
+bits as they go into the texture (a pass over the samples, rounded, as the
+software video decoder narrows), so every executor samples 8-bit planes.
+A picture past the texture size limit is left out, as a bitmap that size
+would be; one whose textures couldn't be made (Direct3D 11) or that has no
+YUV shader to go through (Metal, should it fail to compile) is drawn
+converted on the CPU, as the software renderer draws it.
+
+The software renderer converts the picture to RGBA on the CPU once per
+version (`YuvImage::to_pixmap`, in 16.16 fixed point, each 2×2 block's
+chroma), and a GPU canvas that draws one is walked on the GPU instead of
+kept as a CPU-rasterized texture. The GPU samples chroma bilinearly between
+its texels (and, for an odd width or height, over the luma's extent), so
+the two differ by a little where chroma changes.
+
+### Checking YUV pictures
+
+The GPU corpus has a case per layout (`yuv-i420`, `yuv-nv12`, `yuv-i010`,
+`yuv-p010`): pictures of odd sizes (37×23, 30×19) whose planes' rows are
+padded with bytes that would show if a stride were taken wrong, in BT.709
+limited and BT.601 full range, drawn at their size, scaled up, a part
+mirrored, and one turned, tinted and faded, at scales 1 and 2, within a
+mean of 1.5 of 255 of the software renderer. `compare` draws them on Metal,
+Vulkan, GLES and Direct3D 11, the web's comparison page on WebGPU and
+WebGL2; `a_yuv_picture_uploads_only_the_planes_written` checks that a
+picture's planes go up once, then only the plane written, and that the
+frame shows it. `render::yuv`'s tests convert known colors in each matrix
+and range, at 8 and 10 bits, planar and interleaved, with padded strides.
+Not run yet on a GPU when this was written: CI's GPU jobs run them.
 
 ## Metal
 
