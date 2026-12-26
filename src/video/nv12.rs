@@ -15,11 +15,9 @@ use std::ffi::CStr;
 use std::sync::Arc;
 
 /// The color space a stream that doesn't say is taken to be in: BT.601 up
-/// to 576 lines, BT.709 above, limited range (as nearly every video is).
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "android")),
-    allow(dead_code)
-)]
+/// to 576 lines, BT.709 above, limited range (as nearly every video is):
+/// [`signaled_color`]'s for a stream that signals nothing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn default_color(height: u32) -> YuvColorSpace {
     if height > 576 {
         YuvColorSpace::Bt709Limited
@@ -49,7 +47,10 @@ pub(super) fn transfer_and_primaries(transfer: u8, primaries: u8) -> (YuvTransfe
 /// signals `signal`: its matrix (BT.709, BT.601 or BT.2020; else
 /// [`default_color`]'s) and range, its transfer and primaries
 /// ([`transfer_and_primaries`]).
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", target_os = "android")),
+    allow(dead_code)
+)]
 pub(super) fn signaled_color(signal: oxideav_core::ColorSignal, height: u32) -> YuvColor {
     use YuvColorSpace::*;
     let full = signal.range == oxideav_core::ColorRange::Full;
@@ -162,17 +163,22 @@ pub(super) fn from_planes(
     ))))
 }
 
-/// A `size` NV12 picture (its luma rows `ys` bytes apart in `y`, its
-/// interleaved chroma rows `uvs` apart in `uv`: a buffer lent until this
-/// returns) as an image of its planes, copied with their rows packed.
+/// A `size` NV12 or P010 picture (`format`: its luma rows `ys` bytes apart
+/// in `y`, its interleaved chroma rows `uvs` apart in `uv`, a buffer lent
+/// until this returns; P010's samples two bytes each, little-endian, their
+/// 10 bits at the top) as an image of its planes, copied with their rows
+/// packed.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(super) fn image(
+    format: YuvFormat,
     size: PhysicalSize,
     (y, ys): (&[u8], usize),
     (uv, uvs): (&[u8], usize),
     color: impl Into<YuvColor>,
 ) -> Option<Arc<ExternalImage>> {
-    let format = YuvFormat::Nv12;
+    if format.planar() {
+        return None;
+    }
     let lent = [(y, ys), (uv, uvs)];
     if !fits(format, size, &lent) {
         return None;
@@ -555,6 +561,7 @@ mod tests {
     fn nv12_becomes_a_yuv_picture() {
         // 2×2 of mid gray: Y 126, chroma neutral.
         let img = image(
+            YuvFormat::Nv12,
             PhysicalSize::new(2, 2),
             (&[126; 4], 2),
             (&[128, 128], 2),
@@ -591,7 +598,7 @@ mod tests {
         .concat();
         let uv: Vec<u8> = [[90, 240, 128, 128, 7, 7], [102, 240, 30, 200, 7, 7]].concat();
         for color in [YuvColorSpace::Bt601Limited, YuvColorSpace::Bt709Limited] {
-            let img = image(size, (&y, 5), (&uv, 6), color).unwrap();
+            let img = image(YuvFormat::Nv12, size, (&y, 5), (&uv, 6), color).unwrap();
             let yuv = img.yuv_image().unwrap();
             assert_eq!((yuv.stride(0), yuv.stride(1)), (3, 4), "packed");
             let before = crate::platform::external::to_rgba(
@@ -606,8 +613,56 @@ mod tests {
                 assert!(a.abs_diff(*b) <= 1, "{color:?}: {a} vs {b}");
             }
         }
-        assert!(image(size, (&y[..12], 5), (&uv, 6), YuvColorSpace::Bt601Limited).is_none());
-        assert!(image(size, (&y, 2), (&uv, 6), YuvColorSpace::Bt601Limited).is_none());
+        let color = YuvColorSpace::Bt601Limited;
+        let nv12 = |y: &[u8], ys| image(YuvFormat::Nv12, size, (y, ys), (&uv, 6), color);
+        assert!(nv12(&y[..12], 5).is_none());
+        assert!(nv12(&y, 2).is_none());
+    }
+
+    /// A lent P010 picture (Media Foundation's, its rows padded) is copied
+    /// with its rows packed, its samples as they are: a P010 picture that
+    /// converts as the CPU converts the buffer, at its 10 bits.
+    #[test]
+    fn padded_p010_is_copied_packed_at_ten_bits() {
+        let size = PhysicalSize::new(3, 2);
+        let le = |codes: &[u16]| -> Vec<u8> {
+            codes.iter().flat_map(|c| (c << 6).to_le_bytes()).collect()
+        };
+        // Rows of 3 samples (6 bytes) padded to 10; one chroma row of 2
+        // pairs (8 bytes) padded to 10. Codes a step apart.
+        let y = [
+            le(&[64, 65, 940]),
+            vec![0xAA; 4],
+            le(&[502, 503, 504]),
+            vec![0xAA; 4],
+        ]
+        .concat();
+        let uv = [le(&[512, 513, 300, 700]), vec![0xAA; 2]].concat();
+        let color = YuvColor {
+            space: YuvColorSpace::Bt2020Limited,
+            transfer: YuvTransfer::Pq,
+            primaries: YuvPrimaries::Bt2020,
+            peak: 600,
+        };
+        let img = image(YuvFormat::P010, size, (&y, 10), (&uv, 10), color).unwrap();
+        let yuv = img.yuv_image().unwrap();
+        assert_eq!(yuv.format(), YuvFormat::P010);
+        assert_eq!((yuv.stride(0), yuv.stride(1)), (6, 8), "packed");
+        assert_eq!(img.yuv_color(), color);
+        let (luma, chroma) = yuv.update(|p| (p[0].data.to_vec(), p[1].data.to_vec()));
+        assert_eq!(luma, [&y[..6], &y[10..16]].concat());
+        assert_eq!(chroma, &uv[..8]);
+        let cpu = crate::platform::external::to_rgba(
+            crate::render::ExternalFormat::P010,
+            size,
+            &[(&y, 10), (&uv, 10)],
+            color,
+        )
+        .unwrap();
+        assert_eq!(img.pixmap().unwrap().as_bytes(), cpu.as_bytes());
+        // A planar layout, or a luma plane a sample short, is no picture.
+        assert!(image(YuvFormat::I010, size, (&y, 10), (&uv, 10), color).is_none());
+        assert!(image(YuvFormat::P010, size, (&y[..14], 10), (&uv, 10), color).is_none());
     }
 
     /// Planes handed over whole are the picture's, not copies; ones too

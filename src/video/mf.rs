@@ -13,19 +13,29 @@
 //! temporal units in the low-overhead format (each led by a temporal
 //! delimiter, the `av1C` record's sequence header before the first and
 //! after a seek); VP9's frames (superframes) as they are. Pictures come
-//! out in presentation order with their times, as NV12.
+//! out in presentation order with their times, as NV12; a stream of more
+//! than 8 bits (its pixel format or its configuration record says so,
+//! [`records::bit_depth`]) as P010, where the decoder offers it (HEVC Main
+//! 10, AV1's and VP9's 10-bit profiles), so its 10 bits reach the renderer
+//! (else NV12, as it always was). A decoder that offers no NV12 gives P010
+//! for any stream.
 //!
 //! Where a hardware Direct3D 11 device with video support comes up and the
 //! decoder is Direct3D 11 aware, it gets the device through an
 //! `IMFDXGIDeviceManager` and decodes on the GPU (DXVA) into textures.
-//! Each picture is then, while the renderer imports NV12 textures (the
-//! Direct3D 11 renderer drew in the last half second), copied on the GPU
-//! into a shared NV12 texture of its own and handed over as a DXGI shared
-//! handle, sampled by the renderer through two plane views; otherwise it's
-//! read back once (a staging texture) and converted. Without that device
-//! (a WARP-only machine: CI's runners) the decoder runs in software into
-//! system memory NV12, converted, or uploaded into such a shared texture
-//! while the renderer imports them.
+//! Each picture is then, while the renderer imports the format's textures
+//! (the Direct3D 11 renderer drew in the last half second; P010 where its
+//! device samples it), copied on the GPU into a shared texture of its own
+//! (`DXGI_FORMAT_NV12` or `DXGI_FORMAT_P010`) and handed over as a DXGI
+//! shared handle, sampled by the renderer through two plane views;
+//! otherwise it's read back once (a staging texture) into a YUV picture
+//! (NV12 or P010) converted as it's drawn. Without that device (a
+//! WARP-only machine: CI's runners) the decoder runs in software into
+//! system memory, read into such a picture, or uploaded into such a shared
+//! texture while the renderer imports them. Each picture is in the color
+//! the decoder's output type says (`MF_MT_YUV_MATRIX`,
+//! `MF_MT_VIDEO_NOMINAL_RANGE`, `MF_MT_TRANSFER_FUNCTION`,
+//! `MF_MT_VIDEO_PRIMARIES`), what it leaves unsaid the container's.
 //!
 //! COM: the decoder is made on a short-lived thread of its own in the
 //! multithreaded apartment (the caller's thread may be the UI's
@@ -36,13 +46,12 @@
 use super::handover::REFUSED_RUN;
 use super::nal::{annex_b, parse_avcc, parse_hvcc};
 use super::player::{Coded, Decoded, FrameDecoder};
-use super::records::{av1_config_obus, av1_unit};
+use super::records::{self, av1_config_obus, av1_unit};
 use super::{VideoError, nv12};
 use crate::geometry::PhysicalSize;
 use crate::platform::external::YuvColor;
-use crate::render::external::YuvColorSpace;
-use crate::render::{ExternalFormat, ExternalImage};
-use oxideav_core::CodecParameters;
+use crate::render::{ExternalFormat, ExternalImage, YuvFormat};
+use oxideav_core::{CodecParameters, ColorRange, ColorSignal};
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
@@ -125,6 +134,7 @@ const MF_VIDEO_FORMAT_HEVC: Guid = fourcc(b"HEVC");
 const MF_VIDEO_FORMAT_AV1: Guid = fourcc(b"AV01");
 const MF_VIDEO_FORMAT_VP90: Guid = fourcc(b"VP90");
 const MF_VIDEO_FORMAT_NV12: Guid = fourcc(b"NV12");
+const MF_VIDEO_FORMAT_P010: Guid = fourcc(b"P010");
 const MFT_CATEGORY_VIDEO_DECODER: Guid = Guid(
     0xD6C0_2D4B,
     0x6833,
@@ -211,24 +221,30 @@ const MF_E_TRANSFORM_NEED_MORE_INPUT: Hresult = 0xC00D_6D72_u32 as i32;
 const MF_E_TRANSFORM_STREAM_CHANGE: Hresult = 0xC00D_6D61_u32 as i32;
 const MF_E_NOTACCEPTING: Hresult = 0xC00D_36B5_u32 as i32;
 const MF_E_NO_MORE_TYPES: Hresult = 0xC00D_36B9_u32 as i32;
-/// `MFVideoTransferMatrix_BT709`.
+/// `MFVideoTransferMatrix_BT709`, `_BT601`, `_SMPTE240M`.
 const MATRIX_BT709: u32 = 1;
+const MATRIX_BT601: u32 = 2;
+const MATRIX_SMPTE240M: u32 = 3;
 /// `MFVideoTransferMatrix_BT2020_10` and `_12`.
 const MATRIX_BT2020: [u32; 2] = [4, 5];
 /// `MFVideoTransFunc_2084` (PQ) and `MFVideoTransFunc_HLG`.
 const TRANSFER_PQ: u32 = 15;
 const TRANSFER_HLG: u32 = 16;
-/// `MFVideoPrimaries_BT709` and `MFVideoPrimaries_BT2020`.
+/// `MFVideoPrimaries_BT709` and `MFVideoPrimaries_BT2020`; those between
+/// (`_BT470_2_SysM` to `_SMPTE_C`) are SD television's.
 const PRIMARIES_BT709: u32 = 2;
+const PRIMARIES_SD: std::ops::RangeInclusive<u32> = 3..=8;
 const PRIMARIES_BT2020: u32 = 9;
-/// `MFNominalRange_0_255`.
+/// `MFNominalRange_0_255` and `MFNominalRange_16_235`.
 const RANGE_FULL: u32 = 1;
+const RANGE_LIMITED: u32 = 2;
 
 const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
 const D3D_DRIVER_TYPE_WARP: u32 = 5;
 const D3D11_SDK_VERSION: u32 = 7;
 const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x800;
 const DXGI_FORMAT_NV12: u32 = 103;
+const DXGI_FORMAT_P010: u32 = 104;
 const D3D11_USAGE_DEFAULT: u32 = 0;
 const D3D11_USAGE_STAGING: u32 = 3;
 const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
@@ -426,19 +442,32 @@ struct Texture2dDesc {
 }
 
 impl Texture2dDesc {
-    fn nv12(w: u32, h: u32, usage: u32, bind: u32, cpu: u32, misc: u32) -> Self {
+    /// A `size` texture in the DXGI `format` (NV12 or P010) the renderer
+    /// opens by its shared handle and samples.
+    fn shared(format: u32, size: PhysicalSize) -> Self {
         Self {
-            width: w,
-            height: h,
+            usage: D3D11_USAGE_DEFAULT,
+            bind: D3D11_BIND_SHADER_RESOURCE,
+            cpu: 0,
+            misc: D3D11_RESOURCE_MISC_SHARED,
+            ..Self::staging(format, size)
+        }
+    }
+
+    /// A `size` texture in the DXGI `format` the CPU reads back.
+    fn staging(format: u32, size: PhysicalSize) -> Self {
+        Self {
+            width: size.width,
+            height: size.height,
             mip_levels: 1,
             array_size: 1,
-            format: DXGI_FORMAT_NV12,
+            format,
             sample_count: 1,
             sample_quality: 0,
-            usage,
-            bind,
-            cpu,
-            misc,
+            usage: D3D11_USAGE_STAGING,
+            bind: 0,
+            cpu: D3D11_CPU_ACCESS_READ,
+            misc: 0,
         }
     }
 }
@@ -622,12 +651,12 @@ impl D3d {
         unsafe { com!(self.ctx.ptr(), CTX_FLUSH, () -> ()) };
     }
 
-    /// `tex` (a shared texture) as an image of its legacy shared handle,
-    /// the texture held until the image goes.
+    /// `tex` (a shared texture in `format`) as an image of its legacy
+    /// shared handle, in `color`, the texture held until the image goes.
     unsafe fn shared_image(
         &self,
         tex: Com,
-        size: PhysicalSize,
+        (format, size): (ExternalFormat, PhysicalSize),
         color: YuvColor,
     ) -> Option<Arc<ExternalImage>> {
         unsafe {
@@ -639,9 +668,7 @@ impl D3d {
                 return None;
             }
             self.flush();
-            let image =
-                ExternalImage::dxgi_shared_handle(handle, false, size, ExternalFormat::Nv12)
-                    .ok()?;
+            let image = ExternalImage::dxgi_shared_handle(handle, false, size, format).ok()?;
             let held = tex.into_raw() as usize;
             Some(Arc::new(
                 image
@@ -663,6 +690,72 @@ enum Codec {
     Vp9,
 }
 
+/// The output subtypes taken, in the order they're preferred: for a
+/// stream of more than 8 bits (`deep`) P010, so its 10 bits are kept, then
+/// NV12; for one of 8, NV12 (as it always was), then P010 (a decoder that
+/// offers nothing else, a stream deeper than its record said).
+fn preferred_outputs(deep: bool) -> [Guid; 2] {
+    if deep {
+        [MF_VIDEO_FORMAT_P010, MF_VIDEO_FORMAT_NV12]
+    } else {
+        [MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_P010]
+    }
+}
+
+/// Which of the output subtypes the decoder `offered` (in its order) to
+/// take: the first of [`preferred_outputs`] it offers.
+fn pick_output(offered: &[Guid], deep: bool) -> Option<usize> {
+    preferred_outputs(deep)
+        .iter()
+        .find_map(|want| offered.iter().position(|o| o == want))
+}
+
+/// What the output type says of its pictures' color, each as Media
+/// Foundation's enumerations have it (0: not said).
+#[derive(Clone, Copy, Default, Debug)]
+struct TypeColor {
+    matrix: u32,
+    range: u32,
+    transfer: u32,
+    primaries: u32,
+}
+
+/// The color of a `height`-line picture whose output type says `ty`, what
+/// it leaves unsaid as the container signals it (`signal`), and what
+/// neither says as a stream that says nothing is taken
+/// ([`nv12::signaled_color`]: BT.601 up to 576 lines, else BT.709; limited
+/// range; SDR).
+fn picture_color(ty: TypeColor, signal: ColorSignal, height: u32) -> YuvColor {
+    // Media Foundation's values as H.273 code points.
+    let matrix = match ty.matrix {
+        0 => signal.matrix.code_point(),
+        MATRIX_BT709 => 1,
+        MATRIX_BT601 | MATRIX_SMPTE240M => 6,
+        m if MATRIX_BT2020.contains(&m) => 9,
+        _ => 2,
+    };
+    let full = match ty.range {
+        RANGE_FULL => true,
+        RANGE_LIMITED => false,
+        _ => signal.range == ColorRange::Full,
+    };
+    let transfer = match ty.transfer {
+        0 => signal.transfer.code_point(),
+        TRANSFER_PQ => 16,
+        TRANSFER_HLG => 18,
+        _ => 2,
+    };
+    let primaries = match ty.primaries {
+        0 => signal.primaries.code_point(),
+        PRIMARIES_BT709 => 1,
+        PRIMARIES_BT2020 => 9,
+        p if PRIMARIES_SD.contains(&p) => 6,
+        _ => 2,
+    };
+    let merged = ColorSignal::from_code_points(primaries, transfer, matrix, full);
+    nv12::signaled_color(merged, height)
+}
+
 pub(super) struct MfDecoder {
     mft: Com,
     codec: Codec,
@@ -676,14 +769,21 @@ pub(super) struct MfDecoder {
     provides_samples: bool,
     sample_size: u32,
     sample_alignment: u32,
-    /// The output's rows (padded to the decoder's alignment), its stride.
+    /// The output's rows (padded to the decoder's alignment), its stride
+    /// (bytes from a row to the next).
     rows: u32,
     stride: u32,
     /// The picture's visible part.
     visible: PhysicalSize,
     container: PhysicalSize,
+    /// The stream has more than 8 bits: P010 is asked for first.
+    deep: bool,
+    /// The output: NV12, or P010.
+    format: ExternalFormat,
     /// The output's matrix and range, transfer and primaries.
     color: YuvColor,
+    /// What the container says of the color.
+    signal: ColorSignal,
     /// The device decoding (DXVA), whose textures the frames are.
     d3d: Option<D3d>,
     _manager: Option<Com>,
@@ -771,7 +871,10 @@ impl MfDecoder {
             stride: container.width,
             visible: container,
             container,
-            color: nv12::default_color(container.height).into(),
+            deep: records::bit_depth(params) > 8,
+            format: ExternalFormat::Nv12,
+            color: nv12::signaled_color(params.color_signal, container.height),
+            signal: params.color_signal,
             d3d: None,
             _manager: None,
             upload: None,
@@ -865,9 +968,12 @@ impl MfDecoder {
         check(hr, "ProcessMessage")
     }
 
-    /// Pick NV12 among the output types offered and read its layout.
+    /// Pick the output type ([`pick_output`]: P010 first for a stream of
+    /// more than 8 bits, else NV12) among those offered and read its
+    /// layout.
     unsafe fn choose_output(&mut self) -> Result<(), VideoError> {
         unsafe {
+            let mut offered: Vec<(Guid, Com)> = Vec::new();
             for i in 0.. {
                 let mut ty: P = std::ptr::null_mut();
                 let hr = com!(self.mft.ptr(), MFT_GET_OUTPUT_AVAILABLE_TYPE,
@@ -878,27 +984,53 @@ impl MfDecoder {
                 let ty = Com(ty);
                 let mut sub = Guid(0, 0, 0, [0; 8]);
                 com!(ty.ptr(), ATTR_GET_GUID, (*const Guid, *mut Guid) -> Hresult, &MF_MT_SUBTYPE, &mut sub);
-                if sub != MF_VIDEO_FORMAT_NV12 {
-                    continue;
-                }
-                let hr = com!(self.mft.ptr(), MFT_SET_OUTPUT_TYPE, (u32, P, u32) -> Hresult, 0, ty.ptr(), 0);
-                check(hr, "SetOutputType")?;
-                self.read_layout(&ty);
-                let mut info = OutputStreamInfo::default();
-                let hr = com!(self.mft.ptr(), MFT_GET_OUTPUT_STREAM_INFO,
-                    (u32, *mut OutputStreamInfo) -> Hresult, 0, &mut info);
-                check(hr, "GetOutputStreamInfo")?;
-                self.provides_samples = info.flags
-                    & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
-                    != 0;
-                self.sample_size = info.size;
-                self.sample_alignment = info.alignment;
-                return Ok(());
+                offered.push((sub, ty));
             }
+            let subs: Vec<Guid> = offered.iter().map(|(s, _)| *s).collect();
+            let Some(at) = pick_output(&subs, self.deep) else {
+                return Err(VideoError::Unsupported(
+                    "the Media Foundation decoder gives neither NV12 nor P010".into(),
+                ));
+            };
+            let (sub, ty) = &offered[at];
+            let hr =
+                com!(self.mft.ptr(), MFT_SET_OUTPUT_TYPE, (u32, P, u32) -> Hresult, 0, ty.ptr(), 0);
+            check(hr, "SetOutputType")?;
+            self.format = if *sub == MF_VIDEO_FORMAT_P010 {
+                ExternalFormat::P010
+            } else {
+                ExternalFormat::Nv12
+            };
+            self.read_layout(ty);
+            let mut info = OutputStreamInfo::default();
+            let hr = com!(self.mft.ptr(), MFT_GET_OUTPUT_STREAM_INFO,
+                (u32, *mut OutputStreamInfo) -> Hresult, 0, &mut info);
+            check(hr, "GetOutputStreamInfo")?;
+            self.provides_samples = info.flags
+                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)
+                != 0;
+            self.sample_size = info.size;
+            self.sample_alignment = info.alignment;
+            Ok(())
         }
-        Err(VideoError::Unsupported(
-            "the Media Foundation decoder gives no NV12".into(),
-        ))
+    }
+
+    /// The output's layout as a YUV picture's (NV12's, or P010's).
+    fn yuv_format(&self) -> YuvFormat {
+        if self.format == ExternalFormat::P010 {
+            YuvFormat::P010
+        } else {
+            YuvFormat::Nv12
+        }
+    }
+
+    /// The output's texture format (DXGI's NV12, or P010).
+    fn dxgi_format(&self) -> u32 {
+        if self.format == ExternalFormat::P010 {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        }
     }
 
     /// The output type's size, stride, visible area and color space.
@@ -910,7 +1042,8 @@ impl MfDecoder {
             {
                 let (w, h) = ((size >> 32) as u32, size as u32);
                 if w > 0 && h > 0 {
-                    self.stride = w;
+                    // A P010 sample is two bytes.
+                    self.stride = w * self.yuv_format().bytes_per_sample() as u32;
                     self.rows = h;
                     // The container's size, where it's inside the decoder's
                     // (padded to whole macroblocks).
@@ -947,43 +1080,17 @@ impl MfDecoder {
             {
                 self.visible = PhysicalSize::new(area.cx as u32, area.cy as u32);
             }
-            let (mut matrix, mut range) = (0u32, 0u32);
-            let (mut transfer, mut primaries) = (0u32, 0u32);
-            com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_YUV_MATRIX, &mut matrix);
-            com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_VIDEO_NOMINAL_RANGE, &mut range);
-            com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_TRANSFER_FUNCTION, &mut transfer);
-            com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, &MF_MT_VIDEO_PRIMARIES, &mut primaries);
-            let bt709 = match matrix {
-                0 => self.visible.height > 576,
-                m => m == MATRIX_BT709,
+            let mut said = TypeColor::default();
+            let get = |key: &Guid, v: &mut u32| {
+                if com!(ty.ptr(), ATTR_GET_UINT32, (*const Guid, *mut u32) -> Hresult, key, v) < 0 {
+                    *v = 0;
+                }
             };
-            let space = match (MATRIX_BT2020.contains(&matrix), bt709, range == RANGE_FULL) {
-                (true, _, false) => YuvColorSpace::Bt2020Limited,
-                (true, _, true) => YuvColorSpace::Bt2020Full,
-                (false, true, false) => YuvColorSpace::Bt709Limited,
-                (false, true, true) => YuvColorSpace::Bt709Full,
-                (false, false, false) => YuvColorSpace::Bt601Limited,
-                (false, false, true) => YuvColorSpace::Bt601Full,
-            };
-            // As H.273 code points: PQ 16, HLG 18; BT.709 1, BT.2020 9
-            // (unknown: 2, unspecified).
-            let transfer = match transfer {
-                TRANSFER_PQ => 16,
-                TRANSFER_HLG => 18,
-                _ => 2,
-            };
-            let primaries = match primaries {
-                PRIMARIES_BT709 => 1,
-                PRIMARIES_BT2020 => 9,
-                _ => 2,
-            };
-            let (transfer, primaries) = nv12::transfer_and_primaries(transfer, primaries);
-            self.color = YuvColor {
-                space,
-                transfer,
-                primaries,
-                peak: 0,
-            };
+            get(&MF_MT_YUV_MATRIX, &mut said.matrix);
+            get(&MF_MT_VIDEO_NOMINAL_RANGE, &mut said.range);
+            get(&MF_MT_TRANSFER_FUNCTION, &mut said.transfer);
+            get(&MF_MT_VIDEO_PRIMARIES, &mut said.primaries);
+            self.color = picture_color(said, self.signal, self.visible.height);
         }
     }
 
@@ -1073,14 +1180,14 @@ impl MfDecoder {
         }
     }
 
-    /// The visible size, even (NV12's chroma is in 2×2 blocks).
+    /// The visible size, even (NV12's and P010's chroma is in 2×2 blocks).
     fn even_size(&self) -> PhysicalSize {
         PhysicalSize::new(self.visible.width & !1, self.visible.height & !1)
     }
 
     /// A picture in a texture of the decoder's (DXVA): copied on the GPU
-    /// into a shared texture while the renderer imports NV12, else read
-    /// back.
+    /// into a shared texture while the renderer imports the output's
+    /// format, else read back.
     unsafe fn texture_frame(&mut self, dxgi: &Com) -> Option<Arc<ExternalImage>> {
         unsafe {
             let d3d = self.d3d.as_ref()?;
@@ -1104,32 +1211,18 @@ impl MfDecoder {
                 bottom: size.height,
                 back: 1,
             };
-            let native = crate::platform::external::imported_natively(ExternalFormat::Nv12);
+            let native = crate::platform::external::imported_natively(self.format);
             let desc = if native {
-                Texture2dDesc::nv12(
-                    size.width,
-                    size.height,
-                    D3D11_USAGE_DEFAULT,
-                    D3D11_BIND_SHADER_RESOURCE,
-                    0,
-                    D3D11_RESOURCE_MISC_SHARED,
-                )
+                Texture2dDesc::shared(self.dxgi_format(), size)
             } else {
-                Texture2dDesc::nv12(
-                    size.width,
-                    size.height,
-                    D3D11_USAGE_STAGING,
-                    0,
-                    D3D11_CPU_ACCESS_READ,
-                    0,
-                )
+                Texture2dDesc::staging(self.dxgi_format(), size)
             };
             let copy = d3d.texture(&desc, None)?;
             com!(d3d.ctx.ptr(), CTX_COPY_SUBRESOURCE_REGION,
                 (P, u32, u32, u32, u32, P, u32, *const D3dBox) -> (),
                 copy.ptr(), 0, 0, 0, 0, tex.ptr(), sub, &region);
             if native {
-                return d3d.shared_image(copy, size, self.color);
+                return d3d.shared_image(copy, (self.format, size), self.color);
             }
             let mut mapped = Mapped {
                 data: std::ptr::null_mut(),
@@ -1143,10 +1236,12 @@ impl MfDecoder {
             {
                 return None;
             }
+            // The chroma's rows follow the luma's, at the same pitch.
             let pitch = mapped.row_pitch as usize;
             let rows = size.height as usize;
             let bytes = std::slice::from_raw_parts(mapped.data as *const u8, pitch * rows * 3 / 2);
             let image = nv12::image(
+                self.yuv_format(),
                 size,
                 (&bytes[..pitch * rows], pitch),
                 (&bytes[pitch * rows..], pitch),
@@ -1158,7 +1253,8 @@ impl MfDecoder {
     }
 
     /// A picture in memory: uploaded into a shared texture while the
-    /// renderer imports NV12, else converted.
+    /// renderer imports the output's format, else read into a YUV
+    /// picture.
     unsafe fn memory_frame(&mut self, sample: &Com) -> Option<Arc<ExternalImage>> {
         unsafe {
             let mut buffer: P = std::ptr::null_mut();
@@ -1199,12 +1295,12 @@ impl MfDecoder {
             let bytes = std::slice::from_raw_parts(data, pitch * rows * 3 / 2);
             let size = self.even_size();
             let (y, uv) = (&bytes[..pitch * rows], &bytes[pitch * rows..]);
-            let image = if crate::platform::external::imported_natively(ExternalFormat::Nv12) {
+            let image = if crate::platform::external::imported_natively(self.format) {
                 self.upload(size, y, uv, pitch)
             } else {
                 None
             }
-            .or_else(|| nv12::image(size, (y, pitch), (uv, pitch), self.color));
+            .or_else(|| nv12::image(self.yuv_format(), size, (y, pitch), (uv, pitch), self.color));
             match &two_d {
                 Some(b) => {
                     com!(b.ptr(), BUFFER2D_UNLOCK, () -> Hresult);
@@ -1217,7 +1313,8 @@ impl MfDecoder {
         }
     }
 
-    /// A software-decoded picture uploaded into a shared NV12 texture.
+    /// A software-decoded picture uploaded into a shared texture of the
+    /// output's format (NV12's or P010's planes, rows `pitch` bytes apart).
     unsafe fn upload(
         &mut self,
         size: PhysicalSize,
@@ -1225,7 +1322,7 @@ impl MfDecoder {
         uv: &[u8],
         pitch: usize,
     ) -> Option<Arc<ExternalImage>> {
-        let color = self.color;
+        let (color, format, dxgi) = (self.color, self.format, self.dxgi_format());
         let d3d = self
             .upload
             .get_or_insert_with(|| unsafe { D3d::new(false) })
@@ -1235,14 +1332,7 @@ impl MfDecoder {
         let mut packed = Vec::with_capacity(pitch * h * 3 / 2);
         packed.extend_from_slice(y.get(..pitch * h)?);
         packed.extend_from_slice(uv.get(..pitch * (h / 2))?);
-        let desc = Texture2dDesc::nv12(
-            size.width,
-            size.height,
-            D3D11_USAGE_DEFAULT,
-            D3D11_BIND_SHADER_RESOURCE,
-            0,
-            D3D11_RESOURCE_MISC_SHARED,
-        );
+        let desc = Texture2dDesc::shared(dxgi, size);
         let data = SubresourceData {
             data: packed.as_ptr().cast(),
             pitch: pitch as u32,
@@ -1250,7 +1340,7 @@ impl MfDecoder {
         };
         unsafe {
             let tex = d3d.texture(&desc, Some(&data))?;
-            d3d.shared_image(tex, size, color)
+            d3d.shared_image(tex, (format, size), color)
         }
     }
 }
@@ -1450,6 +1540,103 @@ mod tests {
         // MFVideoFormat_AV1, MFVideoFormat_VP90.
         assert_eq!(MF_VIDEO_FORMAT_AV1.0, 0x3130_5641);
         assert_eq!(MF_VIDEO_FORMAT_VP90.0, 0x3039_5056);
+        // MFVideoFormat_P010, DXGI_FORMAT_P010.
+        assert_eq!(MF_VIDEO_FORMAT_P010.0, 0x3031_3050);
+        assert_eq!(DXGI_FORMAT_P010, 104);
         assert_eq!(hns(Duration::from_millis(100)), 1_000_000);
+    }
+
+    /// A stream of more than 8 bits takes P010 where the decoder offers
+    /// it, else NV12; one of 8 takes NV12 as it always did, else P010 (a
+    /// decoder that offers only that); a decoder offering neither (I420,
+    /// YUY2 only) gives nothing taken.
+    #[test]
+    fn the_output_follows_the_streams_depth() {
+        let (nv12, p010) = (MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_P010);
+        let (iyuv, yuy2) = (fourcc(b"IYUV"), fourcc(b"YUY2"));
+        // The HEVC decoder's list for a Main 10 stream, and an 8-bit one's.
+        let main10 = [p010, nv12, yuy2];
+        let main = [nv12, iyuv, yuy2];
+        assert_eq!(pick_output(&main10, true), Some(0));
+        assert_eq!(pick_output(&main10, false), Some(1));
+        assert_eq!(pick_output(&main, true), Some(0), "NV12 where no P010");
+        assert_eq!(pick_output(&main, false), Some(0));
+        assert_eq!(pick_output(&[yuy2, p010], false), Some(1));
+        assert_eq!(pick_output(&[iyuv, yuy2], true), None);
+        assert_eq!(pick_output(&[], false), None);
+    }
+
+    /// A picture's color is what the output type says, and what it leaves
+    /// unsaid the container's; what neither says, as a stream that says
+    /// nothing (by its height, limited range, SDR).
+    #[test]
+    fn the_output_type_says_the_color_and_the_container_the_rest() {
+        use crate::render::external::{YuvColorSpace::*, YuvPrimaries, YuvTransfer};
+        let hdr10 = ColorSignal::from_code_points(9, 16, 9, false);
+        let none = ColorSignal::default();
+        let said = TypeColor {
+            matrix: 4,
+            range: RANGE_LIMITED,
+            transfer: TRANSFER_PQ,
+            primaries: PRIMARIES_BT2020,
+        };
+        let c = picture_color(said, none, 2160);
+        assert_eq!(
+            (c.space, c.transfer, c.primaries),
+            (Bt2020Limited, YuvTransfer::Pq, YuvPrimaries::Bt2020)
+        );
+        // An output type that says nothing: the container's HDR10.
+        let c = picture_color(TypeColor::default(), hdr10, 2160);
+        assert_eq!(
+            (c.space, c.transfer, c.primaries),
+            (Bt2020Limited, YuvTransfer::Pq, YuvPrimaries::Bt2020)
+        );
+        // HLG said by the decoder over a container's BT.709.
+        let hlg = TypeColor {
+            transfer: TRANSFER_HLG,
+            ..TypeColor::default()
+        };
+        let c = picture_color(hlg, ColorSignal::from_code_points(1, 1, 1, true), 1080);
+        assert_eq!(
+            (c.space, c.transfer, c.primaries),
+            (Bt709Full, YuvTransfer::Hlg, YuvPrimaries::Bt709)
+        );
+        // Nothing said anywhere: by the height, SDR, as before.
+        for (h, space) in [(480, Bt601Limited), (1080, Bt709Limited)] {
+            assert_eq!(picture_color(TypeColor::default(), none, h), space.into());
+        }
+        // BT.601 and full range said; SD primaries as BT.709's.
+        let sd = TypeColor {
+            matrix: MATRIX_BT601,
+            range: RANGE_FULL,
+            transfer: 5,
+            primaries: 5,
+        };
+        assert_eq!(picture_color(sd, hdr10, 1080), Bt601Full.into());
+    }
+
+    /// The textures a picture is copied into: shared ones the renderer
+    /// samples, staging ones the CPU reads, in the output's format.
+    #[test]
+    fn copies_are_shared_or_staging_textures_of_the_output() {
+        let size = PhysicalSize::new(64, 36);
+        let shared = Texture2dDesc::shared(DXGI_FORMAT_P010, size);
+        assert_eq!((shared.width, shared.height, shared.format), (64, 36, 104));
+        assert_eq!(
+            (shared.usage, shared.bind, shared.cpu, shared.misc),
+            (
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_SHADER_RESOURCE,
+                0,
+                D3D11_RESOURCE_MISC_SHARED
+            )
+        );
+        let staging = Texture2dDesc::staging(DXGI_FORMAT_NV12, size);
+        assert_eq!(staging.format, DXGI_FORMAT_NV12);
+        assert_eq!(
+            (staging.usage, staging.bind, staging.cpu, staging.misc),
+            (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0)
+        );
+        assert_eq!((staging.mip_levels, staging.array_size), (1, 1));
     }
 }
