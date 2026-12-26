@@ -47,9 +47,19 @@ pub enum ReviewRequest {
 /// Ask the app store to prompt the user for a rating, and say what was
 /// asked. Call it at a calm moment the player earned (a level won, a goal
 /// reached), not from a button: the stores' guidelines ask for that, and
-/// both may show nothing (see the [module](self) table). For a button
-/// ("Rate us"), open the store page with
-/// [`open_url`](crate::platform::open_url) instead.
+/// both may show nothing (StoreKit shows its card at most three times in
+/// 365 days, Google Play keeps a quota of its own). For a button ("Rate
+/// us"), open the store page with [`open_url`](crate::platform::open_url)
+/// instead.
+///
+/// - iOS, macOS: StoreKit's `SKStoreReviewController` ([`Requested`](ReviewRequest::Requested)).
+/// - Android: Google Play's In-App Review when the APK has
+///   `com.google.android.play:review` ([`Requested`](ReviewRequest::Requested)),
+///   else the app's Play Store page ([`StorePage`](ReviewRequest::StorePage)).
+/// - Windows: the Microsoft Store's review page for a packaged app
+///   ([`StorePage`](ReviewRequest::StorePage)).
+/// - Linux, the web, an unpackaged Windows app:
+///   [`Unavailable`](ReviewRequest::Unavailable).
 ///
 /// Call it from the UI thread; it returns at once, before the prompt shows.
 ///

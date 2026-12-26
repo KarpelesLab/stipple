@@ -3703,7 +3703,8 @@ impl<S: 'static> App<S> {
 
     /// Run what's queued on the app's [`AppHandle`] (updates, due timers,
     /// message boxes asked for), the [store](crate::platform::store)'s
-    /// transactions waiting for [`on_transaction`](Self::on_transaction) and
+    /// transactions waiting for [`on_transaction`](Self::on_transaction), the
+    /// game service's player for [`on_game_player`](Self::on_game_player) and
     /// the URLs waiting for [`on_open_url`](Self::on_open_url), as
     /// the event loop does when woken. Returns whether anything ran. For
     /// tests, which have no loop.

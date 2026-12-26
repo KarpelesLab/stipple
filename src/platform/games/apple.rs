@@ -3,13 +3,13 @@
 //! GameKit is loaded on first use (`dlopen`), so apps that never ask don't
 //! link it. [`authenticate`] sets `GKLocalPlayer.localPlayer`'s
 //! `authenticateHandler` to a block built by hand (global, so GameKit's copy
-//! of it is the block itself), once. GameKit calls it on the main thread:
-//! with a view controller when the player must sign in (kept, retained, and
+//! of it is the block itself), once. Its answers are handled on the main
+//! queue: a view controller when the player must sign in (kept, retained, and
 //! presented over the app as soon as there's something to present it from:
 //! the app window's top view controller on iOS, `GKDialogController` over the
-//! key window on macOS), and with the outcome (signed in, or an `NSError`)
-//! after that and each time the player changes, as when they sign out in
-//! Settings and come back. Each outcome is [`report`]ed.
+//! key window on macOS), then the outcome (signed in, or an `NSError`), and
+//! again each time the player changes, as when they sign out in Settings
+//! and come back. Each outcome is [`report`]ed.
 //!
 //! Achievements go through `GKAchievement reportAchievements:`, scores
 //! through `GKLeaderboard submitScore:context:player:leaderboardIDs:` (iOS
@@ -201,11 +201,31 @@ fn start() {
     });
 }
 
-/// GameKit's answer, on the main thread.
+/// GameKit's answer. Handled on the main queue, in order (GameKit calls
+/// from the main thread today; nothing here relies on it): the objects are
+/// retained for the trip.
 unsafe extern "C" fn authenticated(_block: *mut AuthBlock, sheet: Id, error: Id) {
-    with_pool(|| unsafe {
+    unsafe {
+        for obj in [sheet, error] {
+            if !obj.is_null() {
+                msg!(obj, "retain", () -> Id);
+            }
+        }
+    }
+    let (sheet, error) = (sheet as usize, error as usize);
+    after(0, move || {
+        with_pool(|| unsafe { answered(sheet as Id, error as Id) });
+        if error != 0 {
+            unsafe { msg!(error as Id, "release", () -> ()) };
+        }
+    });
+}
+
+/// On the main queue: keep and present the sign-in sheet (`sheet`,
+/// retained: kept until presented), or report the outcome.
+unsafe fn answered(sheet: Id, error: Id) {
+    unsafe {
         if !sheet.is_null() {
-            msg!(sheet, "retain", () -> Id);
             let old = state(|s| std::mem::replace(&mut s.sheet, sheet as usize));
             if old != 0 {
                 msg!(old as Id, "release", () -> ());
@@ -223,7 +243,7 @@ unsafe extern "C" fn authenticated(_block: *mut AuthBlock, sheet: Id, error: Id)
                 false,
             ));
         }
-    });
+    }
 }
 
 /// The signed-in local player's identity.
