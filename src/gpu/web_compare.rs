@@ -3,6 +3,10 @@
 //! renderer and by the page's WebGPU or WebGL2 into its canvas, for the page
 //! to diff. Not a public API.
 
+// Hidden from the docs (public only for the harness examples): its notes
+// link the private items they describe.
+#![allow(rustdoc::private_intra_doc_links)]
+
 use super::corpus::{self, Case};
 use super::renderer::{Api, GpuError, GpuRenderer};
 use crate::geometry::ScaleFactor;

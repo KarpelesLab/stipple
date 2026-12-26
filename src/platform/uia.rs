@@ -45,6 +45,9 @@
 //! `System.Windows.Automation` client (see `docs/accessibility.md`).
 
 #![allow(unsafe_code, non_snake_case, non_upper_case_globals)]
+// Hidden from the docs (public only for the harness examples): its notes
+// link the private items they describe.
+#![allow(rustdoc::private_intra_doc_links)]
 
 use crate::platform::access::{A11yCell, A11yNode, A11yRole, A11yTable};
 use crate::platform::uia_logic::{self as logic, Patterns};

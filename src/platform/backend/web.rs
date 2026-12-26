@@ -80,6 +80,10 @@
 //! deadline; `stipple_wake` then delivers [`Event::Wake`]. The frame clock's
 //! display source is `requestAnimationFrame`.
 
+// Hidden from the docs (public only for what `web_app!` expands to): its
+// notes link the private items they describe.
+#![allow(rustdoc::private_intra_doc_links)]
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::Arc;

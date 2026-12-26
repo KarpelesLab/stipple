@@ -23,6 +23,9 @@
 //! `touchdemo`'s self-test drives the keyboard methods and synthetic touches
 //! through [`simulate`].
 #![allow(unsafe_code)]
+// Hidden from the docs (public only for the harness examples): its notes
+// link the private items they describe.
+#![allow(rustdoc::private_intra_doc_links)]
 
 use std::cell::RefCell;
 use std::ffi::{CString, c_void};
