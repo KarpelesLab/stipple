@@ -169,6 +169,132 @@ class AndroidTests(unittest.TestCase):
         self.assertIn('android:hasCode="true"', xml)
         self.assertNotIn("org.stipple.android.Alarm", xml)
 
+    def test_play_review_and_games(self):
+        refs = {"label": "@string/app_name", "theme": "@style/AppTheme"}
+        m = manifest()
+        self.assertIsNone(m.android_play_review)
+        self.assertIsNone(m.android_play_games)
+        self.assertIsNone(m.android_play_games_app_id)
+        self.assertEqual(android.maven_artifacts(m), [])
+        plain = android.manifest_xml(m, "my_app", refs)
+        self.assertNotIn("APP_ID", plain)
+        self.assertIn('android:hasCode="false"', plain)
+
+        m = manifest(android={"play-review": True})
+        self.assertEqual(m.android_play_review, "2.0.2")
+        self.assertEqual(
+            android.maven_artifacts(m), [("com.google.android.play", "review", "2.0.2")]
+        )
+        # The library's classes need hasCode.
+        self.assertIn('android:hasCode="true"', android.manifest_xml(m, "my_app", refs))
+        self.assertEqual(manifest(android={"play-review": "2.0.1"}).android_play_review, "2.0.1")
+        for bad in (2, "latest", ["2.0.2"]):
+            with self.assertRaises(ManifestError):
+                manifest(android={"play-review": bad})
+
+        # Play Games needs its project id, as a string resource the
+        # manifest's APP_ID meta-data names.
+        with self.assertRaises(ManifestError):
+            manifest(android={"play-games": True})
+        m = manifest(android={"play-games": True, "play-games-app-id": "123456789012"})
+        self.assertEqual(m.android_play_games, "22.1.0")
+        self.assertEqual(m.android_play_games_app_id, "123456789012")
+        xml = android.manifest_xml(m, "my_app", refs)
+        self.assertIn(
+            '<meta-data android:name="com.google.android.gms.games.APP_ID"'
+            ' android:value="@string/stipple_play_games_app_id"/>',
+            xml,
+        )
+        root = ET.fromstring(xml)
+        self.assertIsNotNone(root.find("application/meta-data"))
+        # TOML may give the id as a number.
+        m = manifest(android={"play-games": "21.0.0", "play-games-app-id": 123456789012})
+        self.assertEqual(m.android_play_games_app_id, "123456789012")
+        self.assertEqual(
+            android.maven_artifacts(m),
+            [("com.google.android.gms", "play-services-games-v2", "21.0.0")],
+        )
+        for bad in ("12ab", True, "123"):
+            with self.assertRaises(ManifestError):
+                manifest(android={"play-games-app-id": bad})
+        # The id alone (the library packaged by the app): just the meta-data.
+        m = manifest(android={"play-games-app-id": "98765"})
+        self.assertEqual(android.maven_artifacts(m), [])
+        self.assertIn("stipple_play_games_app_id", android.manifest_xml(m, "my_app", refs))
+
+        # With either, the Play Billing Library joins their closure.
+        m = manifest(android={"billing": True, "play-review": True})
+        self.assertEqual(
+            android.maven_artifacts(m),
+            [("com.google.android.play", "review", "2.0.2"),
+             ("com.android.billingclient", "billing", "8.3.0")],
+        )
+        self.assertEqual(android.maven_artifacts(manifest(android={"billing": True})), [])
+
+    def test_play_games_app_id_resource(self):
+        m = manifest(android={"play-games": True, "play-games-app-id": "123456789012"})
+
+        class Sdk:
+            api = 35
+
+        with tempfile.TemporaryDirectory() as d:
+            res = Path(d) / "res"
+            refs = android.write_resources(m, res, Sdk(), helper=None)
+            text = (res / "values" / "play_games.xml").read_text(encoding="utf-8")
+            self.assertIn(
+                '<string name="stipple_play_games_app_id" translatable="false">'
+                "123456789012</string>",
+                text,
+            )
+            ET.fromstring(text)
+            self.assertEqual(refs["label"], "@string/app_name")
+        with tempfile.TemporaryDirectory() as d:
+            android.write_resources(manifest(), Path(d) / "res", Sdk(), helper=None)
+            self.assertFalse((Path(d) / "res" / "values" / "play_games.xml").exists())
+
+    def test_resolve_all(self):
+        # A fake repository: what each POM depends on.
+        poms = {
+            ("g", "review", "2.0"): ([("g", "common", "1.0", ""), ("g", "tasks", "18.0", "")], "aar"),
+            ("g", "games", "22.0"): ([("g", "common", "1.2", ""), ("g", "base", "18.5", "")], "aar"),
+            ("g", "common", "1.0"): ([("g", "tasks", "17.0", "")], "aar"),
+            ("g", "common", "1.2"): ([("g", "tasks", "18.2", "")], "aar"),
+            ("g", "tasks", "18.0"): ([], "aar"),
+            ("g", "tasks", "18.2"): ([], "aar"),
+            ("g", "tasks", "17.0"): ([], "aar"),
+            ("g", "base", "18.5"): ([("org.jetbrains.kotlin", "kotlin-stdlib", "1.9.0", ""),
+                                     ("org.jetbrains.kotlin", "kotlin-stdlib-jdk8", "1.7.0", "")],
+                                    "aar"),
+            ("org.jetbrains.kotlin", "kotlin-stdlib", "1.9.0"): ([], "jar"),
+            ("org.jetbrains.kotlin", "kotlin-stdlib-jdk8", "1.7.0"): ([], "jar"),
+        }
+        asked = []
+
+        def pom_deps(g, a, v):
+            asked.append((g, a, v))
+            return poms[(g, a, v)]
+
+        def version_key(v):
+            return [int(p) for p in v.split(".")]
+
+        closure = android.resolve_all(
+            [("g", "review", "2.0"), ("g", "games", "22.0")], pom_deps, version_key
+        )
+        # The highest version asked for wins, across both roots.
+        self.assertEqual(closure[("g", "common")], ("1.2", "aar"))
+        self.assertEqual(closure[("g", "tasks")], ("18.2", "aar"))
+        self.assertEqual(closure[("g", "review")], ("2.0", "aar"))
+        self.assertEqual(closure[("org.jetbrains.kotlin", "kotlin-stdlib")], ("1.9.0", "jar"))
+        # kotlin-stdlib 1.8+ has -jdk8's classes.
+        self.assertNotIn(("org.jetbrains.kotlin", "kotlin-stdlib-jdk8"), closure)
+        # A version already chosen isn't read again.
+        self.assertEqual(asked.count(("g", "tasks", "18.2")), 1)
+        self.assertEqual(
+            android.library_file_name("com.google.android.play", "review", "2.0.2", "aar"),
+            "com.google.android.play.review-2.0.2.aar",
+        )
+        self.assertEqual(android.fetch_libraries([], "unused"), [])
+
     def test_url_schemes_and_app_links(self):
         refs = {"label": "@string/app_name", "theme": "@style/AppTheme"}
         plain = android.manifest_xml(manifest(), "my_app", refs)
@@ -554,6 +680,41 @@ class IosTests(unittest.TestCase):
         ent = ios.entitlements(m, profile)
         self.assertEqual(ent["com.apple.developer.associated-domains"], domains)
         plistlib.dumps(ent)
+
+    def test_game_center(self):
+        key = "com.apple.developer.game-center"
+        self.assertFalse(manifest().ios_game_center)
+        self.assertEqual(ios.app_entitlements(manifest()), {})
+        m = manifest(
+            ios={"game-center": True}, **{"associated-domains": ["example.com"]}
+        )
+        self.assertTrue(m.ios_game_center)
+        self.assertEqual(
+            ios.app_entitlements(m),
+            {key: True, "com.apple.developer.associated-domains": ["applinks:example.com"]},
+        )
+        profile = {
+            "TeamIdentifier": ["ABCDE12345"],
+            "Entitlements": {"application-identifier": "ABCDE12345.*", key: True},
+        }
+        ent = ios.entitlements(m, profile)
+        self.assertIs(ent[key], True)
+        plistlib.dumps(ent)
+        # The simulator reads it from the executable, not the signature
+        # (a restricted entitlement there stops the app from launching).
+        self.assertIs(ios.simulator_entitlements(m, env={})[key], True)
+        self.assertNotIn(
+            key,
+            ios.signature_entitlements(
+                m.ios_bundle_id, None, None, [], ios.app_entitlements(m), True
+            ),
+        )
+        self.assertIn(
+            key,
+            ios.signature_entitlements(
+                m.ios_bundle_id, None, None, [], ios.app_entitlements(m), False
+            ),
+        )
 
     def test_short_version(self):
         self.assertEqual(ios._short_version("1.2.3-beta.1"), "1.2.3")

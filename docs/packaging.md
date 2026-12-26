@@ -105,6 +105,7 @@ usage = { camera = "To scan QR codes.", photo-library = "To read a code from a p
 # privacy-api = { UserDefaults = ["CA92.1"] }   # added to Stipple's own
 # info = { UIStatusBarHidden = true }           # any other Info.plist keys
 # app-groups = ["group.com.example.qrmaster"]   # shared containers (see App extensions)
+# game-center = true               # com.apple.developer.game-center, for platform::game_services
 
 [package.metadata.stipple.android]
 permissions = ["CAMERA", "POST_NOTIFICATIONS"]
@@ -117,6 +118,9 @@ permissions = ["CAMERA", "POST_NOTIFICATIONS"]
 # network = true                   # ACCESS_NETWORK_STATE, for platform::network and App::on_network
 # media-playback = true            # platform::MediaSession's foreground service, playing on in the background
 # billing = true                   # the Play Billing Library for platform::store (or a version: "8.3.0")
+# play-review = true               # Google Play's In-App Review for platform::request_review (or "2.0.2")
+# play-games = true                # Play Games Services v2 for platform::game_services (or "22.1.0")
+# play-games-app-id = "123456789012"   # its project id: the APP_ID meta-data (needed with play-games)
 # splash-background = "#16181d"    # Android 12's splash screen
 # icon-foreground = "icons/fg.svg" # the adaptive icon's layer (default: icon)
 # icon-monochrome = "icons/mono.svg"   # Android 13's themed icons
@@ -260,6 +264,10 @@ the team; `get-task-allow` for development) are signed in, with
 `ios.entitlements` on top for push, iCloud, associated domains and the
 like. Without an identity the bundle is signed ad hoc: fine for the
 simulator, refused by devices and the store, unless Xcode signs it (below).
+`game-center = true` adds `com.apple.developer.game-center`, which Game
+Center ([game-services.md](game-services.md)) needs: App IDs have the
+capability on by default, and the tool warns when the profile doesn't
+grant it.
 
 ### Signing through Xcode (cloud-managed certificates)
 
@@ -441,7 +449,9 @@ for `url-schemes` and `associated-domains` the `Link` activity and its intent
 filters (the same dex again); see
 [android.md](platforms/android.md#packaging)), adds the Play Billing Library
 with `billing` (its dex files and manifest entries, from
-`tools/android/billing.py`; see [purchases.md](purchases.md)), compiles and
+`tools/android/billing.py`; see [purchases.md](purchases.md)), fetches
+Google Play's In-App Review with `play-review` and Play Games Services with
+`play-games` (below), compiles and
 adds the app's own Java and dex files and merges its manifest fragment
 ([below](#the-apps-own-java-classes-and-components)), compiles the resources with
 `aapt2`, and links them twice:
@@ -584,6 +594,35 @@ packages that example with androidx.startup's AAR and its dependencies
 (androidx.tracing's AAR, androidx.annotation's jar), fetched and checked
 against their SHA-256, and an initializer of the app's that the library's
 provider runs at process start.
+
+#### Google Play's In-App Review and Play Games Services
+
+`platform::request_review` and `platform::game_services` drive two of
+Google's libraries over JNI, which Stipple can't ship: `play-review = true`
+adds In-App Review (`com.google.android.play:review`, 2.0.2), `play-games =
+true` Play Games Services v2 (`com.google.android.gms:play-services-games-v2`,
+22.1.0), or the version given. The tool resolves each one's dependencies
+from Google's Maven repository and Maven Central (compile and runtime
+scopes, the highest version asked for winning, as Gradle does; cached in
+`~/.cache/stipple/maven`, so the next build is offline) and packages the
+AARs and jars as [libraries](#android-libraries-aars-and-jars): their
+resources compiled (Play Core's dialog activity and Play Games' activities
+name themes of their own), their manifests merged (Google Play services'
+version meta-data, Play Games' init provider and `<queries>`), their classes
+dexed. That needs a JDK's `javac` for the `R` classes. With either of
+them, `billing` joins the same closure instead of `tools/android/billing.py`'s
+dex files, so the dependencies they share come once.
+
+Play Games also needs the game's project id (the Play Console, *Play Games
+Services → Configuration*): `play-games-app-id = "123456789012"` writes it
+as the `com.google.android.gms.games.APP_ID` meta-data, through a string
+resource (`@string/stipple_play_games_app_id`: the SDK reads the value as a
+string, which a bare number in the manifest isn't). An app with its own
+`android.manifest` adds that `<meta-data>` itself; the resource is there.
+The Play Console's Play Games credential names the package and the SHA-1 of
+the key that signs what users get (Play App Signing's, and the upload key's
+for testing); a mismatch fails sign-in with `DEVELOPER_ERROR`. See
+[game-services.md](game-services.md).
 
 **Signing.** Play signs what users download with a key it keeps (Play App
 Signing); you sign uploads with an upload key:

@@ -80,6 +80,27 @@ LANG = re.compile(r"^[a-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?$")
 # newest 8.x (9.x needs resources an aapt2 build without Gradle doesn't merge).
 BILLING_VERSION = "8.3.0"
 
+# The versions `android.play-review = true` (Google Play's In-App Review, for
+# platform::request_review) and `android.play-games = true` (Play Games
+# Services v2, for platform::game_services) package.
+PLAY_REVIEW_VERSION = "2.0.2"
+PLAY_GAMES_VERSION = "22.1.0"
+
+# A Play Games Services project id (the Play Console's "Project ID" under
+# Play Games Services, Configuration): digits.
+PLAY_GAMES_APP_ID = re.compile(r"^[0-9]{5,20}$")
+
+
+def library_version(value, default, key):
+    """A library option: true (the default version), a version, or off."""
+    if value is True:
+        return default
+    if value is False or value is None:
+        return None
+    if not isinstance(value, str) or not re.match(r"^[0-9][0-9A-Za-z.+-]*$", value):
+        raise ManifestError(f"{key}: true or a version (\"{default}\")")
+    return value
+
 
 def parse_color(value, key):
     """`#rrggbb` or `#rrggbbaa` as (r, g, b, a)."""
@@ -246,6 +267,9 @@ class Manifest:
         self.ios_usage = usage_keys(d.pop("usage", {}), "ios.usage")
         self.ios_encryption = bool(d.pop("uses-encryption", False))
         self.ios_multiple_scenes = bool(d.pop("multiple-scenes", False))
+        # Game Center (platform::game_services): the
+        # com.apple.developer.game-center entitlement.
+        self.ios_game_center = bool(d.pop("game-center", False))
         self.ios_entitlements = self._path(d.pop("entitlements", None), "ios.entitlements")
         self.ios_info = dict(d.pop("info", {}))
         self.ios_privacy = {}
@@ -303,6 +327,34 @@ class Manifest:
         if billing and not isinstance(billing, str):
             raise ManifestError("android.billing: true or a version (\"8.3.0\")")
         self.android_billing = billing or None
+        # Google Play's In-App Review and Play Games Services v2, fetched
+        # from Google's Maven repository with their dependencies and packaged
+        # as libraries (android_libs.py, android.fetch_libraries): true (the
+        # default version) or a version.
+        self.android_play_review = library_version(
+            d.pop("play-review", False), PLAY_REVIEW_VERSION, "android.play-review"
+        )
+        self.android_play_games = library_version(
+            d.pop("play-games", False), PLAY_GAMES_VERSION, "android.play-games"
+        )
+        # The game's Play Games Services project id, as the manifest's
+        # com.google.android.gms.games.APP_ID (through a string resource:
+        # the SDK reads a string). Also for a Play Games library the app
+        # packages itself (android.libraries, Gradle).
+        app_id = d.pop("play-games-app-id", None)
+        if app_id is not None:
+            if isinstance(app_id, bool) or not PLAY_GAMES_APP_ID.match(str(app_id)):
+                raise ManifestError(
+                    "android.play-games-app-id: the project id from the Play Console's "
+                    "Play Games Services configuration (digits)"
+                )
+            app_id = str(app_id)
+        if self.android_play_games and app_id is None:
+            raise ManifestError(
+                "android.play-games needs android.play-games-app-id: the project id from the "
+                "Play Console's Play Games Services configuration"
+            )
+        self.android_play_games_app_id = app_id
         self.android_theme = d.pop(
             "theme", "@android:style/Theme.DeviceDefault.Light.NoActionBar"
         )

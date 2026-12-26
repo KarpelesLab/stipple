@@ -237,6 +237,13 @@ def write_resources(m, res, sdk, helper):
                 f'  <string name="app_name">{_string(name)}</string>\n',
             )
     values(None, "themes.xml", f'  <style name="AppTheme" parent={quoteattr(m.android_theme)}/>\n')
+    if m.android_play_games_app_id:
+        values(
+            None,
+            "play_games.xml",
+            '  <string name="stipple_play_games_app_id" translatable="false">'
+            f"{m.android_play_games_app_id}</string>\n",
+        )
     if m.android_splash:
         if sdk.api < 31:
             warn("android.splash-background needs a platform of API 31 or later; left out")
@@ -328,11 +335,11 @@ def screen_orientation(orientations):
 
 
 def has_code(m):
-    """Whether the package carries dex files: Stipple's own, the Play
-    Billing Library's, or the app's."""
+    """Whether the package carries dex files: Stipple's own, Google Play's
+    libraries, or the app's."""
     return bool(
         needs_dex(m) or m.android_billing or m.android_java or m.android_dex
-        or m.android_libraries
+        or m.android_libraries or m.android_play_review or m.android_play_games
     )
 
 
@@ -409,6 +416,14 @@ def manifest_xml(m, lib_name, refs):
         lines.append(
             '    <service android:name="org.stipple.android.MediaPlayback"'
             ' android:exported="false" android:foregroundServiceType="mediaPlayback"/>'
+        )
+    if m.android_play_games_app_id:
+        # Play Games Services' project (platform::game_services), as a
+        # string resource: the SDK reads the meta-data as a string, which a
+        # literal number wouldn't be.
+        lines.append(
+            '    <meta-data android:name="com.google.android.gms.games.APP_ID"'
+            ' android:value="@string/stipple_play_games_app_id"/>'
         )
     if m.android_drag_files:
         # Files dragged out of the app: read-only, granted per URI.
@@ -601,14 +616,20 @@ def package(m, args, target, target_dir, work, helper):
     else:
         manifest.write_text(manifest_xml(m, lib_name, refs), encoding="utf-8")
     # The Play Billing Library's entries, the app's fragment, then its
-    # libraries' manifests (android_libs.py), the app's winning.
-    billing_dexes = billing(m, manifest, work / "billing") if m.android_billing else []
+    # libraries' manifests (android_libs.py), the app's winning. Google
+    # Play's In-App Review and Play Games are fetched as libraries, with
+    # the Play Billing Library then, so that their shared dependencies come
+    # once.
+    fetched = fetch_libraries(maven_artifacts(m), work / "maven")
+    billing_dexes = (
+        billing(m, manifest, work / "billing") if m.android_billing and not fetched else []
+    )
     if m.android_manifest_fragment:
         android_code.merge_fragment_file(
             manifest, m.android_manifest_fragment, m.android_package,
             has_code(m) or bool(m.android_manifest),
         )
-    java_libs = android_libs.unpack(m.android_libraries, work / "libraries")
+    java_libs = android_libs.unpack(list(m.android_libraries) + fetched, work / "libraries")
     android_libs.merge_manifests(manifest, java_libs, m.android_package)
 
     # The resources: Stipple's (generated), the libraries' and the app's own
@@ -749,6 +770,107 @@ def billing(m, manifest, out):
     shutil.copy(out / "AndroidManifest.xml", manifest)
     files = sorted(out.glob("classes*.dex"), key=lambda p: int(p.stem[7:] or 1))
     log(f"Play Billing Library {m.android_billing}: {len(files)} dex file(s)")
+    return files
+
+
+def maven_artifacts(m):
+    """The (group, artifact, version) cargo-stipple fetches as libraries:
+    Google Play's In-App Review and Play Games Services v2, and the Play
+    Billing Library with either of them (one dependency closure)."""
+    out = []
+    if m.android_play_review:
+        out.append(("com.google.android.play", "review", m.android_play_review))
+    if m.android_play_games:
+        out.append(("com.google.android.gms", "play-services-games-v2", m.android_play_games))
+    if out and m.android_billing:
+        out.append(("com.android.billingclient", "billing", m.android_billing))
+    return out
+
+
+def resolve_all(roots, pom_deps, version_key):
+    """The dependency closure of every artifact in `roots` (group,
+    artifact, version), together: (group, artifact) -> (version,
+    packaging), the highest version asked for winning, as Gradle resolves.
+    `pom_deps(group, artifact, version)` gives a POM's dependencies (group,
+    artifact, version, type) and packaging."""
+    chosen = {}
+    todo = list(reversed(roots))
+    while todo:
+        g, a, v = todo.pop()
+        key = (g, a)
+        if key in chosen and version_key(chosen[key][0]) >= version_key(v):
+            continue
+        deps, packaging = pom_deps(g, a, v)
+        chosen[key] = (v, packaging)
+        for dg, da, dv, _ in deps:
+            todo.append((dg, da, dv))
+    # kotlin-stdlib 1.8 took in the classes of kotlin-stdlib-jdk7 and -jdk8;
+    # an older -jdk7/-jdk8 next to it would define them twice.
+    stdlib = chosen.get(("org.jetbrains.kotlin", "kotlin-stdlib"))
+    if stdlib and version_key(stdlib[0]) >= version_key("1.8"):
+        for extra in ("kotlin-stdlib-jdk7", "kotlin-stdlib-jdk8"):
+            chosen.pop(("org.jetbrains.kotlin", extra), None)
+    return chosen
+
+
+def library_file_name(group, artifact, version, ext):
+    """A fetched library's file name, unique across groups (android_libs
+    names a library by its file's stem)."""
+    return f"{group}.{artifact}-{version}.{ext}"
+
+
+def _maven():
+    """tools/android/billing.py as a module: its Maven repository client
+    (fetch, cache, POM reading), shared with the Play Billing packaging."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent.parent / "android" / "billing.py"
+    spec = importlib.util.spec_from_file_location("stipple_maven", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fetch_libraries(artifacts, out, cache=None):
+    """`artifacts` and their dependencies from Google's Maven repository
+    and Maven Central (cached in ~/.cache/stipple/maven, so the next build
+    is offline), written to `out`: the .aar and .jar files, for
+    android_libs like the app's own libraries (their resources compiled,
+    their manifests merged)."""
+    if not artifacts:
+        return []
+    mvn = _maven()
+    cache = cache or os.path.expanduser("~/.cache/stipple/maven")
+    closure = resolve_all(
+        artifacts, lambda g, a, v: mvn.pom_deps(cache, g, a, v), mvn.version_key
+    )
+    out = Path(out)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    files, have = [], set()
+    for (g, a), (v, packaging) in sorted(closure.items()):
+        ext = "aar" if packaging == "aar" else "jar"
+        data = mvn.fetch(cache, mvn.coords_path(g, a, v, ext))
+        if data is None and ext == "jar":
+            ext, data = "aar", mvn.fetch(cache, mvn.coords_path(g, a, v, "aar"))
+        if data is None:
+            log(f"skipped {g}:{a}:{v} (no artifact)")
+            continue
+        path = out / library_file_name(g, a, v, ext)
+        path.write_bytes(data)
+        files.append(path)
+        have.add((g, a))
+    for g, a, v in artifacts:
+        if (g, a) not in have:
+            raise PackageError(
+                f"couldn't fetch {g}:{a}:{v} from Google's Maven repository "
+                "(offline, with nothing cached in ~/.cache/stipple/maven?)"
+            )
+    log(
+        "fetched " + ", ".join(f"{a} {v}" for _, a, v in artifacts)
+        + f": {len(files)} librar{'y' if len(files) == 1 else 'ies'} with their dependencies"
+    )
     return files
 
 

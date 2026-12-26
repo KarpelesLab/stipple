@@ -131,6 +131,18 @@ def link_entitlements(m):
     }
 
 
+def game_center_entitlements(m):
+    """com.apple.developer.game-center for the manifest's game-center
+    (platform::game_services)."""
+    return {"com.apple.developer.game-center": True} if m.ios_game_center else {}
+
+
+def app_entitlements(m):
+    """The entitlements the manifest's options add to the app's own:
+    associated domains, Game Center."""
+    return {**link_entitlements(m), **game_center_entitlements(m)}
+
+
 def toolchain_keys(simulator):
     """The DT* keys Xcode writes, which App Store Connect checks (the SDK and
     Xcode the app was built with); empty without Xcode."""
@@ -284,7 +296,7 @@ def entitlements(m, profile):
     id made this app's), the manifest's associated domains and app groups,
     then the manifest's file on top."""
     return bundle_entitlements(m.ios_bundle_id, profile, m.ios_entitlements, m.ios_app_groups,
-                               link_entitlements(m))
+                               app_entitlements(m))
 
 
 def bundle_entitlements(bundle_id, profile, file, groups, extra=None):
@@ -311,6 +323,12 @@ def bundle_entitlements(bundle_id, profile, file, groups, extra=None):
         warn(
             "associated-domains: the provisioning profile doesn't grant Associated Domains "
             "(turn it on for the app id); a device won't install the app"
+        )
+    if extra and profile and extra.get("com.apple.developer.game-center") \
+            and "com.apple.developer.game-center" not in ent:
+        warn(
+            "game-center: the provisioning profile doesn't grant Game Center "
+            "(turn it on for the app id and make the profile again)"
         )
     ent.update(extra or {})
     ent.update(ios_extensions.group_entitlements(groups))
@@ -340,7 +358,7 @@ def simulator_entitlements(m, env=os.environ):
     """What a simulator build of the app is entitled to
     (simulator_bundle_entitlements)."""
     return simulator_bundle_entitlements(m.ios_bundle_id, m.ios_entitlements, m.ios_app_groups,
-                                         link_entitlements(m), env)
+                                         app_entitlements(m), env)
 
 
 def simulator_bundle_entitlements(bundle_id, file, groups, extra=None, env=os.environ):
@@ -397,7 +415,7 @@ def sign(m, app, work, simulator):
     return sign_bundle(
         app, m.ios_bundle_id, m.ios_entitlements, m.ios_app_groups,
         "STIPPLE_IOS_PROVISIONING_PROFILE", work / "entitlements.plist", simulator, "the app",
-        extra=link_entitlements(m),
+        extra=app_entitlements(m),
     )
 
 
