@@ -982,8 +982,9 @@ and a seek flushes them.
   more than 8 bits (its pixel format, else its `hvcC`, `av1C` or `vpcC`
   says so) P010 (`MFVideoFormat_P010`) where the decoder offers it (the
   HEVC decoder does for Main 10), else NV12 as before (and P010 for any
-  stream from a decoder that offers no NV12). Each picture is handed over by what the renderer is doing at the
-  time: while Direct3D 11 imports the output's format (it drew in the last
+  stream from a decoder that offers no NV12). Each picture is handed over
+  by what the renderer is doing at the time: while Direct3D 11 imports the
+  output's format (it drew in the last
   half second; P010 only where its device samples P010 textures,
   `CheckFormatSupport`), a shared texture of it (`DXGI_FORMAT_NV12` or
   `DXGI_FORMAT_P010`, `D3D11_RESOURCE_MISC_SHARED`, its legacy handle an
