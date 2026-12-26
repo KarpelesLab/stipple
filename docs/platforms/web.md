@@ -528,7 +528,8 @@ kept base64). See `src/platform/backend/web.rs`. With the `gpu` feature, from
 `gpu.js`: `gpu_init(want)` (set up WebGPU and/or WebGL2; "pending" until it
 has), `gpu_texture(id, ptr, w, h)`, `gpu_texture_sub` and `gpu_free(id)`
 (image textures), `gpu_plane(id, ptr, w, h, channels)` (a YUV picture's
-plane, `R8` or `RG8`),
+plane, `R8` or `RG8`) and `gpu_plane16` (a 10-bit one's, half floats:
+`R16F` or `RG16F`),
 `gpu_frame(ptr, words)` (draw the op buffer: shown, lost, pending or failed)
 and `gpu_release()` (the app draws on the CPU again); see `src/gpu/web.rs`.
 

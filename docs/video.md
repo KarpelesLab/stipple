@@ -820,11 +820,14 @@ cargo add stipple --features video,h264,hevc,av1,vp9
   in 8- or 10-bit 4:2:0 (planar or NV12) whose matrix is BT.601, BT.709 or
   BT.2020 is handed over as its planes: the decoder's buffers are moved
   into a `YuvImage` (`ExternalImage::yuv_image` on the frame) with the
-  stream's matrix and range, nothing copied or converted on the player's
-  thread. The GPU renderers upload the planes (packed on the way where the
-  decoder pads its rows; 10-bit samples narrowed to 8) and convert them in
-  their YUV shaders; the software renderer converts each frame once (the
-  same matrix, in 16.16 fixed point). Any other frame
+  stream's matrix and range, transfer and primaries, nothing copied or
+  converted on the player's thread. The GPU renderers upload the planes
+  (packed on the way where the decoder pads its rows; 10-bit samples as
+  half floats holding their codes, at full precision) and convert them in
+  their YUV shaders, a PQ or HLG stream tone mapped ([HDR](#hdr)); the
+  software renderer converts each frame once (the same matrix, in 16.16
+  fixed point at the samples' depth, and the same tone mapping through
+  tables). Any other frame
   (4:2:2, 4:4:4, 12 bits, gray, FCC's or SMPTE 240M's matrix, G, B, R) is
   converted to RGBA on the player's thread (fixed point, a row at a time:
   the plane layouts above directly, anything else through oxideav's pixel
@@ -853,9 +856,20 @@ Not yet:
 - **VA-API's HEVC and AV1, run.** Their front ends are wired as H.264's
   is, and fall back to software where the driver refuses the stream, but
   they have been compile-checked only (CI's runners have no VA-API).
-- **HDR.** A 10-bit stream's samples are taken to 8 bits and converted
-  with its matrix (BT.2020 included), without tone mapping: PQ and HLG
-  pictures look flat.
+- **HDR, everywhere.** PQ and HLG are tone mapped ([HDR](#hdr)) where a
+  frame is a `YuvImage` or an NV12 image the renderers convert, but:
+  VideoToolbox hands a 10-bit stream over at 8 bits (`420v`; its 10-bit
+  `x420` surfaces aren't imported), so its HDR is tone mapped from 8-bit
+  samples; an `AHardwareBuffer` (`MediaCodec` while GLES or Vulkan import
+  YUV buffers) is converted by the driver as SDR, so an HDR stream's frames
+  are copied into a `YuvImage` instead; a software decoder's 4:2:2, 4:4:4
+  and 12-bit frames are converted to RGBA on the player's thread without
+  it. The peak is taken as 1000 cd/m², not read from the stream's
+  mastering metadata or content light level; Dolby Vision's and HDR10+'s
+  dynamic metadata aren't read. A GLES 2 context (no half-float textures)
+  draws 10-bit planes narrowed to 8 bits. The output is SDR: nothing is
+  shown on an HDR display as HDR. None of it has been seen on a real HDR
+  stream yet (the tests are made-up pictures).
 - **The output's latency, checked.** What the outputs say is subtracted
   as it is. Nobody has compared it with what is heard (ears, or a
   loopback), on any platform, and Core Audio's and WASAPI's have never
@@ -1009,17 +1023,49 @@ and a seek flushes them.
 ## The color space
 
 Video is limited range YUV. VideoToolbox's frames carry their matrix (a
-`CVPixelBuffer` attachment): BT.709 for HD, else BT.601, and the image says
+`CVPixelBuffer` attachment): BT.709 for HD, BT.2020 for UHD and HDR, else
+BT.601, and the image says
 so (`ExternalImage::color_space`), which every converter (Metal's shader,
 the CPU) uses. Software-decoded frames are converted by the matrix and
 range their bitstream signals (H.264's and HEVC's VUI, AV1's sequence
 header; else the container's `colr` or `Colour`): BT.601, BT.709, BT.2020,
 SMPTE 240M, FCC, or G, B, R as they are. Where nothing says, they are taken
 as BT.601 up to 576 lines and BT.709 above, as MPEG-2 streams nearly always
-are; so are VA-API's pictures. A frame handed over as a `YuvImage` carries
-its matrix and range (`YuvColorSpace`: BT.601, BT.709 or BT.2020, full or
-limited) to the renderer that converts it; SMPTE 240M, FCC and G, B, R,
-which `YuvColorSpace` doesn't have, are converted on the player's thread.
+are; VA-API's pictures take the container's (`colr`, `Colour`), else the
+same. A frame handed over as a `YuvImage` carries its matrix and range
+(`YuvColorSpace`: BT.601, BT.709 or BT.2020, full or limited) to the
+renderer that converts it; SMPTE 240M, FCC and G, B, R, which
+`YuvColorSpace` doesn't have, are converted on the player's thread.
+
+### HDR
+
+A frame also carries the stream's transfer (`YuvTransfer`: SDR, PQ or HLG,
+H.273's transfer characteristics 16 and 18) and primaries (`YuvPrimaries`:
+BT.709 or BT.2020), from the same signals: the software decoders' and
+VA-API's as above, VideoToolbox's `CVPixelBuffer` attachments, Media
+Foundation's `MF_MT_TRANSFER_FUNCTION` and `MF_MT_VIDEO_PRIMARIES`,
+`MediaCodec`'s output format (`color-transfer`, `color-standard`). An HDR
+stream that doesn't say its primaries is taken as BT.2020 (HDR always is);
+an SDR one as BT.709, as before. Every renderer (each GPU one's YUV
+shader, and the software renderer through tables) then takes the matrix's
+R′G′B′ through the same steps (`src/platform/external/yuv/hdr.rs`):
+
+1. Linear light, 1 being SDR white at BT.2408's HDR reference white (203
+   cd/m²): PQ through its EOTF; HLG through its inverse OETF and its OOTF
+   for a nominal 1000 cd/m² display (γ 1.2), which puts HLG's 75% at SDR
+   white.
+2. Tone mapping: BT.2390's EETF, in PQ space, on the brightest of R, G and
+   B (all three scaled by what it does to that one, so hue and saturation
+   hold), from a nominal 1000 cd/m² peak down to SDR white. Light below its
+   knee (about 88 cd/m²) is as it was; 203 cd/m² comes to 78% of white,
+   1000 cd/m² and anything brighter to white.
+3. BT.2020's primaries to BT.709's, in linear light (BT.2087's matrix).
+4. Gamut clipping, each channel to `0..=1`.
+5. The sRGB transfer, which the renderers' targets hold.
+
+An SDR stream in BT.2020's primaries takes steps 3 to 5 (linearized by the
+sRGB EOTF, so BT.709's colors come back as they were); an SDR stream in
+BT.709's takes none, drawn exactly as before.
 
 ## Checking it
 
@@ -1091,11 +1137,25 @@ lime and yellow (the sound's tests follow):
   stream's matrix and range, their planes the very buffers the decoder
   gave; 4:2:2, 4:4:4, 12 bits, gray, FCC's, SMPTE 240M's and the identity
   matrix, and chroma cropped short, are converted to RGBA as before; each
-  color space converts as the player's own matrix did, within 1 of 255.
-  `src/video/nv12.rs`'s: NV12 lent by a platform decoder is copied packed
-  into a `YuvImage` that converts within 1 of 255 of the CPU conversion it
-  replaced, and planes handed over whole are taken without a copy. Not
-  run yet when this was written (CI runs them with the rest of `video::`).
+  color space converts as the player's own matrix did, within 1 of 255. A
+  stream's transfer and primaries (PQ, HLG, BT.2020; an HDR one's unsaid
+  primaries BT.2020's) ride on its pictures, from the decoder's description
+  and the container's. `src/video/nv12.rs`'s: NV12 lent by a platform
+  decoder is copied packed into a `YuvImage` that converts within 1 of 255
+  of the CPU conversion it replaced, and planes handed over whole are taken
+  without a copy; a container's and an Android output format's color
+  signals give the matrix, range, transfer and primaries. With the `hevc`
+  feature, `gray-pq-hevc10.mp4` (HEVC Main 10, 64×48, three frames of PQ
+  grays at 100, 203 and 1000 cd/m², tagged BT.2020 and PQ in its VUI and
+  `colr`; the ffmpeg command is in `soft.rs`) decodes into I010 pictures
+  that say PQ and BT.2020 and draw tone mapped. The tone mapping
+  itself is tested in `src/platform/external/yuv/hdr.rs` (PQ's and HLG's
+  known values, the EETF, the tables against the steps computed, every
+  shader carrying the same constants) and `src/render/yuv.rs` (PQ and HLG
+  grays drawn by the software renderer), and the GPU renderers against the
+  software one in the GPU corpus (`yuv-p010-pq`, `yuv-i010-hlg`,
+  `yuv-nv12-pq`, `yuv-i010-wide`). Not run yet when this was written (CI
+  runs them with the rest of the tests).
 
 `src/video/sound_tests.rs` plays the `tones-*` clips: the same pictures
 with a mono audio track, 440 Hz for half a second then 880 Hz, so what is

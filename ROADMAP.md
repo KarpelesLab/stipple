@@ -1131,9 +1131,20 @@ abstraction is frozen at the end of Phase 2.
   copied, and the NV12 and P010 VA-API reads back, Media Foundation's
   without Direct3D 11 and `MediaCodec`'s planes (copied as NV12); written
   and compile-checked, its tests (the committed clips against the RGBA
-  conversion they replaced) not run yet. Not done: 10-bit planes as 16-bit
-  textures (they're narrowed to 8 bits as they go up), 4:2:2 and 4:4:4
-  (a software decoder's still converted to RGBA on the player's thread).*
+  conversion they replaced) not run yet. 10-bit planes go up as half-float
+  textures of their codes, converted at full precision (narrowed to 8 bits
+  on GLES 2 only), and the software renderer converts them at 10 bits. HDR:
+  a `YuvImage` (and an NV12 `ExternalImage`) says its `YuvTransfer` (PQ,
+  HLG) and `YuvPrimaries` (BT.2020), carried from the decoders' and
+  containers' color signals, and every renderer tone maps it the same way
+  (linear light, BT.2390's EETF on the brightest channel from a nominal
+  1000 cd/m² to SDR white at 203 cd/m², BT.2020 to BT.709, clipped, sRGB;
+  `src/platform/external/yuv/hdr.rs`, [`docs/video.md`](docs/video.md#hdr)),
+  in the GPU corpus (`yuv-p010-pq`, `yuv-i010-hlg`, `yuv-nv12-pq`,
+  `yuv-i010-wide`), not run yet. Not done: 4:2:2 and 4:4:4 (a software
+  decoder's still converted to RGBA on the player's thread, HDR ones
+  without tone mapping), VideoToolbox's 10-bit surfaces (an HDR stream
+  arrives at 8 bits), the streams' mastering metadata.*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and

@@ -90,7 +90,9 @@ RGBA `Pixmap` costs a pass over every pixel on the CPU and, at 1080p, an
 then Cb and Cr interleaved) or their 10-bit forms `I010` and `P010` (16-bit
 samples, the bits low and high), each plane with its stride, in a
 `YuvColorSpace`: BT.601, BT.709 or BT.2020, full or limited ("video")
-range.
+range. An HDR or wide-gamut picture says its `YuvTransfer` (PQ or HLG) and
+`YuvPrimaries` (BT.2020) too: it is tone mapped and mapped to BT.709 as
+it's drawn.
 
 ```rust
 use std::sync::Arc;
@@ -138,12 +140,23 @@ image(&state.frame).fit(ImageFit::Contain)
   textures (`R8`, and `RG8` for NV12's chroma), kept by the image's
   identity, and only a plane whose version moved goes up again, into the
   texture it has: 1.5 bytes a pixel, 3 MB a 1080p frame, converted to RGB
-  in the shader by the color space's matrix. 10-bit planes go up narrowed
-  to 8 bits (a pass over the samples, no matrix). See
+  in the shader by the color space's matrix. 10-bit planes go up as half
+  floats holding each sample's code (3 bytes a pixel), converted at full
+  precision (a GLES 2 context narrows them to 8 bits). See
   [gpu.md](gpu.md#yuv-pictures-in-memory).
+- **HDR.** `.transfer(YuvTransfer::Pq)` (or `Hlg`) and
+  `.primaries(YuvPrimaries::Bt2020)`, as the stream signals them (H.273's
+  transfer characteristics 16 and 18, colour primaries 9), tone map the
+  picture to the SDR range as it's drawn: BT.2390's EETF from a nominal
+  1000 cd/m² down to SDR white at 203 cd/m², BT.2020's primaries mapped to
+  BT.709's in linear light, the same on every renderer (the steps are in
+  [video.md](video.md#hdr)). An SDR picture in BT.2020's primaries is only
+  mapped to BT.709; one in BT.709's (the default) is drawn as its matrix
+  gives it.
 - **On the CPU** (the software renderer, `render_once`) the picture is
-  converted to RGBA once per version (fixed point, each 2×2 block's
-  chroma) and drawn as a bitmap; `to_pixmap()` gives that bitmap.
+  converted to RGBA once per version (fixed point at the samples' depth,
+  each 2×2 block's chroma; an HDR one's tone mapping through tables) and
+  drawn as a bitmap; `to_pixmap()` gives that bitmap.
 
 ## Size and fit
 
@@ -416,10 +429,9 @@ they're shown at, and their cache is bounded in bytes: see
 - On the GPU path (`App::render_with` with `stipple::gpu`), each bitmap is a
   texture cached by its `Arc`, so keeping the `Arc` also saves the upload. See
   [gpu.md](gpu.md).
-- A `YuvImage` is 4:2:0 only (not 4:2:2 or 4:4:4), and its 10-bit samples
-  are drawn at 8 bits. Only the color space's matrix and range are applied:
-  BT.2020's wider primaries and HDR transfer functions aren't mapped to the
-  display's.
+- A `YuvImage` is 4:2:0 only (not 4:2:2 or 4:4:4). An HDR picture is
+  tone mapped to SDR from a nominal 1000 cd/m² peak (its mastering
+  metadata isn't taken), and drawn as SDR on an HDR display too.
 - Animated GIF / APNG / WebP show their first frame.
 - A JPEG's EXIF orientation isn't applied (by `Pixmap::decode` nor by a
   remote image).

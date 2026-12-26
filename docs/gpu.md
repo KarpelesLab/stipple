@@ -581,7 +581,8 @@ Run so far:
 A `YuvImage` (`stipple::render`, [images.md](images.md#frames-an-app-decodes-itself))
 is a 4:2:0 picture an app decodes itself, in memory: I420 (three planes),
 NV12 (two: the luma, then Cb and Cr interleaved), or their 10-bit forms
-I010 and P010, each plane with its stride, in a `YuvColorSpace`. The app
+I010 and P010, each plane with its stride, in a `YuvColorSpace`, with a
+`YuvTransfer` (SDR, PQ or HLG) and `YuvPrimaries` (BT.709 or BT.2020). The app
 writes each frame into it in place; each write moves its version on, and
 each plane keeps the version it last changed at. `Scene::draw_yuv_image`
 and `draw_yuv_image_region` draw it, lowered to an `Op::Image` of
@@ -591,14 +592,14 @@ Each executor keeps a texture per plane, by the picture's identity, and
 uploads a plane only when its version moved, into the texture it has
 (with the picture locked, so the planes it reads are of one write):
 
-| Executor | Textures | Upload |
+| Executor | Textures (8-bit; 10-bit) | Upload |
 |---|---|---|
-| GLES | `LUMINANCE`, and `LUMINANCE_ALPHA` for NV12's chroma (GLES2 has neither red nor red-green textures; the shader reads that chroma's `.ra`, `u_la`) | `glTexSubImage2D`, rows packed |
-| Vulkan | `R8_UNORM`, `R8G8_UNORM` | copied from a staging buffer of its own in the frame's command buffer |
-| Metal | `R8Unorm`, `RG8Unorm`, private | a blit from a shared buffer at the start of the frame's command buffer, after the frames in flight that read it |
-| Direct3D 11 | `R8_UNORM`, `R8G8_UNORM` | `UpdateSubresource` |
-| WebGPU | `r8unorm`, `rg8unorm` | `writeTexture` (`gpu_plane`) |
-| WebGL2 | `R8`, `RG8` | `texSubImage2D` (`gpu_plane`) |
+| GLES | `LUMINANCE`, and `LUMINANCE_ALPHA` for NV12's chroma (GLES2 has neither red nor red-green textures; the shader reads that chroma's `.ra`, `u_la`); `R16F`, `RG16F` where the context is GLES 3 (else narrowed to 8 bits) | `glTexSubImage2D`, rows packed |
+| Vulkan | `R8_UNORM`, `R8G8_UNORM`; `R16_SFLOAT`, `R16G16_SFLOAT` | copied from a staging buffer of its own in the frame's command buffer |
+| Metal | `R8Unorm`, `RG8Unorm`; `R16Float`, `RG16Float`; private | a blit from a shared buffer at the start of the frame's command buffer, after the frames in flight that read it |
+| Direct3D 11 | `R8_UNORM`, `R8G8_UNORM`; `R16_FLOAT`, `R16G16_FLOAT` | `UpdateSubresource` |
+| WebGPU | `r8unorm`, `rg8unorm`; `r16float`, `rg16float` | `writeTexture` (`gpu_plane`, `gpu_plane16`) |
+| WebGL2 | `R8`, `RG8`; `R16F`, `RG16F` | `texSubImage2D` (`gpu_plane`, `gpu_plane16`) |
 
 They are converted by the YUV shaders above. NV12's quads read Cb and Cr
 from the chroma texture's two channels, as an external image's are; I420's
@@ -606,18 +607,48 @@ quads are of mode 3 (`MODE_TEX_PLANAR`, a vertex attribute: Vulkan's push
 constants have no room left) and read Cb from the chroma texture and Cr
 from a third. The external NV12 images bind their chroma as the third
 texture too, unread. The web's op buffer carries them as op 14 (the
-planes' textures, the matrix, the quads). 10-bit samples are narrowed to 8
-bits as they go into the texture (a pass over the samples, rounded, as the
-software video decoder narrows), so every executor samples 8-bit planes.
+planes' textures, the matrix, the HDR parameters, the quads).
+
+10-bit samples go into half-float textures as their codes (0 to 1023,
+which a half float holds exactly: a pass over the samples, I010's low bits
+and P010's high bits alike), and the matrix the shader gets has its
+weights over 1020 (a 10-bit code is four times the 8-bit value the matrix
+takes, BT.2100's levels being BT.709's times four), so the picture is
+converted at full precision. Half floats rather than 16-bit normalized
+textures because every API samples and filters them (Vulkan, Metal,
+Direct3D 11 from feature level 10, GLES 3, WebGPU and WebGL2 without an
+extension); only a GLES 2 context has none, and narrows 10-bit samples to 8
+bits as they go up, as every executor did before.
+
+A PQ or HLG picture, or one in BT.2020's primaries, then goes through the
+shader's `to_sdr` (`toSdr` in GLSL): linear light, BT.2390's EETF on the
+brightest channel from a nominal 1000 cd/m² down to SDR white (203 cd/m²),
+BT.2020's primaries to BT.709's, clipped, sRGB-encoded; the steps and
+their constants are `src/platform/external/yuv/hdr.rs`'s, which the
+software renderer follows through tables, and a test checks every shader
+source carries the same constants ([video.md](video.md#hdr) has the steps).
+Two floats say which: the transfer (0 SDR, 1 PQ, 2 HLG) and whether the
+primaries are BT.2020's, beside `nearest` in Metal's and Direct3D 11's
+uniforms, a `u_hdr` uniform on GLES, `p1.xy` of the web's slot, and on
+Vulkan, whose push constants are full, in the two places the matrix always
+holds a zero (red's weight of Cb, blue's of Cr). Both 0, an SDR BT.709
+picture, skips it: drawn exactly as before. External NV12 images (an
+`IOSurface`, a `dma-buf`, a DXGI texture) carry a transfer and primaries
+too (`ExternalImage::transfer`, `primaries`) and go through the same
+shader; an `AHardwareBuffer` sampled through the driver's conversion
+doesn't.
+
 A picture past the texture size limit is left out, as a bitmap that size
 would be; one whose textures couldn't be made (Direct3D 11) or that has no
 YUV shader to go through (Metal, should it fail to compile) is drawn
 converted on the CPU, as the software renderer draws it.
 
 The software renderer converts the picture to RGBA on the CPU once per
-version (`YuvImage::to_pixmap`, in 16.16 fixed point, each 2×2 block's
-chroma), and a GPU canvas that draws one is walked on the GPU instead of
-kept as a CPU-rasterized texture. The GPU samples chroma bilinearly between
+version (`YuvImage::to_pixmap`, in 16.16 fixed point at the samples'
+depth, each 2×2 block's chroma; an HDR or wide-gamut one's matrix in
+floating point, then the steps through tables of each curve, within a step
+of 255 of them computed), and a GPU canvas that draws one is walked on the
+GPU instead of kept as a CPU-rasterized texture. The GPU samples chroma bilinearly between
 its texels (and, for an odd width or height, over the luma's extent), so
 the two differ by a little where chroma changes.
 
@@ -625,16 +656,28 @@ the two differ by a little where chroma changes.
 
 The GPU corpus has a case per layout (`yuv-i420`, `yuv-nv12`, `yuv-i010`,
 `yuv-p010`): pictures of odd sizes (37×23, 30×19) whose planes' rows are
-padded with bytes that would show if a stride were taken wrong, in BT.709
-limited and BT.601 full range, drawn at their size, scaled up, a part
-mirrored, and one turned, tinted and faded, at scales 1 and 2, within a
-mean of 1.5 of 255 of the software renderer. `compare` draws them on Metal,
-Vulkan, GLES and Direct3D 11, the web's comparison page on WebGPU and
-WebGL2; `a_yuv_picture_uploads_only_the_planes_written` checks that a
-picture's planes go up once, then only the plane written, and that the
-frame shows it. `render::yuv`'s tests convert known colors in each matrix
-and range, at 8 and 10 bits, planar and interleaved, with padded strides.
-Not run yet on a GPU when this was written: CI's GPU jobs run them.
+padded with bytes that would show if a stride were taken wrong (a 10-bit
+one's samples using their low two bits), in BT.709 limited and BT.601 full
+range, drawn at their size, scaled up, a part mirrored, and one turned,
+tinted and faded, at scales 1 and 2, within a mean of 1.5 of 255 of the
+software renderer; and a case per HDR kind (`yuv-p010-pq`, `yuv-i010-hlg`,
+`yuv-nv12-pq`, `yuv-i010-wide`: the same pictures in BT.2020, their luma
+running from near black past white, so PQ's light spans the tone curve's
+knee and its peak). `compare` draws them on Metal, Vulkan, GLES and
+Direct3D 11, the web's comparison page on WebGPU and WebGL2;
+`a_yuv_picture_uploads_only_the_planes_written` checks that a picture's
+planes (P010's half floats too) go up once, then only the plane written,
+and that the frame shows it. `render::yuv`'s tests convert known colors in
+each matrix and range, at 8 and 10 bits (10-bit codes at full precision),
+planar and interleaved, with padded strides, and PQ and HLG grays to the
+sRGB the steps give; `platform::external::yuv::hdr`'s check PQ's and HLG's
+known values, the EETF, the tables against the steps computed, and that
+every shader carries the same constants. CI checks the SPIR-V against
+`quad_yuv.frag`; the MSL, the HLSL (compiled by `D3DCompile` at run time),
+the WGSL and the GLSL ES are checked by hand when they change
+(`MTLDevice.makeLibrary(source:)`, glslang's HLSL front end, naga,
+glslang). Not run yet on a GPU when this was written: CI's GPU jobs run
+them.
 
 ## Metal
 
