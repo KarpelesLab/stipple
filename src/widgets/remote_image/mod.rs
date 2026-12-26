@@ -321,11 +321,22 @@ impl Frame {
 
 /// `children` over one another, those without a size filling the box and
 /// the others centered in it, clipped to the box (and so to its rounded
-/// corners).
+/// corners). (A layers element centers a child at its measured size, which
+/// for a fill with no content is nothing, so only the sized ones go in a
+/// centering layer of their own, which fills the box.)
 fn layers(children: Vec<Element>) -> Element {
-    Element::layers(children)
-        .align(Align::Center, Align::Center)
-        .clip()
+    let children = children
+        .into_iter()
+        .map(|c| {
+            let size = c.layout.size;
+            if size.width.is_some() || size.height.is_some() {
+                Element::layers(vec![c]).align(Align::Center, Align::Center)
+            } else {
+                c
+            }
+        })
+        .collect();
+    Element::layers(children).clip()
 }
 
 /// The mark over a picture that can't be had: a framed landscape, struck
