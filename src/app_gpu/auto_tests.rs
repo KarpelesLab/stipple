@@ -3,13 +3,13 @@
 //! window's layer.
 
 use crate::geometry::{PhysicalSize, ScaleFactor};
-use crate::gpu::ops::Plan;
+use crate::gpu::ops::{Output, Plan};
 use crate::gpu::renderer::{Api, Executor, GpuError, GpuRenderer};
 use crate::platform::backend::headless::HeadlessSurface;
-use crate::platform::{ControlFlow, Event, GpuLayer, Window, WindowId};
+use crate::platform::{ControlFlow, Event, GpuLayer, Headroom, Window, WindowId};
 use crate::prelude::*;
 use crate::render::{Renderer, Surface};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// What the stand-in GPU and window saw.
@@ -25,6 +25,15 @@ struct Seen {
     /// The GPU can't present to the window's layer (a compositor that
     /// takes none of its `dma-buf`s).
     refuse: Cell<bool>,
+    /// What each frame presented showed, and what of it was redrawn
+    /// (`None`: all of it).
+    presents: RefCell<Vec<(Output, Option<[i32; 4]>)>>,
+    /// The window's display's headroom (`None`: an SDR display's), and how
+    /// often it was read.
+    headroom: Cell<Option<Headroom>>,
+    headroom_reads: Cell<u32>,
+    /// Redraws the App asked the window for.
+    redraws: Cell<u32>,
 }
 
 struct Gpu {
@@ -45,12 +54,13 @@ impl Executor for Gpu {
     }
     fn present(
         &mut self,
-        _: &mut Plan,
+        plan: &mut Plan,
         _: &GpuLayer,
         _: ScaleFactor,
-        _: Option<[i32; 4]>,
+        dirty: Option<[i32; 4]>,
     ) -> Result<(), GpuError> {
         self.seen.gpu.set(self.seen.gpu.get() + 1);
+        self.seen.presents.borrow_mut().push((plan.output, dirty));
         if self.seen.occlude.get() {
             return Err(GpuError::Occluded);
         }
@@ -98,7 +108,9 @@ impl Window for Win {
     fn scale_factor(&self) -> ScaleFactor {
         ScaleFactor::IDENTITY
     }
-    fn request_redraw(&self) {}
+    fn request_redraw(&self) {
+        self.seen.redraws.set(self.seen.redraws.get() + 1);
+    }
     fn set_title(&self, _: &str) {}
     fn create_surface(&self) -> Box<dyn Surface> {
         Box::new(Counting(
@@ -108,6 +120,12 @@ impl Window for Win {
     }
     fn gpu_layer(&self) -> Option<GpuLayer> {
         self.layer
+    }
+    fn headroom(&self) -> Headroom {
+        self.seen
+            .headroom_reads
+            .set(self.seen.headroom_reads.get() + 1);
+        self.seen.headroom.get().unwrap_or(Headroom::SDR)
     }
 }
 
@@ -140,6 +158,15 @@ fn rig(
     device: &'static str,
     layer: Option<GpuLayer>,
 ) -> (Rc<Seen>, impl FnMut(Event) -> (u32, u32)) {
+    rig_app(app(renderer), device, layer)
+}
+
+/// [`rig`] with the app `app`.
+fn rig_app(
+    app: App<()>,
+    device: &'static str,
+    layer: Option<GpuLayer>,
+) -> (Rc<Seen>, impl FnMut(Event) -> (u32, u32)) {
     super::AUTO_TRIES_GPU.with(|a| a.set(Some(true)));
     let seen = Rc::new(Seen::default());
     let s = seen.clone();
@@ -150,7 +177,7 @@ fn rig(
             seen: s.clone(),
         })))
     })));
-    let (_, mut handler) = app(renderer).into_handler();
+    let (_, mut handler) = app.into_handler();
     let s = seen.clone();
     let send = move |event: Event| {
         let (gpu, cpu) = (s.gpu.get(), s.cpu.get());
@@ -361,4 +388,98 @@ fn a_window_whose_presents_block_tries_a_frame_when_told() {
     assert_eq!(send(Event::Wake), (1, 0));
     assert_eq!(send(Event::Wake), (1, 0), "animating again");
     done();
+}
+
+/// A window that asked for HDR output presents extended-range frames at its
+/// display's headroom now, once the display shows more than SDR white; a
+/// change of the headroom redraws the frame whole and has one more frame
+/// read it again, until it holds still. Without the option, or on an SDR
+/// display, every frame is SDR, as it always was, and the display isn't
+/// even asked without the option.
+#[test]
+fn hdr_output_reaches_the_gpu_only_when_asked_for_and_shown() {
+    let edr = |current| {
+        Some(Headroom {
+            potential: 4.0,
+            current,
+        })
+    };
+    let extended = |headroom| Output {
+        extended: true,
+        headroom,
+    };
+    // Asked for, on an EDR display that shows SDR white until asked (as
+    // macOS's does).
+    let (seen, mut send) = rig_app(app(Renderer::Gpu).hdr(true), "Apple M5 Max", LAYER);
+    seen.headroom.set(edr(1.0));
+    assert_eq!(send(Event::RedrawRequested), (1, 0));
+    assert_eq!(seen.presents.borrow()[0], (extended(1.0), None));
+    assert_eq!(seen.redraws.get(), 1, "one more frame reads it again");
+    // The display brightened: a whole frame at the new headroom, and one
+    // more read.
+    seen.headroom.set(edr(2.5));
+    assert_eq!(send(Event::Wake), (1, 0));
+    assert_eq!(seen.presents.borrow()[1], (extended(2.5), None));
+    assert_eq!(seen.redraws.get(), 2);
+    // It holds still: frames redraw what changed, and ask for nothing.
+    assert_eq!(send(Event::Wake), (1, 0));
+    let (output, dirty) = seen.presents.borrow()[2];
+    assert_eq!(output, extended(2.5));
+    assert!(dirty.is_some(), "only what changed");
+    assert_eq!(seen.redraws.get(), 2);
+    // A headroom under SDR white (none said) is SDR white.
+    seen.headroom.set(edr(0.0));
+    assert_eq!(send(Event::Wake), (1, 0));
+    assert_eq!(seen.presents.borrow()[3], (extended(1.0), None));
+    // The window went to an SDR display: SDR frames, whole.
+    seen.headroom.set(None);
+    assert_eq!(send(Event::Wake), (1, 0));
+    assert_eq!(seen.presents.borrow()[4], (Output::SDR, None));
+    done();
+
+    // Not asked for: SDR on any display, the display not asked.
+    let (seen, mut send) = rig(Renderer::Gpu, "Apple M5 Max", LAYER);
+    seen.headroom.set(edr(3.0));
+    assert_eq!(send(Event::RedrawRequested), (1, 0));
+    assert_eq!(send(Event::Wake), (1, 0));
+    let presents = seen.presents.borrow();
+    assert!(presents.iter().all(|p| p.0 == Output::SDR), "{presents:?}");
+    assert!(presents[1].1.is_some(), "partial frames as before");
+    assert_eq!(seen.headroom_reads.get(), 0);
+    assert_eq!(seen.redraws.get(), 0);
+    drop(presents);
+    done();
+
+    // Asked for, on an SDR display: SDR.
+    let (seen, mut send) = rig_app(app(Renderer::Gpu).hdr(true), "Apple M5 Max", LAYER);
+    assert_eq!(send(Event::RedrawRequested), (1, 0));
+    assert_eq!(send(Event::Wake), (1, 0));
+    let presents = seen.presents.borrow();
+    assert!(presents.iter().all(|p| p.0 == Output::SDR), "{presents:?}");
+    assert!(presents[1].1.is_some());
+    assert_eq!(seen.redraws.get(), 0);
+    drop(presents);
+    done();
+}
+
+/// What a window's display shows past SDR white decides a frame's output:
+/// an extended range only where the window asked and the display can, at
+/// the headroom it shows now (never under SDR white).
+#[test]
+fn the_output_follows_the_option_and_the_display() {
+    let display = |potential, current| Headroom { potential, current };
+    assert_eq!(Output::of(false, display(4.0, 3.0)), Output::SDR);
+    assert_eq!(Output::of(true, Headroom::SDR), Output::SDR);
+    assert_eq!(Output::of(true, display(f32::NAN, 2.0)), Output::SDR);
+    let on = Output::of(true, display(4.0, 3.0));
+    assert!(on.extended);
+    assert_eq!(on.headroom, 3.0);
+    assert_eq!(Output::of(true, display(4.0, 0.5)).headroom, 1.0);
+    assert_eq!(Output::of(true, display(4.0, f32::NAN)).headroom, 1.0);
+    assert_eq!(Output::default(), Output::SDR);
+    assert!(
+        !crate::platform::WindowAttributes::new().hdr,
+        "off by default"
+    );
+    assert!(crate::platform::WindowAttributes::new().hdr(true).hdr);
 }

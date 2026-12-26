@@ -459,11 +459,59 @@ pub(crate) fn round_set(clips: &[RoundClip]) -> Option<RoundSet> {
     Some(set)
 }
 
+/// What a frame's target shows: SDR, or for a window that asked for HDR
+/// output (`WindowAttributes::hdr`) on a display with headroom, an
+/// extended range.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Output {
+    /// Draw into an extended-range target, where the executor has one for
+    /// the window's layer (Metal's): half floats holding the colors as an
+    /// SDR target holds them, the sRGB encoding carried on past 1 for light
+    /// past SDR white, which the layer shows as extended sRGB.
+    pub extended: bool,
+    /// How many times SDR white the display shows now (at least 1): on an
+    /// extended-range target, what a PQ or HLG picture's tone curve takes
+    /// its peak to.
+    pub headroom: f32,
+}
+
+impl Output {
+    /// An SDR target's: every executor's offscreen frames, and every
+    /// window's but those [`of`](Self::of) says.
+    pub(crate) const SDR: Output = Output {
+        extended: false,
+        headroom: 1.0,
+    };
+
+    /// For a window that asked for HDR output (`hdr`), or didn't, on a
+    /// display of `headroom`: extended where it asked and the display shows
+    /// more than SDR white, at the headroom it shows now; SDR otherwise.
+    pub(crate) fn of(hdr: bool, headroom: crate::platform::Headroom) -> Output {
+        if hdr && headroom.potential > 1.0 {
+            Output {
+                extended: true,
+                headroom: headroom.current.max(1.0),
+            }
+        } else {
+            Output::SDR
+        }
+    }
+}
+
+impl Default for Output {
+    fn default() -> Output {
+        Output::SDR
+    }
+}
+
 /// A lowered frame.
 #[derive(Debug)]
 pub(crate) struct Plan {
     pub size: PhysicalSize,
     pub background: Color,
+    /// What the frame's target shows ([`Output::SDR`] unless it's a window
+    /// that asked for HDR output, see `GpuRenderer::present`).
+    pub output: Output,
     /// The operations in paint order.
     pub ops: Vec<Op>,
     /// `Some` when the frame redraws only this pixel rectangle
@@ -753,6 +801,7 @@ pub(crate) fn plan_with(
     Plan {
         size: physical,
         background,
+        output: Output::SDR,
         ops,
         partial: None,
         atlas,
@@ -2072,6 +2121,7 @@ mod tests {
             updates: Vec::new(),
             size: PhysicalSize::new(200, 100),
             background: Color::rgb(255, 0, 0),
+            output: Output::SDR,
             ops: vec![
                 Op::PushResampled(Resample {
                     size: [40, 30],
@@ -2116,6 +2166,7 @@ mod tests {
             updates: Vec::new(),
             size: PhysicalSize::new(200, 100),
             background: Color::rgb(255, 0, 0),
+            output: Output::SDR,
             ops: vec![
                 boxed(0.0),
                 Op::PushLayer { opacity: 0.5 },

@@ -1140,6 +1140,25 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Show HDR video as HDR in the primary window where the display can:
+    /// on a display that shows light past SDR white (EDR on macOS and iOS),
+    /// with the GPU renderer, PQ and HLG pictures are tone mapped to what
+    /// the display shows rather than to SDR white, and everything else is
+    /// drawn as it is on an SDR display. See [`WindowAttributes::hdr`] and
+    /// `docs/video.md`, *HDR output*.
+    ///
+    /// ```
+    /// use stipple::prelude::*;
+    /// use stipple::render::Renderer;
+    /// let app = App::new((), |_: &(), cx: &mut Cx<()>| label(cx, "Hello"))
+    ///     .renderer(Renderer::Gpu)
+    ///     .hdr(true);
+    /// ```
+    pub fn hdr(mut self, on: bool) -> Self {
+        self.primary().attrs.hdr = on;
+        self
+    }
+
     /// Declare the application's menu bar, as a function of the state: it is
     /// rebuilt as the state changes, so labels and enabled and checked states
     /// follow it. Picking an item (or pressing its shortcut, from any window)

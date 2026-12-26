@@ -755,6 +755,7 @@ mod tests {
         Plan {
             size: PhysicalSize::new(100, 50),
             background: Color::rgb(255, 0, 0),
+            output: crate::gpu::ops::Output::SDR,
             ops,
             partial: None,
             atlas: Vec::new(),

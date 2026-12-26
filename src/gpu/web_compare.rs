@@ -123,6 +123,7 @@ fn present(scene: &Scene, scale: f64, api: u32, dirty: Option<[i32; 4]>) -> Resu
             ScaleFactor::new(scale),
             &GpuLayer::Web,
             dirty,
+            super::ops::Output::SDR,
         ) {
             Ok(()) => Ok(name),
             Err(e) => {

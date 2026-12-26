@@ -376,6 +376,16 @@ pub struct WindowAttributes {
     /// Wayland, `_KDE_NET_WM_BLUR_BEHIND_REGION` on X11. Implies
     /// `transparent`.
     pub blur: bool,
+    /// Show HDR video as HDR where the display can: while the window's
+    /// display shows light past SDR white (EDR on macOS and iOS), its GPU
+    /// frames go to an extended-range target and PQ and HLG pictures
+    /// ([`YuvTransfer`](crate::render::external::YuvTransfer)) are tone
+    /// mapped to the display's headroom rather than to SDR white. The rest
+    /// of the frame, SDR pictures and everything the app draws, shows as it
+    /// does on an SDR display. `false` by default. It takes the GPU
+    /// renderer on macOS or iOS (Metal) and changes nothing elsewhere, on an
+    /// SDR display, or on the CPU; see `docs/video.md`, *HDR output*.
+    pub hdr: bool,
     /// Bring the window back where the user left it, under this key (see
     /// [`App::remember_window`](crate::App::remember_window)): the App
     /// opens it at the placement saved under the key, kept on a monitor
@@ -410,6 +420,7 @@ impl Default for WindowAttributes {
             sheet: false,
             transparent: false,
             blur: false,
+            hdr: false,
             remember: None,
         }
     }
@@ -586,6 +597,13 @@ impl WindowAttributes {
         self
     }
 
+    /// Show HDR video as HDR where the display can (see
+    /// [`hdr`](Self::hdr)).
+    pub fn hdr(mut self, on: bool) -> Self {
+        self.hdr = on;
+        self
+    }
+
     /// Whether the window keeps its frame's alpha: asked for transparency,
     /// or for blur, which implies it. (iOS and the web have no transparent
     /// windows.)
@@ -602,6 +620,30 @@ impl WindowAttributes {
     pub(crate) fn is_transparent(&self) -> bool {
         self.transparent || self.blur
     }
+}
+
+/// How far past SDR white the display a window is on shows light (its
+/// extended dynamic range: EDR on macOS and iOS), in multiples of SDR
+/// white (the UI's white). An SDR display's is 1 and 1. See
+/// [`Window::headroom`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+pub(crate) struct Headroom {
+    /// The most it shows (as the brightness and the light around allow):
+    /// over 1, the display takes extended-range frames.
+    pub(crate) potential: f32,
+    /// What it shows now, which follows the brightness and what else is on
+    /// screen (on macOS, more than 1 only once a window asks for EDR): what
+    /// a PQ or HLG picture's highlights are tone mapped to.
+    pub(crate) current: f32,
+}
+
+impl Headroom {
+    /// An SDR display's: nothing past SDR white.
+    pub(crate) const SDR: Headroom = Headroom {
+        potential: 1.0,
+        current: 1.0,
+    };
 }
 
 /// A window's GPU layer, which a GPU renderer draws frames into and presents
@@ -727,6 +769,17 @@ pub trait Window {
     /// Take the GPU layer away again (the renderer fell back to the CPU):
     /// the [`Surface`]'s frames show from the next present on.
     fn drop_gpu_layer(&self) {}
+
+    /// The headroom of the display the window is on, read before each GPU
+    /// frame of a window that asked for HDR output
+    /// ([`WindowAttributes::hdr`]). A backend that reads it also asks for a
+    /// redraw when it may have changed without anything else drawing (the
+    /// window moved to another display, the display's parameters or
+    /// brightness changed). Default: an SDR display's.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    fn headroom(&self) -> Headroom {
+        Headroom::SDR
+    }
 
     /// A frame is about to be presented into the [GPU layer](Self::gpu_layer):
     /// `pixel` gives the pixel of it at a physical position (straight RGBA,

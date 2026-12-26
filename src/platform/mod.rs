@@ -241,12 +241,12 @@ pub use store::{
     MockOutcome, MockStore, Product, ProductId, ProductKind, PurchaseResult, Store, StoreError,
     StoreKind, Transaction, TransactionState, store,
 };
-#[cfg_attr(not(feature = "gpu"), allow(unused_imports))]
-pub(crate) use window::GpuLayer;
 pub use window::{
     CursorIcon, ImeState, UserAttention, WindowAttributes, WindowInfo, WindowRequest,
 };
 pub(crate) use window::{DragLift, Window};
+#[cfg_attr(not(feature = "gpu"), allow(unused_imports))]
+pub(crate) use window::{GpuLayer, Headroom};
 #[cfg_attr(
     not(any(target_os = "windows", target_os = "macos")),
     allow(unused_imports)

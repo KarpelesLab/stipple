@@ -240,6 +240,11 @@ pub(crate) struct PaneGpu {
     pub(crate) damage: Option<Option<Vec<crate::geometry::Rect>>>,
     /// The canvas scrolls of that frame, for the textures of its canvases.
     pub(crate) scrolls: Vec<crate::core::CanvasScroll>,
+    /// What the last frame presented to the GPU layer showed: SDR, or an
+    /// extended range at the display's headroom then
+    /// ([`WindowAttributes::hdr`](crate::platform::WindowAttributes::hdr)).
+    #[cfg(feature = "gpu")]
+    output: crate::gpu::ops::Output,
 }
 
 impl PaneGpu {
@@ -565,6 +570,20 @@ impl<S: 'static> Pane<S> {
         };
         #[cfg(feature = "gpu")]
         {
+            // What the frame shows: an extended range in a window that
+            // asked for HDR output, on a display that shows more than SDR
+            // white, at what it shows now. A change of it (the window went
+            // to another display, the display's headroom moved) is a whole
+            // frame.
+            let output = crate::gpu::ops::Output::of(
+                self.attrs.hdr,
+                if self.attrs.hdr {
+                    window.headroom()
+                } else {
+                    crate::platform::Headroom::SDR
+                },
+            );
+            let force = force || output != self.gpu.output;
             // A layer that shows the last frame needs nothing new.
             if self.gpu.layer && !force && damage.is_empty() {
                 return None;
@@ -611,7 +630,7 @@ impl<S: 'static> Pane<S> {
                 }
                 g.next_frame(owner, canvas_damage(damage, force));
                 g.next_scrolls(scrolls);
-                g.present(&scene, background, scale, &layer, dirty)
+                g.present(&scene, background, scale, &layer, dirty, output)
                     .map(|()| true)
                     .inspect(|_| {
                         static SAID: std::sync::Once = std::sync::Once::new();
@@ -630,6 +649,14 @@ impl<S: 'static> Pane<S> {
                     self.canvas_scrolls.clear();
                     // The CPU frame is gone: no partial repaint or fade from it.
                     self.last_pixmap = None;
+                    // A display's headroom moves as it brightens for the
+                    // extended range it was just given (on macOS it is 1
+                    // until a window asks for it): while it moves, one more
+                    // frame reads it.
+                    if output.extended && output != self.gpu.output {
+                        window.request_redraw();
+                    }
+                    self.gpu.output = output;
                     None
                 }
                 Some(Err(crate::gpu::renderer::GpuError::Skipped)) => {

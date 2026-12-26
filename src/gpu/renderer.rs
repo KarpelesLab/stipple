@@ -646,7 +646,9 @@ impl GpuRenderer {
 
     /// Render `scene` at `scale` into `layer` and present it. `dirty` is
     /// what changed since the frame presented to `layer` before (physical
-    /// pixels), `None` for everything (see [`Executor::present`]).
+    /// pixels), `None` for everything (see [`Executor::present`]); `output`
+    /// what the window's frames show (its plan's [`Plan::output`]: SDR,
+    /// or an extended range the executor draws into where it can).
     pub(crate) fn present(
         &mut self,
         scene: &Scene,
@@ -654,10 +656,12 @@ impl GpuRenderer {
         scale: ScaleFactor,
         layer: &GpuLayer,
         dirty: Option<[i32; 4]>,
+        output: ops::Output,
     ) -> Result<(), GpuError> {
         self.lost()?;
         let background = presented_background(background, layer);
         let mut plan = self.plan(scene, background, scale);
+        plan.output = output;
         let frame = self.exec.present(&mut plan, layer, scale, dirty);
         self.rasters.recycle(plan);
         self.counted(frame)
@@ -908,6 +912,7 @@ mod tests {
             updates: Vec::new(),
             size: PhysicalSize::new(SIZE.0, SIZE.1),
             background: Color::rgb(1, 2, 3),
+            output: super::ops::Output::SDR,
             ops: Vec::new(),
             partial: None,
             atlas: Vec::new(),
