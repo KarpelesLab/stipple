@@ -77,10 +77,12 @@ only the encoded file in memory (see
     `to_wav` (16-bit PCM) to build longer sounds out of short ones.
 - **`Audio::play(&sound, PlayParams)`** starts a **`Voice`**. `PlayParams`
   has a `volume` (linear: 1 as recorded), a `pan` (-1 left to 1 right), a
-  `speed` (2 is twice as fast and an octave up), `looping`, the `group`, and
+  `speed` (2 is twice as fast and an octave up), a `tempo` (2 is twice as
+  fast at the same pitch: see [Tempo](#tempo)), `looping`, the `group`, and
   a `fade_in`. The voice handle can `stop()` (over 5 ms), `fade_out(d)`,
-  `fade_to(volume, d)`, `set_volume`, `set_pan`, `set_speed`, `pause()`,
-  `resume()`, and tell whether it `is_playing()` or `is_paused()`.
+  `fade_to(volume, d)`, `set_volume`, `set_pan`, `set_speed`, `set_tempo`,
+  `pause()`, `resume()`, and tell whether it `is_playing()` or
+  `is_paused()`.
   `PlayParams::paused(true)` starts it held at its first frame until
   `resume()`, to start it with something else.
   `position()` says where in its sound it is (as of the output's last
@@ -113,6 +115,42 @@ both sides at full in the centre, the far side fading out as it moves.
 other than 1, is converted as it plays with cubic (Catmull-Rom)
 interpolation; at matching rates and speed 1 the output is the sound's
 samples exactly. For the best quality load effects with `Audio::load`.
+
+### Tempo
+
+`PlayParams::tempo` and `Voice::set_tempo` play a voice faster or slower
+at its own pitch, from 0.25 to 4: a podcast at 1.5, a video at 2 (its
+player's playback rate, see [video.md](video.md#playback-rate)), music
+slowed down to practise along. Any voice takes it: a sound, streamed
+music, a stream the app writes.
+
+It's a time-stretch (WSOLA, as SoundTouch's `TDStretch`), in the voice on
+the audio thread, before the rate conversion: the sound is cut into
+sequences of 40 ms laid end to end with a 10 ms crossfade, each taken
+from where the tempo puts it give or take 15 ms, at the offset where its
+start looks most like the continuation of the last one (the highest
+normalized cross-correlation, found coarsely and then to the frame), so
+the waveforms line up across the joins. At 2 each 30 ms heard skips 30 ms
+of the sound; at 0.5 each 15 ms of it is heard twice. Its samples are never
+resampled, so the pitch stays. A change of tempo takes effect at the next
+sequence (within 30 ms), and a voice that never had one asked for plays
+exactly as before (it gets a stretcher, made on the thread that asks,
+the first time it does). Back at 1 it plays the sound through again,
+exactly, from where the last sequence was taken.
+
+The voice's `position()` and a stream's clock count the sound's own time,
+which moves on at the tempo, smoothly through each sequence: what is
+heard is up to 15 ms off it (the offset each sequence was taken at), and
+it steps forward by that much where the tempo goes back to 1. The clock
+moves on between two of the device's buffers at the tempo too.
+
+It costs about 3 million multiply-adds a second of sound at 48 kHz (the
+cross-correlations: every fourth offset of the window over every other
+frame of the crossfade, then seven offsets over all of it, each 30 ms),
+on the audio thread; not measured. Nobody has listened to it yet: its
+tests check the length, the pitch and the joins, not how speech and music
+sound through it (WSOLA smears transients a little at the joins, and
+echoes far from 1).
 
 **Clipping.** The mix is clamped to full scale. Many loud voices at once
 will clip; keep effect volumes below 1 when a lot plays together.
@@ -191,8 +229,8 @@ let heard = clock.played().saturating_sub(audio.output_latency());
 - **Starting held.** `PlayParams::paused(true)` holds the voice at its first
   frame: write some, and `resume()` it when the first picture shows.
   `looping` doesn't apply (a stream has no end to go back from); the other
-  `PlayParams` do, `speed` included (the stream is then taken faster or
-  slower than real time, and its clock with it).
+  `PlayParams` do, `speed` and `tempo` included (the stream is then taken
+  faster or slower than real time, and its clock with it).
 
 On the web, which has no threads, the app writes from a timer or its
 frame, on the page's main thread, as `audiostream` does (every 20 ms; the
@@ -474,7 +512,13 @@ voices ending, exactly. Streams the app writes are tested the same way:
 exact playback, back-pressure, the end, starting held, the clock across
 rates and pauses, flushes while playing, while held and before the first
 frame, and no step at a flush or where it ran dry larger than a 440 Hz
-sine's own. `audiostream --selftest` plays one on the real output: held,
+sine's own. The tempo's tests (`src/audio/stretch.rs`, and through the
+mixer in `stream_tests.rs`) stretch a sine at 0.25 to 4: its length scales
+by the tempo (within what's left at the end, which plays as it is), its
+pitch from its zero crossings stays within 1 % (a 440 Hz and a 2.5 kHz
+tone), no join steps more than the sine itself does, the position moves
+on at the tempo frame by frame and through changes of tempo without
+going back, and a stream's clock and a sound's position follow it. `audiostream --selftest` plays one on the real output: held,
 then its clock against real time with the writer on another thread, a
 flush, a pause, the end to the last frame and a stop (CI runs it on the
 null output and through ALSA).

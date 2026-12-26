@@ -394,3 +394,108 @@ fn the_reader_follows_each_flush_to_the_frame() {
     assert_eq!(at(&mut c), 2001);
     assert_eq!(underruns.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
+
+/// The frequency of `x`, from its rising zero crossings between the first
+/// and the last.
+fn pitch(x: &[f32], rate: u32) -> f64 {
+    let rising: Vec<f64> = x
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| w[0] < 0.0 && w[1] >= 0.0)
+        .map(|(i, w)| i as f64 + f64::from(-w[0] / (w[1] - w[0])))
+        .collect();
+    assert!(rising.len() > 10, "a tone, not silence");
+    let span = rising[rising.len() - 1] - rising[0];
+    (rising.len() - 1) as f64 / span * f64::from(rate)
+}
+
+/// A stream at tempo 2 plays twice as fast at its pitch, its clock moving
+/// on at twice the output's pace; a change of tempo carries on from there.
+#[test]
+fn a_stream_at_a_tempo_keeps_its_pitch_and_its_clock_follows_the_tempo() {
+    let audio = Audio::offline(RATE);
+    let (voice, mut writer) = audio.play_stream(RATE, 2, PlayParams::default().tempo(2.0));
+    let clock = writer.clock();
+    let tone = sine(0, 2 * RATE as usize, 440.0, 0.5);
+    assert_eq!(writer.write(&tone[..RATE as usize * 2]), RATE as usize * 2);
+    let out = render(&audio, 12_000);
+    // A quarter of a second heard is half a second of the stream (and the
+    // three frames the interpolation reads ahead, at the tempo).
+    let heard = clock.played().as_secs_f64();
+    let want = (12_000.0 + 3.0) * 2.0 / f64::from(RATE);
+    assert!((heard - want).abs() < 1e-4, "{heard} s, not {want}");
+    let f = pitch(&left(&out)[2400..], RATE);
+    assert!((f - 440.0).abs() < 440.0 * 0.01, "{f} Hz");
+    // Slower: the sequence playing finishes at 2 (30 ms at most), then 0.5.
+    voice.set_tempo(0.5);
+    let before = clock.played();
+    render(&audio, 4800);
+    let moved = (clock.played() - before).as_secs_f64();
+    assert!(
+        (0.05 - 1e-4..=0.05 + 0.03 * 1.5 + 1e-3).contains(&moved),
+        "0.1 s heard moved it {moved} s"
+    );
+    let before = clock.played();
+    let out = render(&audio, 4800);
+    let moved = (clock.played() - before).as_secs_f64();
+    assert!(
+        (moved - 0.05).abs() < 1e-4,
+        "0.1 s at 0.5 moved it {moved} s"
+    );
+    let f = pitch(&left(&out), RATE);
+    assert!((f - 440.0).abs() < 440.0 * 0.01, "{f} Hz at 0.5");
+    assert_eq!(audio.stats().underruns, 0);
+}
+
+/// A voice started at tempo 1 plays through exactly until a tempo is
+/// asked for; from then on its stretcher plays it.
+#[test]
+fn a_tempo_asked_for_later_takes_over_from_where_the_stream_is() {
+    let audio = Audio::offline(RATE);
+    let (voice, mut writer) = audio.play_stream(RATE, 2, PlayParams::default());
+    let clock = writer.clock();
+    let samples = sine(0, RATE as usize, 440.0, 0.5);
+    writer.write(&samples);
+    let out = render(&audio, 4800);
+    assert_eq!(out, samples[..9600], "through, exactly");
+    voice.set_tempo(1.5);
+    let before = clock.played();
+    let out = render(&audio, 9600);
+    let moved = (clock.played() - before).as_secs_f64();
+    assert!(
+        (moved - 0.3).abs() < 1e-4,
+        "0.2 s at 1.5 moved it {moved} s"
+    );
+    // No click where it took over: no step steeper than the tone's own.
+    let steepest = 0.5 * 440.0 / RATE as f32 * std::f32::consts::TAU;
+    let mut joined = left(&samples[..9600]);
+    joined.extend(left(&out));
+    let worst = joined
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(worst < steepest * 1.5, "a step of {worst}");
+    // Back to 1: through again, the clock at the output's pace.
+    voice.set_tempo(1.0);
+    render(&audio, 4800);
+    let before = clock.played();
+    render(&audio, 4800);
+    let moved = (clock.played() - before).as_secs_f64();
+    assert!((moved - 0.1).abs() < 1e-4, "{moved} s");
+}
+
+/// A sound in memory at a tempo: its position is its own time, and it ends
+/// when it has all been heard.
+#[test]
+fn a_sound_at_a_tempo_ends_in_its_time_over_the_tempo() {
+    let audio = Audio::offline(RATE);
+    let tone = Sound::tone(Waveform::Sine, 440.0, Duration::from_secs(1));
+    let voice = audio.play(&tone, PlayParams::default().tempo(2.0));
+    render(&audio, 12_000);
+    let at = voice.position().as_secs_f64();
+    assert!((at - 0.5).abs() < 1e-3, "at {at} s after 0.25 s heard");
+    render(&audio, 11_000);
+    assert!(voice.is_playing(), "not over before 0.5 s heard");
+    render(&audio, 2_400);
+    assert!(!voice.is_playing(), "over by 0.55 s heard");
+}

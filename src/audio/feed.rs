@@ -11,6 +11,7 @@
 //! it over the same time.
 
 use super::stream::{Progress, Ring, StreamClock};
+use super::stretch::Pulled;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,7 +227,19 @@ impl FedConsumer {
     /// The next frame; silence while the writer is behind (counted in
     /// `underruns` once the stream has been playing), `None` once it ended
     /// and everything was played.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn next(&mut self, underruns: &AtomicU64) -> Option<[f32; 2]> {
+        match self.pull(underruns) {
+            Pulled::Frame(f) | Pulled::Jump(f) | Pulled::Dry(f) => Some(f),
+            Pulled::End => None,
+        }
+    }
+
+    /// [`next`](Self::next), saying what the frame is: the stream's, the
+    /// first after a flush, or silence (and fades) while the writer is
+    /// behind.
+    pub(crate) fn pull(&mut self, underruns: &AtomicU64) -> Pulled {
+        let mut jumped = false;
         let fresh = match self.ring.take() {
             Some((at, frame)) => {
                 let mut broke = at != self.expect;
@@ -242,6 +255,7 @@ impl FedConsumer {
                     self.next = to;
                     self.flush = n;
                     broke = true;
+                    jumped = true;
                 }
                 self.expect = at.wrapping_add(2);
                 self.next = self.next.saturating_add(1);
@@ -253,7 +267,7 @@ impl FedConsumer {
                 self.flowing = true;
                 Some(frame)
             }
-            None if self.ring.is_ended() => return None,
+            None if self.ring.is_ended() => return Pulled::End,
             None => {
                 if self.flowing {
                     // Ran dry: the last frame fades out. Not an underrun
@@ -287,7 +301,11 @@ impl FedConsumer {
             out[1] += self.held[1] * g;
         }
         self.last = out;
-        Some(out)
+        match fresh {
+            Some(_) if jumped => Pulled::Jump(out),
+            Some(_) => Pulled::Frame(out),
+            None => Pulled::Dry(out),
+        }
     }
 
     /// Fade the last frame out from here, unless one is fading already.
@@ -317,9 +335,18 @@ impl FedConsumer {
 
     /// Tell the clock where the stream stands, after mixing a block of the
     /// output's buffer `buffer`, stamped `stamp`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn publish(&mut self, stamp: u64, buffer: u64) {
+        self.publish_heard(stamp, buffer, 0.0, 1.0);
+    }
+
+    /// [`publish`](Self::publish) where the frame heard is `lag` frames
+    /// before the next one read (a stretcher reads ahead), and the stream
+    /// moves on at `tempo` frames per frame heard.
+    pub(crate) fn publish_heard(&mut self, stamp: u64, buffer: u64, lag: f64, tempo: f64) {
+        let at = (self.next as f64 - lag).round().max(0.0) as u64;
         self.progress
-            .publish(&self.ring, self.next, stamp, buffer, self.flush);
+            .publish(&self.ring, at, stamp, buffer, self.flush, tempo);
     }
 
     /// The voice is over: the writer stops taking anything.

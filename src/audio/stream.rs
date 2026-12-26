@@ -16,6 +16,7 @@
 
 use super::AudioError;
 use super::decode::PcmStream;
+use super::stretch::Pulled;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -52,6 +53,10 @@ pub(crate) struct Ring {
     played_at: AtomicU64,
     /// The flush (its number, see `flush_seq`) whose frames those are.
     played_flush: AtomicU64,
+    /// The stream's frames per frame of the output's time (an `f64`'s
+    /// bits): the tempo the voice plays at, which the clock moves on by
+    /// between two buffers.
+    played_tempo: AtomicU64,
     /// The producer's last flush, under a sequence number of its own
     /// (odd while it writes; twice the flush's number otherwise): where in
     /// the ring it was made (a sample index) and the stream's frame there.
@@ -140,7 +145,7 @@ impl StreamClock {
     /// as the last buffer went. An offline mixer's is what was rendered.
     pub fn played(&self) -> Duration {
         let rate = f64::from(self.rate);
-        let (played, before, at, flush) = self.ring.read_played();
+        let (played, before, at, flush, tempo) = self.ring.read_played();
         // A flush the audio thread hasn't reached: nothing after it has
         // played yet, and the stream stands where it said.
         let (latest, _, base) = self.ring.read_flush();
@@ -148,7 +153,7 @@ impl StreamClock {
             return Duration::from_secs_f64(base as f64 / rate);
         }
         let now = if at == 0 { 0 } else { stamp() };
-        Duration::from_secs_f64(played_at(played, before, at, now, rate) / rate)
+        Duration::from_secs_f64(played_at(played, before, at, now, rate * tempo) / rate)
     }
 
     /// Stop decoding the stream and wait for the thread that does (it is
@@ -182,6 +187,8 @@ impl StreamClock {
 /// The frames (of a stream at `rate`) played by `now`, given those read by
 /// the end of the last buffer (`played`), those read before it (`before`)
 /// and when it was asked for (`at`; 0: no device, all of it is played).
+/// (`rate` is the stream's frames per second of the output's time: its
+/// rate times the tempo it plays at.)
 fn played_at(played: u64, before: u64, at: u64, now: u64, rate: f64) -> f64 {
     if at == 0 {
         return played as f64;
@@ -211,6 +218,7 @@ impl Ring {
             played_before: AtomicU64::new(0),
             played_at: AtomicU64::new(0),
             played_flush: AtomicU64::new(0),
+            played_tempo: AtomicU64::new(1.0f64.to_bits()),
             flush_seq: AtomicU64::new(0),
             flush_at: AtomicU64::new(0),
             flush_base: AtomicU64::new(0),
@@ -220,24 +228,26 @@ impl Ring {
     }
 
     /// Publish what was played. Consumer only.
-    pub(crate) fn write_played(&self, played: u64, before: u64, at: u64, flush: u64) {
+    pub(crate) fn write_played(&self, played: u64, before: u64, at: u64, flush: u64, tempo: f64) {
         self.seq.fetch_add(1, Ordering::AcqRel);
         self.played.store(played, Ordering::Release);
         self.played_before.store(before, Ordering::Release);
         self.played_at.store(at, Ordering::Release);
         self.played_flush.store(flush, Ordering::Release);
+        self.played_tempo.store(tempo.to_bits(), Ordering::Release);
         self.seq.fetch_add(1, Ordering::AcqRel);
     }
 
     /// (the frame played to, the frame before the last buffer, its stamp,
-    /// the flush they follow).
-    fn read_played(&self) -> (u64, u64, u64, u64) {
+    /// the flush they follow, the tempo).
+    fn read_played(&self) -> (u64, u64, u64, u64, f64) {
         read_consistent(&self.seq, || {
             (
                 self.played.load(Ordering::Acquire),
                 self.played_before.load(Ordering::Acquire),
                 self.played_at.load(Ordering::Acquire),
                 self.played_flush.load(Ordering::Acquire),
+                f64::from_bits(self.played_tempo.load(Ordering::Acquire)),
             )
         })
     }
@@ -557,7 +567,8 @@ pub(crate) struct Progress {
 impl Progress {
     /// Tell `ring`'s clock the stream stands at frame `at_frame` (of the
     /// flush numbered `flush`), after mixing a block of the output's
-    /// buffer `buffer`, stamped `stamp` ([`stamp`]; 0 without a device).
+    /// buffer `buffer`, stamped `stamp` ([`stamp`]; 0 without a device),
+    /// playing at `tempo` of its frames per frame of the output's time.
     pub(crate) fn publish(
         &mut self,
         ring: &Ring,
@@ -565,13 +576,19 @@ impl Progress {
         stamp: u64,
         buffer: u64,
         flush: u64,
+        tempo: f64,
     ) {
         if buffer != self.buffer {
             self.buffer = buffer;
             self.before = self.published;
         }
         self.published = at_frame;
-        ring.write_played(at_frame, self.before, stamp, flush);
+        let tempo = if tempo.is_finite() && tempo > 0.0 {
+            tempo
+        } else {
+            1.0
+        };
+        ring.write_played(at_frame, self.before, stamp, flush, tempo);
     }
 
     /// The stream jumped from frame `from` to frame `to` (a flush) in the
@@ -600,8 +617,8 @@ pub(crate) struct Consumer {
 
 impl Consumer {
     /// The next frame; silence (counted in `underruns`) if the decoder is
-    /// behind, `None` once the stream ended and everything was played.
-    pub(crate) fn next(&mut self, underruns: &AtomicU64) -> Option<[f32; 2]> {
+    /// behind, the end once the stream ended and everything was played.
+    pub(crate) fn pull(&mut self, underruns: &AtomicU64) -> Pulled {
         #[cfg(target_arch = "wasm32")]
         if self.ring.len_frames() < RING_FRAMES / 2
             && let Some(feeder) = &mut self.feeder
@@ -633,12 +650,12 @@ impl Consumer {
         match self.ring.pop() {
             Some(f) => {
                 self.read += 1;
-                Some(f)
+                Pulled::Frame(f)
             }
-            None if self.ring.is_ended() => None,
+            None if self.ring.is_ended() => Pulled::End,
             None => {
                 underruns.fetch_add(1, Ordering::Relaxed);
-                Some([0.0; 2])
+                Pulled::Dry([0.0; 2])
             }
         }
     }
@@ -664,10 +681,13 @@ impl Consumer {
         StreamClock::new(self.ring.clone(), rate)
     }
 
-    /// Tell the clock what was read, after mixing a block of the output's
-    /// buffer stamped `at` ([`stamp`]; 0 without a device).
-    pub(crate) fn publish(&mut self, at: u64, buffer: u64) {
-        self.progress.publish(&self.ring, self.read, at, buffer, 0);
+    /// Tell the clock what was heard, after mixing a block of the output's
+    /// buffer stamped `at` ([`stamp`]; 0 without a device): what was read
+    /// less `lag` frames a stretcher read ahead, moving on at `tempo`.
+    pub(crate) fn publish_heard(&mut self, at: u64, buffer: u64, lag: f64, tempo: f64) {
+        let frame = (self.read as f64 - lag).round().max(0.0) as u64;
+        self.progress
+            .publish(&self.ring, frame, at, buffer, 0, tempo);
     }
 }
 
@@ -758,11 +778,11 @@ mod tests {
     fn a_flush_in_a_buffer_moves_where_the_buffer_started_with_it() {
         let ring = Ring::new(4096);
         let mut p = Progress::default();
-        p.publish(&ring, 4800, 7, 1, 0);
+        p.publish(&ring, 4800, 7, 1, 0, 1.0);
         // The next buffer: 100 frames, a flush to frame 96 000, 380 more.
         p.jump(4900, 96_000);
-        p.publish(&ring, 96_380, 9, 2, 1);
-        let (played, before, at, flush) = ring.read_played();
+        p.publish(&ring, 96_380, 9, 2, 1, 1.0);
+        let (played, before, at, flush, _) = ring.read_played();
         assert_eq!((played, before, at, flush), (96_380, 95_900, 9, 1));
         // Halfway through the buffer's 10 ms, halfway through its frames.
         assert_eq!(
@@ -771,9 +791,9 @@ mod tests {
         );
         // Back past where the buffer started: never below the start.
         let mut q = Progress::default();
-        q.publish(&ring, 4800, 7, 1, 0);
+        q.publish(&ring, 4800, 7, 1, 0, 1.0);
         q.jump(4900, 0);
-        q.publish(&ring, 380, 9, 2, 1);
-        assert_eq!(ring.read_played(), (380, 0, 9, 1));
+        q.publish(&ring, 380, 9, 2, 1, 1.0);
+        assert_eq!(ring.read_played(), (380, 0, 9, 1, 1.0));
     }
 }

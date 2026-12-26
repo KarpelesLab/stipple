@@ -9,6 +9,7 @@
 use super::feed::FedConsumer;
 use super::sound::SoundData;
 use super::stream::{Consumer, StreamClock};
+use super::stretch::{Pulled, Stretch, sanitize_tempo};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -52,6 +53,9 @@ impl Group {
 /// let p = PlayParams::default().volume(0.5).pan(-1.0).speed(1.5);
 /// assert_eq!(p.group, Group::EFFECTS);
 /// assert!(!p.paused);
+/// // Half as fast again, at its own pitch.
+/// let podcast = PlayParams::default().tempo(1.5);
+/// assert_eq!(podcast.tempo, 1.5);
 /// ```
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -64,6 +68,12 @@ pub struct PlayParams {
     /// Playback speed: 2 plays twice as fast and an octave higher, 0.5 half
     /// as fast and an octave lower.
     pub speed: f32,
+    /// Tempo: 2 plays twice as fast and 0.5 half as fast, at the sound's
+    /// own pitch (time-stretched, not resampled), from 0.25 to 4. The
+    /// clock of a stream ([`StreamClock`]) and a voice's
+    /// [`position`](Voice::position) count the sound's own time, which
+    /// moves on at the tempo. 1 plays the sound through as it is.
+    pub tempo: f32,
     /// Start over at the end until stopped.
     pub looping: bool,
     /// The group whose volume scales this sound.
@@ -82,6 +92,7 @@ impl Default for PlayParams {
             volume: 1.0,
             pan: 0.0,
             speed: 1.0,
+            tempo: 1.0,
             looping: false,
             group: Group::EFFECTS,
             fade_in: Duration::ZERO,
@@ -104,6 +115,11 @@ impl PlayParams {
     /// Set [`speed`](Self::speed).
     pub fn speed(mut self, speed: f32) -> Self {
         self.speed = speed;
+        self
+    }
+    /// Set [`tempo`](Self::tempo).
+    pub fn tempo(mut self, tempo: f32) -> Self {
+        self.tempo = tempo;
         self
     }
     /// Set [`looping`](Self::looping).
@@ -197,6 +213,18 @@ impl Voice {
     /// Set the playback speed (see [`PlayParams::speed`]).
     pub fn set_speed(&self, speed: f32) {
         self.send(Cmd::Speed(self.id, sanitize_speed(speed)));
+    }
+
+    /// Set the tempo (see [`PlayParams::tempo`]): faster or slower at the
+    /// sound's own pitch, from the next 40 ms of it on, its position
+    /// moving on from where it is.
+    pub fn set_tempo(&self, tempo: f32) {
+        let tempo = sanitize_tempo(tempo);
+        // The stretcher is made here, off the audio thread, the first time
+        // the voice needs one.
+        let stretch = (tempo != 1.0 && !self.state.stretch.swap(true, Ordering::AcqRel))
+            .then(|| Box::new(Stretch::new(self.state.rate)));
+        self.send(Cmd::Tempo(self.id, tempo, stretch));
     }
 
     /// Hold this voice where it is; [`resume`](Self::resume) carries on.
@@ -299,6 +327,8 @@ struct VoiceState {
     seekable: bool,
     /// A stream the app writes: its clock is the voice's position.
     clock: Option<StreamClock>,
+    /// A stretcher was made for it (to play at a tempo).
+    stretch: AtomicBool,
 }
 
 /// A request from the game's side to the real-time side.
@@ -312,6 +342,8 @@ enum Cmd {
     },
     Pan(u64, f32),
     Speed(u64, f32),
+    /// A tempo, and the stretcher to play it with if the voice has none.
+    Tempo(u64, f32, Option<Box<Stretch>>),
     Pause(u64, bool),
     Seek(u64, u64),
     StopAll(u32),
@@ -356,6 +388,9 @@ pub(crate) struct Shared {
     /// on the audio thread.
     #[allow(clippy::vec_box)]
     trash: Mutex<Vec<Box<VoiceRt>>>,
+    /// Stretchers made for a voice that had ended (or had one), likewise.
+    #[allow(clippy::vec_box)]
+    stretch_trash: Mutex<Vec<Box<Stretch>>>,
 }
 
 impl fmt::Debug for Shared {
@@ -381,6 +416,7 @@ impl Shared {
             voices: AtomicU32::new(0),
             underruns: AtomicU64::new(0),
             trash: Mutex::new(Vec::with_capacity(64)),
+            stretch_trash: Mutex::new(Vec::with_capacity(16)),
         })
     }
 
@@ -392,6 +428,8 @@ impl Shared {
     fn collect_trash(&self) {
         let dead = std::mem::take(&mut *lock(&self.trash));
         drop(dead);
+        let unused = std::mem::take(&mut *lock(&self.stretch_trash));
+        drop(unused);
     }
 
     /// Start a voice playing `source`, whose frames run at `source_rate`
@@ -408,6 +446,12 @@ impl Shared {
         self.collect_trash();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let paused = p.paused;
+        let tempo = sanitize_tempo(p.tempo);
+        let stretch = (tempo != 1.0).then(|| {
+            let mut s = Box::new(Stretch::new(source_rate));
+            s.set_tempo(tempo);
+            s
+        });
         let state = Arc::new(VoiceState {
             playing: AtomicBool::new(true),
             paused: AtomicBool::new(paused),
@@ -415,6 +459,7 @@ impl Shared {
             rate: source_rate.max(1),
             seekable: matches!(source, Source::Buffer { .. }),
             clock,
+            stretch: AtomicBool::new(stretch.is_some()),
         });
         let fade_frames = duration_frames(p.fade_in, self.rate);
         let volume = sanitize_volume(p.volume);
@@ -427,6 +472,8 @@ impl Shared {
             volume: if fade_frames > 0 { 0.0 } else { volume },
             pan: sanitize_pan(p.pan),
             speed: sanitize_speed(p.speed),
+            stretch,
+            fed: 0,
             base_step: f64::from(source_rate.max(1)) / f64::from(self.rate),
             fade: (fade_frames > 0).then_some(Fade {
                 from: 0.0,
@@ -567,11 +614,13 @@ impl Source {
         }
     }
 
-    /// Tell the clock of a stream what was read.
-    fn publish(&mut self, stamp: u64, buffer: u64) {
+    /// Tell the clock of a stream what was heard: what was read less
+    /// `lag` frames (a stretcher's read ahead), moving on at `tempo` of
+    /// the stream's frames per frame heard.
+    fn publish(&mut self, stamp: u64, buffer: u64, lag: f64, tempo: f64) {
         match self {
-            Source::Stream(c) => c.publish(stamp, buffer),
-            Source::Fed(c) => c.publish(stamp, buffer),
+            Source::Stream(c) => c.publish_heard(stamp, buffer, lag, tempo),
+            Source::Fed(c) => c.publish_heard(stamp, buffer, lag, tempo),
             Source::Buffer { .. } => {}
         }
     }
@@ -585,9 +634,10 @@ impl Source {
         }
     }
 
-    /// The next frame (left, right; a mono sound repeats its sample), or
-    /// `None` at the end.
-    fn next(&mut self, shared: &Shared) -> Option<[f32; 2]> {
+    /// The next frame (left, right; a mono sound repeats its sample): one
+    /// of the stream's, or silence while a stream's writer is behind, or
+    /// the end.
+    fn pull(&mut self, shared: &Shared) -> Pulled {
         match self {
             Source::Buffer {
                 sound,
@@ -599,15 +649,15 @@ impl Source {
                     if *looping && frames > 0 {
                         *pos = 0;
                     } else {
-                        return None;
+                        return Pulled::End;
                     }
                 }
                 let f = sound.frame(*pos);
                 *pos += 1;
-                Some(f)
+                Pulled::Frame(f)
             }
-            Source::Stream(c) => c.next(&shared.underruns),
-            Source::Fed(c) => c.next(&shared.underruns),
+            Source::Stream(c) => c.pull(&shared.underruns),
+            Source::Fed(c) => c.pull(&shared.underruns),
         }
     }
 }
@@ -630,6 +680,10 @@ pub(crate) struct VoiceRt {
     volume: f32,
     pan: f32,
     speed: f32,
+    /// Plays it at a tempo, once one was asked for.
+    stretch: Option<Box<Stretch>>,
+    /// Frames the source gave the stretcher.
+    fed: u64,
     /// Source frames per output frame at speed 1.
     base_step: f64,
     fade: Option<Fade>,
@@ -659,13 +713,43 @@ impl VoiceRt {
             self.tail = self.tail.saturating_add(1);
             return [0.0; 2];
         }
-        match self.source.next(shared) {
+        let source = &mut self.source;
+        let next = match &mut self.stretch {
+            Some(stretch) => {
+                let fed = &mut self.fed;
+                stretch.next(&mut || {
+                    let p = source.pull(shared);
+                    if p != Pulled::End {
+                        *fed += 1;
+                    }
+                    p
+                })
+            }
+            None => match source.pull(shared) {
+                Pulled::Frame(f) | Pulled::Jump(f) | Pulled::Dry(f) => Some(f),
+                Pulled::End => None,
+            },
+        };
+        match next {
             Some(f) => f,
             None => {
                 self.tail = 1;
                 [0.0; 2]
             }
         }
+    }
+
+    /// The stream's frames per frame heard: the tempo, and the speed.
+    fn tempo(&self) -> f64 {
+        let tempo = self.stretch.as_ref().map_or(1.0, |s| s.current_tempo());
+        f64::from(self.speed) * tempo
+    }
+
+    /// Tell a stream's clock where the voice is in it.
+    fn publish_clock(&mut self, stamp: u64, buffer: u64) {
+        let lag = self.stretch.as_ref().map_or(0.0, |s| s.lag());
+        let tempo = self.tempo();
+        self.source.publish(stamp, buffer, lag, tempo);
     }
 
     /// The next output frame, interpolated (exactly the source's frames at
@@ -720,12 +804,20 @@ impl VoiceRt {
 
     /// Tell the handles where the voice is: the frame at the read position.
     fn publish_position(&self) {
-        let at = match &self.source {
-            // `pos` is the next frame to pull; the read position sits three
-            // frames behind it once primed (`hist[1]`, with `hist[2..4]` pulled).
-            Source::Buffer { pos, .. } if self.primed => pos.saturating_sub(3) as u64,
-            Source::Buffer { pos, .. } => *pos as u64,
-            Source::Stream(_) | Source::Fed(_) => self.advanced,
+        // Frames the interpolation reads ahead (three once primed: the read
+        // position is `hist[1]`, with `hist[2..4]` pulled), and those a
+        // stretcher reads ahead of them.
+        let ahead = if self.primed { 3.0 } else { 0.0 };
+        let at = match (&self.source, &self.stretch) {
+            (Source::Buffer { pos, .. }, None) => (*pos as f64 - ahead).max(0.0) as u64,
+            (Source::Stream(_) | Source::Fed(_), None) => self.advanced,
+            (source, Some(s)) => {
+                let read = match source {
+                    Source::Buffer { pos, .. } => *pos as f64,
+                    _ => self.fed as f64,
+                };
+                (read - s.lag() - ahead * s.current_tempo()).max(0.0) as u64
+            }
         };
         self.state.position.store(at, Ordering::Release);
     }
@@ -737,6 +829,9 @@ impl VoiceRt {
         self.frac = 0.0;
         self.tail = 0;
         self.hist = [[0.0; 2]; 4];
+        if let Some(s) = &mut self.stretch {
+            s.reset();
+        }
     }
 
     /// Jump to source frame `frame` (sounds in memory only).
@@ -931,6 +1026,30 @@ impl Renderer {
                     v.speed = speed;
                 }
             }
+            Cmd::Tempo(id, tempo, stretch) => {
+                let spare = match self.voice(id) {
+                    Some(v) => {
+                        let spare = match (&v.stretch, stretch) {
+                            (None, made) => {
+                                v.stretch = made;
+                                None
+                            }
+                            (Some(_), made) => made,
+                        };
+                        if let Some(s) = &mut v.stretch {
+                            s.set_tempo(tempo);
+                        }
+                        spare
+                    }
+                    None => stretch,
+                };
+                // Freed off this thread.
+                if let Some(spare) = spare
+                    && let Ok(mut t) = self.shared.stretch_trash.try_lock()
+                {
+                    t.push(spare);
+                }
+            }
             Cmd::Pause(id, paused) => {
                 if let Some(v) = self.voice(id) {
                     v.paused = paused;
@@ -999,7 +1118,7 @@ impl Renderer {
             }
             v.done = v.ended || stop;
             v.publish_position();
-            v.source.publish(self.stamp, self.buffer);
+            v.publish_clock(self.stamp, self.buffer);
         }
     }
 }

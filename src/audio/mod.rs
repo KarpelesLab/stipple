@@ -51,6 +51,7 @@ mod sound;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+mod stretch;
 mod synth;
 #[cfg(test)]
 mod tests;
@@ -342,6 +343,7 @@ impl Audio {
             volume: params.volume,
             pan: 0.0,
             speed: 1.0,
+            tempo: 1.0,
             looping: false,
             group: params.group,
             fade_in: params.fade_in,
