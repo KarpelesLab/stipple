@@ -1,6 +1,10 @@
 //! How a YUV image's values map to RGB: the matrix (BT.601, BT.709 or
 //! BT.2020) and the range (full, or the video "limited" range), as one 3×4
-//! matrix every converter uses, the shaders and the CPU alike.
+//! matrix every converter uses, the shaders and the CPU alike; and for HDR
+//! and wide-gamut pictures, the transfer and primaries they're mapped from
+//! to the SDR, BT.709 (sRGB) target ([`hdr`]).
+
+pub(crate) mod hdr;
 
 /// The color space of a YUV [`ExternalImage`](super::ExternalImage)
 /// ([`Nv12`](super::ExternalFormat::Nv12)) or
@@ -8,8 +12,9 @@
 /// into R, G, B, and whether they use the full 0–255 range or the video
 /// range (luma 16–235, chroma 16–240). Cameras deliver full range BT.601
 /// (the default); video decoders mostly limited range BT.709, and BT.2020
-/// for wide-gamut (HDR) streams. Only the matrix and the range are applied:
-/// BT.2020's primaries and transfer are not mapped to the display's.
+/// for wide-gamut (HDR) streams. The matrix and the range give R′G′B′; a
+/// picture's [`YuvTransfer`] and [`YuvPrimaries`] say how those map to the
+/// display's (PQ and HLG tone mapped, BT.2020 mapped to BT.709).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum YuvColorSpace {
@@ -28,6 +33,159 @@ pub enum YuvColorSpace {
     /// BT.2020 (non-constant luminance), limited (video) range: UHD and
     /// 10-bit streams.
     Bt2020Limited,
+}
+
+/// How a YUV picture's R′G′B′ (what its [`YuvColorSpace`]'s matrix gives)
+/// encode light: H.273's transfer characteristics, as far as the renderers
+/// tell them apart. A [`Pq`](Self::Pq) or [`Hlg`](Self::Hlg) picture is
+/// tone mapped to the SDR range as it's drawn (BT.2390's EETF on the
+/// brightest channel, from a nominal 1000 cd/m² peak to SDR white at
+/// BT.2408's 203 cd/m²: `docs/video.md` has the steps); an SDR one is drawn
+/// as its values are.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum YuvTransfer {
+    /// Standard dynamic range: BT.709's transfer (BT.601's, BT.2020's,
+    /// sRGB's and any other gamma), its values drawn as they are. The
+    /// default.
+    #[default]
+    Sdr,
+    /// SMPTE ST 2084, BT.2100's perceptual quantization (PQ): HDR10 and
+    /// most HDR streams.
+    Pq,
+    /// ARIB STD-B67, BT.2100's hybrid log-gamma (HLG): broadcast HDR and
+    /// phones' HDR video.
+    Hlg,
+}
+
+/// The primaries (and white) a YUV picture's R′G′B′ are relative to.
+/// [`Bt2020`](Self::Bt2020)'s wider gamut is mapped to BT.709's (sRGB's,
+/// the renderers' targets') in linear light as it's drawn, a color outside
+/// it clipped channel by channel.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum YuvPrimaries {
+    /// BT.709's (sRGB's; BT.601's are taken as these): the target's own,
+    /// drawn as they are. The default.
+    #[default]
+    Bt709,
+    /// BT.2020's (BT.2100's): UHD, HDR and wide color gamut streams.
+    Bt2020,
+}
+
+impl YuvTransfer {
+    /// The one H.273 transfer characteristics `code` is: 16 PQ, 18 HLG,
+    /// any other SDR.
+    #[allow(dead_code)] // for the video decoders built in
+    pub(crate) fn from_h273(code: u8) -> YuvTransfer {
+        match code {
+            16 => YuvTransfer::Pq,
+            18 => YuvTransfer::Hlg,
+            _ => YuvTransfer::Sdr,
+        }
+    }
+}
+
+/// Everything a YUV picture's samples are converted with: the color space
+/// (matrix and range), the transfer and the primaries. What the renderers
+/// take from a [`YuvImage`](crate::render::YuvImage) or an NV12
+/// [`ExternalImage`](super::ExternalImage).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct YuvColor {
+    pub(crate) space: YuvColorSpace,
+    pub(crate) transfer: YuvTransfer,
+    pub(crate) primaries: YuvPrimaries,
+}
+
+impl From<YuvColorSpace> for YuvColor {
+    fn from(space: YuvColorSpace) -> YuvColor {
+        YuvColor {
+            space,
+            ..YuvColor::default()
+        }
+    }
+}
+
+/// What a YUV shader converts the samples it reads with: the matrix's
+/// rows (taking `[y, cb, cr, 1]` as the textures hold them to R′G′B′), and
+/// the HDR parameters ([`YuvColor::hdr`]: both 0 for a picture drawn as
+/// the matrix gives it).
+#[allow(dead_code)] // for the GPU executors built in
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct YuvConvert {
+    pub(crate) rows: [f32; 12],
+    pub(crate) hdr: [f32; 2],
+}
+
+/// How a texture of 10-bit samples holds each one: its code (`0..=1023`)
+/// as a half float, exactly. The matrix takes a sample as its 8-bit value
+/// over 255, and a 10-bit code is four times that (the 10-bit levels are
+/// the 8-bit ones times 4: black 64, white 940, neutral chroma 512), so
+/// such a texture's matrix is [`YuvColor::rows`] at this scale.
+#[allow(dead_code)] // for the GPU executors built in
+pub(crate) const HALF_CODE_SCALE: f32 = 1.0 / 1020.0;
+
+#[allow(dead_code)] // for the GPU executors built in
+impl YuvColor {
+    /// Drawn as its matrix gives it, as an 8-bit SDR BT.709 picture always
+    /// was: neither tone mapped nor mapped from BT.2020.
+    pub(crate) fn plain(self) -> bool {
+        self.transfer == YuvTransfer::Sdr && self.primaries == YuvPrimaries::Bt709
+    }
+
+    /// The matrix's rows ([`YuvColorSpace::rows`]) for samples a texture
+    /// holds at `scale` times the matrix's (1 for 8-bit textures,
+    /// [`HALF_CODE_SCALE`] for 10-bit codes in half floats): Y's, Cb's and
+    /// Cr's weights scaled, the offsets as they are.
+    pub(crate) fn rows(self, scale: f32) -> [f32; 12] {
+        let mut m = self.space.rows();
+        for row in m.as_chunks_mut::<4>().0 {
+            for w in &mut row[..3] {
+                *w *= scale;
+            }
+        }
+        m
+    }
+
+    /// One pixel's 8-bit Y, Cb, Cr as RGB: as [`YuvColorSpace::to_rgb`]
+    /// gives it, then for an HDR or wide-gamut picture through
+    /// [`hdr::map8`].
+    pub(crate) fn to_rgb(self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
+        if self.plain() {
+            return self.space.to_rgb(y, cb, cr);
+        }
+        let v = [y, cb, cr].map(|c| f32::from(c) / 255.0);
+        let rgb = self
+            .space
+            .matrix()
+            .map(|m| (m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3]).clamp(0.0, 1.0));
+        hdr::map8(rgb, self.transfer, self.primaries)
+    }
+
+    /// What a shader converts samples read from textures that hold them
+    /// at `scale` with (see [`rows`](Self::rows)).
+    pub(crate) fn convert(self, scale: f32) -> YuvConvert {
+        YuvConvert {
+            rows: self.rows(scale),
+            hdr: self.hdr(),
+        }
+    }
+
+    /// The shaders' HDR parameters: the transfer (0 SDR, 1 PQ, 2 HLG) and
+    /// whether the primaries are BT.2020's (1) to map to BT.709's (else 0).
+    /// Both 0: the matrix's R′G′B′ drawn as they are.
+    pub(crate) fn hdr(self) -> [f32; 2] {
+        let transfer = match self.transfer {
+            YuvTransfer::Sdr => 0.0,
+            YuvTransfer::Pq => 1.0,
+            YuvTransfer::Hlg => 2.0,
+        };
+        let gamut = match self.primaries {
+            YuvPrimaries::Bt709 => 0.0,
+            YuvPrimaries::Bt2020 => 1.0,
+        };
+        [transfer, gamut]
+    }
 }
 
 impl YuvColorSpace {

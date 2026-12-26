@@ -58,7 +58,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
 mod yuv;
-pub use yuv::YuvColorSpace;
+#[allow(unused_imports)] // for the renderers and the video decoders built in
+pub(crate) use yuv::{HALF_CODE_SCALE, YuvColor, YuvConvert, hdr};
+pub use yuv::{YuvColorSpace, YuvPrimaries, YuvTransfer};
 
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -308,7 +310,7 @@ pub struct ExternalImage {
     format: ExternalFormat,
     planes: Vec<PlaneLayout>,
     modifier: u64,
-    color: YuvColorSpace,
+    color: YuvColor,
     #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
     acquire: Mutex<Option<OwnedFd>>,
     pixmap: OnceLock<Option<Arc<Pixmap>>>,
@@ -342,7 +344,9 @@ impl std::fmt::Debug for ExternalImage {
             .field("format", &self.format)
             .field("planes", &self.planes)
             .field("modifier", &format_args!("{:#x}", self.modifier))
-            .field("color", &self.color)
+            .field("color", &self.color.space)
+            .field("transfer", &self.color.transfer)
+            .field("primaries", &self.color.primaries)
             .finish_non_exhaustive()
     }
 }
@@ -362,7 +366,7 @@ impl ExternalImage {
             format,
             planes,
             modifier,
-            color: YuvColorSpace::default(),
+            color: YuvColor::default(),
             #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
             acquire: Mutex::new(None),
             pixmap: OnceLock::new(),
@@ -399,7 +403,8 @@ impl ExternalImage {
     /// (the planes uploaded and converted in the GPU renderers' shaders);
     /// its [`pixmap`](Self::pixmap) is the picture converted on the CPU. Its
     /// format is [`Nv12`](ExternalFormat::Nv12) for NV12, else
-    /// [`Yuv420`](ExternalFormat::Yuv420); its color space the picture's.
+    /// [`Yuv420`](ExternalFormat::Yuv420); its color space, transfer and
+    /// primaries the picture's.
     #[cfg_attr(
         not(any(test, all(feature = "video", not(target_arch = "wasm32")))),
         allow(dead_code)
@@ -417,7 +422,7 @@ impl ExternalImage {
         } else {
             ExternalFormat::Yuv420
         };
-        let (size, color) = (image.size(), image.yuv_color_space());
+        let (size, color) = (image.size(), image.yuv_color());
         let mut me = Self::with_handle(
             Handle::Yuv(image),
             size,
@@ -625,12 +630,47 @@ impl ExternalImage {
     /// its producer said: BT.601 or BT.709, full or limited range); full
     /// range BT.601 if not given. The other formats ignore it.
     pub fn color_space(mut self, color: YuvColorSpace) -> Self {
-        self.color = color;
+        self.color.space = color;
+        self
+    }
+
+    /// How an [`Nv12`](ExternalFormat::Nv12) image's R′G′B′ encode light
+    /// (what its producer said; SDR if not given): a PQ or HLG one is tone
+    /// mapped to the SDR range as it's drawn, as a
+    /// [`YuvImage`](YuvImage::transfer) is. The other formats ignore it.
+    pub fn transfer(mut self, transfer: YuvTransfer) -> Self {
+        self.color.transfer = transfer;
+        self
+    }
+
+    /// The primaries an [`Nv12`](ExternalFormat::Nv12) image's R′G′B′ are
+    /// relative to (BT.709's if not given): BT.2020's are mapped to BT.709's
+    /// as it's drawn. The other formats ignore it.
+    pub fn primaries(mut self, primaries: YuvPrimaries) -> Self {
+        self.color.primaries = primaries;
         self
     }
 
     /// Its YUV color space ([`color_space`](Self::color_space)).
     pub fn yuv_color_space(&self) -> YuvColorSpace {
+        self.color.space
+    }
+
+    /// How its R′G′B′ encode light ([`transfer`](Self::transfer)).
+    pub fn yuv_transfer(&self) -> YuvTransfer {
+        self.color.transfer
+    }
+
+    /// The primaries its R′G′B′ are relative to
+    /// ([`primaries`](Self::primaries)).
+    pub fn yuv_primaries(&self) -> YuvPrimaries {
+        self.color.primaries
+    }
+
+    /// Its color space, transfer and primaries: what a renderer converts
+    /// its YUV with.
+    #[allow(dead_code)] // for the GPU executors built in
+    pub(crate) fn yuv_color(&self) -> YuvColor {
         self.color
     }
 
@@ -859,8 +899,9 @@ pub(crate) fn to_rgba(
     format: ExternalFormat,
     size: PhysicalSize,
     planes: &[(&[u8], usize)],
-    color: YuvColorSpace,
+    color: impl Into<YuvColor>,
 ) -> Option<Pixmap> {
+    let color: YuvColor = color.into();
     let (w, h) = (size.width as usize, size.height as usize);
     if planes.len() < format.planes() {
         return None;
@@ -1156,7 +1197,7 @@ mod unix {
         planes: &[PlaneLayout],
         format: ExternalFormat,
         size: PhysicalSize,
-        color: YuvColorSpace,
+        color: YuvColor,
     ) -> Option<Pixmap> {
         let mut maps = Vec::new();
         for (i, (fd, p)) in fds.iter().zip(planes).enumerate() {
@@ -1280,7 +1321,7 @@ pub(crate) mod apple {
         s: *mut c_void,
         format: ExternalFormat,
         size: PhysicalSize,
-        color: YuvColorSpace,
+        color: YuvColor,
     ) -> Option<Pixmap> {
         unsafe {
             if IOSurfaceLock(s, READ_ONLY, std::ptr::null_mut()) != 0 {

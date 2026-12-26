@@ -3,19 +3,26 @@
 //!
 //! A [`YuvImage`] holds a 4:2:0 picture in its planes (I420's three, NV12's
 //! two, or their 10-bit forms), each with its stride, and the color space
-//! its values are in. The app writes each new frame into it in place;
-//! every write moves the image's [`version`](YuvImage::version) on, and
-//! each plane remembers the version it last changed at.
+//! its values are in, with the transfer and primaries of an HDR or
+//! wide-gamut one. The app writes each new frame into it in place; every
+//! write moves the image's [`version`](YuvImage::version) on, and each
+//! plane remembers the version it last changed at.
 //!
 //! The GPU renderers upload the planes as one- and two-channel textures
-//! (only the planes that changed since the version they hold) and convert
-//! them in the shader with the color space's matrix, the one the external
-//! images' NV12 is converted with. The software renderer converts the
-//! picture to RGBA on the CPU, once per version, with the same matrix in
-//! fixed point.
+//! (only the planes that changed since the version they hold; 10-bit ones
+//! as half floats holding each sample's code, where the API has them) and
+//! convert them in the shader with the color space's matrix, the one the
+//! external images' NV12 is converted with, then a PQ or HLG picture's
+//! tone mapping and BT.2020's primaries' mapping
+//! ([`hdr`](crate::platform::external::hdr)). The software renderer
+//! converts the picture to RGBA on the CPU, once per version, with the same
+//! matrix in fixed point (at the samples' own depth), and the same mapping
+//! through tables.
 
 use crate::geometry::PhysicalSize;
-use crate::platform::external::YuvColorSpace;
+use crate::platform::external::{
+    HALF_CODE_SCALE, YuvColor, YuvColorSpace, YuvPrimaries, YuvTransfer, hdr,
+};
 use crate::render::{ImageError, Pixmap};
 use oxideav_core::{PixelFormat, VideoFrame};
 use std::borrow::Cow;
@@ -110,19 +117,39 @@ impl YuvFormat {
         }
     }
 
+    /// The 10-bit code of the two-byte sample `b`.
+    #[inline(always)]
+    fn code(self, b: [u8; 2]) -> u16 {
+        let s = u16::from_le_bytes(b);
+        if self == YuvFormat::P010 {
+            s >> 6
+        } else {
+            s & 0x3ff
+        }
+    }
+
     /// The 8-bit value of the two-byte sample `b` (rounded, as the software
     /// video decoder narrows its 10-bit frames).
     #[inline(always)]
     fn narrow(self, b: [u8; 2]) -> u8 {
-        let s = u16::from_le_bytes(b);
-        let ten = if self == YuvFormat::P010 {
-            s >> 6
-        } else {
-            s & 0x3ff
-        };
-        ((ten + 2) >> 2).min(255) as u8
+        ((self.code(b) + 2) >> 2).min(255) as u8
     }
 }
+
+/// Half floats of the integers 0 to 1023, exactly: a 10-bit sample's code
+/// as a half-float texture holds it.
+const HALF: [u16; 1024] = {
+    let mut t = [0u16; 1024];
+    let mut n = 1u32;
+    while n < 1024 {
+        // n = 2^e × (1 + m / 1024).
+        let e = 31 - n.leading_zeros();
+        let m = (n << (10 - e)) & 0x3ff;
+        t[n as usize] = (((e + 15) << 10) | m) as u16;
+        n += 1;
+    }
+    t
+};
 
 /// One plane of a [`YuvImage`], handed to [`YuvImage::update`] to write in
 /// place: its bytes from its first row, and the bytes from a row to the
@@ -158,9 +185,15 @@ struct Inner {
 /// ([`AppHandle::update`](crate::core::AppHandle::update)), which draws it
 /// with [`image`](crate::widgets::image) or
 /// [`Scene::draw_yuv_image`](crate::render::Scene::draw_yuv_image). A GPU
-/// renderer uploads the planes (`R8` and `RG8` textures, only those that
-/// changed since it last drew the image) and converts them in its shader;
-/// the software renderer converts the picture to RGBA once per version.
+/// renderer uploads the planes (`R8` and `RG8` textures, `R16F` and
+/// `RG16F` holding 10-bit samples' codes; only those that changed since it
+/// last drew the image) and converts them in its shader; the software
+/// renderer converts the picture to RGBA once per version.
+///
+/// An HDR picture says its [`transfer`](Self::transfer) (PQ or HLG): it is
+/// tone mapped to the SDR range as it's drawn. A wide-gamut one says its
+/// [`primaries`](Self::primaries) (BT.2020): they're mapped to BT.709's.
+/// Both default to SDR, BT.709: drawn as the matrix gives them.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -180,7 +213,7 @@ struct Inner {
 pub struct YuvImage {
     format: YuvFormat,
     size: PhysicalSize,
-    color: YuvColorSpace,
+    color: YuvColor,
     version: AtomicU64,
     inner: Mutex<Inner>,
 }
@@ -190,7 +223,9 @@ impl fmt::Debug for YuvImage {
         f.debug_struct("YuvImage")
             .field("format", &self.format)
             .field("size", &self.size)
-            .field("color", &self.color)
+            .field("color", &self.color.space)
+            .field("transfer", &self.color.transfer)
+            .field("primaries", &self.color.primaries)
             .field("version", &self.version())
             .finish()
     }
@@ -227,7 +262,9 @@ fn check_plane(
 impl YuvImage {
     /// A black `size` picture in `format`, its rows packed (each plane's
     /// stride is its [`row_bytes`](YuvFormat::row_bytes)), in full range
-    /// BT.601 until [`color_space`](Self::color_space) says otherwise.
+    /// BT.601 until [`color_space`](Self::color_space) says otherwise (and
+    /// SDR, BT.709, until [`transfer`](Self::transfer) and
+    /// [`primaries`](Self::primaries) do).
     pub fn new(format: YuvFormat, size: PhysicalSize) -> YuvImage {
         let planes = (0..format.planes())
             .map(|i| {
@@ -285,7 +322,7 @@ impl YuvImage {
         YuvImage {
             format,
             size,
-            color: YuvColorSpace::default(),
+            color: YuvColor::default(),
             version: AtomicU64::new(0),
             inner: Mutex::new(Inner { planes, rgba: None }),
         }
@@ -295,7 +332,24 @@ impl YuvImage {
     /// video is mostly limited range BT.709, or BT.601 at standard
     /// definition).
     pub fn color_space(mut self, color: YuvColorSpace) -> YuvImage {
-        self.color = color;
+        self.color.space = color;
+        self
+    }
+
+    /// How its R′G′B′ encode light (the default: SDR, drawn as they are).
+    /// A PQ or HLG picture (an HDR stream's: H.273 transfer
+    /// characteristics 16 and 18) is tone mapped to the SDR range as it's
+    /// drawn.
+    pub fn transfer(mut self, transfer: YuvTransfer) -> YuvImage {
+        self.color.transfer = transfer;
+        self
+    }
+
+    /// The primaries its R′G′B′ are relative to (the default: BT.709's,
+    /// drawn as they are). BT.2020's (H.273 colour primaries 9) are mapped
+    /// to BT.709's as it's drawn.
+    pub fn primaries(mut self, primaries: YuvPrimaries) -> YuvImage {
+        self.color.primaries = primaries;
         self
     }
 
@@ -311,6 +365,23 @@ impl YuvImage {
 
     /// The color space its values are in.
     pub fn yuv_color_space(&self) -> YuvColorSpace {
+        self.color.space
+    }
+
+    /// How its R′G′B′ encode light ([`transfer`](Self::transfer)).
+    pub fn yuv_transfer(&self) -> YuvTransfer {
+        self.color.transfer
+    }
+
+    /// The primaries its R′G′B′ are relative to
+    /// ([`primaries`](Self::primaries)).
+    pub fn yuv_primaries(&self) -> YuvPrimaries {
+        self.color.primaries
+    }
+
+    /// Its color space, transfer and primaries: what a renderer converts it
+    /// with.
+    pub(crate) fn yuv_color(&self) -> YuvColor {
         self.color
     }
 
@@ -439,12 +510,7 @@ impl YuvImage {
         {
             return pm.clone();
         }
-        let pm = Arc::new(convert(
-            self.format,
-            self.size,
-            &inner.planes,
-            &Coefficients::of(self.color),
-        ));
+        let pm = Arc::new(convert(self.format, self.size, &inner.planes, self.color));
         inner.rgba = Some((v, pm.clone()));
         pm
     }
@@ -464,9 +530,17 @@ impl YuvImage {
         self.format.planar()
     }
 
+    /// Whether its samples are 10-bit ones (two bytes each): a GPU renderer
+    /// uploads them as half floats ([`YuvRead::copy_half`]) where it can.
+    #[allow(dead_code)] // for the GPU executors built in
+    pub(crate) fn deep(&self) -> bool {
+        self.format.bytes_per_sample() == 2
+    }
+
     /// The textures the GPU renderers draw it from, one a plane: each one's
     /// width and height and its channels (1, or 2 for interleaved chroma),
-    /// 8 bits each.
+    /// 8 bits each (or 16, half floats, for a [`deep`](Self::deep) one's
+    /// planes uploaded whole).
     #[allow(dead_code)] // for the GPU executors built in
     pub(crate) fn textures(&self) -> Vec<(u32, u32, u32)> {
         (0..self.format.planes())
@@ -508,6 +582,44 @@ impl YuvRead<'_> {
         Cow::Owned(out)
     }
 
+    /// Plane `plane` of a 10-bit picture as a half-float texture holds it:
+    /// each sample's code as a half float (little-endian), rows packed.
+    pub(crate) fn packed_half(&self, plane: usize) -> Vec<u8> {
+        let f = self.image.format;
+        let s = f.plane_size(plane, self.image.size);
+        let row = s.width as usize * f.channels(plane) as usize * 2;
+        let mut out = vec![0u8; row * s.height as usize];
+        self.copy_half(plane, &mut out, row);
+        out
+    }
+
+    /// Plane `plane` of a 10-bit picture into `dst` as half floats (each
+    /// sample's code, exactly; little-endian), its rows `pitch` bytes apart
+    /// (at least a row's, `width * channels * 2`). An 8-bit picture's
+    /// samples are taken as 10-bit codes four times theirs.
+    pub(crate) fn copy_half(&self, plane: usize, dst: &mut [u8], pitch: usize) {
+        let f = self.image.format;
+        let size = self.image.size;
+        let p = &self.inner.planes[plane];
+        let rows = f.plane_size(plane, size).height as usize;
+        let row = f.row_bytes(plane, size);
+        let samples = row / f.bytes_per_sample();
+        for r in 0..rows {
+            let src = &p.data[r * p.stride..r * p.stride + row];
+            let out = &mut dst[r * pitch..r * pitch + samples * 2];
+            let out = out.as_chunks_mut::<2>().0;
+            if f.bytes_per_sample() == 1 {
+                for (o, &s) in out.iter_mut().zip(src) {
+                    *o = HALF[usize::from(s) << 2].to_le_bytes();
+                }
+            } else {
+                for (o, s) in out.iter_mut().zip(src.as_chunks::<2>().0) {
+                    *o = HALF[usize::from(f.code(*s))].to_le_bytes();
+                }
+            }
+        }
+    }
+
     /// Plane `plane` at 8 bits a sample into `dst`, its rows `pitch` bytes
     /// apart (at least a row's, `width * channels`).
     pub(crate) fn copy8(&self, plane: usize, dst: &mut [u8], pitch: usize) {
@@ -531,10 +643,11 @@ impl YuvRead<'_> {
     }
 }
 
-/// A color space's matrix in 16.16 fixed point, for 8-bit samples: the
-/// rows of [`YuvColorSpace::matrix`] (luma's weight the same in each, red
-/// without Cb, blue without Cr), their offsets scaled to 0–255 with half a
-/// step added to round.
+/// A color space's matrix in 16.16 fixed point, for 8- or 10-bit samples'
+/// codes: the rows of [`YuvColorSpace::matrix`] (luma's weight the same in
+/// each, red without Cb, blue without Cr; over 4 for 10-bit codes, which
+/// are four times the 8-bit values), their offsets scaled to 0–255 with
+/// half a step added to round.
 #[derive(Clone, Copy, Debug)]
 struct Coefficients {
     ys: i32,
@@ -546,9 +659,10 @@ struct Coefficients {
 }
 
 impl Coefficients {
-    fn of(color: YuvColorSpace) -> Coefficients {
+    fn of(color: YuvColorSpace, ten_bit: bool) -> Coefficients {
         let m = color.matrix();
-        let fixed = |v: f32| (f64::from(v) * 65536.0).round() as i32;
+        let per_code = if ten_bit { 0.25 } else { 1.0 };
+        let fixed = |v: f32| (f64::from(v) * per_code * 65536.0).round() as i32;
         let off = |r: usize| (f64::from(m[r][3]) * 255.0 * 65536.0).round() as i32 + 32768;
         Coefficients {
             ys: fixed(m[0][0]),
@@ -561,16 +675,46 @@ impl Coefficients {
     }
 
     #[inline(always)]
-    fn rgba(&self, y: u8, cb: u8, cr: u8) -> [u8; 4] {
-        let l = self.ys * i32::from(y);
-        let (u, v) = (i32::from(cb), i32::from(cr));
+    fn rgba(&self, y: i32, cb: i32, cr: i32) -> [u8; 4] {
+        let l = self.ys * y;
         let c = |x: i32| (x >> 16).clamp(0, 255) as u8;
         [
-            c(l + self.rv * v + self.off[0]),
-            c(l + self.gu * u + self.gv * v + self.off[1]),
-            c(l + self.bu * u + self.off[2]),
+            c(l + self.rv * cr + self.off[0]),
+            c(l + self.gu * cb + self.gv * cr + self.off[1]),
+            c(l + self.bu * cb + self.off[2]),
             255,
         ]
+    }
+}
+
+/// An HDR or wide-gamut picture's conversion: the matrix in floating point
+/// (its weights per sample code), then [`hdr::map8`].
+#[derive(Clone, Copy, Debug)]
+struct Mapped {
+    rows: [f32; 12],
+    transfer: YuvTransfer,
+    primaries: YuvPrimaries,
+}
+
+impl Mapped {
+    /// For `color`, its samples' codes `per_code` of the matrix's scale.
+    fn of(color: YuvColor, per_code: f32) -> Mapped {
+        Mapped {
+            rows: color.rows(per_code),
+            transfer: color.transfer,
+            primaries: color.primaries,
+        }
+    }
+
+    #[inline(always)]
+    fn rgba(&self, y: f32, cb: f32, cr: f32) -> [u8; 4] {
+        let m = &self.rows;
+        let v = |r: usize| {
+            let m = &m[r * 4..r * 4 + 4];
+            (m[0] * y + m[1] * cb + m[2] * cr + m[3]).clamp(0.0, 1.0)
+        };
+        let [r, g, b] = hdr::map8([v(0), v(1), v(2)], self.transfer, self.primaries);
+        [r, g, b, 255]
     }
 }
 
@@ -590,9 +734,77 @@ fn row8<'a>(format: YuvFormat, plane: &'a Plane, r: usize, row: usize) -> Cow<'a
     }
 }
 
-/// The picture in `planes` as RGBA: each pixel's chroma that of the 2×2
-/// block it is in, as the video decoders' frames are converted.
-fn convert(format: YuvFormat, size: PhysicalSize, planes: &[Plane], m: &Coefficients) -> Pixmap {
+/// One row of plane `plane` of a 10-bit picture: its samples' codes.
+fn row10(format: YuvFormat, plane: &Plane, r: usize, row: usize) -> Vec<u16> {
+    let src = &plane.data[r * plane.stride..r * plane.stride + row];
+    src.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|s| format.code(*s))
+        .collect()
+}
+
+/// The picture in `planes` as RGBA, at its samples' own depth: each
+/// pixel's chroma that of the 2×2 block it is in, as the video decoders'
+/// frames are converted. An 8-bit SDR picture in BT.709's primaries is
+/// converted in fixed point as it always was; a 10-bit one in fixed point
+/// at 10 bits; an HDR or wide-gamut one through [`Mapped`].
+fn convert(format: YuvFormat, size: PhysicalSize, planes: &[Plane], color: YuvColor) -> Pixmap {
+    let ten_bit = format.bytes_per_sample() == 2;
+    match (ten_bit, color.plain()) {
+        (false, true) => {
+            let m = Coefficients::of(color.space, false);
+            each_pixel(
+                format,
+                size,
+                planes,
+                |p, r, n| row8(format, p, r, n),
+                |y, cb, cr| m.rgba(i32::from(y), i32::from(cb), i32::from(cr)),
+            )
+        }
+        (true, true) => {
+            let m = Coefficients::of(color.space, true);
+            each_pixel(
+                format,
+                size,
+                planes,
+                |p, r, n| row10(format, p, r, n),
+                |y, cb, cr| m.rgba(i32::from(y), i32::from(cb), i32::from(cr)),
+            )
+        }
+        (false, false) => {
+            let m = Mapped::of(color, 1.0 / 255.0);
+            each_pixel(
+                format,
+                size,
+                planes,
+                |p, r, n| row8(format, p, r, n),
+                |y, cb, cr| m.rgba(f32::from(y), f32::from(cb), f32::from(cr)),
+            )
+        }
+        (true, false) => {
+            let m = Mapped::of(color, HALF_CODE_SCALE);
+            each_pixel(
+                format,
+                size,
+                planes,
+                |p, r, n| row10(format, p, r, n),
+                |y, cb, cr| m.rgba(f32::from(y), f32::from(cb), f32::from(cr)),
+            )
+        }
+    }
+}
+
+/// `size` pixels of `planes` through `rgba`, each pixel's samples read by
+/// `read` (a plane, a row, the row's bytes) and its chroma that of the 2×2
+/// block it is in.
+fn each_pixel<'p, T: Copy, R: AsRef<[T]>>(
+    format: YuvFormat,
+    size: PhysicalSize,
+    planes: &'p [Plane],
+    read: impl Fn(&'p Plane, usize, usize) -> R,
+    rgba: impl Fn(T, T, T) -> [u8; 4],
+) -> Pixmap {
     let (w, h) = (size.width as usize, size.height as usize);
     let mut out = vec![0u8; w * h * 4];
     if w == 0 || h == 0 || planes.len() < format.planes() {
@@ -601,19 +813,22 @@ fn convert(format: YuvFormat, size: PhysicalSize, planes: &[Plane], m: &Coeffici
     let luma = format.row_bytes(0, size);
     let chroma = format.row_bytes(1, size);
     for (y, line) in out.chunks_exact_mut(w * 4).enumerate() {
-        let lr = row8(format, &planes[0], y, luma);
+        let lr = read(&planes[0], y, luma);
+        let lr = lr.as_ref();
         let px = line.as_chunks_mut::<4>().0;
         if format.planar() {
-            let cb = row8(format, &planes[1], y / 2, chroma);
-            let cr = row8(format, &planes[2], y / 2, chroma);
+            let cb = read(&planes[1], y / 2, chroma);
+            let cr = read(&planes[2], y / 2, chroma);
+            let (cb, cr) = (cb.as_ref(), cr.as_ref());
             for (x, p) in px.iter_mut().enumerate() {
-                *p = m.rgba(lr[x], cb[x / 2], cr[x / 2]);
+                *p = rgba(lr[x], cb[x / 2], cr[x / 2]);
             }
         } else {
-            let c = row8(format, &planes[1], y / 2, chroma);
+            let c = read(&planes[1], y / 2, chroma);
+            let c = c.as_ref();
             for (x, p) in px.iter_mut().enumerate() {
                 let i = (x / 2) * 2;
-                *p = m.rgba(lr[x], c[i], c[i + 1]);
+                *p = rgba(lr[x], c[i], c[i + 1]);
             }
         }
     }
@@ -743,7 +958,7 @@ mod tests {
     #[test]
     fn the_fixed_point_agrees_with_the_matrix_the_shaders_use() {
         for color in SPACES {
-            let m = Coefficients::of(color);
+            let m = Coefficients::of(color, false);
             for (y, cb, cr) in [
                 (16u8, 128u8, 128u8),
                 (81, 90, 240),
@@ -755,7 +970,7 @@ mod tests {
                     let c = r[0] * v[0] + r[1] * v[1] + r[2] * v[2] + r[3];
                     (c * 255.0).round().clamp(0.0, 255.0) as u8
                 });
-                let fixed = m.rgba(y, cb, cr);
+                let fixed = m.rgba(i32::from(y), i32::from(cb), i32::from(cr));
                 for c in 0..3 {
                     assert!(
                         fixed[c].abs_diff(float[c]) <= 1,
@@ -763,7 +978,204 @@ mod tests {
                     );
                 }
             }
+            // 10-bit codes: the matrix at a code over 1020 (four times the
+            // 8-bit value over 255), as the shaders take half-float codes.
+            let m = Coefficients::of(color, true);
+            for (y, cb, cr) in [
+                (64u16, 512u16, 512u16),
+                (325, 361, 960),
+                (803, 121, 358),
+                (1023, 0, 1023),
+                (507, 509, 515),
+            ] {
+                let float = YuvColor::from(color).rows(HALF_CODE_SCALE);
+                let float = [0, 1, 2].map(|r| {
+                    let m = &float[r * 4..r * 4 + 4];
+                    let c =
+                        m[0] * f32::from(y) + m[1] * f32::from(cb) + m[2] * f32::from(cr) + m[3];
+                    (c * 255.0).round().clamp(0.0, 255.0) as u8
+                });
+                let fixed = m.rgba(i32::from(y), i32::from(cb), i32::from(cr));
+                for c in 0..3 {
+                    assert!(
+                        fixed[c].abs_diff(float[c]) <= 1,
+                        "{color:?} 10-bit {y} {cb} {cr}: {fixed:?} vs {float:?}"
+                    );
+                }
+            }
         }
+    }
+
+    /// 10-bit samples convert at their own depth, not narrowed to 8 bits
+    /// first: a gray ramp one code a step (four to an 8-bit value) comes
+    /// out as the matrix gives each code, in I010's and P010's layouts.
+    #[test]
+    fn ten_bit_samples_convert_at_full_precision() {
+        let size = PhysicalSize::new(8, 2);
+        let codes: Vec<u16> = (0..8).map(|i| 500 + i * 3).collect();
+        for format in [YuvFormat::I010, YuvFormat::P010] {
+            let at = |v: u16| {
+                if format == YuvFormat::P010 {
+                    (v << 6).to_le_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            let luma: Vec<u8> = codes.iter().chain(&codes).flat_map(|&v| at(v)).collect();
+            let neutral = |n: usize| at(512).repeat(n);
+            let planes = if format.planar() {
+                vec![(luma, 16), (neutral(4), 8), (neutral(4), 8)]
+            } else {
+                vec![(luma, 16), (neutral(8), 16)]
+            };
+            let image = YuvImage::from_planes(format, size, planes)
+                .unwrap()
+                .color_space(YuvColorSpace::Bt709Full);
+            let out = image.to_pixmap();
+            for (x, &code) in codes.iter().enumerate() {
+                // Full range: the code over 1020, as 8 bits.
+                let want = (f32::from(code) / 1020.0 * 255.0).round() as u8;
+                let got = out.pixel(x as u32, 1).unwrap();
+                // (Each channel rounds on its own: a gray within 1.)
+                for c in 0..3 {
+                    assert!(
+                        got[c].abs_diff(want) <= 1,
+                        "{format:?} {code}: {got:?} vs {want}"
+                    );
+                }
+            }
+            let row: Vec<u8> = (0..8).map(|x| out.pixel(x, 0).unwrap()[0]).collect();
+            assert!(row.windows(2).all(|w| w[0] <= w[1]), "{row:?}");
+            assert_ne!(row[0], row[7], "{row:?}");
+        }
+    }
+
+    /// A `w`×1 I010 picture of the 10-bit limited-range grays `codes`, in
+    /// BT.2020 with `transfer`.
+    fn hdr_grays(codes: &[u16], transfer: YuvTransfer) -> YuvImage {
+        let w = codes.len();
+        let luma: Vec<u8> = codes.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cw = w.div_ceil(2);
+        let neutral = 512u16.to_le_bytes().repeat(cw);
+        YuvImage::from_planes(
+            YuvFormat::I010,
+            PhysicalSize::new(w as u32, 1),
+            vec![(luma, w * 2), (neutral.clone(), cw * 2), (neutral, cw * 2)],
+        )
+        .unwrap()
+        .color_space(YuvColorSpace::Bt2020Limited)
+        .transfer(transfer)
+        .primaries(YuvPrimaries::Bt2020)
+    }
+
+    /// The 10-bit limited-range code of R′G′B′ gray `e`.
+    fn gray_code(e: f64) -> u16 {
+        (64.0 + 876.0 * e).round() as u16
+    }
+
+    /// A PQ picture drawn by the software renderer: its grays where the
+    /// steps put them (sRGB of their light over 203 cd/m², SDR white,
+    /// below the tone curve's knee; tone mapped above it), its peak white.
+    #[test]
+    fn a_pq_picture_is_tone_mapped_to_srgb() {
+        use crate::geometry::{Rect, ScaleFactor, Size};
+        use crate::render::{Scene, SoftwareRenderer};
+        // 0.1, 10 and 100 cd/m², SDR white (203), 1000 (the peak), 10000.
+        let codes = [
+            gray_code(0.062_337),
+            gray_code(0.299_699),
+            gray_code(0.508_078),
+            gray_code(0.580_689),
+            gray_code(0.751_827),
+            1023,
+        ];
+        let image = Arc::new(hdr_grays(&codes, YuvTransfer::Pq));
+        assert_eq!(image.yuv_transfer(), YuvTransfer::Pq);
+        assert_eq!(image.yuv_primaries(), YuvPrimaries::Bt2020);
+        let mut scene = Scene::new(Size::new(6.0, 1.0));
+        scene.draw_yuv_image(Rect::from_xywh(0.0, 0.0, 6.0, 1.0), &image);
+        let out = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+        let srgb = |l: f64| {
+            let c = if l <= 0.003_130_8 {
+                l * 12.92
+            } else {
+                1.055 * l.powf(1.0 / 2.4) - 0.055
+            };
+            (c * 255.0).round() as u8
+        };
+        // Below the knee light is as it was: nits over 203.
+        let want = [
+            srgb(0.1 / 203.0),
+            srgb(10.0 / 203.0),
+            srgb(100.0 / 203.0),
+            // SDR white, through BT.2390's spline: 78% of white.
+            srgb(0.7835),
+            255,
+            255,
+        ];
+        for (x, w) in want.into_iter().enumerate() {
+            let p = out.pixel(x as u32, 0).unwrap();
+            for c in 0..3 {
+                assert!(p[c].abs_diff(w) <= 2, "{x}: {p:?} vs {w}");
+            }
+        }
+        // As SDR (the default) the same codes are drawn as they are.
+        let sdr = hdr_grays(&codes, YuvTransfer::Sdr).primaries(YuvPrimaries::Bt709);
+        let px = sdr.to_pixmap();
+        assert_eq!(px.pixel(2, 0).unwrap()[0], 130, "0.508 as it is");
+    }
+
+    /// An HLG picture: its reference white (75%) is SDR white on the
+    /// nominal 1000 cd/m² display, tone mapped as PQ's is; its 50% is a
+    /// twelfth of the peak's scene light, 50.7 cd/m², and its peak white.
+    #[test]
+    fn an_hlg_picture_is_tone_mapped_to_srgb() {
+        let codes = [gray_code(0.5), gray_code(0.75), gray_code(1.0)];
+        let out = hdr_grays(&codes, YuvTransfer::Hlg).to_pixmap();
+        let srgb = |l: f64| ((1.055 * l.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8;
+        let half = 1000.0 * (1.0f64 / 12.0).powf(1.2) / 203.0;
+        let want = [srgb(half), srgb(0.7835), 255];
+        for (x, w) in want.into_iter().enumerate() {
+            let p = out.pixel(x as u32, 0).unwrap();
+            assert!(p[0].abs_diff(w) <= 2, "{x}: {p:?} vs {w}");
+        }
+    }
+
+    /// A wide-gamut SDR picture: BT.2020's grays stay as they are, and a
+    /// color is mapped to BT.709's primaries (its saturation as BT.709
+    /// shows it, more than drawn as BT.709's would be); an SDR BT.709
+    /// picture says so and converts as it always did.
+    #[test]
+    fn bt2020_primaries_are_mapped_to_bt709() {
+        let one = |rgb: [u8; 3], primaries| {
+            let image = YuvImage::from_planes(YuvFormat::I420, PhysicalSize::new(1, 1), {
+                let [y, cb, cr] = encode(YuvColorSpace::Bt2020Limited, rgb);
+                vec![(vec![y], 1), (vec![cb], 1), (vec![cr], 1)]
+            })
+            .unwrap()
+            .color_space(YuvColorSpace::Bt2020Limited)
+            .primaries(primaries);
+            image.to_pixmap().pixel(0, 0).unwrap()
+        };
+        let gray = one([128, 128, 128], YuvPrimaries::Bt2020);
+        for c in 0..3 {
+            assert!(gray[c].abs_diff(128) <= 1, "{gray:?}");
+        }
+        // BT.2020's (200, 120, 40): more saturated once in BT.709's.
+        let wide = one([200, 120, 40], YuvPrimaries::Bt2020);
+        let plain = one([200, 120, 40], YuvPrimaries::Bt709);
+        assert!(
+            plain[0].abs_diff(200) <= 3 && plain[2].abs_diff(40) <= 3,
+            "{plain:?}"
+        );
+        assert!(
+            wide[0] > plain[0] && wide[2] < plain[2],
+            "{wide:?} vs {plain:?}"
+        );
+        let default = YuvImage::new(YuvFormat::I420, PhysicalSize::new(1, 1));
+        assert_eq!(default.yuv_transfer(), YuvTransfer::Sdr);
+        assert_eq!(default.yuv_primaries(), YuvPrimaries::Bt709);
+        assert!(default.yuv_color().plain());
     }
 
     /// A 5×3 picture (chroma 3×2) of a luma ramp over a white row and
@@ -833,7 +1245,7 @@ mod tests {
             assert_eq!(*copy.to_pixmap(), *want, "{format:?} written");
         }
         // The last column and row take the chroma of the block they're in.
-        let m = Coefficients::of(YuvColorSpace::Bt709Limited);
+        let m = Coefficients::of(YuvColorSpace::Bt709Limited, false);
         assert_eq!(want.pixel(4, 0), Some(m.rgba(90, 240, 110)));
         assert_eq!(want.pixel(0, 2), Some(m.rgba(200, 90, 240)));
         assert_eq!(want.pixel(3, 1), Some(m.rgba(80, 128, 128)));
@@ -891,10 +1303,58 @@ mod tests {
         let i420 = quadrants(YuvFormat::I420);
         assert_eq!(i420.textures(), [(5, 3, 1), (3, 2, 1), (3, 2, 1)]);
         assert!(i420.planar());
+        assert!(!i420.deep() && image.deep());
         // Packed planes are lent as they are.
         let packed = YuvImage::new(YuvFormat::I420, PhysicalSize::new(4, 2));
         assert!(matches!(packed.read().packed8(0), Cow::Borrowed(_)));
         assert!(matches!(i420.read().packed8(0), Cow::Owned(_)));
+    }
+
+    /// 10-bit planes go up as half floats of their codes, exactly: P010's
+    /// and I010's alike, rows packed (or `pitch` apart).
+    #[test]
+    fn ten_bit_planes_go_to_the_gpu_as_half_floats() {
+        let half = |b: &[u8]| -> Vec<f32> {
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|h| {
+                    let h = u16::from_le_bytes(*h);
+                    let (e, m) = (i32::from(h >> 10), f32::from(h & 0x3ff));
+                    if e == 0 {
+                        m / 1024.0 / 16384.0
+                    } else {
+                        (1.0 + m / 1024.0) * 2f32.powi(e - 15)
+                    }
+                })
+                .collect()
+        };
+        for format in [YuvFormat::P010, YuvFormat::I010] {
+            let image = quadrants(format);
+            let read = image.read();
+            let y = read.packed_half(0);
+            assert_eq!(y.len(), 5 * 3 * 2);
+            assert_eq!(
+                half(&y[..10]),
+                [200.0, 240.0, 280.0, 320.0, 360.0],
+                "{format:?}"
+            );
+            let c = half(&read.packed_half(1));
+            if format.planar() {
+                assert_eq!(&c[..3], &[360.0, 512.0, 960.0]);
+            } else {
+                assert_eq!(&c[..6], &[360.0, 960.0, 512.0, 512.0, 960.0, 440.0]);
+            }
+            let mut wide = vec![0xffu8; 3 * 16];
+            read.copy_half(0, &mut wide, 16);
+            assert_eq!(half(&wide[16..26]), [200.0, 240.0, 280.0, 320.0, 360.0]);
+            assert_eq!(&wide[26..32], &[0xff; 6], "past a row: untouched");
+        }
+        // Every code, exactly.
+        for code in 0..1024u16 {
+            let h = HALF[usize::from(code)].to_le_bytes();
+            assert_eq!(half(&h), [f32::from(code)], "{code}");
+        }
     }
 
     #[test]
