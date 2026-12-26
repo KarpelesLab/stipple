@@ -337,25 +337,92 @@ pub(crate) fn is_rect(path: &Path) -> bool {
         .all(|w| w[0].x == w[1].x || w[0].y == w[1].y)
 }
 
+/// The rounded rectangle `path` is (what `render::scene::round_rect_path` makes), as its
+/// box and corner radius.
+pub(crate) fn as_round_rect(path: &Path) -> Option<([f32; 4], f32)> {
+    let [
+        PathCommand::MoveTo(start),
+        PathCommand::LineTo(_),
+        PathCommand::CubicCurveTo { end: corner, .. },
+        ..,
+    ] = path.commands.as_slice()
+    else {
+        return None;
+    };
+    if path.commands.len() != 10 {
+        return None;
+    }
+    // Start sits at (x0 + r, y0); the first corner ends at (x1, y0 + r).
+    let r = corner.y - start.y;
+    let (x0, y0, x1) = (start.x - r, start.y, corner.x);
+    let PathCommand::LineTo(bottom) = path.commands[3] else {
+        return None;
+    };
+    let y1 = bottom.y + r;
+    if r <= 0.0 || x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let rect = Rect::from_xywh(x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64);
+    let again = crate::render::scene::round_rect_commands(rect, r as f64)?;
+    let close = |a: &oxideav_core::Point, b: &oxideav_core::Point| {
+        (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3
+    };
+    let same = again.len() == path.commands.len()
+        && again.iter().zip(&path.commands).all(|pair| match pair {
+            (PathCommand::MoveTo(a), PathCommand::MoveTo(b))
+            | (PathCommand::LineTo(a), PathCommand::LineTo(b)) => close(a, b),
+            (
+                PathCommand::CubicCurveTo {
+                    c1: a1,
+                    c2: a2,
+                    end: a3,
+                },
+                PathCommand::CubicCurveTo {
+                    c1: b1,
+                    c2: b2,
+                    end: b3,
+                },
+            ) => close(a1, b1) && close(a2, b2) && close(a3, b3),
+            (PathCommand::Close, PathCommand::Close) => true,
+            _ => false,
+        });
+    same.then_some(([x0, y0, x1, y1], r))
+}
+
 /// How far inside a rect clip what it holds must stay for the clip to change
 /// nothing, in the group's units: two pixels at a scale of 1/2 or more, so a
 /// pixel the content touches is one the clip covers wholly (the clip's
 /// anti-aliased edge would otherwise lighten content that reaches it).
 const HOLD_MARGIN: f32 = 2.0;
 
-/// Whether the rect `clip` holds everything `children` draw (in the same
-/// coordinates), with [`HOLD_MARGIN`] to spare: the clip then clips nothing.
-fn holds(clip: &Path, children: &[Node]) -> bool {
-    if !is_rect(clip) {
+/// Whether the rect or rounded rect `clip` holds everything `children` draw
+/// (in the same coordinates), with [`HOLD_MARGIN`] to spare: the clip then
+/// clips nothing. (A text field rounded by its theme holds its text well
+/// inside its corners: dropped, its text keeps the compositor's fast path,
+/// and on the GPU it takes none of the rounded clips' slots.)
+pub(crate) fn holds(clip: &Path, children: &[Node]) -> bool {
+    let round = as_round_rect(clip);
+    if round.is_none() && !is_rect(clip) {
         return false;
     }
     let (Some(c), Some(b)) = (path_bounds(clip), subtree_bounds(children)) else {
         return false;
     };
-    b[0] >= c[0] + HOLD_MARGIN
-        && b[1] >= c[1] + HOLD_MARGIN
-        && b[2] <= c[2] - HOLD_MARGIN
-        && b[3] <= c[3] - HOLD_MARGIN
+    let m = HOLD_MARGIN;
+    let inside = b[0] >= c[0] + m && b[1] >= c[1] + m && b[2] <= c[2] - m && b[3] <= c[3] - m;
+    let Some((c, r)) = round.filter(|_| inside) else {
+        return inside;
+    };
+    // The rounded rect is convex: it holds the box (grown by the margin)
+    // when it holds its corners. A corner is in the rounded part when it
+    // is within `r` of both edges, held when within `r` of the arc's center.
+    [(b[0], b[1]), (b[2], b[1]), (b[0], b[3]), (b[2], b[3])]
+        .iter()
+        .all(|&(x, y)| {
+            let dx = (c[0] + r - x).max(x - (c[2] - r)).max(0.0);
+            let dy = (c[1] + r - y).max(y - (c[3] - r)).max(0.0);
+            dx.hypot(dy) <= (r - m).max(0.0)
+        })
 }
 
 /// The inverse of `t`, if it has one.
@@ -829,6 +896,26 @@ mod tests {
         let a = r.render(make(4.0), ScaleFactor::new(2.0));
         let b = r.render(unclipped, ScaleFactor::new(2.0));
         assert!(a == b, "the same pixels");
+    }
+
+    /// So is a rounded clip whose content stays clear of its corners; one
+    /// that reaches into a corner clips it.
+    #[test]
+    fn a_rounded_clip_holding_its_content_is_dropped() {
+        let make = |content: Rect| {
+            let mut s = Scene::new(Size::new(100.0, 100.0));
+            s.push_round_clip(Rect::from_xywh(10.0, 10.0, 80.0, 24.0), 6.0);
+            s.fill_rect(content, Color::WHITE);
+            s.pop_clip();
+            s.lower_root(None, &Transform2D::identity())
+        };
+        let clipped = |nodes: &[Node]| {
+            nodes
+                .iter()
+                .any(|n| matches!(n, Node::Group(g) if g.clip.is_some()))
+        };
+        assert!(!clipped(&make(Rect::from_xywh(18.0, 16.0, 60.0, 12.0))));
+        assert!(clipped(&make(Rect::from_xywh(13.0, 13.0, 60.0, 12.0))));
     }
 
     /// A glyph's cache key is for the GPU: the software rasterizer gets the

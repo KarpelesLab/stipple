@@ -227,9 +227,10 @@ impl<'a> Drawn<'a> {
         for n in around {
             opened.extend(layer(n, scene));
             // A clipping node cuts what is inside it, as it cuts its
-            // children when the tree is painted (`render::paint_node`).
+            // children when the tree is painted (`render::paint_node`): to
+            // its rounded box when it has a radius.
             if n.clip {
-                scene.push_clip(n.bounds);
+                scene.push_round_clip(n.bounds, n.decoration.radius);
                 opened.push(false);
             }
         }
@@ -380,5 +381,29 @@ mod tests {
         hidden.children[0].opacity = 0.0;
         assert!(Drawn::find(&hidden, &|n| n.action == Some(ActionId(1))).is_none());
         assert!(Drawn::find(&tree, &|n| n.action == Some(ActionId(2))).is_none());
+    }
+
+    #[test]
+    fn drawn_over_an_element_in_a_rounded_card_keeps_its_corners() {
+        use crate::geometry::{Rect, ScaleFactor, Size};
+        use crate::render::{Color, SoftwareRenderer};
+        // A 100×100 card rounded by 20, clipping a row as big as itself.
+        let mut row = LayoutNode::container(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), vec![]);
+        row.action = Some(ActionId(1));
+        let mut card = LayoutNode::container(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), vec![row]);
+        card.clip = true;
+        card.decoration.radius = 20.0;
+        let tree = LayoutNode::container(Rect::from_xywh(0.0, 0.0, 100.0, 100.0), vec![card]);
+        let at = Drawn::find(&tree, &|n| n.action == Some(ActionId(1))).expect("the row");
+        let mut scene = Scene::new(Size::new(100.0, 100.0));
+        let bounds = at.node().bounds;
+        at.over(&mut scene, |scene| scene.fill_rect(bounds, Color::WHITE));
+        let out = SoftwareRenderer::new()
+            .background(Color::BLACK)
+            .render(scene, ScaleFactor::IDENTITY);
+        assert_eq!(out.pixel(1, 1), Some([0, 0, 0, 255]), "past the corner");
+        assert_eq!(out.pixel(98, 98), Some([0, 0, 0, 255]), "past the corner");
+        assert_eq!(out.pixel(50, 1), Some([255, 255, 255, 255]), "the top edge");
+        assert_eq!(out.pixel(50, 50), Some([255, 255, 255, 255]));
     }
 }

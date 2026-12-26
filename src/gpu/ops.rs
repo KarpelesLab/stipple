@@ -56,13 +56,14 @@ use crate::geometry::{PhysicalSize, Rect};
 use crate::render::Filter;
 use crate::render::glyph_mask::FastHasher;
 use crate::render::glyphs::GlyphDraw;
+use crate::render::lower::as_round_rect;
 use crate::render::lower::{self, Bounds, Deferred, Offscreen};
-use crate::render::scene::{rect_path, round_rect_commands};
+use crate::render::scene::rect_path;
 use crate::render::sprite::ExternalDraw;
 use crate::render::sprite::SpriteDraw;
 use crate::render::{BlendMode, CanvasPaint, Color, ExternalImage, Pixmap, Scene};
 use oxideav_core::{
-    FillRule, Group, LineJoin, Node, Paint, Path, PathCommand, PathNode, Rgba, Stroke, Transform2D,
+    FillRule, Group, LineJoin, Node, Paint, Path, PathNode, Rgba, Stroke, Transform2D,
 };
 use oxideav_raster::{FlatContour, Renderer, flatten_path, stroke_to_fill_path};
 use std::collections::HashMap;
@@ -799,58 +800,6 @@ pub(crate) fn as_rect(path: &Path) -> Option<[f32; 4]> {
     lower::path_bounds(path)
 }
 
-/// The rounded rectangle `path` is (what `render::scene::round_rect_path` makes), as its
-/// box and corner radius.
-pub(crate) fn as_round_rect(path: &Path) -> Option<([f32; 4], f32)> {
-    let [
-        PathCommand::MoveTo(start),
-        PathCommand::LineTo(_),
-        PathCommand::CubicCurveTo { end: corner, .. },
-        ..,
-    ] = path.commands.as_slice()
-    else {
-        return None;
-    };
-    if path.commands.len() != 10 {
-        return None;
-    }
-    // Start sits at (x0 + r, y0); the first corner ends at (x1, y0 + r).
-    let r = corner.y - start.y;
-    let (x0, y0, x1) = (start.x - r, start.y, corner.x);
-    let PathCommand::LineTo(bottom) = path.commands[3] else {
-        return None;
-    };
-    let y1 = bottom.y + r;
-    if r <= 0.0 || x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    let rect = Rect::from_xywh(x0 as f64, y0 as f64, (x1 - x0) as f64, (y1 - y0) as f64);
-    let again = round_rect_commands(rect, r as f64)?;
-    let close = |a: &oxideav_core::Point, b: &oxideav_core::Point| {
-        (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3
-    };
-    let same = again.len() == path.commands.len()
-        && again.iter().zip(&path.commands).all(|pair| match pair {
-            (PathCommand::MoveTo(a), PathCommand::MoveTo(b))
-            | (PathCommand::LineTo(a), PathCommand::LineTo(b)) => close(a, b),
-            (
-                PathCommand::CubicCurveTo {
-                    c1: a1,
-                    c2: a2,
-                    end: a3,
-                },
-                PathCommand::CubicCurveTo {
-                    c1: b1,
-                    c2: b2,
-                    end: b3,
-                },
-            ) => close(a1, b1) && close(a2, b2) && close(a3, b3),
-            (PathCommand::Close, PathCommand::Close) => true,
-            _ => false,
-        });
-    same.then_some(([x0, y0, x1, y1], r))
-}
-
 /// `r` mapped through the upright transform `t`.
 fn map_rect(t: &Transform2D, r: [f32; 4]) -> [f32; 4] {
     lower::map_bounds(t, r)
@@ -1197,6 +1146,9 @@ impl Walker<'_> {
         };
         let clipped = match &g.clip {
             None => 0,
+            // A rounded clip around everything under it clips nothing (the
+            // software renderer drops it too), and keeps its slot free.
+            Some(clip) if as_round_rect(clip).is_some() && lower::holds(clip, &g.children) => 0,
             Some(clip) => match self.clip(clip, &local) {
                 ClipOutcome::Pushed(n) => n,
                 outcome => {
@@ -1751,7 +1703,7 @@ mod tests {
         assert!((radius - 6.0).abs() < 1e-5);
         assert!(as_round_rect(&rect_path(rect)).is_none());
         let mut bent = round_rect_path(rect, 4.0);
-        if let PathCommand::CubicCurveTo { c1, .. } = &mut bent.commands[2] {
+        if let oxideav_core::PathCommand::CubicCurveTo { c1, .. } = &mut bent.commands[2] {
             c1.x += 1.0;
         }
         assert!(as_round_rect(&bent).is_none());
@@ -2300,6 +2252,24 @@ mod tests {
         s.pop_clip();
         let sets = round_sets(&lower(&s, &mut RasterCache::default()));
         assert_eq!(sets.iter().map(on).collect::<Vec<_>>(), [1, 1]);
+    }
+
+    #[test]
+    fn a_rounded_clip_holding_what_it_clips_is_left_out() {
+        // A field rounded by 6 whose text sits inside its corners.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(10.0, 10.0, 80.0, 24.0), 6.0);
+        s.fill_rect(Rect::from_xywh(18.0, 16.0, 60.0, 12.0), Color::WHITE);
+        s.pop_clip();
+        let ops = lower(&s, &mut RasterCache::default());
+        assert!(matches!(ops[..], [Op::Box { .. }]), "{ops:?}");
+        // Reaching into a corner, it is clipped.
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.push_round_clip(Rect::from_xywh(10.0, 10.0, 80.0, 24.0), 6.0);
+        s.fill_rect(Rect::from_xywh(13.0, 13.0, 60.0, 12.0), Color::WHITE);
+        s.pop_clip();
+        let ops = lower(&s, &mut RasterCache::default());
+        assert_eq!(round_sets(&ops).len(), 1, "{ops:?}");
     }
 
     #[test]
