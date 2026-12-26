@@ -1140,9 +1140,9 @@ mod tests {
             assert_eq!(offset_of!(OutputDesc, Monitor), 88);
             assert_eq!(size_of::<OutputDesc1>(), 152);
             assert_eq!(offset_of!(OutputDesc1, Monitor), 88);
+            assert_eq!(offset_of!(OutputDesc1, ColorSpace), 100);
+            assert_eq!(offset_of!(OutputDesc1, MaxLuminance), 140);
         }
-        assert_eq!(offset_of!(OutputDesc1, ColorSpace), 100);
-        assert_eq!(offset_of!(OutputDesc1, MaxLuminance), 140);
         assert_eq!(size_of::<Luid>(), 8);
         assert_eq!(size_of::<PathSourceInfo>(), 20);
         assert_eq!(size_of::<PathTargetInfo>(), 48);
