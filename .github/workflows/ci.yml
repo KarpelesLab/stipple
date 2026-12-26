@@ -49,6 +49,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          # For the rustdoc step's web build.
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: rustfmt
         run: cargo fmt --all -- --check
@@ -65,6 +67,15 @@ jobs:
         run: cargo clippy --all-targets --features gpu -- -D warnings
       - name: clippy (tokio feature)
         run: cargo clippy --all-targets --features tokio -- -D warnings
+      # The API docs build without a warning (a broken link, a public doc
+      # linking a private item, bad HTML), on Linux and on the web, whose
+      # backends' docs differ; the features that add public items are on.
+      - name: rustdoc (Linux and wasm32, warnings denied)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps --lib --features gpu,gl,vk,tokio,video,audio,h264,hevc,av1
+          cargo doc --no-deps --lib --features gpu,video,audio --target wasm32-unknown-unknown
       - name: test
         run: cargo test --features gpu
       - name: test (tokio feature)
