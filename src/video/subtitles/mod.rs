@@ -13,6 +13,8 @@ mod draw;
 mod file;
 #[cfg(feature = "subtitles")]
 mod parse;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use draw::draw;
 
