@@ -1636,6 +1636,8 @@ impl State {
             // sampling the frame target (premultiplied, whose row 0 is
             // device row 0) nearest, its edges not antialiased.
             if linear && self.decode_program().is_none() {
+                // Extended-range frames are drawn SDR from the next one on.
+                self.hdr = Some(None);
                 return Err("the linear scRGB pass didn't build".into());
             }
             let p = match &self.decode {

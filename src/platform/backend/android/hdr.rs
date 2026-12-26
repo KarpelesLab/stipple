@@ -199,16 +199,18 @@ mod device {
             &[],
         )?;
         let listener = if listener != 0 {
-            // Another display now: off the old one.
-            jni.call_void(
-                heard as JObject,
-                c"unregisterHdrSdrRatioChangedListener",
-                c"(Ljava/util/function/Consumer;)V",
-                &[JValue {
-                    l: listener as JObject,
-                }],
-            );
-            jni.delete_global(heard as JObject);
+            // Another display now: off the old one (if it got on it).
+            if heard != 0 {
+                jni.call_void(
+                    heard as JObject,
+                    c"unregisterHdrSdrRatioChangedListener",
+                    c"(Ljava/util/function/Consumer;)V",
+                    &[JValue {
+                        l: listener as JObject,
+                    }],
+                );
+                jni.delete_global(heard as JObject);
+            }
             listener as JObject
         } else {
             let handler = jni.new_object(classes::invoke_class()?, c"()V", &[])?;
