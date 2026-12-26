@@ -2,19 +2,25 @@
 //! (`newTextureWithDescriptor:iosurface:plane:`), no pixel copied. BGRA
 //! and RGBA surfaces are one texture; NV12 (the camera's `420f` buffers,
 //! VideoToolbox's `420v`) is a luma (`R8Unorm`) and a chroma (`RG8Unorm`)
-//! texture, converted by `quad_yuv_fs` (tone mapped too where the image
-//! says it's PQ or HLG).
+//! texture, P010 (VideoToolbox's `x420` and `xf20` for a 10-bit stream) a
+//! luma (`R16Unorm`) and a chroma (`RG16Unorm`) one, the formats Core
+//! Video's Metal texture cache makes of those planes: both converted by
+//! `quad_yuv_fs` (tone mapped too where the image says it's PQ or HLG), a
+//! P010 one at its full 10 bits.
 //!
 //! Imports are cached by the image's identity, like the image textures, and
 //! the images of the last few frames are held, so a buffer isn't handed back
 //! to its producer (the camera's pool) while a frame in flight reads it.
 
 use super::*;
-use crate::platform::external::YuvConvert;
+use crate::platform::external::{UNORM_HIGH_TEN_SCALE, YuvConvert};
 use crate::render::{ExternalFormat, ExternalImage};
 use std::collections::VecDeque;
 
 pub(super) const PIXEL_RG8: u64 = 30;
+/// `MTLPixelFormatR16Unorm` and `RG16Unorm`: a P010 surface's planes.
+const PIXEL_R16: u64 = 20;
+const PIXEL_RG16: u64 = 60;
 /// `MTLPixelFormatR16Float` and `RG16Float`: a 10-bit YUV picture's planes,
 /// each sample's code.
 pub(super) const PIXEL_R16F: u64 = 25;
@@ -57,13 +63,14 @@ impl Imports {
             ExternalFormat::Bgra8,
             ExternalFormat::Rgba8,
             ExternalFormat::Nv12,
+            ExternalFormat::P010,
         ];
         crate::platform::external::note_native(if yuv { &all } else { &all[..2] });
     }
 
-    /// The texture, and for NV12 the chroma texture and its conversion
-    /// too, for `image`; `None` if it isn't an `IOSurface` or can't be
-    /// bound.
+    /// The texture, and for NV12 and P010 the chroma texture and its
+    /// conversion too, for `image`; `None` if it isn't an `IOSurface` or
+    /// can't be bound.
     pub(super) unsafe fn get(
         &mut self,
         device: Id,
@@ -71,7 +78,8 @@ impl Imports {
         count: u64,
         yuv: bool,
     ) -> Option<(Id, Option<(Id, YuvConvert)>)> {
-        if image.format() == ExternalFormat::Nv12 && !yuv {
+        let format = image.format();
+        if matches!(format, ExternalFormat::Nv12 | ExternalFormat::P010) && !yuv {
             return None;
         }
         let key = Arc::as_ptr(image) as usize;
@@ -95,7 +103,10 @@ impl Imports {
         }
         match i.textures[..] {
             [t] => Some((t, None)),
-            [y, uv] => Some((y, Some((uv, image.yuv_color().convert(1.0))))),
+            [y, uv] => Some((
+                y,
+                Some((uv, image.yuv_color().convert(sample_scale(format)))),
+            )),
             _ => None,
         }
     }
@@ -118,12 +129,10 @@ unsafe fn import(device: Id, image: &ExternalImage) -> Vec<Id> {
     let Handle::IoSurface(surface) = image.handle() else {
         return Vec::new();
     };
-    let formats: &[u64] = match image.format() {
-        ExternalFormat::Bgra8 | ExternalFormat::Bgrx8 => &[PIXEL_BGRA8],
-        ExternalFormat::Rgba8 | ExternalFormat::Rgbx8 => &[PIXEL_RGBA8],
-        ExternalFormat::Nv12 => &[PIXEL_R8, PIXEL_RG8],
-        _ => return Vec::new(),
-    };
+    let formats = plane_formats(image.format());
+    if formats.is_empty() {
+        return Vec::new();
+    }
     let size = image.buffer_size();
     let mut out = Vec::new();
     unsafe {
@@ -147,12 +156,35 @@ unsafe fn import(device: Id, image: &ExternalImage) -> Vec<Id> {
     out
 }
 
-/// The YUV fragment shader's uniforms: `[nearest, transfer, gamut, 0]`
+/// The texture formats an `IOSurface` of `format`'s planes are bound as,
+/// one a plane (none for a format not bound).
+pub(super) fn plane_formats(format: ExternalFormat) -> &'static [u64] {
+    match format {
+        ExternalFormat::Bgra8 | ExternalFormat::Bgrx8 => &[PIXEL_BGRA8],
+        ExternalFormat::Rgba8 | ExternalFormat::Rgbx8 => &[PIXEL_RGBA8],
+        ExternalFormat::Nv12 => &[PIXEL_R8, PIXEL_RG8],
+        ExternalFormat::P010 => &[PIXEL_R16, PIXEL_RG16],
+        _ => &[],
+    }
+}
+
+/// What the matrix's weights are scaled by for the samples a YUV
+/// surface's textures read: 1 for NV12's bytes; for P010's 16-bit samples
+/// (a 10-bit code times 64, over 65535) [`UNORM_HIGH_TEN_SCALE`].
+pub(super) fn sample_scale(format: ExternalFormat) -> f32 {
+    if format == ExternalFormat::P010 {
+        UNORM_HIGH_TEN_SCALE
+    } else {
+        1.0
+    }
+}
+
+/// The YUV fragment shader's uniforms: `[nearest, transfer, gamut, peak]`
 /// (`YuvColor::hdr`), then the matrix's rows (`YuvColor::rows`).
 pub(super) fn yuv_uniforms(nearest: bool, convert: YuvConvert) -> [f32; 16] {
     let mut u = [0.0; 16];
     u[0] = if nearest { 1.0 } else { 0.0 };
-    u[1..3].copy_from_slice(&convert.hdr);
+    u[1..4].copy_from_slice(&convert.hdr);
     u[4..].copy_from_slice(&convert.rows);
     u
 }
@@ -162,8 +194,9 @@ pub(super) fn yuv_uniforms(nearest: bool, convert: YuvConvert) -> [f32; 16] {
 /// (`gl::external::QUAD_YUV_MAIN` in MSL); for a quad of mode 3
 /// (`MODE_TEX_PLANAR`: I420, Cb and Cr in planes of their own) Cb from the
 /// chroma texture and Cr from the third. A PQ or HLG picture, or one in
-/// BT.2020's primaries (`flags.y`, `flags.z`), then goes through `to_sdr`:
-/// the steps and constants of `src/platform/external/yuv/hdr.rs`.
+/// BT.2020's primaries (`flags.y`, `flags.z`), then goes through `to_sdr`,
+/// tone mapped from the source peak `flags.w`: the steps and constants of
+/// `src/platform/external/yuv/hdr.rs`.
 pub(super) const MSL_YUV: &str = r#"
 struct YuvU { float4 flags; float4 m0; float4 m1; float4 m2; };
 // PQ's EOTF, to light in units of SDR white (203 cd/m2), and its inverse.
@@ -188,9 +221,10 @@ static float srgb_encode(float c) {
 }
 // R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
 // primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF
-// at 1000 cd/m2), BT.2390's EETF on the brightest channel down to SDR
-// white, BT.2020 to BT.709, clipped, encoded.
-static float3 to_sdr(float3 e, float2 hdr) {
+// at 1000 cd/m2), BT.2390's EETF on the brightest channel from the source
+// peak hdr.z (in PQ) down to SDR white, BT.2020 to BT.709, clipped,
+// encoded.
+static float3 to_sdr(float3 e, float3 hdr) {
     bool wide = hdr.y > 0.5;
     float3 l;
     if (hdr.x > 1.5) {
@@ -203,14 +237,20 @@ static float3 to_sdr(float3 e, float2 hdr) {
         l = float3(srgb_decode(e.r), srgb_decode(e.g), srgb_decode(e.b));
     }
     float m = max(l.r, max(l.g, l.b));
-    if (hdr.x > 0.5 && m > 0.43269097) {
-        float e1 = min(pq_inverse(m) / 0.7518271, 1.0);
-        float t = (e1 - 0.65855537) / 0.34144463;
-        float t2 = t * t;
-        float t3 = t2 * t;
-        float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463
-                 + (3.0 * t2 - 2.0 * t3) * 0.77237025;
-        l *= pq_eotf(e2 * 0.7518271) / m;
+    if (hdr.x > 0.5) {
+        // The knee, KS = 1.5 maxLum - 0.5, maxLum being SDR white (in PQ)
+        // over the peak: light under it is left as it is.
+        float max_lum = 0.5806889 / hdr.z;
+        float ks = 1.5 * max_lum - 0.5;
+        float e1 = min(pq_inverse(m) / hdr.z, 1.0);
+        if (e1 > ks) {
+            float t = (e1 - ks) / (1.0 - ks);
+            float t2 = t * t;
+            float t3 = t2 * t;
+            float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                     + (3.0 * t2 - 2.0 * t3) * max_lum;
+            l *= pq_eotf(e2 * hdr.z) / m;
+        }
     }
     if (wide) {
         l = float3(dot(l, float3(1.660491, -0.5876411, -0.0728499)),
@@ -237,7 +277,7 @@ fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(
     float4 yuv = float4(y, c.x, in.mode > 2.5 ? v : c.y, 1.0);
     float3 rgb = clamp(float3(dot(u.m0, yuv), dot(u.m1, yuv), dot(u.m2, yuv)), 0.0, 1.0);
     if (u.flags.y > 0.5 || u.flags.z > 0.5) {
-        rgb = to_sdr(rgb, u.flags.yz);
+        rgb = to_sdr(rgb, u.flags.yzw);
     }
     float4 col = float4(rgb, 1.0) * in.a3;
     float cov = clamp(min(in.a1.x, in.a1.z) + 0.5, 0.0, 1.0)
@@ -245,3 +285,49 @@ fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(
     return col * min(cov, clipped);
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::external::YuvColor;
+    use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
+
+    /// A P010 surface's planes (VideoToolbox's `x420`, `xf20`) are bound as
+    /// Core Video's Metal texture cache binds them, `R16Unorm` and
+    /// `RG16Unorm`, two and four bytes a texel; NV12's as `R8Unorm` and
+    /// `RG8Unorm`. A P010 sample (a 10-bit code times 64, over 65535) comes
+    /// to the code over 1020 at its scale, as the matrix takes it.
+    #[test]
+    fn a_ten_bit_surface_binds_as_sixteen_bit_planes() {
+        assert_eq!(plane_formats(ExternalFormat::P010), [PIXEL_R16, PIXEL_RG16]);
+        assert_eq!(plane_formats(ExternalFormat::Nv12), [PIXEL_R8, PIXEL_RG8]);
+        assert!(plane_formats(ExternalFormat::Yuv420).is_empty());
+        let size = crate::geometry::PhysicalSize::new(37, 23);
+        assert_eq!(ExternalFormat::P010.plane_extent(0, size), (37, 23, 2));
+        assert_eq!(ExternalFormat::P010.plane_extent(1, size), (19, 12, 4));
+        for code in [0u32, 64, 512, 940, 1023] {
+            let sample = (code << 6) as f32 / 65535.0;
+            let read = sample * sample_scale(ExternalFormat::P010);
+            assert!((read - code as f32 / 1020.0).abs() < 1e-6, "{code}");
+        }
+        assert_eq!(sample_scale(ExternalFormat::Nv12), 1.0);
+    }
+
+    /// The YUV shader's uniforms: nearest, then the transfer, the gamut
+    /// flag and the source peak, then the matrix's rows.
+    #[test]
+    fn the_yuv_uniforms_carry_the_peak() {
+        let color = YuvColor {
+            space: YuvColorSpace::Bt2020Limited,
+            transfer: YuvTransfer::Pq,
+            primaries: YuvPrimaries::Bt2020,
+            peak: 4000,
+        };
+        let convert = color.convert(UNORM_HIGH_TEN_SCALE);
+        let u = yuv_uniforms(true, convert);
+        assert_eq!(u[0], 1.0);
+        assert_eq!(u[1..4], convert.hdr);
+        assert_eq!(u[4..], convert.rows);
+        assert!(u[3] > 0.9, "4000 cd/m² in PQ: {}", u[3]);
+    }
+}

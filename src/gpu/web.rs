@@ -31,7 +31,7 @@
 //! 11 external quads   source nearest n verts[n*20]
 //! 12 blend mode
 //! 13 clip   set[16]                     (rounded clips in force, see below)
-//! 14 yuv quads  y cb cr nearest m[12] hdr[2] n verts[n*20]
+//! 14 yuv quads  y cb cr nearest m[12] hdr[3] n verts[n*20]
 //! ```
 //!
 //! YUV quads (14) sample a picture's planes, the textures `y`, `cb` and
@@ -40,8 +40,9 @@
 //! turned into RGB by the matrix `m`, three rows taking `[y, cb, cr, 1]`
 //! as the textures hold them to r, g and b (`YuvColor::rows`); then a PQ
 //! or HLG picture, or one in BT.2020's primaries, is tone mapped and
-//! mapped to BT.709 by `hdr`, the transfer (0 SDR, 1 PQ, 2 HLG) and the
-//! gamut flag (`YuvColor::hdr`; both 0: drawn as the matrix gives it).
+//! mapped to BT.709 by `hdr`, the transfer (0 SDR, 1 PQ, 2 HLG), the gamut
+//! flag and the tone curve's source peak in PQ (`YuvColor::hdr`; all 0:
+//! drawn as the matrix gives it).
 //!
 //! A resampled layer (`Scene::draw_offscreen`, a game's low-resolution
 //! frame) draws what follows, up to its pop, in its own pixels (`w`×`h` at
@@ -721,7 +722,7 @@ mod tests {
                 OP_RESAMPLED => (7, 0),
                 OP_CLIP_ROUND => (16, 0),
                 OP_QUADS | OP_QUADS_EXTERNAL => (2, QUAD_FLOATS),
-                OP_QUADS_YUV => (18, QUAD_FLOATS),
+                OP_QUADS_YUV => (19, QUAD_FLOATS),
                 _ => panic!("unknown op {op} at {}", p - 1),
             };
             p += fixed;
@@ -831,8 +832,8 @@ mod tests {
             assert_eq!(ids[1] == ids[2], planes == 2, "NV12's Cr is in its chroma");
             let m: Vec<f32> = ex.buf[12..24].iter().map(|&w| f32::from_bits(w)).collect();
             assert_eq!(m, YuvColorSpace::Bt709Limited.rows());
-            let hdr: Vec<f32> = ex.buf[24..26].iter().map(|&w| f32::from_bits(w)).collect();
-            assert_eq!(hdr, [0.0, 0.0], "SDR, BT.709: drawn as the matrix gives it");
+            let hdr: Vec<f32> = ex.buf[24..27].iter().map(|&w| f32::from_bits(w)).collect();
+            assert_eq!(hdr, [0.0; 3], "SDR, BT.709: drawn as the matrix gives it");
             ex.sweep();
             ex.encode(&plan);
             assert_eq!(ex.uploads(), 0, "unchanged: nothing uploaded");
@@ -853,8 +854,8 @@ mod tests {
     }
 
     /// A 10-bit HDR picture's planes go up as half floats, its matrix in
-    /// the op at their scale (a code over 1020), then its transfer and
-    /// gamut flag: PQ, BT.2020.
+    /// the op at their scale (a code over 1020), then its transfer, gamut
+    /// flag and source peak: PQ, BT.2020, its 600 cd/m² in PQ.
     #[test]
     fn a_ten_bit_hdr_picture_carries_its_scale_and_tone_mapping() {
         use crate::platform::external::YuvColor;
@@ -867,7 +868,8 @@ mod tests {
             YuvImage::new(YuvFormat::P010, crate::geometry::PhysicalSize::new(9, 7))
                 .color_space(YuvColorSpace::Bt2020Limited)
                 .transfer(YuvTransfer::Pq)
-                .primaries(YuvPrimaries::Bt2020),
+                .primaries(YuvPrimaries::Bt2020)
+                .peak_luminance(600),
         );
         let mut scene = crate::render::Scene::new(crate::geometry::Size::new(64.0, 48.0));
         scene.draw_yuv_image(
@@ -888,7 +890,9 @@ mod tests {
         };
         let want = YuvColor::from(YuvColorSpace::Bt2020Limited).rows(HALF_CODE_SCALE);
         assert_eq!(f(12..24), want);
-        assert_eq!(f(24..26), [1.0, 1.0], "PQ, BT.2020");
+        let peak = crate::platform::external::hdr::source_peak(YuvTransfer::Pq, 600);
+        assert_eq!(f(24..27), [1.0, 1.0, peak], "PQ, BT.2020, 600 cd/m²");
+        assert!((0.69..0.70).contains(&peak), "{peak}");
     }
 
     /// A frame drawn at a resolution of its own (a game's) is a resampled

@@ -476,9 +476,10 @@ unsafe fn free(dpy: EGLDisplay, destroy: Option<DestroyImage>, i: &mut Import) {
 /// chroma in `.ra` (`u_la`), or a 10-bit one's in `R16F` and `RG16F` ones
 /// (GLES 3), in `.rg`; a quad of mode 3 (`MODE_TEX_PLANAR`: Cb and Cr in
 /// planes of their own) takes its Cr from `u_tex3`. A PQ or HLG picture,
-/// or one in BT.2020's primaries (`u_hdr`: `YuvColor::hdr`), then goes
-/// through `toSdr`: the steps and constants of
-/// `src/platform/external/yuv/hdr.rs`.
+/// or one in BT.2020's primaries (`u_hdr.xyz`: `YuvColor::hdr`, the
+/// transfer, the gamut flag and the tone curve's source peak; a `vec4` set
+/// with `glUniform4f`, which the GL loader has), then goes through `toSdr`:
+/// the steps and constants of `src/platform/external/yuv/hdr.rs`.
 pub(super) const QUAD_YUV_MAIN: &str = "uniform sampler2D u_tex;\n\
 uniform sampler2D u_tex2;\n\
 uniform sampler2D u_tex3;\n\
@@ -486,7 +487,7 @@ uniform float u_la;\n\
 uniform vec4 u_m0;\n\
 uniform vec4 u_m1;\n\
 uniform vec4 u_m2;\n\
-uniform vec2 u_hdr;\n\
+uniform vec4 u_hdr;\n\
 // PQ's EOTF, to light in units of SDR white (203 cd/m2), and its inverse.\n\
 float pqEotf(float e) {\n\
   float p = pow(max(e, 0.0), 0.012683314);\n\
@@ -506,7 +507,7 @@ float srgbDecode(float c) {\n\
 float srgbEncode(float c) {\n\
   return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666667) - 0.055;\n\
 }\n\
-vec3 toSdr(vec3 e, vec2 hdr) {\n\
+vec3 toSdr(vec3 e, vec3 hdr) {\n\
   bool wide = hdr.y > 0.5;\n\
   vec3 l;\n\
   if (hdr.x > 1.5) {\n\
@@ -519,14 +520,18 @@ vec3 toSdr(vec3 e, vec2 hdr) {\n\
     l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));\n\
   }\n\
   float m = max(l.r, max(l.g, l.b));\n\
-  if (hdr.x > 0.5 && m > 0.43269097) {\n\
-    float e1 = min(pqInverse(m) / 0.7518271, 1.0);\n\
-    float t = (e1 - 0.65855537) / 0.34144463;\n\
-    float t2 = t * t;\n\
-    float t3 = t2 * t;\n\
-    float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463\n\
-             + (3.0 * t2 - 2.0 * t3) * 0.77237025;\n\
-    l *= pqEotf(e2 * 0.7518271) / m;\n\
+  if (hdr.x > 0.5) {\n\
+    float maxLum = 0.5806889 / hdr.z;\n\
+    float ks = 1.5 * maxLum - 0.5;\n\
+    float e1 = min(pqInverse(m) / hdr.z, 1.0);\n\
+    if (e1 > ks) {\n\
+      float t = (e1 - ks) / (1.0 - ks);\n\
+      float t2 = t * t;\n\
+      float t3 = t2 * t;\n\
+      float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks)\n\
+               + (3.0 * t2 - 2.0 * t3) * maxLum;\n\
+      l *= pqEotf(e2 * hdr.z) / m;\n\
+    }\n\
   }\n\
   if (wide) {\n\
     l = vec3(dot(l, vec3(1.660491, -0.5876411, -0.0728499)),\n\
@@ -548,7 +553,7 @@ void main() {\n\
     vec4 yuv = vec4(texture2D(u_tex, uv).r, c.x, v_mode > 2.5 ? c3 : c.y, 1.0);\n\
     vec3 rgb = clamp(vec3(dot(u_m0, yuv), dot(u_m1, yuv), dot(u_m2, yuv)), 0.0, 1.0);\n\
     if (u_hdr.x > 0.5 || u_hdr.y > 0.5) {\n\
-      rgb = toSdr(rgb, u_hdr);\n\
+      rgb = toSdr(rgb, u_hdr.xyz);\n\
     }\n\
     vec4 t = vec4(rgb, 1.0) * v_a3;\n\
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)\n\

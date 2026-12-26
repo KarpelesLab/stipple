@@ -982,6 +982,7 @@ impl MfDecoder {
                 space,
                 transfer,
                 primaries,
+                peak: 0,
             };
         }
     }

@@ -5,7 +5,7 @@
 //! steps with the same constants: the shaders in floating point (`toSdr`
 //! in `quad_yuv.frag`, the GLES and WebGL programs, `to_sdr` in the MSL
 //! and HLSL and WGSL), the software renderer through the tables here
-//! ([`map8`]); `map`, the steps computed, is what the tests hold them to.
+//! ([`ToSdr`]); `map`, the steps computed, is what the tests hold them to.
 //!
 //! 1. Linear light, in units of SDR white (BT.2408's HDR reference white,
 //!    203 cd/m², is 1): PQ (SMPTE ST 2084) through its EOTF, over 203; HLG
@@ -15,19 +15,27 @@
 //!    for its BT.2020 primaries) through the sRGB EOTF.
 //! 2. Tone mapping, PQ and HLG: BT.2390's EETF on the brightest of R, G
 //!    and B (all three scaled by what it does to that one, so hue and
-//!    saturation hold and no channel ends past white), in PQ space, from a
-//!    nominal 1000 cd/m² peak (streams don't say theirs here) down to SDR
-//!    white. Below its knee (about 88 cd/m²) light is as it was; above, a
-//!    Hermite spline takes 1000 cd/m², and anything brighter, to white.
+//!    saturation hold and no channel ends past white), in PQ space, from
+//!    the source's peak down to SDR white. A PQ picture's peak is the one
+//!    its stream says ([`source_peak`]: its MaxCLL, else its mastering
+//!    display's), else a nominal 1000 cd/m²; an HLG picture's is its
+//!    nominal display's 1000 cd/m². Below the knee (about 88 cd/m² from a
+//!    1000 cd/m² peak) light is as it was; above, a Hermite spline takes
+//!    the peak, and anything brighter, to white. A peak at or under SDR
+//!    white leaves light as it was.
 //! 3. BT.2020's primaries to BT.709's, in linear light (BT.2087's matrix).
 //! 4. Gamut clipping: each channel clamped to `0..=1`.
 //! 5. The sRGB OETF.
+//!
+//! The shaders take the source peak in PQ (`PQ⁻¹(peak)`, what
+//! [`source_peak`] gives and `YuvColor::hdr` passes on) and work the EETF's
+//! knee out from it as [`eetf`] does.
 //!
 //! An SDR picture in BT.709's primaries takes none of these: it is drawn
 //! as its matrix gives it, as it always was.
 
 use super::{YuvPrimaries, YuvTransfer};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// PQ's constants (SMPTE ST 2084).
 const PQ_M1: f32 = 0.159_301_76; // 2610 / 16384
@@ -41,18 +49,15 @@ const HLG_B: f32 = 0.284_668_92; // 1 − 4a
 const HLG_C: f32 = 0.559_910_7; // 0.5 − a ln(4a)
 /// SDR white in cd/m²: BT.2408's HDR reference white (HLG's 75%).
 pub(crate) const WHITE_NITS: f32 = 203.0;
-/// The peak assumed of a PQ stream, and the HLG display's: 1000 cd/m².
+/// The peak assumed of a PQ stream that doesn't say its own, and the HLG
+/// display's: 1000 cd/m².
 pub(crate) const PEAK_NITS: f32 = 1000.0;
 /// PQ's full scale, 10000 cd/m², in units of SDR white.
 const PQ_WHITES: f32 = 10000.0 / WHITE_NITS;
-/// The EETF's source peak in PQ (`PQ⁻¹(1000 cd/m²)`), its target peak
-/// over that (`PQ⁻¹(203) / PQ⁻¹(1000)`), and its knee (`1.5 × that −
-/// 0.5`), below which it leaves light alone.
+/// SDR white in PQ (`PQ⁻¹(203 cd/m²)`): the EETF's target peak.
+const PQ_WHITE: f32 = 0.580_688_9;
+/// The nominal source peak in PQ (`PQ⁻¹(1000 cd/m²)`).
 const PQ_PEAK: f32 = 0.751_827_1;
-const MAX_LUM: f32 = 0.772_370_3;
-const KS: f32 = 0.658_555_4;
-/// The knee in linear light (units of SDR white): `PQ(KS × PQ_PEAK)`.
-const KNEE: f32 = 0.432_690_97;
 /// BT.2087's BT.2020 to BT.709 matrix (linear light), by rows.
 const TO_BT709: [[f32; 3]; 3] = [
     [1.660_491, -0.587_641_1, -0.072_849_9],
@@ -114,19 +119,42 @@ pub(crate) fn srgb_encode(c: f32) -> f32 {
     }
 }
 
-/// BT.2390's EETF on light `m` (units of SDR white): itself up to the
-/// knee, then the spline to white at the peak (and past it).
-pub(crate) fn eetf(m: f32) -> f32 {
-    if m <= KNEE {
+/// The EETF's source peak in PQ for a picture in `transfer` whose stream
+/// says its brightest light is `peak` cd/m² (0: it doesn't say): a PQ
+/// picture's own (within PQ's 10000 cd/m²), else the nominal 1000 cd/m²;
+/// an HLG picture's nominal display's 1000 cd/m², whatever it says (its
+/// OOTF takes its peak there); 0 for SDR, which isn't tone mapped.
+pub(crate) fn source_peak(transfer: YuvTransfer, peak: u16) -> f32 {
+    match transfer {
+        YuvTransfer::Sdr => 0.0,
+        YuvTransfer::Pq if peak > 0 => pq_inverse(f32::from(peak.min(10000)) / WHITE_NITS),
+        YuvTransfer::Pq | YuvTransfer::Hlg => PQ_PEAK,
+    }
+}
+
+/// The EETF's knee for source peak `src` (in PQ): `KS = 1.5 × maxLum −
+/// 0.5`, `maxLum` being SDR white over the peak in PQ. At or past 1 (a
+/// peak at or under SDR white) there's nothing to compress.
+fn knee(src: f32) -> f32 {
+    1.5 * PQ_WHITE / src - 0.5
+}
+
+/// BT.2390's EETF on light `m` (units of SDR white) from source peak `src`
+/// (in PQ: [`source_peak`]) to SDR white: itself up to the knee, then the
+/// spline to white at the peak (and past it).
+pub(crate) fn eetf(m: f32, src: f32) -> f32 {
+    let ks = knee(src);
+    let e1 = (pq_inverse(m) / src).min(1.0);
+    if e1 <= ks {
         return m;
     }
-    let e1 = (pq_inverse(m) / PQ_PEAK).min(1.0);
-    let t = (e1 - KS) / (1.0 - KS);
+    let max_lum = PQ_WHITE / src;
+    let t = (e1 - ks) / (1.0 - ks);
     let (t2, t3) = (t * t, t * t * t);
-    let e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * KS
-        + (t3 - 2.0 * t2 + t) * (1.0 - KS)
-        + (3.0 * t2 - 2.0 * t3) * MAX_LUM;
-    pq_eotf(e2 * PQ_PEAK)
+    let e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks
+        + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+        + (3.0 * t2 - 2.0 * t3) * max_lum;
+    pq_eotf(e2 * src)
 }
 
 /// The luminance weights of `primaries`.
@@ -137,16 +165,12 @@ fn weights(primaries: YuvPrimaries) -> [f32; 3] {
     }
 }
 
-/// Steps 2 to 4 on linear light `l`, the EETF `eetf` (above its knee).
-fn finish(
-    mut l: [f32; 3],
-    transfer: YuvTransfer,
-    primaries: YuvPrimaries,
-    eetf: impl Fn(f32) -> f32,
-) -> [f32; 3] {
-    if transfer != YuvTransfer::Sdr {
+/// Steps 2 to 4 on linear light `l`, the EETF `eetf` (on the brightest
+/// channel, `None` where nothing is compressed).
+fn finish(mut l: [f32; 3], primaries: YuvPrimaries, eetf: Option<impl Fn(f32) -> f32>) -> [f32; 3] {
+    if let Some(eetf) = eetf {
         let m = l[0].max(l[1]).max(l[2]);
-        if m > KNEE {
+        if m > 0.0 {
             let k = eetf(m) / m;
             l = l.map(|c| c * k);
         }
@@ -157,52 +181,52 @@ fn finish(
     l.map(|c| c.clamp(0.0, 1.0))
 }
 
-/// R′G′B′ `rgb` of a picture in `transfer` and `primaries` as the sRGB
-/// values drawn (`0..=1`), each step computed: what the shaders do.
+/// R′G′B′ `rgb` of a picture in `transfer` and `primaries` whose stream
+/// says its peak is `peak` cd/m² (0: it doesn't) as the sRGB values drawn
+/// (`0..=1`), each step computed: what the shaders do.
 #[cfg(test)]
-pub(crate) fn map(rgb: [f32; 3], transfer: YuvTransfer, primaries: YuvPrimaries) -> [f32; 3] {
+pub(crate) fn map(
+    rgb: [f32; 3],
+    transfer: YuvTransfer,
+    primaries: YuvPrimaries,
+    peak: u16,
+) -> [f32; 3] {
     let e = rgb.map(|c| c.clamp(0.0, 1.0));
     let l = match transfer {
         YuvTransfer::Pq => e.map(pq_eotf),
         YuvTransfer::Hlg => hlg_ootf(e.map(hlg_inverse), weights(primaries)),
         YuvTransfer::Sdr => e.map(srgb_decode),
     };
-    finish(l, transfer, primaries, eetf).map(srgb_encode)
+    let src = source_peak(transfer, peak);
+    let eetf = (transfer != YuvTransfer::Sdr).then_some(|m| eetf(m, src));
+    finish(l, primaries, eetf).map(srgb_encode)
 }
 
 /// Samples in a table over `0..=1`.
 const STEPS: usize = 4096;
 
-/// The software renderer's tables: each transfer's linearization, the
-/// EETF from the knee to the peak, and the sRGB OETF, each a curve
-/// sampled at [`STEPS`] intervals and read between its samples.
+/// The software renderer's tables: each transfer's linearization and the
+/// sRGB OETF, each a curve sampled at [`STEPS`] intervals and read between
+/// its samples.
 struct Tables {
     pq: Vec<f32>,
     hlg: Vec<f32>,
     srgb: Vec<f32>,
-    eetf: Vec<f32>,
     encode: Vec<f32>,
 }
 
-/// The light (units of SDR white) where the EETF reaches white: past it,
-/// everything is white.
-const EETF_TOP: f32 = PEAK_NITS / WHITE_NITS;
+/// `f` over `0..=1`, sampled at [`STEPS`] intervals.
+fn sampled(f: impl Fn(f32) -> f32) -> Vec<f32> {
+    (0..=STEPS).map(|i| f(i as f32 / STEPS as f32)).collect()
+}
 
 fn tables() -> &'static Tables {
     static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let curve = |f: &dyn Fn(f32) -> f32| {
-            (0..=STEPS)
-                .map(|i| f(i as f32 / STEPS as f32))
-                .collect::<Vec<_>>()
-        };
-        Tables {
-            pq: curve(&pq_eotf),
-            hlg: curve(&hlg_inverse),
-            srgb: curve(&srgb_decode),
-            eetf: curve(&|t| eetf(KNEE + (EETF_TOP - KNEE) * t)),
-            encode: curve(&srgb_encode),
-        }
+    TABLES.get_or_init(|| Tables {
+        pq: sampled(pq_eotf),
+        hlg: sampled(hlg_inverse),
+        srgb: sampled(srgb_decode),
+        encode: sampled(srgb_encode),
     })
 }
 
@@ -216,18 +240,88 @@ fn lookup(table: &[f32], x: f32) -> f32 {
     table[i] + (table[i + 1] - table[i]) * t
 }
 
-/// R′G′B′ `rgb` (`0..=1`) of a picture in `transfer` and `primaries` as
-/// the 8-bit sRGB drawn, the steps read from tables (within a step of
-/// them computed): the software renderer's conversion.
-pub(crate) fn map8(rgb: [f32; 3], transfer: YuvTransfer, primaries: YuvPrimaries) -> [u8; 3] {
-    let t = tables();
-    let l = match transfer {
-        YuvTransfer::Pq => rgb.map(|c| lookup(&t.pq, c)),
-        YuvTransfer::Hlg => hlg_ootf(rgb.map(|c| lookup(&t.hlg, c)), weights(primaries)),
-        YuvTransfer::Sdr => rgb.map(|c| lookup(&t.srgb, c)),
-    };
-    let eetf = |m: f32| lookup(&t.eetf, (m - KNEE) / (EETF_TOP - KNEE));
-    finish(l, transfer, primaries, eetf).map(|c| (lookup(&t.encode, c) * 255.0 + 0.5) as u8)
+/// The EETF from one source peak, as the software renderer reads it: its
+/// knee and its peak in linear light (units of SDR white), and the curve
+/// between them sampled; past the peak, white.
+struct Curve {
+    /// The source peak in PQ, which it was made for.
+    src: f32,
+    knee: f32,
+    top: f32,
+    table: Vec<f32>,
+}
+
+impl Curve {
+    /// The EETF from source peak `src` (in PQ), where it compresses
+    /// anything (`None` for a peak at or under SDR white). Made once for
+    /// each of the last few peaks asked for and shared.
+    fn of(src: f32) -> Option<Arc<Curve>> {
+        if src <= 0.0 || knee(src) >= 1.0 {
+            return None;
+        }
+        static MADE: Mutex<Vec<Arc<Curve>>> = Mutex::new(Vec::new());
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = made.iter().find(|c| c.src == src) {
+            return Some(c.clone());
+        }
+        let knee = pq_eotf(knee(src) * src);
+        let top = pq_eotf(src);
+        let curve = Arc::new(Curve {
+            src,
+            knee,
+            top,
+            table: sampled(|t| eetf(knee + (top - knee) * t, src)),
+        });
+        // (A stream says one peak; a few streams at once, a few.)
+        if made.len() >= 8 {
+            made.remove(0);
+        }
+        made.push(curve.clone());
+        Some(curve)
+    }
+
+    /// The EETF at `m`, above the knee.
+    #[inline(always)]
+    fn at(&self, m: f32) -> f32 {
+        if m <= self.knee {
+            m
+        } else {
+            lookup(&self.table, (m - self.knee) / (self.top - self.knee))
+        }
+    }
+}
+
+/// A picture's R′G′B′ (`0..=1`) to the 8-bit sRGB drawn, the steps read
+/// from tables (within a step of them computed): the software renderer's
+/// conversion of an HDR or wide-gamut picture, made once for the picture.
+pub(crate) struct ToSdr {
+    transfer: YuvTransfer,
+    primaries: YuvPrimaries,
+    curve: Option<Arc<Curve>>,
+}
+
+impl ToSdr {
+    /// For a picture in `transfer` and `primaries` whose stream says its
+    /// peak is `peak` cd/m² (0: it doesn't).
+    pub(crate) fn new(transfer: YuvTransfer, primaries: YuvPrimaries, peak: u16) -> ToSdr {
+        ToSdr {
+            transfer,
+            primaries,
+            curve: Curve::of(source_peak(transfer, peak)),
+        }
+    }
+
+    /// R′G′B′ `rgb` as the 8-bit sRGB drawn.
+    pub(crate) fn map8(&self, rgb: [f32; 3]) -> [u8; 3] {
+        let t = tables();
+        let l = match self.transfer {
+            YuvTransfer::Pq => rgb.map(|c| lookup(&t.pq, c)),
+            YuvTransfer::Hlg => hlg_ootf(rgb.map(|c| lookup(&t.hlg, c)), weights(self.primaries)),
+            YuvTransfer::Sdr => rgb.map(|c| lookup(&t.srgb, c)),
+        };
+        let eetf = self.curve.as_deref().map(|c| |m| c.at(m));
+        finish(l, self.primaries, eetf).map(|c| (lookup(&t.encode, c) * 255.0 + 0.5) as u8)
+    }
 }
 
 #[cfg(test)]
@@ -272,7 +366,8 @@ mod tests {
         assert!(near(peak[0] * WHITE_NITS, 1000.0, 0.5), "{peak:?}");
     }
 
-    /// The constants are what their formulas give.
+    /// The constants are what their formulas give, and the source peak is
+    /// a PQ stream's own, else the nominal one.
     #[test]
     fn the_constants_follow_from_the_standards() {
         let c = |v: f64| v as f32;
@@ -285,9 +380,28 @@ mod tests {
         assert!(near(HLG_C, 0.5 - HLG_A * (4.0 * HLG_A).ln(), 1e-6));
         // (PQ's exponents magnify f32's rounding: within 5e-5.)
         assert!(near(PQ_PEAK, pq_inverse(PEAK_NITS / WHITE_NITS), 5e-5));
-        assert!(near(MAX_LUM, pq_inverse(1.0) / PQ_PEAK, 5e-5));
-        assert!(near(KS, 1.5 * MAX_LUM - 0.5, 1e-6));
-        assert!(near(KNEE, pq_eotf(KS * PQ_PEAK), 5e-5));
+        assert!(near(PQ_WHITE, pq_inverse(1.0), 5e-5));
+        // BT.2390's knee from 1000 cd/m²: 1.5 × 0.77237 − 0.5, about 88
+        // cd/m² in linear light.
+        assert!(near(knee(PQ_PEAK), 0.658_555_4, 1e-6));
+        assert!(near(
+            pq_eotf(knee(PQ_PEAK) * PQ_PEAK) * WHITE_NITS,
+            87.84,
+            0.05
+        ));
+        use YuvTransfer::*;
+        assert_eq!(source_peak(Pq, 0), PQ_PEAK);
+        assert_eq!(source_peak(Hlg, 0), PQ_PEAK);
+        assert_eq!(
+            source_peak(Hlg, 4000),
+            PQ_PEAK,
+            "HLG's display, whatever it says"
+        );
+        assert_eq!(source_peak(Sdr, 4000), 0.0);
+        assert!(near(source_peak(Pq, 1000), PQ_PEAK, 5e-5));
+        assert!(near(source_peak(Pq, 203), PQ_WHITE, 5e-5));
+        assert_eq!(source_peak(Pq, u16::MAX), source_peak(Pq, 10000));
+        assert!(near(source_peak(Pq, 10000), 1.0, 1e-5));
         // BT.2087's matrix keeps white, and luminance (BT.2020's weights
         // before, BT.709's after).
         for row in TO_BT709 {
@@ -302,7 +416,7 @@ mod tests {
     /// Every shader carries the constants the CPU uses, written the same.
     #[test]
     fn the_shaders_carry_these_constants() {
-        let constants: [(&str, f32); 27] = [
+        let constants: [(&str, f32); 23] = [
             ("0.012683314", 1.0 / PQ_M2),
             ("0.8359375", PQ_C1),
             ("18.8515625", PQ_C2),
@@ -315,11 +429,7 @@ mod tests {
             ("0.17883277", HLG_A),
             ("0.28466892", HLG_B),
             ("4.9261084", PEAK_NITS / WHITE_NITS),
-            ("0.43269097", KNEE),
-            ("0.7518271", PQ_PEAK),
-            ("0.65855537", KS),
-            ("0.34144463", 1.0 - KS),
-            ("0.77237025", MAX_LUM),
+            ("0.5806889", PQ_WHITE),
             ("1.660491", TO_BT709[0][0]),
             ("-0.5876411", TO_BT709[0][1]),
             ("-0.0728499", TO_BT709[0][2]),
@@ -359,7 +469,7 @@ mod tests {
         if let Ok(js) = &js {
             sources.push(("web/gpu.js (WGSL and GLSL)", js.as_str()));
             // The page has the steps twice: in WGSL and in GLSL ES.
-            assert_eq!(js.matches("0.43269097").count(), 2);
+            assert_eq!(js.matches("0.5806889").count(), 2);
         }
         for (name, source) in sources {
             for (text, _) in constants {
@@ -371,25 +481,96 @@ mod tests {
         }
     }
 
-    /// The EETF leaves light below its knee alone, rises steadily, and
-    /// brings the peak (and past it) to white; SDR white comes to about
-    /// 78%, as BT.2390 compresses from the knee.
+    /// The EETF from the nominal peak leaves light below its knee alone,
+    /// rises steadily, and brings the peak (and past it) to white; SDR
+    /// white comes to about 78%, as BT.2390 compresses from the knee.
     #[test]
     fn the_eetf_keeps_the_low_range_and_ends_at_white() {
-        for m in [0.0f32, 0.1, 0.3, KNEE] {
-            assert_eq!(eetf(m), m);
+        let knee = pq_eotf(knee(PQ_PEAK) * PQ_PEAK);
+        let top = PEAK_NITS / WHITE_NITS;
+        for m in [0.0f32, 0.1, 0.3, knee - 1e-3] {
+            assert_eq!(eetf(m, PQ_PEAK), m);
         }
-        assert!(near(eetf(KNEE + 1e-4), KNEE + 1e-4, 1e-4), "continuous");
-        assert!(near(eetf(EETF_TOP), 1.0, 1e-4), "{}", eetf(EETF_TOP));
-        assert!(near(eetf(PQ_WHITES), 1.0, 1e-4), "past the peak: white");
-        assert!(near(eetf(1.0), 0.7835, 0.002), "{}", eetf(1.0));
+        assert!(
+            near(eetf(knee + 1e-4, PQ_PEAK), knee + 1e-4, 1e-4),
+            "continuous"
+        );
+        assert!(
+            near(eetf(top, PQ_PEAK), 1.0, 1e-4),
+            "{}",
+            eetf(top, PQ_PEAK)
+        );
+        assert!(
+            near(eetf(PQ_WHITES, PQ_PEAK), 1.0, 1e-4),
+            "past the peak: white"
+        );
+        assert!(
+            near(eetf(1.0, PQ_PEAK), 0.7835, 0.002),
+            "{}",
+            eetf(1.0, PQ_PEAK)
+        );
         let mut last = 0.0;
         for i in 0..=200 {
-            let m = EETF_TOP * i as f32 / 200.0;
-            let v = eetf(m);
+            let m = top * i as f32 / 200.0;
+            let v = eetf(m, PQ_PEAK);
             assert!(v >= last - 1e-6 && v <= 1.0 + 1e-4, "{m}: {v} after {last}");
             last = v;
         }
+    }
+
+    /// The stream's peak moves the curve: whatever the peak, it comes to
+    /// white and the low range is kept; the brighter the peak, the more a
+    /// light between is compressed (SDR white, from 400 cd/m², about 90%;
+    /// from 1000, 78%; from 4000, 63%); a peak at or under SDR white leaves
+    /// light as it is. HLG keeps its display's 1000 cd/m².
+    #[test]
+    fn the_peak_moves_the_eetf() {
+        use YuvPrimaries::*;
+        use YuvTransfer::*;
+        let mut white_at = Vec::new();
+        for peak in [300u16, 400, 1000, 4000, 10000] {
+            let src = source_peak(Pq, peak);
+            let top = f32::from(peak) / WHITE_NITS;
+            assert!(
+                near(eetf(top, src), 1.0, 2e-4),
+                "{peak}: {}",
+                eetf(top, src)
+            );
+            assert_eq!(eetf(0.1, src), 0.1, "{peak}: under every knee");
+            let mut last = 0.0;
+            for i in 0..=200 {
+                let v = eetf(top * i as f32 / 200.0, src);
+                assert!(v >= last - 1e-6, "{peak}: steady");
+                last = v;
+            }
+            white_at.push(eetf(1.0, src));
+        }
+        assert!(white_at.windows(2).all(|w| w[0] > w[1]), "{white_at:?}");
+        assert!(near(white_at[1], 0.9029, 0.002), "{white_at:?}");
+        assert!(near(white_at[2], 0.7835, 0.002), "{white_at:?}");
+        assert!(near(white_at[3], 0.6302, 0.002), "{white_at:?}");
+        // 150 cd/m²: nothing to compress, nothing brighter than white.
+        let dim = source_peak(Pq, 150);
+        for m in [0.1f32, 0.5, 0.7, 1.0] {
+            assert_eq!(eetf(m, dim), m);
+        }
+        assert!(Curve::of(dim).is_none());
+        // Pictures: a 1000 cd/m² gray is white from a 1000 cd/m² peak, and
+        // less from 4000; HLG is the same whatever its stream says.
+        let gray = |e: f32, t, peak| map([e; 3], t, Bt2020, peak)[0];
+        assert!(near(gray(PQ_PEAK, Pq, 0), 1.0, 1e-3));
+        assert!(near(gray(PQ_PEAK, Pq, 1000), 1.0, 1e-3));
+        assert!(
+            gray(PQ_PEAK, Pq, 4000) < 0.97,
+            "{}",
+            gray(PQ_PEAK, Pq, 4000)
+        );
+        assert!(
+            near(gray(0.3, Pq, 4000), gray(0.3, Pq, 0), 1e-6),
+            "under the knee"
+        );
+        assert_eq!(gray(0.75, Hlg, 4000), gray(0.75, Hlg, 0));
+        assert_eq!(gray(0.6, Sdr, 4000), gray(0.6, Sdr, 0));
     }
 
     /// Whole pictures' colors: grays keep their place (PQ's 50 cd/m², under
@@ -402,12 +583,12 @@ mod tests {
     fn colors_map_as_the_steps_say() {
         use YuvPrimaries::*;
         use YuvTransfer::*;
-        let gray = |e: f32, t, p| map([e; 3], t, p);
+        let gray = |e: f32, t, p| map([e; 3], t, p, 0);
         let g50 = gray(0.440_282, Pq, Bt2020);
         assert!(near(g50[0], srgb_encode(50.0 / 203.0), 1e-3), "{g50:?}");
         let g100 = gray(0.508_078, Pq, Bt2020);
         // (99.4 cd/m²: 0.7284 encoded, where 100 would be 0.7305.)
-        let compressed = srgb_encode(eetf(100.0 / 203.0));
+        let compressed = srgb_encode(eetf(100.0 / 203.0, PQ_PEAK));
         assert!(near(g100[0], compressed, 1e-3), "{g100:?}");
         assert!(near(compressed, 0.7284, 5e-4), "{compressed}");
         // A gray stays gray (to an f32's rounding through the matrix).
@@ -418,7 +599,7 @@ mod tests {
         assert_eq!(gray(0.0, Hlg, Bt2020), [0.0; 3]);
         let hlg_white = gray(0.75, Hlg, Bt2020);
         assert!(
-            near(hlg_white[0], srgb_encode(eetf(1.0)), 2e-3),
+            near(hlg_white[0], srgb_encode(eetf(1.0, PQ_PEAK)), 2e-3),
             "{hlg_white:?}"
         );
         assert!(white(gray(1.0, Hlg, Bt2020)), "HLG's peak");
@@ -432,38 +613,44 @@ mod tests {
             ]
             .map(|row| dot(row, lin))
             .map(srgb_encode);
-            let back = map(to2020, Sdr, Bt2020);
+            let back = map(to2020, Sdr, Bt2020, 0);
             for c in 0..3 {
                 assert!(near(back[c], rgb[c], 2e-3), "{rgb:?}: {back:?}");
             }
         }
-        let green = map([0.0, 1.0, 0.0], Sdr, Bt2020);
+        let green = map([0.0, 1.0, 0.0], Sdr, Bt2020, 0);
         assert_eq!((green[0], green[2]), (0.0, 0.0), "{green:?}");
         assert!(near(green[1], 1.0, 1e-6), "{green:?}");
     }
 
     /// The tables agree with the steps computed, to within one 8-bit step,
-    /// over every transfer and primaries and colors across the range.
+    /// over every transfer and primaries, peaks from under SDR white to
+    /// PQ's top, and colors across the range.
     #[test]
     fn the_tables_agree_with_the_computed_steps() {
         use YuvPrimaries::*;
         use YuvTransfer::*;
         let mut worst = 0u8;
-        for (t, p) in [
-            (Pq, Bt2020),
-            (Pq, Bt709),
-            (Hlg, Bt2020),
-            (Hlg, Bt709),
-            (Sdr, Bt2020),
+        for (t, p, peak) in [
+            (Pq, Bt2020, 0),
+            (Pq, Bt709, 0),
+            (Pq, Bt2020, 150),
+            (Pq, Bt2020, 400),
+            (Pq, Bt2020, 4000),
+            (Pq, Bt709, 10000),
+            (Hlg, Bt2020, 0),
+            (Hlg, Bt709, 600),
+            (Sdr, Bt2020, 0),
         ] {
+            let table = ToSdr::new(t, p, peak);
             for r in 0..=16 {
                 for g in 0..=16 {
                     for b in 0..=16 {
                         let rgb = [r, g, b].map(|v| v as f32 / 16.0);
-                        let exact = map(rgb, t, p).map(|c| (c * 255.0 + 0.5) as u8);
-                        let table = map8(rgb, t, p);
+                        let exact = map(rgb, t, p, peak).map(|c| (c * 255.0 + 0.5) as u8);
+                        let read = table.map8(rgb);
                         for c in 0..3 {
-                            worst = worst.max(exact[c].abs_diff(table[c]));
+                            worst = worst.max(exact[c].abs_diff(read[c]));
                         }
                     }
                 }

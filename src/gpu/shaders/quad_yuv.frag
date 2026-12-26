@@ -10,8 +10,10 @@
 // `YuvColor::rows`). A PQ or HLG picture, or one in BT.2020's primaries,
 // then goes through `toSdr`: the steps and constants of
 // `src/platform/external/yuv/hdr.rs`. The transfer and the gamut flag
-// (`YuvColor::hdr`) ride in the two places the matrix always holds a zero:
-// red's weight of Cb (`m0.y`) and blue's of Cr (`m2.z`).
+// (`YuvColor::hdr`) ride in the two places the matrix always holds a zero,
+// red's weight of Cb (`m0.y`) and blue's of Cr (`m2.z`); the tone curve's
+// source peak in blue's weight of Y (`m2.x`), which is always red's
+// (`m0.x`), as the three rows weigh Y alike.
 layout(location = 0) in vec2 v_p;
 layout(location = 1) in vec4 v_a1;
 layout(location = 2) in vec4 v_a2;
@@ -96,9 +98,10 @@ float srgbEncode(float c) {
 
 // R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
 // primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF
-// at 1000 cd/m2), BT.2390's EETF on the brightest channel down to SDR
-// white, BT.2020 to BT.709, clipped, encoded.
-vec3 toSdr(vec3 e, vec2 hdr) {
+// at 1000 cd/m2), BT.2390's EETF on the brightest channel from the source
+// peak hdr.z (in PQ) down to SDR white, BT.2020 to BT.709, clipped,
+// encoded.
+vec3 toSdr(vec3 e, vec3 hdr) {
     bool wide = hdr.y > 0.5;
     vec3 l;
     if (hdr.x > 1.5) {
@@ -111,14 +114,20 @@ vec3 toSdr(vec3 e, vec2 hdr) {
         l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));
     }
     float m = max(l.r, max(l.g, l.b));
-    if (hdr.x > 0.5 && m > 0.43269097) {
-        float e1 = min(pqInverse(m) / 0.7518271, 1.0);
-        float t = (e1 - 0.65855537) / 0.34144463;
-        float t2 = t * t;
-        float t3 = t2 * t;
-        float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463
-                 + (3.0 * t2 - 2.0 * t3) * 0.77237025;
-        l *= pqEotf(e2 * 0.7518271) / m;
+    if (hdr.x > 0.5) {
+        // The knee, KS = 1.5 maxLum - 0.5, maxLum being SDR white (in PQ)
+        // over the peak: light under it is left as it is.
+        float maxLum = 0.5806889 / hdr.z;
+        float ks = 1.5 * maxLum - 0.5;
+        float e1 = min(pqInverse(m) / hdr.z, 1.0);
+        if (e1 > ks) {
+            float t = (e1 - ks) / (1.0 - ks);
+            float t2 = t * t;
+            float t3 = t2 * t;
+            float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+                     + (3.0 * t2 - 2.0 * t3) * maxLum;
+            l *= pqEotf(e2 * hdr.z) / m;
+        }
     }
     if (wide) {
         l = vec3(dot(l, vec3(1.660491, -0.5876411, -0.0728499)),
@@ -165,9 +174,9 @@ void main() {
     vec2 c = texture(chroma, uv).rg;
     float c2 = texture(chroma2, uv).r;
     vec4 yuv = vec4(texture(luma, uv).r, c.x, v_mode > 2.5 ? c2 : c.y, 1.0);
-    vec2 hdr = vec2(pc.m0.y, pc.m2.z);
+    vec3 hdr = vec3(pc.m0.y, pc.m2.z, pc.m2.x);
     vec4 m0 = vec4(pc.m0.x, 0.0, pc.m0.zw);
-    vec4 m2 = vec4(pc.m2.xy, 0.0, pc.m2.w);
+    vec4 m2 = vec4(pc.m0.x, pc.m2.y, 0.0, pc.m2.w);
     vec3 rgb = clamp(vec3(dot(m0, yuv), dot(pc.m1, yuv), dot(m2, yuv)), 0.0, 1.0);
     if (hdr.x > 0.5 || hdr.y > 0.5) {
         rgb = toSdr(rgb, hdr);

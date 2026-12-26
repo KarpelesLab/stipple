@@ -13,7 +13,7 @@
 //! as half floats holding each sample's code, where the API has them) and
 //! convert them in the shader with the color space's matrix, the one the
 //! external images' NV12 is converted with, then a PQ or HLG picture's
-//! tone mapping and BT.2020's primaries' mapping
+//! tone mapping (from its peak luminance) and BT.2020's primaries' mapping
 //! ([`hdr`](crate::platform::external::hdr)). The software renderer
 //! converts the picture to RGBA on the CPU, once per version, with the same
 //! matrix in fixed point (at the samples' own depth), and the same mapping
@@ -21,7 +21,7 @@
 
 use crate::geometry::PhysicalSize;
 use crate::platform::external::{
-    HALF_CODE_SCALE, YuvColor, YuvColorSpace, YuvPrimaries, YuvTransfer, hdr,
+    HALF_CODE_SCALE, YuvColor, YuvColorSpace, YuvPrimaries, YuvTransfer,
 };
 use crate::render::{ImageError, Pixmap};
 use oxideav_core::{PixelFormat, VideoFrame};
@@ -191,9 +191,10 @@ struct Inner {
 /// renderer converts the picture to RGBA once per version.
 ///
 /// An HDR picture says its [`transfer`](Self::transfer) (PQ or HLG): it is
-/// tone mapped to the SDR range as it's drawn. A wide-gamut one says its
-/// [`primaries`](Self::primaries) (BT.2020): they're mapped to BT.709's.
-/// Both default to SDR, BT.709: drawn as the matrix gives them.
+/// tone mapped to the SDR range as it's drawn, a PQ one from its
+/// [`peak_luminance`](Self::peak_luminance) where it says it. A wide-gamut
+/// one says its [`primaries`](Self::primaries) (BT.2020): they're mapped to
+/// BT.709's. Both default to SDR, BT.709: drawn as the matrix gives them.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -226,6 +227,7 @@ impl fmt::Debug for YuvImage {
             .field("color", &self.color.space)
             .field("transfer", &self.color.transfer)
             .field("primaries", &self.color.primaries)
+            .field("peak", &self.color.peak)
             .field("version", &self.version())
             .finish()
     }
@@ -353,6 +355,30 @@ impl YuvImage {
         self
     }
 
+    /// The brightest light a PQ picture holds, in cd/m²: its stream's
+    /// content light level (HDR10's MaxCLL), else its mastering display's
+    /// peak luminance. Its tone curve takes that to white, so a picture
+    /// mastered dimmer than 1000 cd/m² keeps more of its highlights and a
+    /// brighter one compresses them more. Not given (or 0), a nominal 1000
+    /// cd/m². An HLG picture is mapped from its nominal display's 1000
+    /// cd/m² whatever it says; an SDR one ignores it.
+    pub fn peak_luminance(mut self, nits: u16) -> YuvImage {
+        self.color.peak = nits;
+        self
+    }
+
+    /// Its whole color: the color space, transfer, primaries and peak.
+    pub(crate) fn with_color(mut self, color: YuvColor) -> YuvImage {
+        self.color = color;
+        self
+    }
+
+    /// Say its peak luminance once made (a stream's, learned as it plays):
+    /// for a picture nothing else holds yet.
+    pub(crate) fn set_peak_luminance(&mut self, nits: u16) {
+        self.color.peak = nits;
+    }
+
     /// Its size in pixels (the luma plane's).
     pub fn size(&self) -> PhysicalSize {
         self.size
@@ -377,6 +403,12 @@ impl YuvImage {
     /// ([`primaries`](Self::primaries)).
     pub fn yuv_primaries(&self) -> YuvPrimaries {
         self.color.primaries
+    }
+
+    /// The brightest light it holds, in cd/m², where given
+    /// ([`peak_luminance`](Self::peak_luminance)).
+    pub fn yuv_peak_luminance(&self) -> Option<u16> {
+        (self.color.peak > 0).then_some(self.color.peak)
     }
 
     /// Its color space, transfer and primaries: what a renderer converts it
@@ -687,37 +719,6 @@ impl Coefficients {
     }
 }
 
-/// An HDR or wide-gamut picture's conversion: the matrix in floating point
-/// (its weights per sample code), then [`hdr::map8`].
-#[derive(Clone, Copy, Debug)]
-struct Mapped {
-    rows: [f32; 12],
-    transfer: YuvTransfer,
-    primaries: YuvPrimaries,
-}
-
-impl Mapped {
-    /// For `color`, its samples' codes `per_code` of the matrix's scale.
-    fn of(color: YuvColor, per_code: f32) -> Mapped {
-        Mapped {
-            rows: color.rows(per_code),
-            transfer: color.transfer,
-            primaries: color.primaries,
-        }
-    }
-
-    #[inline(always)]
-    fn rgba(&self, y: f32, cb: f32, cr: f32) -> [u8; 4] {
-        let m = &self.rows;
-        let v = |r: usize| {
-            let m = &m[r * 4..r * 4 + 4];
-            (m[0] * y + m[1] * cb + m[2] * cr + m[3]).clamp(0.0, 1.0)
-        };
-        let [r, g, b] = hdr::map8([v(0), v(1), v(2)], self.transfer, self.primaries);
-        [r, g, b, 255]
-    }
-}
-
 /// One row of plane `plane` at 8 bits a sample.
 fn row8<'a>(format: YuvFormat, plane: &'a Plane, r: usize, row: usize) -> Cow<'a, [u8]> {
     let src = &plane.data[r * plane.stride..r * plane.stride + row];
@@ -748,7 +749,8 @@ fn row10(format: YuvFormat, plane: &Plane, r: usize, row: usize) -> Vec<u16> {
 /// pixel's chroma that of the 2×2 block it is in, as the video decoders'
 /// frames are converted. An 8-bit SDR picture in BT.709's primaries is
 /// converted in fixed point as it always was; a 10-bit one in fixed point
-/// at 10 bits; an HDR or wide-gamut one through [`Mapped`].
+/// at 10 bits; an HDR or wide-gamut one through its
+/// [`Mapper`](crate::platform::external::Mapper).
 fn convert(format: YuvFormat, size: PhysicalSize, planes: &[Plane], color: YuvColor) -> Pixmap {
     let ten_bit = format.bytes_per_sample() == 2;
     match (ten_bit, color.plain()) {
@@ -773,26 +775,32 @@ fn convert(format: YuvFormat, size: PhysicalSize, planes: &[Plane], color: YuvCo
             )
         }
         (false, false) => {
-            let m = Mapped::of(color, 1.0 / 255.0);
+            let m = color.mapper(1.0 / 255.0);
             each_pixel(
                 format,
                 size,
                 planes,
                 |p, r, n| row8(format, p, r, n),
-                |y, cb, cr| m.rgba(f32::from(y), f32::from(cb), f32::from(cr)),
+                |y, cb, cr| opaque(m.rgb(f32::from(y), f32::from(cb), f32::from(cr))),
             )
         }
         (true, false) => {
-            let m = Mapped::of(color, HALF_CODE_SCALE);
+            let m = color.mapper(HALF_CODE_SCALE);
             each_pixel(
                 format,
                 size,
                 planes,
                 |p, r, n| row10(format, p, r, n),
-                |y, cb, cr| m.rgba(f32::from(y), f32::from(cb), f32::from(cr)),
+                |y, cb, cr| opaque(m.rgb(f32::from(y), f32::from(cb), f32::from(cr))),
             )
         }
     }
+}
+
+/// An RGB pixel, opaque.
+#[inline(always)]
+fn opaque([r, g, b]: [u8; 3]) -> [u8; 4] {
+    [r, g, b, 255]
 }
 
 /// `size` pixels of `planes` through `rgba`, each pixel's samples read by
@@ -1125,6 +1133,46 @@ mod tests {
         let sdr = hdr_grays(&codes, YuvTransfer::Sdr).primaries(YuvPrimaries::Bt709);
         let px = sdr.to_pixmap();
         assert_eq!(px.pixel(2, 0).unwrap()[0], 130, "0.508 as it is");
+    }
+
+    /// A PQ picture tone mapped from the peak its stream says: its light
+    /// up to the knee as it is whatever the peak, the rest compressed less
+    /// from a dimmer peak and more from a brighter one (400 cd/m² is white
+    /// from a 400 cd/m² peak, a little under from the nominal 1000's, well
+    /// under from 4000's); the picture says the peak it was given.
+    #[test]
+    fn a_pq_picture_is_tone_mapped_from_its_peak() {
+        // 400 cd/m², SDR white (203), 10 cd/m².
+        let codes = [gray_code(0.652_579), gray_code(0.580_689), gray_code(0.3)];
+        let grays = |peak: u16| {
+            let image = hdr_grays(&codes, YuvTransfer::Pq).peak_luminance(peak);
+            let px = image.to_pixmap();
+            (
+                image.yuv_peak_luminance(),
+                [0, 1, 2].map(|x| px.pixel(x, 0).unwrap()),
+            )
+        };
+        for (peak, said, want) in [
+            (0, None, [250, 229, 63]),
+            (1000, Some(1000), [250, 229, 63]),
+            (400, Some(400), [255, 244, 63]),
+            (4000, Some(4000), [232, 208, 63]),
+        ] {
+            let (says, px) = grays(peak);
+            assert_eq!(says, said);
+            for (p, w) in px.into_iter().zip(want) {
+                for c in &p[..3] {
+                    assert!(c.abs_diff(w) <= 2, "{peak}: {px:?} vs {want:?}");
+                }
+            }
+        }
+        // HLG's curve is its display's: the peak it says changes nothing.
+        let hlg = |peak| {
+            hdr_grays(&codes, YuvTransfer::Hlg)
+                .peak_luminance(peak)
+                .to_pixmap()
+        };
+        assert_eq!(hlg(0).as_bytes(), hlg(400).as_bytes());
     }
 
     /// An HLG picture: its reference white (75%) is SDR white on the

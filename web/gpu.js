@@ -372,19 +372,19 @@ function record(u, rec, max, stride) {
         break;
       }
       case OP_QUADS_YUV: {
-        // The planes' textures, nearest, the matrix's rows, the transfer and
-        // the gamut flag, the vertices.
+        // The planes' textures, nearest, the matrix's rows, the transfer,
+        // the gamut flag and the tone curve's source peak, the vertices.
         const y = u[p], cb = u[p + 1], cr = u[p + 2], nearest = u[p + 3];
         const m = p + 4;
-        const hdr = [f[p + 16], f[p + 17]];
-        const n = u[p + 18];
-        const at = p + 19;
+        const hdr = [f[p + 16], f[p + 17], f[p + 18]];
+        const n = u[p + 19];
+        const at = p + 20;
         p = at + n * QUAD_FLOATS;
         if (n === 0 || !bind(level)) break;
-        // uv, clampr, p0: the matrix's rows; p1.xy: the transfer and the
-        // gamut flag; p1.w: nearest.
+        // uv, clampr, p0: the matrix's rows; p1.xyz: the transfer, the
+        // gamut flag and the source peak; p1.w: nearest.
         const slot = rec.clip(rec.slot(xfFrame, null, null, f.slice(m, m + 4), f.slice(m + 4, m + 8),
-          f.slice(m + 8, m + 12), [hdr[0], hdr[1], 0, nearest]), level.rounds);
+          f.slice(m + 8, m + 12), [hdr[0], hdr[1], hdr[2], nearest]), level.rounds);
         draw(P_QUAD_YUV, slot, y, rec.copyQuads(f, at, n), n, level.scissor, level.depth, nearest,
           level.blend, cb, cr);
         break;
@@ -660,9 +660,9 @@ fn srgb_encode(c: f32) -> f32 {
 }
 // R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
 // primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF at
-// 1000 cd/m2), BT.2390's EETF on the brightest channel down to SDR white,
-// BT.2020 to BT.709, clipped, encoded.
-fn to_sdr(e: vec3f, hdr: vec2f) -> vec3f {
+// 1000 cd/m2), BT.2390's EETF on the brightest channel from the source peak
+// hdr.z (in PQ) down to SDR white, BT.2020 to BT.709, clipped, encoded.
+fn to_sdr(e: vec3f, hdr: vec3f) -> vec3f {
   let wide = hdr.y > 0.5;
   var l: vec3f;
   if (hdr.x > 1.5) {
@@ -675,14 +675,20 @@ fn to_sdr(e: vec3f, hdr: vec2f) -> vec3f {
     l = vec3f(srgb_decode(e.r), srgb_decode(e.g), srgb_decode(e.b));
   }
   let m = max(l.r, max(l.g, l.b));
-  if (hdr.x > 0.5 && m > 0.43269097) {
-    let e1 = min(pq_inverse(m) / 0.7518271, 1.0);
-    let k = (e1 - 0.65855537) / 0.34144463;
-    let k2 = k * k;
-    let k3 = k2 * k;
-    let e2 = (2.0 * k3 - 3.0 * k2 + 1.0) * 0.65855537 + (k3 - 2.0 * k2 + k) * 0.34144463
-      + (3.0 * k2 - 2.0 * k3) * 0.77237025;
-    l = l * (pq_eotf(e2 * 0.7518271) / m);
+  if (hdr.x > 0.5) {
+    // The knee, KS = 1.5 maxLum - 0.5, maxLum being SDR white (in PQ) over
+    // the peak: light under it is left as it is.
+    let max_lum = 0.5806889 / hdr.z;
+    let ks = 1.5 * max_lum - 0.5;
+    let e1 = min(pq_inverse(m) / hdr.z, 1.0);
+    if (e1 > ks) {
+      let k = (e1 - ks) / (1.0 - ks);
+      let k2 = k * k;
+      let k3 = k2 * k;
+      let e2 = (2.0 * k3 - 3.0 * k2 + 1.0) * ks + (k3 - 2.0 * k2 + k) * (1.0 - ks)
+        + (3.0 * k2 - 2.0 * k3) * max_lum;
+      l = l * (pq_eotf(e2 * hdr.z) / m);
+    }
   }
   if (wide) {
     l = vec3f(dot(l, vec3f(1.660491, -0.5876411, -0.0728499)),
@@ -697,8 +703,8 @@ fn to_sdr(e: vec3f, hdr: vec2f) -> vec3f {
 // Cb, Cr) or, where Cb and Cr are planes of their own (mode 3), Cb from
 // tcb and Cr from tcr, turned into RGB by the matrix rows in uv, clampr and
 // p0 (taking [y, cb, cr, 1] to r, g and b), then by to_sdr where p1.xy (the
-// transfer and the gamut flag) say. Only the YUV pipeline's layout binds tcb
-// and tcr. p1.w: nearest.
+// transfer and the gamut flag) say, from the source peak p1.z. Only the YUV
+// pipeline's layout binds tcb and tcr. p1.w: nearest.
 @group(0) @binding(4) var tcb: texture_2d<f32>;
 @group(0) @binding(5) var tcr: texture_2d<f32>;
 @fragment fn quad_yuv_fs(i: QOut) -> @location(0) vec4f {
@@ -711,7 +717,7 @@ fn to_sdr(e: vec3f, hdr: vec2f) -> vec3f {
   if (i.mode < 0.5) { return quad_box(i, clipped); }
   let yuv = vec4f(y, c.x, select(c.y, v, i.mode > 2.5), 1.0);
   var rgb = clamp(vec3f(dot(u.uv, yuv), dot(u.clampr, yuv), dot(u.p0, yuv)), vec3f(0.0), vec3f(1.0));
-  if (u.p1.x > 0.5 || u.p1.y > 0.5) { rgb = to_sdr(rgb, u.p1.xy); }
+  if (u.p1.x > 0.5 || u.p1.y > 0.5) { rgb = to_sdr(rgb, u.p1.xyz); }
   let col = vec4f(rgb, 1.0) * i.a3;
   let cov = clamp(min(i.a1.x, i.a1.z) + 0.5, 0.0, 1.0) * clamp(min(i.a1.y, i.a1.w) + 0.5, 0.0, 1.0);
   return col * min(cov, clipped);
@@ -1321,7 +1327,8 @@ void main() { o = v_mode < 0.5 ? quadBox(clipcov()) : vec4(0.0); }`,
   // A YUV picture's planes: luma from u_tex (.r), chroma from u_tex2 (.rg:
   // Cb, Cr) or, where Cb and Cr are planes of their own (mode 3), Cr from
   // u_tex3; turned into RGB by the matrix rows in uv, clampr and p0, then by
-  // toSdr where p1.xy (the transfer and the gamut flag) say.
+  // toSdr where p1.xy (the transfer and the gamut flag) say, from the source
+  // peak p1.z.
   quad_yuv: `
 uniform sampler2D u_tex2;
 uniform sampler2D u_tex3;
@@ -1339,7 +1346,7 @@ float hlgInverse(float e) {
 }
 float srgbDecode(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
 float srgbEncode(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666667) - 0.055; }
-vec3 toSdr(vec3 e, vec2 hdr) {
+vec3 toSdr(vec3 e, vec3 hdr) {
   bool wide = hdr.y > 0.5;
   vec3 l;
   if (hdr.x > 1.5) {
@@ -1352,13 +1359,17 @@ vec3 toSdr(vec3 e, vec2 hdr) {
     l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));
   }
   float m = max(l.r, max(l.g, l.b));
-  if (hdr.x > 0.5 && m > 0.43269097) {
-    float e1 = min(pqInverse(m) / 0.7518271, 1.0);
-    float t = (e1 - 0.65855537) / 0.34144463;
-    float t2 = t * t, t3 = t2 * t;
-    float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463
-             + (3.0 * t2 - 2.0 * t3) * 0.77237025;
-    l *= pqEotf(e2 * 0.7518271) / m;
+  if (hdr.x > 0.5) {
+    float maxLum = 0.5806889 / hdr.z;
+    float ks = 1.5 * maxLum - 0.5;
+    float e1 = min(pqInverse(m) / hdr.z, 1.0);
+    if (e1 > ks) {
+      float t = (e1 - ks) / (1.0 - ks);
+      float t2 = t * t, t3 = t2 * t;
+      float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * ks + (t3 - 2.0 * t2 + t) * (1.0 - ks)
+               + (3.0 * t2 - 2.0 * t3) * maxLum;
+      l *= pqEotf(e2 * hdr.z) / m;
+    }
   }
   if (wide) {
     l = vec3(dot(l, vec3(1.660491, -0.5876411, -0.0728499)),
@@ -1377,7 +1388,7 @@ void main() {
   float cr = v_mode > 2.5 ? c3 : c.y;
   vec4 yuv = vec4(texture(u_tex, st).r, c.x, cr, 1.0);
   vec3 rgb = clamp(vec3(dot(uv, yuv), dot(clampr, yuv), dot(p0, yuv)), 0.0, 1.0);
-  if (p1.x > 0.5 || p1.y > 0.5) { rgb = toSdr(rgb, p1.xy); }
+  if (p1.x > 0.5 || p1.y > 0.5) { rgb = toSdr(rgb, p1.xyz); }
   vec4 col = vec4(rgb, 1.0) * v_a3;
   float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0) * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);
   o = col * min(cov, clipped);

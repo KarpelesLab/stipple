@@ -379,6 +379,7 @@ fn to_yuv(v: &mut VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
         space,
         transfer,
         primaries,
+        peak: 0,
     };
     let size = PhysicalSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?);
     let lent: Vec<(&[u8], usize)> = planes

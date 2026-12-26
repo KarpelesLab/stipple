@@ -69,7 +69,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(crate) mod web;
 mod yuv;
 #[allow(unused_imports)] // for the renderers and the video decoders built in
-pub(crate) use yuv::{HALF_CODE_SCALE, YuvColor, YuvConvert, hdr};
+pub(crate) use yuv::{HALF_CODE_SCALE, Mapper, UNORM_HIGH_TEN_SCALE, YuvColor, YuvConvert, hdr};
 pub use yuv::{YuvColorSpace, YuvPrimaries, YuvTransfer};
 
 #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "android"))]
@@ -105,6 +105,14 @@ pub enum ExternalFormat {
     /// I010, P010): its [`YuvImage`](crate::render::YuvImage) says which
     /// ([`ExternalImage::yuv_image`]).
     Yuv420,
+    /// [`Nv12`](Self::Nv12) at 10 bits: two planes of 16-bit samples, each
+    /// holding its 10 bits in its high bits (DRM `P010`,
+    /// `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` and `FullRange`,
+    /// `x420` and `xf20`: VideoToolbox's output for a 10-bit stream). Only
+    /// an `IOSurface`'s for now (`ExternalImage::io_surface`): Metal
+    /// binds its planes as 16-bit textures and converts them in its shader
+    /// at full precision, the CPU locks it and converts it so.
+    P010,
 }
 
 /// DRM fourcc codes (`drm_fourcc.h`).
@@ -118,6 +126,7 @@ pub(crate) mod fourcc {
     pub const XBGR8888: u32 = code(b"XB24");
     pub const XRGB8888: u32 = code(b"XR24");
     pub const NV12: u32 = code(b"NV12");
+    pub const P010: u32 = code(b"P010");
     pub const R8: u32 = code(b"R8  ");
     pub const GR88: u32 = code(b"GR88");
 }
@@ -132,7 +141,7 @@ impl ExternalFormat {
     /// How many planes it has.
     pub fn planes(self) -> usize {
         match self {
-            ExternalFormat::Nv12 => 2,
+            ExternalFormat::Nv12 | ExternalFormat::P010 => 2,
             _ => 1,
         }
     }
@@ -145,6 +154,7 @@ impl ExternalFormat {
             ExternalFormat::Rgbx8 => fourcc::XBGR8888,
             ExternalFormat::Bgrx8 => fourcc::XRGB8888,
             ExternalFormat::Nv12 => fourcc::NV12,
+            ExternalFormat::P010 => fourcc::P010,
             ExternalFormat::Yuv420 => 0,
         }
     }
@@ -162,12 +172,16 @@ impl ExternalFormat {
     }
 
     /// The format of an `IOSurface` or `CVPixelBuffer` of pixel format
-    /// `code` (a Core Video four-character code), if it's one of these.
+    /// `code` (a Core Video four-character code), if it's one of these:
+    /// NV12 for `420f`, P010 for `xf20` (their full range forms;
+    /// `ExternalImage::io_surface` takes the video range ones, `420v` and
+    /// `x420`, too).
     pub fn from_core_video(code: u32) -> Option<Self> {
         Some(match &code.to_be_bytes() {
             b"BGRA" => ExternalFormat::Bgra8,
             b"RGBA" => ExternalFormat::Rgba8,
             b"420f" => ExternalFormat::Nv12,
+            b"xf20" => ExternalFormat::P010,
             _ => return None,
         })
     }
@@ -184,6 +198,8 @@ impl ExternalFormat {
         match (self, i) {
             (ExternalFormat::Nv12, 0) => (size.width, size.height, 1),
             (ExternalFormat::Nv12, _) => (size.width.div_ceil(2), size.height.div_ceil(2), 2),
+            (ExternalFormat::P010, 0) => (size.width, size.height, 2),
+            (ExternalFormat::P010, _) => (size.width.div_ceil(2), size.height.div_ceil(2), 4),
             (ExternalFormat::Yuv420, _) => (size.width, size.height, 1),
             _ => (size.width, size.height, 4),
         }
@@ -201,7 +217,7 @@ impl ExternalFormat {
             ExternalFormat::Bgra8 => &[fourcc::ARGB8888],
             ExternalFormat::Rgbx8 => &[fourcc::XBGR8888],
             ExternalFormat::Bgrx8 => &[fourcc::XRGB8888],
-            ExternalFormat::Yuv420 => &[],
+            ExternalFormat::Yuv420 | ExternalFormat::P010 => &[],
         }
     }
 }
@@ -408,6 +424,7 @@ impl std::fmt::Debug for ExternalImage {
             .field("color", &self.color.space)
             .field("transfer", &self.color.transfer)
             .field("primaries", &self.color.primaries)
+            .field("peak", &self.color.peak)
             .finish_non_exhaustive()
     }
 }
@@ -519,8 +536,8 @@ impl ExternalImage {
         if size.width == 0 || size.height == 0 {
             return Err(ExternalError::Invalid("an empty dma-buf".into()));
         }
-        if format == ExternalFormat::Yuv420 {
-            return Err(ExternalError::UnsupportedFormat(0));
+        if matches!(format, ExternalFormat::Yuv420 | ExternalFormat::P010) {
+            return Err(ExternalError::UnsupportedFormat(format.drm_fourcc()));
         }
         if planes.len() != format.planes() {
             return Err(ExternalError::BadPlanes);
@@ -552,7 +569,8 @@ impl ExternalImage {
     /// is dropped): a `CVPixelBuffer`'s (`CVPixelBufferGetIOSurface`), a
     /// surface looked up by its global id, one a Metal texture was made
     /// from. Its pixel format must be `BGRA`, `RGBA`, `420f` or `420v` (NV12
-    /// in the video range: [`YuvColorSpace::Bt601Limited`]).
+    /// in the video range: [`YuvColorSpace::Bt601Limited`]), or `xf20` or
+    /// `x420` ([`P010`](ExternalFormat::P010), full or video range).
     ///
     /// # Safety
     ///
@@ -564,12 +582,15 @@ impl ExternalImage {
         }
         unsafe {
             let code = apple::IOSurfaceGetPixelFormat(surface);
-            let video_range = code == u32::from_be_bytes(*b"420v");
-            let format = if video_range {
-                ExternalFormat::Nv12
-            } else {
-                ExternalFormat::from_core_video(code)
-                    .ok_or(ExternalError::UnsupportedFormat(code))?
+            let video_range = match &code.to_be_bytes() {
+                b"420v" => Some(ExternalFormat::Nv12),
+                b"x420" => Some(ExternalFormat::P010),
+                _ => None,
+            };
+            let format = match video_range {
+                Some(format) => format,
+                None => ExternalFormat::from_core_video(code)
+                    .ok_or(ExternalError::UnsupportedFormat(code))?,
             };
             let size = PhysicalSize::new(
                 apple::IOSurfaceGetWidth(surface) as u32,
@@ -602,7 +623,7 @@ impl ExternalImage {
                 planes,
                 DRM_FORMAT_MOD_INVALID,
             );
-            Ok(if video_range {
+            Ok(if video_range.is_some() {
                 image.color_space(YuvColorSpace::Bt601Limited)
             } else {
                 image
@@ -634,8 +655,8 @@ impl ExternalImage {
         if handle.is_null() || size.width == 0 || size.height == 0 {
             return Err(ExternalError::Invalid("a null shared handle".into()));
         }
-        if format == ExternalFormat::Yuv420 {
-            return Err(ExternalError::UnsupportedFormat(0));
+        if matches!(format, ExternalFormat::Yuv420 | ExternalFormat::P010) {
+            return Err(ExternalError::UnsupportedFormat(format.drm_fourcc()));
         }
         let planes = (0..format.planes())
             .map(|i| {
@@ -722,9 +743,38 @@ impl ExternalImage {
         self
     }
 
+    /// The brightest light a PQ image holds, in cd/m² (what its producer
+    /// said: an HDR10 stream's MaxCLL, else its mastering display's peak):
+    /// its tone curve takes that to white. Not given (or 0), a nominal 1000
+    /// cd/m², as a [`YuvImage`](YuvImage::peak_luminance) takes it. The
+    /// other formats and transfers ignore it.
+    pub fn peak_luminance(mut self, nits: u16) -> Self {
+        self.color.peak = nits;
+        self
+    }
+
     /// Its YUV color space ([`color_space`](Self::color_space)).
     pub fn yuv_color_space(&self) -> YuvColorSpace {
         self.color.space
+    }
+
+    /// The brightest light it holds, in cd/m², where given
+    /// ([`peak_luminance`](Self::peak_luminance)).
+    pub fn yuv_peak_luminance(&self) -> Option<u16> {
+        (self.color.peak > 0).then_some(self.color.peak)
+    }
+
+    /// Say its peak luminance once made (a video stream's, learned as it
+    /// plays), on it and on the YUV picture it is, where nothing else holds
+    /// that picture yet.
+    #[allow(dead_code)] // for the video decoders built in
+    pub(crate) fn set_peak_luminance(&mut self, nits: u16) {
+        self.color.peak = nits;
+        if let Handle::Yuv(image) = &mut self.handle
+            && let Some(image) = Arc::get_mut(image)
+        {
+            image.set_peak_luminance(nits);
+        }
     }
 
     /// How its R′G′B′ encode light ([`transfer`](Self::transfer)).
@@ -1102,6 +1152,9 @@ pub(crate) fn to_rgba(
     match format {
         ExternalFormat::Nv12 => {
             let ((y, ys), (uv, uvs)) = (planes[0], planes[1]);
+            // An HDR or wide-gamut picture through its tone mapping; any
+            // other as its matrix gives it.
+            let mapper = (!color.plain()).then(|| color.mapper(1.0 / 255.0));
             for row in 0..h {
                 let yr = y.get(row * ys..row * ys + w)?;
                 let cr = uv.get((row / 2) * uvs..(row / 2) * uvs + w.div_ceil(2) * 2)?;
@@ -1111,10 +1164,32 @@ pub(crate) fn to_rgba(
                     .iter_mut()
                     .enumerate()
                 {
-                    let [r, g, b] = color.to_rgb(yr[x], cr[(x / 2) * 2], cr[(x / 2) * 2 + 1]);
+                    let (l, cb, cr) = (yr[x], cr[(x / 2) * 2], cr[(x / 2) * 2 + 1]);
+                    let [r, g, b] = match &mapper {
+                        Some(m) => m.rgb(f32::from(l), f32::from(cb), f32::from(cr)),
+                        None => color.space.to_rgb(l, cb, cr),
+                    };
                     *px = [r, g, b, 255];
                 }
             }
+        }
+        ExternalFormat::P010 => {
+            // As a P010 picture is converted: at its full 10 bits, an HDR
+            // one tone mapped.
+            let lent: Vec<(Vec<u8>, usize)> = (0..2)
+                .map(|i| {
+                    let (_, rows, _) = format.plane_extent(i, size);
+                    let (data, stride) = planes[i];
+                    let row = YuvFormat::P010.row_bytes(i, size);
+                    let need = (rows as usize).checked_sub(1)? * stride + row;
+                    Some((data.get(..need)?.to_vec(), stride))
+                })
+                .collect::<Option<_>>()?;
+            let image = YuvImage::from_planes(YuvFormat::P010, size, lent)
+                .ok()?
+                .with_color(color);
+            let pixmap = image.to_pixmap();
+            return Some(Arc::unwrap_or_clone(pixmap));
         }
         // Read through its planes' own layout (`ahb::read`), never here.
         ExternalFormat::Yuv420 => return None,
@@ -1743,10 +1818,91 @@ mod tests {
             ExternalFormat::from_core_video(u32::from_be_bytes(*b"420v")),
             None
         );
+        // 10 bits: `xf20` (full range) is P010; `x420`, like `420v`, is
+        // taken by `io_surface`, which notes its video range.
+        assert_eq!(
+            ExternalFormat::from_core_video(u32::from_be_bytes(*b"xf20")),
+            Some(ExternalFormat::P010)
+        );
+        assert_eq!(
+            ExternalFormat::from_core_video(u32::from_be_bytes(*b"x420")),
+            None
+        );
+        assert_eq!(ExternalFormat::P010.planes(), 2);
+        assert_eq!(ExternalFormat::P010.drm_fourcc(), 0x3031_3050);
+        // Not a dma-buf's: no single-plane imports.
+        assert_eq!(ExternalFormat::from_drm_fourcc(fourcc::P010), None);
+        assert!(ExternalFormat::P010.plane_fourccs().is_empty());
         let s = PhysicalSize::new(5, 3);
         assert_eq!(ExternalFormat::Nv12.plane_extent(0, s), (5, 3, 1));
         assert_eq!(ExternalFormat::Nv12.plane_extent(1, s), (3, 2, 2));
+        assert_eq!(ExternalFormat::P010.plane_extent(0, s), (5, 3, 2));
+        assert_eq!(ExternalFormat::P010.plane_extent(1, s), (3, 2, 4));
         assert_eq!(ExternalFormat::Bgra8.plane_extent(0, s), (5, 3, 4));
+    }
+
+    /// A P010 buffer (a 10-bit `IOSurface` locked) converts at its full 10
+    /// bits as a P010 picture does, an HDR one tone mapped from its peak;
+    /// an HDR NV12 one as an NV12 picture does.
+    #[test]
+    fn ten_bit_and_hdr_buffers_convert_as_yuv_pictures_do() {
+        let size = PhysicalSize::new(4, 2);
+        // Luma codes a step apart, rows padded to 12 bytes; chroma off
+        // neutral, rows padded to 8.
+        let codes = [500u16, 501, 502, 503, 700, 701, 702, 703];
+        let at = |v: u16| (v << 6).to_le_bytes();
+        let mut y = Vec::new();
+        for row in codes.chunks(4) {
+            y.extend(row.iter().flat_map(|&v| at(v)));
+            y.extend([0xEE; 4]);
+        }
+        let uv: Vec<u8> = [480u16, 560, 512, 512]
+            .iter()
+            .flat_map(|&v| at(v))
+            .collect();
+        for color in [
+            YuvColor::from(YuvColorSpace::Bt709Limited),
+            YuvColor {
+                space: YuvColorSpace::Bt2020Limited,
+                transfer: YuvTransfer::Pq,
+                primaries: YuvPrimaries::Bt2020,
+                peak: 600,
+            },
+        ] {
+            let got = to_rgba(ExternalFormat::P010, size, &[(&y, 12), (&uv, 8)], color).unwrap();
+            let want = YuvImage::from_planes(
+                YuvFormat::P010,
+                size,
+                vec![(y.clone(), 12), (uv.clone(), 8)],
+            )
+            .unwrap()
+            .with_color(color)
+            .to_pixmap();
+            assert_eq!(got.as_bytes(), want.as_bytes(), "{color:?}");
+            // A code a step apart is told apart (not narrowed to 8 bits).
+            let row: Vec<u8> = (0..4).map(|x| got.pixel(x, 1).unwrap()[1]).collect();
+            assert!(row[0] < row[3], "{color:?}: {row:?}");
+        }
+        let color = YuvColor {
+            space: YuvColorSpace::Bt2020Limited,
+            transfer: YuvTransfer::Hlg,
+            primaries: YuvPrimaries::Bt2020,
+            peak: 0,
+        };
+        let (y8, uv8) = (
+            [60u8, 120, 180, 235, 16, 90, 150, 200],
+            [100u8, 160, 128, 128],
+        );
+        let got = to_rgba(ExternalFormat::Nv12, size, &[(&y8, 4), (&uv8, 4)], color).unwrap();
+        let want = YuvImage::from_planes(
+            YuvFormat::Nv12,
+            size,
+            vec![(y8.to_vec(), 4), (uv8.to_vec(), 4)],
+        )
+        .unwrap()
+        .with_color(color)
+        .to_pixmap();
+        assert_eq!(got.as_bytes(), want.as_bytes());
     }
 
     #[test]

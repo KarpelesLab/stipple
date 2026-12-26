@@ -417,13 +417,14 @@ fn yuv_pictures_match_the_software_renderer() {
     }
 }
 
-/// HDR pictures (10-bit PQ and HLG, 8-bit PQ) and a wide-gamut SDR one in
-/// BT.2020, tone mapped and mapped to BT.709 in the GPU's shader, against
-/// the software renderer's tables.
+/// HDR pictures (10-bit PQ and HLG, 8-bit PQ, 10-bit PQ saying a peak of
+/// 400 and of 4000 cd/m²) and a wide-gamut SDR one in BT.2020, tone mapped
+/// and mapped to BT.709 in the GPU's shader, against the software
+/// renderer's tables.
 #[test]
 fn hdr_yuv_pictures_match_the_software_renderer() {
-    for (name, format, transfer, primaries) in YUVS_HDR {
-        let scene = yuv_hdr_images(format, transfer, primaries);
+    for (name, format, transfer, primaries, peak) in YUVS_HDR {
+        let scene = yuv_hdr_images(format, transfer, primaries, peak);
         if agree(name, &scene, 1.0, 1.5, 0.02).is_none() {
             return;
         }

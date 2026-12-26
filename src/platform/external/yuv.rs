@@ -39,9 +39,9 @@ pub enum YuvColorSpace {
 /// encode light: H.273's transfer characteristics, as far as the renderers
 /// tell them apart. A [`Pq`](Self::Pq) or [`Hlg`](Self::Hlg) picture is
 /// tone mapped to the SDR range as it's drawn (BT.2390's EETF on the
-/// brightest channel, from a nominal 1000 cd/m² peak to SDR white at
-/// BT.2408's 203 cd/m²: `docs/video.md` has the steps); an SDR one is drawn
-/// as its values are.
+/// brightest channel, from the picture's peak luminance, a nominal 1000
+/// cd/m² where it doesn't say, to SDR white at BT.2408's 203 cd/m²:
+/// `docs/video.md` has the steps); an SDR one is drawn as its values are.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum YuvTransfer {
@@ -87,14 +87,18 @@ impl YuvTransfer {
 }
 
 /// Everything a YUV picture's samples are converted with: the color space
-/// (matrix and range), the transfer and the primaries. What the renderers
-/// take from a [`YuvImage`](crate::render::YuvImage) or an NV12
-/// [`ExternalImage`](super::ExternalImage).
+/// (matrix and range), the transfer, the primaries and the peak luminance.
+/// What the renderers take from a [`YuvImage`](crate::render::YuvImage) or
+/// a YUV [`ExternalImage`](super::ExternalImage).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct YuvColor {
     pub(crate) space: YuvColorSpace,
     pub(crate) transfer: YuvTransfer,
     pub(crate) primaries: YuvPrimaries,
+    /// The brightest light a PQ picture holds, in cd/m² (its stream's
+    /// MaxCLL, else its mastering display's peak): what its tone curve
+    /// takes to white. 0 where it isn't said (a nominal 1000 cd/m²).
+    pub(crate) peak: u16,
 }
 
 impl From<YuvColorSpace> for YuvColor {
@@ -108,13 +112,13 @@ impl From<YuvColorSpace> for YuvColor {
 
 /// What a YUV shader converts the samples it reads with: the matrix's
 /// rows (taking `[y, cb, cr, 1]` as the textures hold them to R′G′B′), and
-/// the HDR parameters ([`YuvColor::hdr`]: both 0 for a picture drawn as
-/// the matrix gives it).
+/// the HDR parameters ([`YuvColor::hdr`]: all 0 for a picture drawn as the
+/// matrix gives it).
 #[allow(dead_code)] // for the GPU executors built in
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct YuvConvert {
     pub(crate) rows: [f32; 12],
-    pub(crate) hdr: [f32; 2],
+    pub(crate) hdr: [f32; 3],
 }
 
 /// How a texture of 10-bit samples holds each one: its code (`0..=1023`)
@@ -124,6 +128,13 @@ pub(crate) struct YuvConvert {
 /// such a texture's matrix is [`YuvColor::rows`] at this scale.
 #[allow(dead_code)] // for the GPU executors built in
 pub(crate) const HALF_CODE_SCALE: f32 = 1.0 / 1020.0;
+
+/// How a 16-bit normalized texture of 10-bit samples in their high bits
+/// (P010's, an `IOSurface` of `x420` or `xf20`) holds each one: its code
+/// times 64, over 65535. The matrix takes the code over 1020 ([`HALF_CODE_SCALE`]),
+/// so such a texture's matrix is [`YuvColor::rows`] at this scale.
+#[allow(dead_code)] // for the Metal executor
+pub(crate) const UNORM_HIGH_TEN_SCALE: f32 = 65535.0 / (64.0 * 1020.0);
 
 #[allow(dead_code)] // for the GPU executors built in
 impl YuvColor {
@@ -147,19 +158,14 @@ impl YuvColor {
         m
     }
 
-    /// One pixel's 8-bit Y, Cb, Cr as RGB: as [`YuvColorSpace::to_rgb`]
-    /// gives it, then for an HDR or wide-gamut picture through
-    /// [`hdr::map8`].
-    pub(crate) fn to_rgb(self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
-        if self.plain() {
-            return self.space.to_rgb(y, cb, cr);
+    /// The CPU's conversion of an HDR or wide-gamut picture whose samples'
+    /// codes are `per_code` of the matrix's scale (`1 / 255` for 8-bit
+    /// ones, [`HALF_CODE_SCALE`] for 10-bit ones).
+    pub(crate) fn mapper(self, per_code: f32) -> Mapper {
+        Mapper {
+            rows: self.rows(per_code),
+            sdr: hdr::ToSdr::new(self.transfer, self.primaries, self.peak),
         }
-        let v = [y, cb, cr].map(|c| f32::from(c) / 255.0);
-        let rgb = self
-            .space
-            .matrix()
-            .map(|m| (m[0] * v[0] + m[1] * v[1] + m[2] * v[2] + m[3]).clamp(0.0, 1.0));
-        hdr::map8(rgb, self.transfer, self.primaries)
     }
 
     /// What a shader converts samples read from textures that hold them
@@ -171,10 +177,11 @@ impl YuvColor {
         }
     }
 
-    /// The shaders' HDR parameters: the transfer (0 SDR, 1 PQ, 2 HLG) and
-    /// whether the primaries are BT.2020's (1) to map to BT.709's (else 0).
-    /// Both 0: the matrix's R′G′B′ drawn as they are.
-    pub(crate) fn hdr(self) -> [f32; 2] {
+    /// The shaders' HDR parameters: the transfer (0 SDR, 1 PQ, 2 HLG),
+    /// whether the primaries are BT.2020's (1) to map to BT.709's (else 0),
+    /// and the tone curve's source peak in PQ ([`hdr::source_peak`]; 0 for
+    /// SDR). All 0: the matrix's R′G′B′ drawn as they are.
+    pub(crate) fn hdr(self) -> [f32; 3] {
         let transfer = match self.transfer {
             YuvTransfer::Sdr => 0.0,
             YuvTransfer::Pq => 1.0,
@@ -184,7 +191,29 @@ impl YuvColor {
             YuvPrimaries::Bt709 => 0.0,
             YuvPrimaries::Bt2020 => 1.0,
         };
-        [transfer, gamut]
+        [transfer, gamut, hdr::source_peak(self.transfer, self.peak)]
+    }
+}
+
+/// An HDR or wide-gamut picture's samples to 8-bit sRGB on the CPU: the
+/// matrix in floating point (its weights per sample code), then the steps
+/// of [`hdr`] through their tables. Made once a picture
+/// ([`YuvColor::mapper`]).
+pub(crate) struct Mapper {
+    rows: [f32; 12],
+    sdr: hdr::ToSdr,
+}
+
+impl Mapper {
+    /// One pixel's Y, Cb and Cr codes as RGB.
+    #[inline(always)]
+    pub(crate) fn rgb(&self, y: f32, cb: f32, cr: f32) -> [u8; 3] {
+        let m = &self.rows;
+        let v = |r: usize| {
+            let m = &m[r * 4..r * 4 + 4];
+            (m[0] * y + m[1] * cb + m[2] * cr + m[3]).clamp(0.0, 1.0)
+        };
+        self.sdr.map8([v(0), v(1), v(2)])
     }
 }
 

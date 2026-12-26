@@ -66,6 +66,7 @@ pub(super) fn signaled_color(signal: oxideav_core::ColorSignal, height: u32) -> 
         space: if full { full_range } else { limited },
         transfer,
         primaries,
+        peak: 0,
     }
 }
 
@@ -114,6 +115,7 @@ pub(super) fn media_format_color(get: impl Fn(&CStr) -> Option<i32>, color: YuvC
         space,
         transfer,
         primaries,
+        peak: color.peak,
     }
 }
 
@@ -154,13 +156,9 @@ pub(super) fn from_planes(
     if !fits(format, size, &refs) {
         return None;
     }
-    let color = color.into();
     let image = YuvImage::from_planes(format, size, planes).ok()?;
     Some(Arc::new(ExternalImage::from_yuv(Arc::new(
-        image
-            .color_space(color.space)
-            .transfer(color.transfer)
-            .primaries(color.primaries),
+        image.with_color(color.into()),
     ))))
 }
 
@@ -671,6 +669,7 @@ mod tests {
             space,
             transfer,
             primaries,
+            peak: 0,
         };
         let hdr10 = ColorSignal::from_code_points(9, 16, 9, false);
         assert_eq!(

@@ -69,8 +69,8 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
     for (name, format) in YUVS {
         add(name, yuv_images(format), &[1.0, 2.0], 1.5, 0.02);
     }
-    for (name, format, transfer, primaries) in YUVS_HDR {
-        let scene = yuv_hdr_images(format, transfer, primaries);
+    for (name, format, transfer, primaries, peak) in YUVS_HDR {
+        let scene = yuv_hdr_images(format, transfer, primaries, peak);
         add(name, scene, &[1.0, 2.0], 1.5, 0.02);
     }
     add("blend-adjacent", blend_adjacent(), &[1.0, 2.0], 0.8, 0.01);
@@ -265,31 +265,52 @@ pub(crate) const YUVS: [(&str, YuvFormat); 4] = [
 
 /// HDR and wide-gamut YUV pictures (`yuv_hdr_images`), with their case's
 /// name: 10-bit PQ and HLG in BT.2020, 8-bit PQ (as a platform decoder
-/// hands an HDR stream over at 8 bits), and SDR in BT.2020's primaries.
-pub(crate) const YUVS_HDR: [(&str, YuvFormat, YuvTransfer, YuvPrimaries); 4] = [
+/// hands an HDR stream over at 8 bits), SDR in BT.2020's primaries, and
+/// 10-bit PQ whose stream says its peak (400 cd/m², brighter than the
+/// nominal 1000's curve leaves it; 4000, dimmer), each with the peak
+/// luminance it says (0: none).
+pub(crate) const YUVS_HDR: [(&str, YuvFormat, YuvTransfer, YuvPrimaries, u16); 6] = [
     (
         "yuv-p010-pq",
         YuvFormat::P010,
         YuvTransfer::Pq,
         YuvPrimaries::Bt2020,
+        0,
     ),
     (
         "yuv-i010-hlg",
         YuvFormat::I010,
         YuvTransfer::Hlg,
         YuvPrimaries::Bt2020,
+        0,
     ),
     (
         "yuv-nv12-pq",
         YuvFormat::Nv12,
         YuvTransfer::Pq,
         YuvPrimaries::Bt2020,
+        0,
     ),
     (
         "yuv-i010-wide",
         YuvFormat::I010,
         YuvTransfer::Sdr,
         YuvPrimaries::Bt2020,
+        0,
+    ),
+    (
+        "yuv-p010-pq-400",
+        YuvFormat::P010,
+        YuvTransfer::Pq,
+        YuvPrimaries::Bt2020,
+        400,
+    ),
+    (
+        "yuv-i010-pq-4000",
+        YuvFormat::I010,
+        YuvTransfer::Pq,
+        YuvPrimaries::Bt2020,
+        4000,
     ),
 ];
 
@@ -389,18 +410,24 @@ pub(crate) fn yuv_images(format: YuvFormat) -> Scene {
 
 /// HDR or wide-gamut YUV pictures in `format`, laid out as
 /// [`yuv_images`]' are: BT.2020 (limited range, and full range for the
-/// turned one) in `transfer` and `primaries`. The luma ramp runs from near
-/// black past white, so a PQ picture's light spans the tone curve's knee
-/// and its peak.
+/// turned one) in `transfer` and `primaries`, saying their peak luminance
+/// is `peak` cd/m² (0: not saying). The luma ramp runs from near black past
+/// white, so a PQ picture's light spans the tone curve's knee and its peak.
 pub(crate) fn yuv_hdr_images(
     format: YuvFormat,
     transfer: YuvTransfer,
     primaries: YuvPrimaries,
+    peak: u16,
 ) -> Scene {
     use crate::render::ImageOptions;
     let hdr = |image: Arc<YuvImage>| {
         let image = Arc::into_inner(image).expect("a picture of its own");
-        Arc::new(image.transfer(transfer).primaries(primaries))
+        Arc::new(
+            image
+                .transfer(transfer)
+                .primaries(primaries)
+                .peak_luminance(peak),
+        )
     };
     let a = hdr(yuv_picture(
         format,
