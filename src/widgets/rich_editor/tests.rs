@@ -1426,4 +1426,9 @@ fn moving_by_paragraph_and_by_page() {
     assert_eq!(ed.selection(), Some((9, 19)));
     assert!(!ed.apply(&KeyInput::ScrollPageDown));
     assert_eq!(ed.selection(), Some((9, 19)));
+    // Scrolling to the text's ends (Home and End on an Apple host) moves
+    // nothing either.
+    assert!(!ed.apply(&KeyInput::ScrollToEnd));
+    assert!(!ed.apply(&KeyInput::ScrollToStart));
+    assert_eq!(ed.selection(), Some((9, 19)));
 }

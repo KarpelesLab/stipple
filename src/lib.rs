@@ -2810,11 +2810,14 @@ impl<S: 'static> Pane<S> {
     /// [`ScrollPageUp`](KeyInput::ScrollPageUp) and
     /// [`ScrollPageDown`](KeyInput::ScrollPageDown) do (an Apple host's
     /// PageUp and PageDown), and in any other every page key, which there
-    /// moves nothing else. What scrolls is the vertical scroll container the
-    /// element is or holds (a text area's lines, a list's rows), else, when
-    /// that can't move that way (or there is none), the innermost one around
-    /// it that can ([`page_scroll_targets`](crate::core::page_scroll_targets)),
-    /// by its height less a little ([`page`](crate::core::scroll_bar::page)).
+    /// moves nothing else; [`ScrollToStart`](KeyInput::ScrollToStart) and
+    /// [`ScrollToEnd`](KeyInput::ScrollToEnd) (an Apple host's Home and End
+    /// in text) scroll to the top and the end instead. What scrolls is the
+    /// vertical scroll container the element is or holds (a text area's
+    /// lines, a list's rows), else, when that can't move that way (or there
+    /// is none), the innermost one around it that can
+    /// ([`page_scroll_targets`](crate::core::page_scroll_targets)), by its
+    /// height less a little ([`page`](crate::core::scroll_bar::page)).
     /// Returns whether it moved.
     fn page_scroll(
         &mut self,
@@ -2835,11 +2838,14 @@ impl<S: 'static> Pane<S> {
             return false;
         }
         let edits = self.focus_edits();
-        let forward = match input {
-            KeyInput::ScrollPageUp => false,
-            KeyInput::ScrollPageDown => true,
-            KeyInput::PageUp | KeyInput::SelectPageUp if !edits => false,
-            KeyInput::PageDown | KeyInput::SelectPageDown if !edits => true,
+        // Which way, and whether all the way (to the top or the end).
+        let (forward, edge) = match input {
+            KeyInput::ScrollPageUp => (false, false),
+            KeyInput::ScrollPageDown => (true, false),
+            KeyInput::PageUp | KeyInput::SelectPageUp if !edits => (false, false),
+            KeyInput::PageDown | KeyInput::SelectPageDown if !edits => (true, false),
+            KeyInput::ScrollToStart => (false, true),
+            KeyInput::ScrollToEnd => (true, true),
             _ => return false,
         };
         let targets = self
@@ -2848,8 +2854,12 @@ impl<S: 'static> Pane<S> {
             .map(|t| crate::core::page_scroll_targets(t, focused))
             .unwrap_or_default();
         targets.into_iter().any(|(id, viewport)| {
-            let page = crate::core::scroll_bar::page(viewport);
-            let by = if forward { page } else { -page };
+            let by = if edge {
+                f64::INFINITY
+            } else {
+                crate::core::scroll_bar::page(viewport)
+            };
+            let by = if forward { by } else { -by };
             self.scroll_container_by(state, theme, font, id, by).0
         })
     }
@@ -5598,11 +5608,16 @@ fn map_key(code: KeyCode, modifiers: Modifiers) -> Option<KeyInput> {
 /// Cmd+A selects all, while Control and a letter is Cocoa's binding for it
 /// ([`cocoa_control`]); PageUp and PageDown scroll a page and leave the caret
 /// (Cocoa's `scrollPageUp:`), Option with them moves it (`pageUp:`) and
-/// Shift selects (`pageUpAndModifySelection:`). Elsewhere the word modifier
+/// Shift selects (`pageUpAndModifySelection:`); Home and End scroll to the
+/// text's start and end and leave the caret (`scrollToBeginningOfDocument:`),
+/// Shift with them selecting to there
+/// (`moveToBeginningOfDocumentAndModifySelection:`), and Ctrl+Home and
+/// Ctrl+End move the caret there. Elsewhere the word modifier
 /// is Ctrl, Ctrl+A (or the logo key and A) selects all, Alt+Up/Down are Up
-/// and Down, and PageUp and PageDown move the caret a page, Shift
-/// selecting. With Ctrl or Cmd (the logo key) held, PageUp and PageDown are
-/// the app's (a tab's switch), on every host.
+/// and Down, PageUp and PageDown move the caret a page, and Home and End to
+/// the line's start and end, Shift selecting. With Ctrl or Cmd (the logo
+/// key) held, PageUp and PageDown are the app's (a tab's switch), on every
+/// host.
 fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInput> {
     let shift = modifiers.shift;
     let command = modifiers.ctrl || modifiers.meta;
@@ -5651,6 +5666,11 @@ fn map_key_for(code: KeyCode, modifiers: Modifiers, mac: bool) -> Option<KeyInpu
         KeyCode::Home if modifiers.ctrl => KeyInput::DocumentStart,
         KeyCode::End if modifiers.ctrl && shift => KeyInput::SelectDocumentEnd,
         KeyCode::End if modifiers.ctrl => KeyInput::DocumentEnd,
+        // Cocoa's Home and End scroll the text, and select to its ends.
+        KeyCode::Home if mac && shift => KeyInput::SelectDocumentStart,
+        KeyCode::Home if mac => KeyInput::ScrollToStart,
+        KeyCode::End if mac && shift => KeyInput::SelectDocumentEnd,
+        KeyCode::End if mac => KeyInput::ScrollToEnd,
         KeyCode::Backspace if mac && modifiers.meta => KeyInput::DeleteToLineStart,
         KeyCode::Backspace if word => KeyInput::DeleteWordBackward,
         KeyCode::Backspace => KeyInput::Backspace,
@@ -5721,11 +5741,14 @@ fn cocoa_control(c: char, shift: bool) -> Option<KeyInput> {
 /// text's start or end: Home or End (a list's first or last row, a log's
 /// top or end), with Shift its selecting kin; for one that moves by
 /// paragraph (Option+Up and Down on an Apple host), Up and Down, as the keys
-/// were before they moved by paragraph; and for one that scrolls a page
-/// past the caret (PageUp and PageDown on an Apple host), PageUp and
-/// PageDown: with no caret, paging is scrolling.
+/// were before they moved by paragraph; for one that scrolls a page past
+/// the caret (PageUp and PageDown on an Apple host), PageUp and PageDown:
+/// with no caret, paging is scrolling; and for one that scrolls to the
+/// text's ends (Home and End there), Home and End.
 fn document_as_line(input: KeyInput) -> KeyInput {
     match input {
+        KeyInput::ScrollToStart => KeyInput::Home,
+        KeyInput::ScrollToEnd => KeyInput::End,
         KeyInput::DocumentStart => KeyInput::Home,
         KeyInput::DocumentEnd => KeyInput::End,
         KeyInput::SelectDocumentStart => KeyInput::SelectHome,
@@ -6854,9 +6877,15 @@ mod tests {
                 m(KeyCode::End, ctrl_shift),
                 Some(KeyInput::SelectDocumentEnd)
             );
-            // Plain Home and End stay the line's.
-            assert_eq!(m(KeyCode::Home, Modifiers::NONE), Some(KeyInput::Home));
-            assert_eq!(m(KeyCode::End, Modifiers::SHIFT), Some(KeyInput::SelectEnd));
+            // Plain Home and End: the line's ends off an Apple host; on one
+            // they scroll to the text's, Shift selecting to there.
+            let (home, select_end) = if mac {
+                (KeyInput::ScrollToStart, KeyInput::SelectDocumentEnd)
+            } else {
+                (KeyInput::Home, KeyInput::SelectEnd)
+            };
+            assert_eq!(m(KeyCode::Home, Modifiers::NONE), Some(home));
+            assert_eq!(m(KeyCode::End, Modifiers::SHIFT), Some(select_end));
         }
         let mac = |code, md| map_key_for(code, md, true);
         let pc = |code, md| map_key_for(code, md, false);
@@ -6964,6 +6993,49 @@ mod tests {
         ] {
             assert_eq!(document_as_line(input.clone()), off, "{input:?}");
         }
+    }
+
+    /// Home and End: off an Apple host the line's start and end, Shift
+    /// selecting, Ctrl the text's; on one, as AppKit's text views take
+    /// them, alone (or with Option or Cmd) they scroll to the text's start
+    /// and end and leave the caret (Cocoa's scrollToBeginningOfDocument:
+    /// and scrollToEndOfDocument:), Shift selects to there
+    /// (moveToBeginningOfDocumentAndModifySelection:), and Ctrl moves the
+    /// caret there. An element that edits no text takes the scrolling ones
+    /// as Home and End.
+    #[test]
+    fn home_and_end_follow_the_host() {
+        let none = Modifiers::NONE;
+        let shift = mods(true, false, false, false);
+        let alt = mods(false, false, true, false);
+        let ctrl = mods(false, true, false, false);
+        let cmd = mods(false, false, false, true);
+        let (home, end) = (KeyCode::Home, KeyCode::End);
+        let mac = |code, md| map_key_for(code, md, true);
+        let pc = |code, md| map_key_for(code, md, false);
+        assert_eq!(pc(home, none), Some(KeyInput::Home));
+        assert_eq!(pc(end, none), Some(KeyInput::End));
+        assert_eq!(pc(home, shift), Some(KeyInput::SelectHome));
+        assert_eq!(pc(end, shift), Some(KeyInput::SelectEnd));
+        assert_eq!(pc(home, alt), Some(KeyInput::Home));
+        assert_eq!(pc(end, ctrl), Some(KeyInput::DocumentEnd));
+        for md in [none, alt, cmd] {
+            assert_eq!(mac(home, md), Some(KeyInput::ScrollToStart), "{md:?}");
+            assert_eq!(mac(end, md), Some(KeyInput::ScrollToEnd), "{md:?}");
+        }
+        assert_eq!(mac(home, shift), Some(KeyInput::SelectDocumentStart));
+        assert_eq!(mac(end, shift), Some(KeyInput::SelectDocumentEnd));
+        assert_eq!(mac(home, ctrl), Some(KeyInput::DocumentStart));
+        assert_eq!(mac(end, ctrl), Some(KeyInput::DocumentEnd));
+        assert_eq!(document_as_line(KeyInput::ScrollToStart), KeyInput::Home);
+        assert_eq!(document_as_line(KeyInput::ScrollToEnd), KeyInput::End);
+        // Through the host's answer, as the App asks.
+        crate::platform::with_apple_keys(true, || {
+            assert_eq!(map_key(end, none), Some(KeyInput::ScrollToEnd));
+        });
+        crate::platform::with_apple_keys(false, || {
+            assert_eq!(map_key(end, none), Some(KeyInput::End));
+        });
     }
 
     /// The physical PageUp and PageDown: off an Apple host they move the

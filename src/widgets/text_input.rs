@@ -1232,6 +1232,18 @@ mod tests {
         pane.scroll_offsets.get(&id).copied().unwrap_or(0.0)
     }
 
+    /// Whether the focused text area's caret shows in its lines.
+    fn caret_shown<S: 'static>(app: &App<S>) -> bool {
+        let pane = &app.panes[0];
+        let tree = pane.tree.as_ref().expect("built");
+        let (caret, _, _) = crate::core::focused_caret(tree, pane.focused, None).expect("a caret");
+        let shown = crate::core::find_focus(tree, pane.focused.expect("focused"))
+            .and_then(crate::core::held_scroll)
+            .expect("its lines")
+            .bounds;
+        caret.min_y() >= shown.min_y() - 0.5 && caret.max_y() <= shown.max_y() + 0.5
+    }
+
     /// 60 lines of three characters ("l07"), so line k starts at 4k.
     fn sixty_lines() -> String {
         let text: Vec<String> = (0..60).map(|i| format!("l{i:02}")).collect();
@@ -1292,17 +1304,7 @@ mod tests {
             assert_eq!(app.state().area.buffer().caret(), 4 * lines);
             app.render_once();
             assert!(own_lines(&app).0 > 0.0, "the caret's line scrolled in");
-            let pane = &app.panes[0];
-            let tree = pane.tree.as_ref().unwrap();
-            let (caret, _, _) = crate::core::focused_caret(tree, pane.focused, None).unwrap();
-            let shown = crate::core::find_focus(tree, pane.focused.unwrap())
-                .and_then(crate::core::held_scroll)
-                .unwrap()
-                .bounds;
-            assert!(
-                caret.min_y() >= shown.min_y() - 0.5 && caret.max_y() <= shown.max_y() + 0.5,
-                "{caret:?} in {shown:?}"
-            );
+            assert!(caret_shown(&app));
         });
     }
 
@@ -1374,6 +1376,128 @@ mod tests {
         app.hover_at(at);
         assert!(app.scroll_by(30.0));
         assert_eq!(form_offset(&app), 30.0, "the form scrolls under it");
+    }
+
+    /// Home and End on an Apple host, as AppKit's text views take them: in
+    /// a text area of 60 lines they scroll its lines to their top and end
+    /// and leave the caret, which typing brings back into view; with Shift
+    /// they select to the text's start and end. In a field they move no
+    /// caret either. On a slider (which edits no text) they are Home and
+    /// End. Elsewhere they move the caret to the line's start and end.
+    #[test]
+    fn home_and_end_scroll_a_text_area_on_an_apple_host() {
+        use crate::platform::{KeyCode, Modifiers};
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        let (home, end) = (KeyCode::Home, KeyCode::End);
+        crate::platform::with_apple_keys(true, || {
+            let mut app = keys_app();
+            app.render_once();
+            // The field: no caret moves.
+            app.focus_next();
+            app.type_text("abc");
+            app.press_key_code(home, none);
+            app.type_text("d");
+            assert_eq!(app.state().field.text(), "abcd");
+            // Shift+Home selects to its start.
+            assert!(app.press_key_code(home, shift));
+            app.type_text("x");
+            assert_eq!(app.state().field.text(), "x");
+            // The area.
+            app.focus_next();
+            app.state_mut().area.set_text(sixty_lines());
+            app.render_once();
+            app.press_key_code(KeyCode::ArrowUp, Modifiers::META);
+            app.render_once();
+            app.press_key(KeyInput::Down);
+            app.render_once();
+            assert_eq!(own_lines(&app).0, 0.0);
+            let caret = |app: &App<Keys>| app.state().area.buffer().caret();
+            assert_eq!(caret(&app), 4);
+            assert!(app.press_key_code(end, none));
+            app.render_once();
+            let (bottom, _) = own_lines(&app);
+            assert!(bottom > 0.0, "scrolled to the end");
+            assert!(app.press_key_code(end, none));
+            app.render_once();
+            assert_eq!(own_lines(&app).0, bottom, "already there");
+            assert_eq!(caret(&app), 4, "the caret stays");
+            assert!(app.press_key_code(home, none));
+            app.render_once();
+            assert_eq!(own_lines(&app).0, 0.0);
+            app.press_key_code(end, none);
+            app.render_once();
+            assert!(!caret_shown(&app));
+            app.type_text("x");
+            app.render_once();
+            assert!(caret_shown(&app), "typing brings the caret back");
+            // Shift+End selects to the text's end; Shift+Home from there to
+            // its start.
+            assert!(app.press_key_code(end, shift));
+            let len = app.state().area.text().len();
+            assert_eq!(app.state().area.buffer().selection(), Some((5, len)));
+            app.press_key_code(KeyCode::ArrowLeft, none);
+            assert!(app.press_key_code(home, shift));
+            assert_eq!(app.state().area.buffer().selection(), Some((0, 5)));
+            // The slider: Home and End.
+            app.focus_next();
+            assert!(app.press_key_code(end, none));
+            assert_eq!(app.state().level, 1.0);
+            assert!(app.press_key_code(home, none));
+            assert_eq!(app.state().level, 0.0);
+        });
+        crate::platform::with_apple_keys(false, || {
+            let mut app = keys_app();
+            app.render_once();
+            app.focus_next();
+            app.focus_next();
+            app.type_text("ab");
+            app.press_key(KeyInput::Enter);
+            app.type_text("cd");
+            assert!(app.press_key_code(home, none));
+            app.type_text("X");
+            assert!(app.press_key_code(end, none));
+            app.type_text("Y");
+            assert_eq!(app.state().area.text(), "ab\nXcdY");
+            assert!(app.press_key_code(home, shift));
+            app.type_text("Z");
+            assert_eq!(app.state().area.text(), "ab\nZ");
+        });
+    }
+
+    /// On an Apple host, End in a text area whose text fits scrolls the
+    /// form around it to its end (its 600 px and more, less the 200 shown),
+    /// and Home back to its top; the caret stays.
+    #[test]
+    fn home_and_end_scroll_the_form_around_a_short_text_area() {
+        use crate::platform::{KeyCode, Modifiers};
+        let none = Modifiers::NONE;
+        crate::platform::with_apple_keys(true, || {
+            let mut app = App::new(Keys::default(), |s: &Keys, cx: &mut Cx<Keys>| {
+                crate::widgets::scroll(cx).height(200.0).children(vec![
+                    text_area(cx, &s.area, |s| &mut s.area),
+                    crate::widgets::spacer().height(600.0),
+                ])
+            })
+            .no_font()
+            .logical_size(Size::new(300.0, 200.0));
+            app.render_once();
+            assert!(app.focus_next());
+            app.type_text("ab");
+            app.render_once();
+            assert!(app.press_key_code(KeyCode::End, none));
+            app.render_once();
+            let area = app.panes[0]
+                .tree
+                .as_ref()
+                .and_then(|t| crate::core::find_focus(t, app.panes[0].focused.unwrap()))
+                .map(|n| n.bounds.height())
+                .unwrap();
+            assert_eq!(form_offset(&app), area + 600.0 - 200.0, "the form's end");
+            assert_eq!(app.state().area.buffer().caret(), 2);
+            assert!(app.press_key_code(KeyCode::Home, none));
+            app.render_once();
+            assert_eq!(form_offset(&app), 0.0);
+        });
     }
 
     /// Option+Up and Option+Down on an Apple host, in a text area of three

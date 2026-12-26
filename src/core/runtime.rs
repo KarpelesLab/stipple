@@ -489,15 +489,28 @@ pub enum KeyInput {
     SelectPageUp,
     /// Scroll a page down and leave the caret where it is (PageDown on an
     /// Apple host, Cocoa's `scrollPageDown:`). The App scrolls the vertical
-    /// scroll container the focused element is or holds, else the innermost
-    /// one around it, by its height less a little, so a line stays in view;
-    /// a text field moves nothing. An element that doesn't edit text gets
+    /// scroll container the focused element is or holds (a text area's
+    /// lines), else, when that can't move, the innermost one around it that
+    /// can, by its height less a little, so a line stays in view; a text
+    /// field moves nothing. An element that doesn't edit text gets
     /// [`PageDown`](KeyInput::PageDown) for it.
     ScrollPageDown,
     /// Scroll a page up and leave the caret where it is (PageUp on an Apple
     /// host, Cocoa's `scrollPageUp:`). An element that doesn't edit text
     /// gets [`PageUp`](KeyInput::PageUp) for it.
     ScrollPageUp,
+    /// Scroll to the text's start and leave the caret where it is (Home on
+    /// an Apple host, Cocoa's `scrollToBeginningOfDocument:`; Shift+Home
+    /// selects to the start, as
+    /// [`SelectDocumentStart`](KeyInput::SelectDocumentStart)). The App
+    /// scrolls the containers [`ScrollPageUp`](KeyInput::ScrollPageUp) does,
+    /// to their top; a text field moves nothing. An element that doesn't
+    /// edit text gets [`Home`](KeyInput::Home) for it.
+    ScrollToStart,
+    /// Scroll to the text's end and leave the caret where it is (End on an
+    /// Apple host, Cocoa's `scrollToEndOfDocument:`). An element that
+    /// doesn't edit text gets [`End`](KeyInput::End) for it.
+    ScrollToEnd,
     /// Delete the selection, or from the caret to the end of its line; at
     /// the line's end, the line break (Ctrl+K on macOS, Cocoa's
     /// `deleteToEndOfParagraph:`).

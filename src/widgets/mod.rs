@@ -1548,9 +1548,13 @@ impl EditBuffer {
             // Enter inserts a newline (the buffer is multi-line capable), as
             // its own undo step.
             KeyInput::Enter => self.insert_as("\n", EditKind::Other),
-            // Scrolling a page leaves the caret where it is (the App
-            // scrolls).
-            KeyInput::Escape | KeyInput::ScrollPageDown | KeyInput::ScrollPageUp => {}
+            // Scrolling (a page, or to the text's ends) leaves the caret
+            // where it is (the App scrolls).
+            KeyInput::Escape
+            | KeyInput::ScrollPageDown
+            | KeyInput::ScrollPageUp
+            | KeyInput::ScrollToStart
+            | KeyInput::ScrollToEnd => {}
         }
     }
 
