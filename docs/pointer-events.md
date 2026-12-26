@@ -71,6 +71,10 @@ Which element gets them:
   gets no `Leave` while it holds the capture: if the pointer is elsewhere when
   the last button comes up, the `Leave` follows the `Up`.
 - **The pointer leaving the window** sends the hovered element its `Leave`.
+- **What moves under a pointer at rest** is what it's over: when a list
+  scrolls under a mouse that doesn't move, the element it was over gets its
+  `Leave` and the one under it now a `Move` (see
+  [below](#what-moves-under-a-pointer-at-rest)).
 
 Presses count as a double or triple click when they are of the same button,
 close in time and place: the platform's double-click time and distance where
@@ -228,6 +232,56 @@ button comes up outside.
 | Android | hover exit, and after a finger lifts | the system's |
 | iOS | after a finger lifts | the system's |
 
+## What moves under a pointer at rest
+
+The pointer is over whatever is under it, not only where it last moved.
+When something moves under a mouse that stays still, the hover is taken again
+where the pointer is, as a move there would take it: after the wheel or a
+trackpad scrolls a list (each step of a trackpad's momentum too), after the
+keys scroll one (a field brought back into view, a list's cursor), after a
+scroll bar's thumb is dragged and let go, after the app scrolls one
+(`ScrollRequests::scroll_to`, `virtual_list`'s `scroll_to_row`), and after
+content grows, shrinks or moves under it (an animation that moves an element
+from under the pointer has the frame built). It happens once the frame that
+moved things is built, so it covers every way something can move:
+
+- The theme's hover highlight (and an OS-drawn control's hover look) goes to
+  the element under the pointer in that same frame.
+- `.hovered(...)` looks and `Cx::interaction` take the new states: the view
+  is built again with them, a frame later. A look that takes its element
+  from under the pointer and gives it back when it goes is built once more,
+  not back and forth while the pointer rests.
+- The cursor is the one of what is under the pointer.
+- The element with `on_pointer` that the pointer was over gets its `Leave`,
+  and the one under it now a `Move` (with `position` where the pointer is in
+  it). One still under the pointer gets nothing: it moved, the pointer
+  didn't.
+- The scroll bar part under the pointer shows its hover look, and an open
+  menu's row under it highlights.
+
+A press keeps what it went down on. While a button is held, the element
+holding the pointer's capture keeps it (no `Leave`); the theme's press
+highlight stays on the element pressed, wherever the list takes it; that
+element is `.pressed` again only while the pointer is over it, and an element
+the list brings under the press is not pressed. Releasing over another
+element clicks neither. A drag, a text selection or a press on a scroll bar
+holds the pointer's moves, so nothing is hovered again until it ends. A
+locked pointer and a drag from another application over the window don't
+hover either.
+
+A finger has no hover: a list flung or scrolled under where a finger lifted
+lights nothing. Only a mouse's (or a pen's) moves start the hover that
+follows what comes under it; the pointer leaving the window ends it.
+
+What the app draws over an element in a pass of its own — the theme's hover
+and press highlight, the focus ring and caret, a drop target's highlight, the
+composition underline — is drawn where the element is: through its
+transforms and opacity, and inside the clips of the elements around it, as
+the element itself is. A row scrolled partly out of its list is lit only where
+it shows, never over the header above the list. A focus ring that stands off
+an element flush with a clipping container (a scroll list's edge, a
+`swipe_row`) is cut there too.
+
 ## Buttons per platform
 
 | | Middle | Back / forward | Others |
@@ -327,7 +381,12 @@ locks as a platform would without a window, and `App::pointer_event` with
 `PointerButton`, `PointerMoved`, `PointerLeft` or `Scroll`) as the run loop
 would, without a window: unit tests drive a view through it and check the
 state. `stipple::platform::set_pointer_modifiers` sets the modifiers the next
-events carry.
+events carry. What a scroll moves under the pointer is hovered when the next
+frame is built (`App::render_once`, as the run loop presents one):
+`src/hover_scroll_tests.rs` hovers a row, scrolls the list under it by the
+wheel, by code and by a key, and checks the frame's pixels (the highlight on
+the row under the pointer, none over the header), a press held while it
+scrolls, a finger's tap, `.hovered` looks and `on_pointer`'s `Leave`.
 
 `cargo run --example pointerdemo` prints every pointer and wheel event its pad gets,
 whether it's hovered, and hides the cursor while you type. CI runs it on X11

@@ -282,7 +282,13 @@ is built twice at most: if the numbers moved again in the second build, the
 next frame catches up.
 
 States come from where elements were in the frame on screen, worked out again
-on each pointer, button, focus and drag event. On platforms that report the
+on each pointer, button, focus and drag event, and after each frame is built
+under a mouse at rest: a list the wheel, the keys or the app scrolled, or
+content that grew, under a pointer that didn't move, is built again a frame
+later with the states of what is under the pointer now (see
+[pointer-events.md](pointer-events.md#what-moves-under-a-pointer-at-rest)).
+A press keeps the element it went down on: that one is `pressed` while the
+pointer is over it, not one a scroll brings under the press. On platforms that report the
 pointer leaving the window (the web, iOS, Android), nothing is hovered after
 it leaves; the desktop backends don't report that yet, so the last element
 stays hovered.
@@ -433,6 +439,9 @@ leave and glide when it's shuffled, sorted or pushed down by a panel;
   done goes back to idle on its own.
 - Hover and press highlights fade in and out (120 ms, 60 ms in for a press)
   rather than switching. A pressed element shows the hover highlight twice over.
+  The hover goes to what a scroll brings under a pointer at rest, in the frame
+  that scrolled, and a highlight is cut by the clips around its element (a
+  row scrolled partly out of its list lights only where it shows).
 - A drop target's `DropState::level` eases in over 180 ms when a drag enters
   it and out when it leaves or drops, for a view to animate its drop zone
   with by hand; `.drag_over` with a transition usually does it for you. A

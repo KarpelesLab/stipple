@@ -113,7 +113,13 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   (CI-screenshot-verified via the X11 textinput job).
 - ✅ **Hover highlight**: the App tracks the hovered tappable element and
   overlays a translucent highlight matching its shape, re-presenting on change
-  (CI-verified — `xdotool` hovers one of two buttons, which lights up).
+  (CI-verified — `xdotool` hovers one of two buttons, which lights up). A
+  pointer at rest is over what scrolls or moves under it: after any scroll
+  the hover (the highlight, `.hovered` looks, the cursor, `on_pointer`'s
+  `Leave`) is taken again where the pointer is, and the highlight, focus
+  ring, press tint and drop-target highlight are cut by the clips around
+  their element (#123; `src/hover_scroll_tests.rs` checks the pixels
+  off-screen).
 - ✅ **GPU present path (Phase 6 seam)**: `stipple::gpu` routes the software
   `Pixmap` through raw EGL + OpenGL ES 2 (texture upload → fullscreen-quad
   shader → offscreen FBO → readback). **CI-verified** on Mesa software GL

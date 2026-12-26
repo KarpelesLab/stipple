@@ -719,8 +719,9 @@ least) and sits where the scroll offset puts it. With a mouse:
 - where the bar has arrow buttons (a square at each end), pressing one
   steps 40 pixels back or on, and held, it keeps stepping at the same pace
   to the end (an arrow at its end is drawn faded);
-- the thumb grows and darkens under the pointer, and darker still while
-  dragged; an arrow darkens under the pointer and fills while pressed.
+- the thumb grows and darkens under the pointer (also when a scroll brings
+  it under a pointer at rest), and darker still while dragged; an arrow
+  darkens under the pointer and fills while pressed.
 
 The repeat timing is the look's `repeat_delay` and `repeat_interval`
 (seconds), after each platform's own bars: 0.2 s then every 0.05 s on

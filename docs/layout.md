@@ -201,6 +201,15 @@ content grows by that much instead. A scrolling grid keeps the gutter
 too, and `scroll_both` (down and sideways) keeps one for each of its bars.
 See [Scroll bars](widgets.md#scroll-bars).
 
+A scroll moves the content under the pointer, not the pointer: after any
+scroll (the wheel, the keys, a scroll bar, the app's `scroll_to`) the hover
+goes to what is under the pointer now, as a move there would take it (the
+theme's highlight, `.hovered` looks, the cursor, `on_pointer`'s `Leave`).
+What is drawn over an element (the hover and press highlight, the focus
+ring, a drop target's highlight) is clipped to the viewport like the element:
+a row scrolled partly out lights only where it shows. See
+[pointer-events.md](pointer-events.md#what-moves-under-a-pointer-at-rest).
+
 ## Window size limits
 
 By default a window's size follows its content's layout. Its smallest size
