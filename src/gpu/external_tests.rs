@@ -9,7 +9,7 @@ use super::renderer::Api;
 use super::*;
 use crate::geometry::Size;
 use crate::render::external::YuvColorSpace;
-use crate::render::external::{DRM_FORMAT_MOD_LINEAR, DmaBufPlane, udmabuf};
+use crate::render::external::{CropRect, DRM_FORMAT_MOD_LINEAR, DmaBufPlane, udmabuf};
 use crate::render::{ExternalFormat, ExternalImage, ImageOptions, SoftwareRenderer};
 use std::sync::Arc;
 
@@ -234,6 +234,119 @@ fn an_nv12_dma_buf_in_bt709_limited_range_is_converted_as_the_cpu_converts_it() 
     let src = Rect::from_xywh(0.0, 0.0, 16.0, 8.0);
     scene.draw_external_region(src, Rect::from_xywh(4.0, 4.0, 32.0, 16.0), &image, &opts);
     check("external-nv12-bt709", &scene, true);
+}
+
+/// Whether (`x`, `y`) is in `crop`.
+fn inside(crop: CropRect, x: usize, y: usize) -> bool {
+    (crop.x as usize..(crop.x + crop.width) as usize).contains(&x)
+        && (crop.y as usize..(crop.y + crop.height) as usize).contains(&y)
+}
+
+/// The crop of the cropped buffers: 16×12 of 24×16, from (4, 2).
+const CROP: CropRect = CropRect::new(4, 2, 16, 12);
+
+/// A 24×16 NV12 buffer whose picture is [`CROP`] of it (luma rising gently,
+/// chroma reddish), the rest loud (white luma, saturated green chroma) as
+/// an aligned decoder's padding may be; rows 32 bytes apart, the chroma at
+/// a page-aligned offset.
+fn nv12_cropped() -> Option<Arc<ExternalImage>> {
+    let (w, h, stride, off) = (24usize, 16usize, 32usize, 4096usize);
+    let mut bytes = vec![0u8; off + stride * h / 2];
+    for y in 0..h {
+        for x in 0..w {
+            bytes[y * stride + x] = if inside(CROP, x, y) {
+                (60 + (x - 4) * 6 + (y - 2) * 4) as u8
+            } else {
+                235
+            };
+        }
+    }
+    for y in 0..h / 2 {
+        for x in 0..w / 2 {
+            let (cb, cr) = if inside(CROP, x * 2, y * 2) {
+                (110, 160)
+            } else {
+                (16, 16)
+            };
+            bytes[off + y * stride + x * 2] = cb;
+            bytes[off + y * stride + x * 2 + 1] = cr;
+        }
+    }
+    let fd = buffer(&bytes)?;
+    let fd2 = fd.try_clone().unwrap();
+    let image = ExternalImage::dma_buf(
+        PhysicalSize::new(w as u32, h as u32),
+        ExternalFormat::Nv12,
+        DRM_FORMAT_MOD_LINEAR,
+        vec![
+            DmaBufPlane::new(fd, 0, stride as u32),
+            DmaBufPlane::new(fd2, off as u64, stride as u32),
+        ],
+    )
+    .unwrap()
+    .color_space(YuvColorSpace::Bt709Limited)
+    .with_crop(CROP);
+    Some(Arc::new(image))
+}
+
+/// A 24×16 BGRA buffer whose picture is [`CROP`] of it (a ramp of reds
+/// across and greens down), the rest magenta.
+fn bgra_cropped() -> Option<Arc<ExternalImage>> {
+    let (w, h, stride) = (24usize, 16usize, 96usize);
+    let mut bytes = vec![0u8; stride * h];
+    for y in 0..h {
+        for x in 0..w {
+            let px = if inside(CROP, x, y) {
+                [
+                    90,
+                    (40 + (y - 2) * 14) as u8,
+                    (30 + (x - 4) * 13) as u8,
+                    255,
+                ]
+            } else {
+                [255, 0, 255, 255]
+            };
+            bytes[y * stride + x * 4..][..4].copy_from_slice(&px);
+        }
+    }
+    let fd = buffer(&bytes)?;
+    let image = ExternalImage::dma_buf(
+        PhysicalSize::new(w as u32, h as u32),
+        ExternalFormat::Bgra8,
+        DRM_FORMAT_MOD_LINEAR,
+        vec![DmaBufPlane::new(fd, 0, stride as u32)],
+    )
+    .unwrap()
+    .with_crop(CROP);
+    Some(Arc::new(image))
+}
+
+/// `image` (16×12 shown) at its size, scaled up smoothly, and a region of
+/// it mirrored with hard pixels.
+fn cropped_scene(image: &Arc<ExternalImage>) -> Scene {
+    assert_eq!(image.size(), PhysicalSize::new(16, 12));
+    let mut scene = Scene::new(Size::new(96.0, 40.0));
+    scene.draw_external(Rect::from_xywh(2.0, 2.0, 16.0, 12.0), image);
+    scene.draw_external(Rect::from_xywh(22.0, 2.0, 40.0, 30.0), image);
+    let opts = ImageOptions::new().nearest().flip_x(true);
+    let part = Rect::from_xywh(8.0, 4.0, 8.0, 8.0);
+    scene.draw_external_region(part, Rect::from_xywh(68.0, 4.0, 24.0, 24.0), image, &opts);
+    scene
+}
+
+/// Buffers whose picture is a crop of them (a decoder's aligned rows and
+/// lines), the bytes around it loud: imported whole and sampled inside the
+/// crop, as the CPU draws the crop of the buffer it maps.
+#[test]
+fn a_cropped_dma_buf_is_drawn_as_its_crop() {
+    let Some(bgra) = bgra_cropped() else {
+        return;
+    };
+    check("external-bgra-crop", &cropped_scene(&bgra), true);
+    let Some(nv12) = nv12_cropped() else {
+        return;
+    };
+    check("external-nv12-crop", &cropped_scene(&nv12), true);
 }
 
 /// A buffer rendered and exported by the GPU itself (through GBM on the

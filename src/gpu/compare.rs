@@ -249,6 +249,160 @@ fn a_pixel_viewport_matches_the_software_renderer_without_uploads() {
     assert_eq!(uploads(), 0, "the low-resolution frame stays on the GPU");
 }
 
+/// External images showing a crop of a buffer that's loud magenta around
+/// it: sampled inside the crop, scaled, mirrored and turned, as the
+/// software renderer draws the crop of the buffer's pixels.
+#[test]
+fn cropped_external_images_match_the_software_renderer() {
+    let scene = external_crops();
+    if agree("external-crop", &scene, 1.0, 1.5, 0.02).is_none() {
+        return;
+    }
+    agree("external-crop@2", &scene, 2.0, 1.5, 0.02);
+}
+
+/// An NV12 `IOSurface` (a `CVPixelBuffer`'s, `420f`) of `w`×`h` whose
+/// samples are `luma(x, y)` and `chroma(x, y)` (Cb, Cr at half the size);
+/// `None` where Core Video won't make one.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn nv12_surface(
+    w: usize,
+    h: usize,
+    luma: impl Fn(usize, usize) -> u8,
+    chroma: impl Fn(usize, usize) -> (u8, u8),
+) -> Option<crate::render::ExternalImage> {
+    use std::ffi::c_void;
+    // `gpu::metal` declares these with its own callback type.
+    #[allow(clashing_extern_declarations)]
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDictionaryCreate(
+            alloc: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            n: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+        static kCFTypeDictionaryKeyCallBacks: [usize; 6];
+        static kCFTypeDictionaryValueCallBacks: [usize; 5];
+    }
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferCreate(
+            alloc: *const c_void,
+            w: usize,
+            h: usize,
+            format: u32,
+            attributes: *const c_void,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn CVPixelBufferLockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(buffer: *mut c_void, flags: u64) -> i32;
+        fn CVPixelBufferGetBaseAddressOfPlane(buffer: *mut c_void, plane: usize) -> *mut u8;
+        fn CVPixelBufferGetBytesPerRowOfPlane(buffer: *mut c_void, plane: usize) -> usize;
+        fn CVPixelBufferGetIOSurface(buffer: *mut c_void) -> *mut c_void;
+        static kCVPixelBufferIOSurfacePropertiesKey: *const c_void;
+    }
+    unsafe {
+        let (kc, vc) = (
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast(),
+        );
+        // {kCVPixelBufferIOSurfacePropertiesKey: {}}: backed by a surface.
+        let empty = CFDictionaryCreate(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            kc,
+            vc,
+        );
+        let key = kCVPixelBufferIOSurfacePropertiesKey;
+        let attributes = CFDictionaryCreate(std::ptr::null(), &key, &empty, 1, kc, vc);
+        CFRelease(empty);
+        let mut buffer = std::ptr::null_mut();
+        let st = CVPixelBufferCreate(
+            std::ptr::null(),
+            w,
+            h,
+            u32::from_be_bytes(*b"420f"),
+            attributes,
+            &mut buffer,
+        );
+        CFRelease(attributes);
+        if st != 0 || buffer.is_null() {
+            eprintln!("skipping: no NV12 pixel buffer ({st})");
+            return None;
+        }
+        CVPixelBufferLockBaseAddress(buffer, 0);
+        let (y, ys) = (
+            CVPixelBufferGetBaseAddressOfPlane(buffer, 0),
+            CVPixelBufferGetBytesPerRowOfPlane(buffer, 0),
+        );
+        let (uv, uvs) = (
+            CVPixelBufferGetBaseAddressOfPlane(buffer, 1),
+            CVPixelBufferGetBytesPerRowOfPlane(buffer, 1),
+        );
+        for row in 0..h {
+            for x in 0..w {
+                *y.add(row * ys + x) = luma(x, row);
+            }
+        }
+        for row in 0..h / 2 {
+            for x in 0..w / 2 {
+                let (cb, cr) = chroma(x, row);
+                *uv.add(row * uvs + x * 2) = cb;
+                *uv.add(row * uvs + x * 2 + 1) = cr;
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        let image = crate::render::ExternalImage::io_surface(CVPixelBufferGetIOSurface(buffer));
+        CFRelease(buffer);
+        image.ok()
+    }
+}
+
+/// An NV12 `IOSurface` whose picture is a crop of it (as a decoder's
+/// aligned buffer, or a pixel buffer's clean aperture), white and green
+/// around it: Metal binds its planes whole and samples them inside the
+/// crop, at its size and scaled up smoothly, as the software renderer
+/// draws the crop of the surface it locks.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn a_cropped_nv12_io_surface_matches_the_software_renderer() {
+    use crate::render::external::CropRect;
+    let crop = CropRect::new(4, 2, 20, 12);
+    let inside = |x: usize, y: usize| (4..24).contains(&x) && (2..14).contains(&y);
+    let Some(image) = nv12_surface(
+        32,
+        18,
+        |x, y| {
+            if inside(x, y) {
+                50 + (x * 6 + y * 4) as u8
+            } else {
+                235
+            }
+        },
+        |x, y| {
+            if inside(x * 2, y * 2) {
+                (110, 160)
+            } else {
+                (16, 16)
+            }
+        },
+    ) else {
+        return;
+    };
+    let image = std::sync::Arc::new(image.with_crop(crop));
+    assert_eq!(image.size(), crate::geometry::PhysicalSize::new(20, 12));
+    let mut scene = Scene::new(Size::new(80.0, 40.0));
+    scene.draw_external(Rect::from_xywh(2.0, 2.0, 20.0, 12.0), &image);
+    scene.draw_external(Rect::from_xywh(28.0, 2.0, 50.0, 30.0), &image);
+    agree("external-io-surface-crop", &scene, 1.0, 1.5, 0.02);
+}
+
 /// YUV pictures (I420, NV12 and their 10-bit forms, of odd sizes and
 /// padded rows, in three color spaces) converted in the GPU's shader
 /// against the software renderer's conversion.

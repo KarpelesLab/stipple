@@ -5,7 +5,8 @@
 use crate::geometry::{Affine, PhysicalSize, Point, Rect, Size, Vec2};
 use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
 use crate::render::{
-    BlendMode, Color, Font, Path as SPath, Pixmap, Scene, StrokeStyle, YuvFormat, YuvImage,
+    BlendMode, Color, ExternalImage, Font, Path as SPath, Pixmap, Scene, StrokeStyle, YuvFormat,
+    YuvImage,
 };
 use std::sync::Arc;
 
@@ -73,6 +74,7 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
         add(name, scene, &[1.0, 2.0], 1.5, 0.02);
     }
     add("blend-adjacent", blend_adjacent(), &[1.0, 2.0], 0.8, 0.01);
+    add("external-crop", external_crops(), &[1.0, 2.0], 1.5, 0.02);
     if let Some(font) = font {
         add("text", text(font), &[1.0, 2.0], 1.0, 0.01);
         add("text-effects", text_effects(font), &[1.0, 2.0], 1.5, 0.02);
@@ -446,6 +448,60 @@ pub(crate) fn regions() -> Scene {
     s.draw_image_region(quarter, lin, &image, &o.flip_y(true));
     let turned = o.rotate(0.6).tint(Color::rgb(255, 160, 60)).opacity(0.7);
     s.draw_image_with(Rect::from_xywh(100.0, 60.0, 40.0, 40.0), &image, &turned);
+    s
+}
+
+/// External images showing a crop of their buffer, as a decoder's aligned
+/// picture is: [`ramp`]'s pixels in the middle of a buffer of loud magenta
+/// that would show if a renderer sampled past the crop. Drawn at its size,
+/// scaled up smoothly and with hard pixels, a region of it mirrored, all of
+/// it turned, tinted and faded; and a crop at the buffer's top left corner,
+/// whose other edges are inside it. Nothing imports these buffers (pixels in
+/// memory), so every renderer draws the buffer's pixels with its texture
+/// coordinates moved into the crop, as it would an imported buffer's.
+pub(crate) fn external_crops() -> Scene {
+    use crate::render::ImageOptions;
+    use crate::render::external::CropRect;
+    let picture = ramp();
+    let (bw, bh) = (24u32, 22u32);
+    let (cx, cy) = (5u32, 3u32);
+    let mut data = Vec::with_capacity((bw * bh * 4) as usize);
+    for y in 0..bh {
+        for x in 0..bw {
+            data.extend(
+                picture
+                    .pixel(x.wrapping_sub(cx), y.wrapping_sub(cy))
+                    .unwrap_or([255, 0, 255, 255]),
+            );
+        }
+    }
+    let buffer = Arc::new(Pixmap::from_rgba8(PhysicalSize::new(bw, bh), data));
+    let crop = CropRect::new(cx, cy, 16, 16);
+    let image = Arc::new(ExternalImage::from_pixels(buffer.clone()).with_crop(crop));
+    let corner =
+        Arc::new(ExternalImage::from_pixels(buffer).with_crop(CropRect::new(0, 0, 13, 12)));
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.fill_rect(
+        Rect::from_xywh(0.0, 60.0, 160.0, 60.0),
+        Color::rgb(0x40, 0x40, 0x40),
+    );
+    s.draw_external(Rect::from_xywh(4.0, 4.0, 16.0, 16.0), &image);
+    s.draw_external(Rect::from_xywh(26.0, 4.0, 48.0, 48.0), &image);
+    let o = ImageOptions::new();
+    let whole = Rect::from_xywh(0.0, 0.0, 16.0, 16.0);
+    let hard = Rect::from_xywh(80.0, 4.0, 32.0, 32.0);
+    s.draw_external_region(whole, hard, &image, &o.nearest());
+    let part = Rect::from_xywh(8.0, 0.0, 8.0, 10.0);
+    let mirrored = Rect::from_xywh(118.0, 4.0, 32.0, 40.0);
+    s.draw_external_region(part, mirrored, &image, &o.flip_x(true));
+    let turned = o.rotate(0.6).tint(Color::rgb(255, 160, 60)).opacity(0.7);
+    s.draw_external_region(
+        whole,
+        Rect::from_xywh(20.0, 66.0, 40.0, 40.0),
+        &image,
+        &turned,
+    );
+    s.draw_external(Rect::from_xywh(84.0, 64.0, 52.0, 48.0), &corner);
     s
 }
 

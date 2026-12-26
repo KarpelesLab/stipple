@@ -167,16 +167,15 @@ pub fn partial_gpu(scale: f64, api: u32) -> Result<String, String> {
 
 /// A scene drawing the page's external source `id` (`w`×`h`): at its size,
 /// then scaled up nearest-neighbor, turned a quarter and mirrored (as the
-/// camera's preview draws its `<video>`).
+/// camera's preview draws its `<video>`); and a crop of it scaled up
+/// smoothly, sampled only inside the crop.
 #[cfg(target_arch = "wasm32")]
 fn external_scene(id: u32, w: u32, h: u32) -> Scene {
     use crate::geometry::{Rect, Size};
+    use crate::render::external::CropRect;
     use crate::render::{ExternalImage, ImageOptions};
-    let image = std::sync::Arc::new(ExternalImage::web(
-        id,
-        crate::geometry::PhysicalSize::new(w, h),
-        false,
-    ));
+    let size = crate::geometry::PhysicalSize::new(w, h);
+    let image = std::sync::Arc::new(ExternalImage::web(id, size, false));
     let (fw, fh) = (w as f64, h as f64);
     let mut scene = Scene::new(Size::new(fw * 4.0, fh * 3.0));
     scene.draw_external(Rect::from_xywh(4.0, 4.0, fw, fh), &image);
@@ -187,6 +186,10 @@ fn external_scene(id: u32, w: u32, h: u32) -> Scene {
         .flip_y(true);
     let dst = Rect::from_xywh(fw * 1.5, fh * 0.5, fw * 2.0, fh * 2.0);
     scene.draw_external_region(src, dst, &image, &opts);
+    let crop = CropRect::new(w / 8, h / 8, w * 5 / 8, h * 5 / 8);
+    let cropped = std::sync::Arc::new(ExternalImage::web(id, size, false).with_crop(crop));
+    let below = Rect::from_xywh(4.0, fh + 12.0, fw * 1.25, fh * 1.25);
+    scene.draw_external(below, &cropped);
     scene
 }
 

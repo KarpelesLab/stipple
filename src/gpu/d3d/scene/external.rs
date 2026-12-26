@@ -191,28 +191,39 @@ mod tests {
     use super::*;
     use crate::geometry::{Rect, Size};
     use crate::gpu::renderer::Executor;
+    use crate::render::external::CropRect;
     use crate::render::{Color, ImageOptions, Scene, SoftwareRenderer};
 
     /// A shared NV12 texture (luma rising left to right, chroma red on the
     /// left half and blue on the right), made on a device of its own as a
     /// video decoder would, and its legacy shared handle; with the bytes.
     unsafe fn shared_nv12(w: u32, h: u32) -> Result<(Com, Com, *mut c_void, Vec<u8>), String> {
+        let mut bytes = vec![0u8; (w * h * 3 / 2) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                bytes[(y * w + x) as usize] = 60 + (x * 160 / w) as u8;
+            }
+        }
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let (cb, cr) = if x < w / 4 { (90, 220) } else { (220, 100) };
+                let at = (w * h + y * w + x * 2) as usize;
+                bytes[at] = cb;
+                bytes[at + 1] = cr;
+            }
+        }
+        unsafe { shared_nv12_of(w, h, bytes) }
+    }
+
+    /// A shared `w`×`h` NV12 texture of `bytes` (rows `w` bytes apart, the
+    /// chroma after the luma), as [`shared_nv12`] makes it.
+    unsafe fn shared_nv12_of(
+        w: u32,
+        h: u32,
+        bytes: Vec<u8>,
+    ) -> Result<(Com, Com, *mut c_void, Vec<u8>), String> {
         unsafe {
             let (device, ctx, _) = create_device().map_err(|e| e.to_string())?;
-            let mut bytes = vec![0u8; (w * h * 3 / 2) as usize];
-            for y in 0..h {
-                for x in 0..w {
-                    bytes[(y * w + x) as usize] = 60 + (x * 160 / w) as u8;
-                }
-            }
-            for y in 0..h / 2 {
-                for x in 0..w / 2 {
-                    let (cb, cr) = if x < w / 4 { (90, 220) } else { (220, 100) };
-                    let at = (w * h + y * w + x * 2) as usize;
-                    bytes[at] = cb;
-                    bytes[at + 1] = cr;
-                }
-            }
             let mut desc = Texture2dDesc::new(
                 w,
                 h,
@@ -262,7 +273,58 @@ mod tests {
     #[test]
     fn a_shared_nv12_texture_is_drawn_without_an_upload() {
         let (w, h) = (32u32, 16u32);
-        let (_device, _tex, handle, bytes) = match unsafe { shared_nv12(w, h) } {
+        let shared = unsafe { shared_nv12(w, h) };
+        draws_as_the_cpu("shared NV12", w, h, shared, None);
+    }
+
+    /// A shared NV12 texture whose picture is a crop of it (a decoder's
+    /// aligned rows and lines), the texture around it white and green: the
+    /// crop is sampled alone, scaled up smoothly, as the CPU draws it.
+    #[test]
+    fn a_cropped_shared_nv12_texture_is_drawn_as_its_crop() {
+        let (w, h) = (32u32, 16u32);
+        let crop = CropRect::new(4, 2, 20, 10);
+        let inside = |x: u32, y: u32| {
+            (crop.x..crop.x + crop.width).contains(&x)
+                && (crop.y..crop.y + crop.height).contains(&y)
+        };
+        let mut bytes = vec![0u8; (w * h * 3 / 2) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                bytes[(y * w + x) as usize] = if inside(x, y) {
+                    50 + (x * 6 + y * 4) as u8
+                } else {
+                    235
+                };
+            }
+        }
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let (cb, cr) = if inside(x * 2, y * 2) {
+                    (110, 160)
+                } else {
+                    (16, 16)
+                };
+                let at = (w * h + y * w + x * 2) as usize;
+                bytes[at] = cb;
+                bytes[at + 1] = cr;
+            }
+        }
+        let shared = unsafe { shared_nv12_of(w, h, bytes) };
+        draws_as_the_cpu("cropped shared NV12", w, h, shared, Some(crop));
+    }
+
+    /// Draw the shared `w`×`h` NV12 texture `shared` (with `crop`, if
+    /// given) on Direct3D 11 and on the CPU (its bytes converted), and
+    /// check they agree and nothing was uploaded.
+    fn draws_as_the_cpu(
+        what: &str,
+        w: u32,
+        h: u32,
+        shared: Result<(Com, Com, *mut c_void, Vec<u8>), String>,
+        crop: Option<CropRect>,
+    ) {
+        let (_device, _tex, handle, bytes) = match shared {
             Ok(t) => t,
             Err(e) => {
                 eprintln!("skipping: no shared NV12 texture: {e}");
@@ -282,15 +344,29 @@ mod tests {
             crate::render::external::YuvColorSpace::default(),
         )
         .unwrap();
-        let image =
+        let mut image =
             unsafe { ExternalImage::dxgi_shared_handle(handle, false, size, ExternalFormat::Nv12) }
                 .unwrap()
                 .cpu_pixels(Arc::new(pixels));
+        if let Some(crop) = crop {
+            image = image.with_crop(crop);
+        }
         let image = Arc::new(image);
-        let mut scene = Scene::new(Size::new(48.0, 32.0));
+        // At its size, nearest; a crop scaled up smoothly beside it too.
+        let shown = image.size();
+        let (sw, sh) = (shown.width as f64, shown.height as f64);
+        let frame = match crop {
+            Some(_) => PhysicalSize::new(24 + shown.width * 3, 16 + shown.height * 2),
+            None => PhysicalSize::new(16 + shown.width, 16 + shown.height),
+        };
+        let mut scene = Scene::new(Size::new(frame.width as f64, frame.height as f64));
         let opts = ImageOptions::new().nearest();
-        let src = Rect::from_xywh(0.0, 0.0, w as f64, h as f64);
-        scene.draw_external_region(src, Rect::from_xywh(8.0, 8.0, 32.0, 16.0), &image, &opts);
+        let src = Rect::from_xywh(0.0, 0.0, sw, sh);
+        scene.draw_external_region(src, Rect::from_xywh(8.0, 8.0, sw, sh), &image, &opts);
+        if crop.is_some() {
+            let smooth = Rect::from_xywh(16.0 + sw, 8.0, sw * 2.0, sh * 2.0);
+            scene.draw_external(smooth, &image);
+        }
         let bg = Color::rgb(20, 30, 40);
         let mut ex = match D3dExecutor::new() {
             Ok(e) => e,
@@ -300,7 +376,7 @@ mod tests {
             }
         };
         let mut rasters = crate::gpu::ops::RasterCache::default();
-        let plan = crate::gpu::ops::plan(&scene, bg, PhysicalSize::new(48, 32), &mut rasters);
+        let plan = crate::gpu::ops::plan(&scene, bg, frame, &mut rasters);
         let gpu = ex.read_back(&plan).expect("drawn");
         let uploads = ex.uploads();
         let cpu = SoftwareRenderer::new()
@@ -314,7 +390,7 @@ mod tests {
         }
         let mean = sum as f64 / gpu.as_bytes().len() as f64;
         eprintln!(
-            "shared NV12 on {}: mean {mean:.3}, worst {worst}, {uploads} uploads",
+            "{what} on {}: mean {mean:.3}, worst {worst}, {uploads} uploads",
             ex.device()
         );
         assert!(mean < 1.5, "mean {mean}, worst {worst}");
