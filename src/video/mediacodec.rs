@@ -23,10 +23,25 @@
 //! Otherwise (and for an HDR picture, which the drivers' conversion would
 //! take as SDR) its planes are copied once into a YUV picture in memory,
 //! converted as it's drawn: I420 where they're planar, NV12 where Cb and Cr
-//! are interleaved. Where the reader can't be made or the decoder won't
-//! render into it, the decoder writes into its own buffers (`ByteBuffer`
-//! mode: planar or semi-planar 4:2:0, as its output format's keys or its
-//! `image-data` lay it out), copied the same way.
+//! are interleaved, P010 where its samples are 16 bits. Where the reader
+//! can't be made or the decoder won't render into it, the decoder writes
+//! into its own buffers (`ByteBuffer` mode: planar or semi-planar 4:2:0, as
+//! its output format's keys or its `image-data` lay it out), copied the
+//! same way.
+//!
+//! A stream of more than 8 bits (its pixel format or its configuration
+//! record says so, [`records::bit_depth`]) is decoded at 10:
+//! `COLOR_FormatYUVP010` is asked for, and its pictures copied into P010
+//! pictures, from the decoder's own buffers. Where its pictures can go to
+//! the renderer as they are (an SDR stream in BT.709's primaries, as the
+//! container signals it, while the renderer imports P010
+//! `AHardwareBuffer`s), it renders into a reader of `YCBCR_P010` images
+//! (Android 12) instead, each picture's buffer handed over as an
+//! [`ExternalFormat::P010`] image. Should that reader get no picture at
+//! all (the decoder renders into it in a format it won't take), the decoder
+//! is opened again into its own buffers and given the stream's packets
+//! from its start (or the last seek) again. A decoder that won't give P010
+//! decodes as an 8-bit stream's does.
 //!
 //! A native executable (the tests, run over `adb`) has no binder threads
 //! for the decoder's service to call back on: they're started
@@ -76,11 +91,54 @@ const INFO_TRY_AGAIN_LATER: isize = -1;
 const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
 const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 const AIMAGE_FORMAT_YUV_420_888: i32 = 0x23;
+/// `AIMAGE_FORMAT_YCBCR_P010` (Android 12).
+const AIMAGE_FORMAT_YCBCR_P010: i32 = 0x36;
 const USAGE_CPU_READ_OFTEN: u64 = 3;
 const USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
 /// Images the reader lends: the few the player holds ahead, the one shown,
 /// the renderer's last, and room for the decoder to render the next.
 const MAX_IMAGES: i32 = 8;
+/// Packets kept while a P010 reader hasn't given its first picture, to be
+/// given again should it give none; past this many, no more are kept.
+const TRIAL_PACKETS: usize = 120;
+
+/// Where the decoder puts its pictures, tried in turn
+/// ([`outputs`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    /// Into an image reader of `format` (an `AIMAGE_FORMAT_*`), the
+    /// decoder asked for P010 (`p010`).
+    Reader { format: i32, p010: bool },
+    /// Into its own buffers, asked for P010 (`p010`).
+    Buffers { p010: bool },
+}
+
+/// The outputs to try, in order, for a stream of more than 8 bits (`deep`)
+/// or not: where `zero_copy` (its pictures can be handed over as they are:
+/// SDR in BT.709's primaries, while the renderer imports P010 hardware
+/// buffers), a P010 reader; for a deep one, its own buffers at P010 (its
+/// pictures copied); then, as for an 8-bit one, a `YUV_420_888` reader,
+/// else its own buffers. No reader without `surface`.
+fn outputs(deep: bool, zero_copy: bool, surface: bool) -> Vec<Output> {
+    let mut list = Vec::with_capacity(4);
+    if deep {
+        if surface && zero_copy {
+            list.push(Output::Reader {
+                format: AIMAGE_FORMAT_YCBCR_P010,
+                p010: true,
+            });
+        }
+        list.push(Output::Buffers { p010: true });
+    }
+    if surface {
+        list.push(Output::Reader {
+            format: AIMAGE_FORMAT_YUV_420_888,
+            p010: false,
+        });
+    }
+    list.push(Output::Buffers { p010: false });
+    list
+}
 dlsym::library! {
     /// The NDK's MediaCodec functions used.
     struct Lib {
@@ -220,7 +278,21 @@ impl Drop for Reader {
 pub(super) struct CodecDecoder {
     lib: &'static Lib,
     codec: P,
+    /// What it decodes, and the track's size.
+    mime: &'static CStr,
+    size: (u32, u32),
+    /// The stream has more than 8 bits: P010 is asked for.
+    deep: bool,
+    /// A reader may be rendered into (`STIPPLE_VIDEO_NO_SURFACE` unset).
+    surface: bool,
     reader: Option<Arc<Reader>>,
+    /// While a P010 reader hasn't given its first picture: the packets
+    /// given since the start (or the last seek), given again should it
+    /// give none.
+    trial: Option<Vec<(Vec<u8>, Duration)>>,
+    /// That reader gave nothing in all the while a picture takes: the
+    /// decoder is opened again into its own buffers.
+    reader_failed: bool,
     /// H.264 and HEVC: the parameter sets and the units' length size
     /// (none for AV1 and VP9, whose packets go in as they are).
     sets: Vec<Vec<u8>>,
@@ -268,7 +340,7 @@ impl CodecDecoder {
         let lib =
             lib().ok_or_else(|| VideoError::Unsupported("no MediaCodec (libmediandk)".into()))?;
         let codec = params.codec_id.as_str();
-        let (mime, sets, len_size, csd): (&CStr, _, _, _) = match codec {
+        let (mime, sets, len_size, csd): (&'static CStr, _, _, _) = match codec {
             "h264" | "hevc" | "h265" => {
                 let hevc = codec != "h264";
                 let (sets, len_size) = if hevc {
@@ -308,42 +380,73 @@ impl CodecDecoder {
             return Err(VideoError::Decode("a video track without its size".into()));
         }
         binder_threads();
+        let color = nv12::signaled_color(params.color_signal, h);
         let mut me = Self {
             lib,
             codec: std::ptr::null_mut(),
+            mime,
+            size: (w, h),
+            deep: records::bit_depth(params) > 8,
+            surface: std::env::var_os("STIPPLE_VIDEO_NO_SURFACE").is_none(),
             reader: None,
+            trial: None,
+            reader_failed: false,
             sets,
             len_size,
             csd,
             need_sets: false,
             layout: Layout::new(w as usize, h as usize),
-            color: nv12::default_color(h).into(),
+            color,
             rendered: VecDeque::new(),
             ended: false,
             out: Vec::new(),
         };
-        let surface = std::env::var_os("STIPPLE_VIDEO_NO_SURFACE").is_none();
-        unsafe {
-            if surface
-                && let Some(reader) = me.new_reader(w as i32, h as i32)
-                && me.open(mime, w, h, Some(&reader)).is_ok()
-            {
-                me.reader = Some(reader);
-                return Ok(me);
-            }
-            me.open(mime, w, h, None)?;
-        }
+        let zero_copy =
+            color.plain() && crate::platform::external::imported_natively(ExternalFormat::P010);
+        unsafe { me.open_first(&outputs(me.deep, zero_copy, me.surface))? };
         Ok(me)
     }
 
-    unsafe fn new_reader(&self, w: i32, h: i32) -> Option<Arc<Reader>> {
+    /// Open the decoder on the first of `outputs` it takes; the last one's
+    /// failure if it takes none.
+    unsafe fn open_first(&mut self, outputs: &[Output]) -> Result<(), VideoError> {
+        let mut failed = VideoError::Unsupported("MediaCodec: no output to decode into".into());
+        for &output in outputs {
+            let opened = match output {
+                Output::Reader { format, p010 } => {
+                    let Some(reader) = (unsafe { self.new_reader(format) }) else {
+                        continue;
+                    };
+                    let opened = unsafe { self.open(Some(&reader), p010) };
+                    if opened.is_ok() {
+                        self.reader = Some(reader);
+                        if format == AIMAGE_FORMAT_YCBCR_P010 {
+                            self.trial = Some(Vec::new());
+                        }
+                    }
+                    opened
+                }
+                Output::Buffers { p010 } => unsafe { self.open(None, p010) },
+            };
+            match opened {
+                Ok(()) => return Ok(()),
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed)
+    }
+
+    /// A reader of the track's size, of `format` images (an
+    /// `AIMAGE_FORMAT_*`) the GPU can sample and the CPU read.
+    unsafe fn new_reader(&self, format: i32) -> Option<Arc<Reader>> {
         let rl = reader_lib()?;
+        let (w, h) = self.size;
         let mut reader: P = std::ptr::null_mut();
         let st = unsafe {
             rl.new_with_usage(
-                w,
-                h,
-                AIMAGE_FORMAT_YUV_420_888,
+                w as i32,
+                h as i32,
+                format,
                 USAGE_CPU_READ_OFTEN | USAGE_GPU_SAMPLED_IMAGE,
                 MAX_IMAGES,
                 &mut reader,
@@ -353,15 +456,9 @@ impl CodecDecoder {
     }
 
     /// Make, configure and start the codec, rendering into `reader` if
-    /// given.
-    unsafe fn open(
-        &mut self,
-        mime: &CStr,
-        w: u32,
-        h: u32,
-        reader: Option<&Reader>,
-    ) -> Result<(), VideoError> {
-        let lib = self.lib;
+    /// given, asking for P010 (`COLOR_FormatYUVP010`) where `p010`.
+    unsafe fn open(&mut self, reader: Option<&Reader>, p010: bool) -> Result<(), VideoError> {
+        let (lib, mime, (w, h)) = (self.lib, self.mime, self.size);
         unsafe {
             let codec = lib.create_by_type(mime.as_ptr());
             if codec.is_null() {
@@ -376,6 +473,9 @@ impl CodecDecoder {
             lib.set_i32(format, c"height".as_ptr(), h as i32);
             for (key, data) in [c"csd-0", c"csd-1"].iter().zip(&self.csd) {
                 lib.set_buffer(format, key.as_ptr(), data.as_ptr().cast(), data.len());
+            }
+            if p010 {
+                lib.set_i32(format, c"color-format".as_ptr(), nv12::COLOR_FORMAT_YUVP010);
             }
             let mut window: P = std::ptr::null_mut();
             if let Some(r) = reader
@@ -460,7 +560,12 @@ impl CodecDecoder {
                     self.rendered.push_back(time);
                     // Taken before the next is rendered: the decoder's
                     // surface drops a queued picture for a newer one.
-                    self.collect(Duration::from_millis(500), true);
+                    if self.collect(Duration::from_millis(500), true) && self.trial.is_some() {
+                        // A P010 reader that has given no picture yet
+                        // gave none in all that while.
+                        self.reader_failed = true;
+                        return Ok(());
+                    }
                 } else {
                     if picture {
                         self.read_buffer(idx, &info, time);
@@ -491,10 +596,11 @@ impl CodecDecoder {
     }
 
     /// Take the pictures that reached the reader, waiting up to `wait` for
-    /// those still on their way.
-    unsafe fn collect(&mut self, wait: Duration, keep: bool) {
+    /// those still on their way; whether some were still on their way when
+    /// it stopped waiting.
+    unsafe fn collect(&mut self, wait: Duration, keep: bool) -> bool {
         let Some(reader) = self.reader.clone() else {
-            return;
+            return false;
         };
         let rl = reader.lib;
         let start = Instant::now();
@@ -503,11 +609,13 @@ impl CodecDecoder {
             let st = unsafe { rl.acquire_next(reader.reader, &mut image) };
             if st != 0 || image.is_null() {
                 if start.elapsed() >= wait {
-                    return;
+                    return true;
                 }
                 std::thread::sleep(Duration::from_millis(2));
                 continue;
             }
+            // The reader works: its packets needn't be kept.
+            self.trial = None;
             // Its time: the one the decoder gave it (the buffer's
             // timestamp, in nanoseconds), else the next rendered.
             let mut ns = 0i64;
@@ -526,11 +634,13 @@ impl CodecDecoder {
                 self.out.push(Decoded { time, image: frame });
             }
         }
+        false
     }
 
     /// A reader's image as a frame: its hardware buffer while the renderer
-    /// imports those (with the part of it that shows as its crop), else its
-    /// planes copied. The image is deleted, or kept with the frame.
+    /// imports its format (`Yuv420`, or a 10-bit stream's `P010`), with the
+    /// part of it that shows as its crop, else its planes copied. The image
+    /// is deleted, or kept with the frame.
     unsafe fn image_frame(&self, reader: &Arc<Reader>, image: P) -> Option<Arc<ExternalImage>> {
         let rl = reader.lib;
         unsafe {
@@ -546,13 +656,12 @@ impl CodecDecoder {
             // An HDR or wide-gamut picture is copied into a YUV picture,
             // which is tone mapped as it's drawn (sampled as an external
             // texture, the driver converts it as SDR).
-            if self.color.plain()
-                && crate::platform::external::imported_natively(ExternalFormat::Yuv420)
-            {
+            if self.color.plain() {
                 let mut buffer: P = std::ptr::null_mut();
                 if rl.hardware_buffer(image, &mut buffer) == 0
                     && !buffer.is_null()
                     && let Ok(external) = ExternalImage::hardware_buffer(buffer)
+                    && crate::platform::external::imported_natively(external.format())
                 {
                     let (keep, held) = (reader.clone(), image as usize);
                     return Some(Arc::new(
@@ -573,7 +682,9 @@ impl CodecDecoder {
     }
 
     /// An image's planes, the `crop` of them, copied once (I420 where
-    /// they're planar, NV12 where Cb and Cr are interleaved).
+    /// they're planar, NV12 where Cb and Cr are interleaved; P010 where its
+    /// luma is two bytes a sample: a P010 reader's, or a flexible one's the
+    /// decoder rendered P010 into).
     unsafe fn copy(&self, rl: &ReaderLib, image: P, crop: CropRect) -> Option<Arc<ExternalImage>> {
         unsafe {
             let plane = |i: c_int| -> Option<(&[u8], usize, usize)> {
@@ -591,7 +702,8 @@ impl CodecDecoder {
                     ps.max(1) as usize,
                 ))
             };
-            let ((y, ys, _), (u, us, up), (v, vs, vp)) = (plane(0)?, plane(1)?, plane(2)?);
+            let ((y, ys, yp), (u, us, up), (v, vs, vp)) = (plane(0)?, plane(1)?, plane(2)?);
+            let deep = yp == 2;
             let (l, t) = (crop.x as usize, crop.y as usize);
             let u = Chroma {
                 data: u.get((t / 2) * us + (l / 2) * up..)?,
@@ -604,8 +716,49 @@ impl CodecDecoder {
                 pixel_stride: vp,
             };
             let size = PhysicalSize::new(crop.width & !1, crop.height & !1);
-            nv12::from_420(size, (y.get(t * ys + l..)?, ys), u, v, self.color)
+            let y = y.get(t * ys + l * yp..)?;
+            nv12::from_420(deep, size, (y, ys), u, v, self.color)
         }
+    }
+
+    /// Keep `data` (a packet's, at `pts`) while a P010 reader is on trial.
+    fn keep(&mut self, data: &[u8], pts: Duration) {
+        if let Some(kept) = &mut self.trial {
+            if kept.len() < TRIAL_PACKETS {
+                kept.push((data.to_vec(), pts));
+            } else {
+                self.trial = None;
+            }
+        }
+    }
+
+    /// If the P010 reader gave nothing: open the decoder again on the
+    /// outputs after it (its own buffers), and give it the packets kept.
+    unsafe fn recover(&mut self) -> Result<(), VideoError> {
+        if !self.reader_failed {
+            return Ok(());
+        }
+        self.reader_failed = false;
+        let kept = self.trial.take().unwrap_or_default();
+        eprintln!(
+            "stipple: MediaCodec rendered no picture into its P010 image reader; \
+             decoding into its own buffers"
+        );
+        unsafe {
+            self.lib.stop(self.codec);
+            self.lib.delete(self.codec);
+            self.codec = std::ptr::null_mut();
+            self.reader = None;
+            self.rendered.clear();
+            self.ended = false;
+            self.open_first(&outputs(self.deep, false, self.surface))?;
+            for (data, pts) in kept {
+                self.queue(&data, pts, 0)?;
+                self.drain(0)?;
+                self.collect(Duration::ZERO, true);
+            }
+        }
+        Ok(())
     }
 
     /// Queue `data` (or the end of the stream) into the decoder's next free
@@ -614,6 +767,10 @@ impl CodecDecoder {
         let lib = self.lib;
         let start = Instant::now();
         loop {
+            if self.reader_failed {
+                // The decoder is opened again, and given this again.
+                return Ok(());
+            }
             let idx = unsafe { lib.dequeue_input(self.codec, 10_000) };
             if idx >= 0 {
                 unsafe {
@@ -660,12 +817,14 @@ impl FrameDecoder for CodecDecoder {
             return Ok(());
         }
         self.need_sets = false;
+        let pts = packet.pts.unwrap_or_default();
+        self.keep(&data, pts);
         unsafe {
-            self.queue(&data, packet.pts.unwrap_or_default(), 0)?;
+            self.queue(&data, pts, 0)?;
             self.drain(0)?;
             self.collect(Duration::ZERO, true);
+            self.recover()
         }
-        Ok(())
     }
 
     fn receive(&mut self) -> Vec<Decoded> {
@@ -674,14 +833,28 @@ impl FrameDecoder for CodecDecoder {
     }
 
     fn flush(&mut self) -> Result<(), VideoError> {
-        unsafe {
-            self.queue(&[], Duration::ZERO, BUFFER_FLAG_END_OF_STREAM)?;
-            let start = Instant::now();
-            while !self.ended && start.elapsed() < Duration::from_secs(5) {
-                self.drain(10_000)?;
+        // Again, should a P010 reader have given nothing: into the
+        // decoder opened again, which has the stream's packets.
+        for _ in 0..2 {
+            unsafe {
+                self.queue(&[], Duration::ZERO, BUFFER_FLAG_END_OF_STREAM)?;
+                let start = Instant::now();
+                while !self.ended && !self.reader_failed && start.elapsed() < Duration::from_secs(5)
+                {
+                    self.drain(10_000)?;
+                }
+                // The last pictures, on their way to the reader.
+                if !self.reader_failed
+                    && self.collect(Duration::from_secs(1), true)
+                    && self.trial.is_some()
+                {
+                    self.reader_failed = true;
+                }
+                if !self.reader_failed {
+                    break;
+                }
+                self.recover()?;
             }
-            // The last pictures, on their way to the reader.
-            self.collect(Duration::from_secs(1), true);
         }
         Ok(())
     }
@@ -699,6 +872,10 @@ impl FrameDecoder for CodecDecoder {
         self.out.clear();
         self.ended = false;
         self.need_sets = true;
+        // A reader on trial is given the stream again from here.
+        if let Some(kept) = &mut self.trial {
+            kept.clear();
+        }
         Ok(())
     }
 
@@ -759,5 +936,34 @@ mod tests {
             visible(crop(10, 10, 10, 20), 160, 120),
             CropRect::xywh(0, 0, 160, 120)
         );
+    }
+
+    /// Where the decoder puts a stream's pictures: an 8-bit one's into a
+    /// `YUV_420_888` reader, else its own buffers, as before; a 10-bit
+    /// one's into its own buffers at P010 first (copied at 10 bits), or,
+    /// where they can be handed over as they are, into a P010 reader
+    /// before that; without a surface, never a reader.
+    #[test]
+    fn a_ten_bit_streams_decoder_is_asked_for_p010() {
+        use Output::*;
+        let yuv = Reader {
+            format: AIMAGE_FORMAT_YUV_420_888,
+            p010: false,
+        };
+        let p010 = Reader {
+            format: AIMAGE_FORMAT_YCBCR_P010,
+            p010: true,
+        };
+        let (deep, flat) = (Buffers { p010: true }, Buffers { p010: false });
+        for zero_copy in [false, true] {
+            assert_eq!(outputs(false, zero_copy, true), [yuv, flat]);
+            assert_eq!(outputs(false, zero_copy, false), [flat]);
+        }
+        assert_eq!(outputs(true, false, true), [deep, yuv, flat]);
+        assert_eq!(outputs(true, true, true), [p010, deep, yuv, flat]);
+        assert_eq!(outputs(true, true, false), [deep, flat]);
+        // The NDK's and MediaCodecInfo's codes.
+        assert_eq!(AIMAGE_FORMAT_YCBCR_P010, 0x36);
+        assert_eq!(nv12::COLOR_FORMAT_YUVP010, 54);
     }
 }

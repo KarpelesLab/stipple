@@ -1703,6 +1703,7 @@ pub(crate) mod ahb {
     /// `AImageReader` of `YCBCR_P010` images holds, a 10-bit decoder's.
     pub const FORMAT_YCBCR_P010: u32 = 0x36;
     const USAGE_CPU_READ_OFTEN: u64 = 3;
+    #[allow(dead_code)] // for the GPU executors built in
     const USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
 
     /// `AHardwareBuffer_Plane`.
@@ -1775,6 +1776,7 @@ pub(crate) mod ahb {
     /// reads (`AHardwareBuffer_isSupported`, Android 10; the format is
     /// Android 12's): what a 10-bit decoder renders into for the GPU
     /// renderer to import.
+    #[allow(dead_code)] // for the GPU executors built in
     pub(crate) fn p010_sampled() -> bool {
         static SAMPLED: OnceLock<bool> = OnceLock::new();
         *SAMPLED.get_or_init(|| {
