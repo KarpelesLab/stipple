@@ -335,7 +335,8 @@ video.set_audio_track(1).unwrap(); // the second, crossfaded in
 A streaming service's video isn't a file: HLS and DASH give each
 rendition (a bitrate, a codec) as an init segment and media segments
 fetched as playback goes, often with the sound as a rendition of its own
-(or, in older HLS, as MPEG-TS segments, which need no init segment).
+(or, in older HLS, as MPEG-TS segments and packed audio, which need no
+init segment).
 `Video::open_stream` plays that, the network staying the app's: the app
 fetches the segments (with its own HTTP client, from the playlist it read)
 and feeds them; the video demuxes and decodes them, keeps picture and
@@ -391,28 +392,38 @@ feed.on_need(move |track, from| {
   `duration` says the same). A `VideoFeed` is a cheap handle, usable from
   any thread; its calls don't wait for playback (natively a segment is
   demuxed on the thread that feeds it).
-- **MPEG-TS segments.** `ts_segment(at, bytes)` takes a segment of MPEG-TS
-  (an HLS playlist's without `EXT-X-MAP`: H.264 or HEVC, and AAC) where
-  `segment` takes fragmented MP4's, and needs no `init`: its codec
-  settings are its own, its parameter sets (SPS, PPS, HEVC's VPS) and its
-  ADTS headers. A segment without parameter sets (one that doesn't start a
-  GOP) has the last segment's; settings unlike the last segment's (another
-  variant's) switch rendition where it begins, as another init segment
-  would. The video's segments carry their sound unless it's separate; then
-  the sound's segments may be MPEG-TS too (the AAC in them alone). Sound
-  in another codec (MP3, AC-3) is left out.
+- **MPEG-TS segments and packed audio.** `ts_segment(at, bytes)` takes a
+  segment of an HLS playlist without `EXT-X-MAP` where `segment` takes
+  fragmented MP4's: MPEG-TS (H.264, HEVC or MPEG-2, and AAC, MP3, AC-3 or
+  E-AC-3), or the sound's packed audio (an `.aac`, `.mp3`, `.ac3` or
+  `.ec3` segment: the codec's frames after an ID3 tag whose `PRIV` frame
+  `com.apple.streaming.transportStreamTimestamp` says when the first one
+  plays, on the transport stream's 90 kHz clock). It needs no `init`: its
+  codec settings are its own, its parameter sets (SPS, PPS, HEVC's VPS) or
+  MPEG-2 sequence header and its sound's frame headers. A segment without
+  parameter sets (one that doesn't start a GOP) has the last segment's;
+  settings unlike the last segment's (another variant's) switch rendition
+  where it begins, as another init segment would. The video's segments
+  carry their sound unless it's separate; then the sound's segments may be
+  MPEG-TS (the sound in them alone) or packed audio. Sound in another
+  codec (MPEG audio Layer I or II, DTS, LPCM) is left out of the video's.
 - **Errors at once.** An init segment of a codec this build can't play
   (natively: the codecs and features of [What plays where](#what-plays-where);
   on the web, what `MediaSource.isTypeSupported` refuses) is
   `VideoError::Unsupported` and changes nothing: feed another rendition's.
   What isn't an init or a media segment, a segment before its track's
-  init, or one cut short, is `VideoError::Decode`. An MPEG-TS segment of a
-  codec that can't play is `Unsupported` the same way; one that isn't
-  MPEG-TS, has no picture (the video's) or no sound (the sound's), or has
-  no parameter sets with none fed before, is `Decode`.
+  init, or one cut short, is `VideoError::Decode`. An MPEG-TS segment or
+  packed audio of a codec that can't play is `Unsupported` the same way
+  (natively the sound's own segments of AC-3 or E-AC-3: nothing decodes
+  them; in the video's segments the picture plays without them,
+  `VideoSound::Silent` saying why); one that's neither, has no picture
+  (the video's) or no sound (the sound's), has no parameter sets with none
+  fed before, or is packed audio without its timestamp or fed as the
+  video's, is `Decode`.
 - **The timeline.** The first segment fed (of either track) places the
   segments' own times (their `tfdt`, an MPEG-TS segment's first decode
-  time on its 90 kHz clock): the times of the others follow from
+  time on its 90 kHz clock, packed audio's ID3 timestamp): the times of
+  the others follow from
   there, so picture and sound stay as they were muxed whatever the
   playlist's rounding (and a live stream's times in hours start where the
   app says). `TrackFeed::discontinuity(n)` (HLS's discontinuity sequence,
@@ -469,24 +480,62 @@ rendition switch is a demuxer of its own (`from_init` again, not
 fed, whatever another of the app's threads feeds meanwhile.
 
 **MPEG-TS** segments are remuxed into fragmented MP4 in Rust and fed as
-that (`src/video/stream/ts.rs`), natively and on the web alike: each is
-demuxed by `oxideav-mpegts` (its PES packets, its ADTS frames), its
-parameter sets written as an `avcC` or `hvcC` record (the SPS read for the
-picture's size, profile and bit depth) and its first ADTS header as an
-AudioSpecificConfig, into an init segment that is fed once while they stay
-the same. The picture's samples are its access units with each unit after
-its 4-byte length, less the access unit delimiters, filler and the
-parameter sets the record holds (a set the record doesn't hold stays where
-it came); a sample is a sync sample when it has an IDR (H.264) or IRAP
-(HEVC) picture, or an H.264 I picture the stream marks as a random access
-point. The sound's samples are the ADTS frames without their headers. The
-times stay the transport stream's: the picture on its 90 kHz clock (each
-sample lasting until the next decodes, the last as the one before), the
-sound at its sample rate (1024 samples a frame, from the first frame's
-time), each fragment's `tfdt` where its first sample decodes, without an
-edit list. Natively the decoders then get what a fragmented MP4 gives
-them: the record as their configuration, length-prefixed units, raw AAC
-with its AudioSpecificConfig.
+that (`src/video/stream/ts.rs`, the sound's part in `audio.rs`), natively
+and on the web alike: each is demuxed by `oxideav-mpegts` (its PES
+packets, its sound's frames), and its settings go into an init segment
+that is fed once while they stay the same:
+
+- H.264's and HEVC's parameter sets as an `avcC` or `hvcC` record (the SPS
+  read for the picture's size, profile and bit depth). The samples are
+  the access units with each unit after its 4-byte length, less the
+  access unit delimiters, filler and the parameter sets the record holds
+  (a set the record doesn't hold stays where it came); a sample is a sync
+  sample when it has an IDR (H.264) or IRAP (HEVC) picture, or an H.264 I
+  picture the stream marks as a random access point.
+- MPEG-1 and MPEG-2 in an `mp4v` entry: the sequence header with its
+  extensions as the `esds`'s decoder configuration, its object type from
+  the profile (0x61 for Main; 0x6A for MPEG-1), as ffmpeg's MP4 muxer
+  writes them. The samples are the pictures as they came, the I pictures
+  sync samples.
+- AAC: its first ADTS header as an AudioSpecificConfig; the samples are
+  the raw data blocks. A frame of several blocks is split where its CRC
+  part says they start (without a CRC nothing says, and it's left out). A
+  program config element that gives the channels (channel configuration
+  0, the element first in the frame) goes into the AudioSpecificConfig
+  and out of the sample, as ffmpeg's MP4 muxer does; the frames after it
+  without one (ffmpeg's ADTS writes it in the first frame only), and the
+  next segments', keep those settings.
+- MP3 (MPEG audio Layer III) in an `mp4a` entry of object type 0x6B
+  (MPEG-1), or 0x69 for MPEG-2's lower rates; each frame a sample, 1152
+  or 576 samples long.
+- AC-3 in an `ac-3` entry, its `dac3` from the first sync frame's header;
+  each sync frame a sample of 1536.
+- E-AC-3 in an `ec-3` entry, its `dec3` from the first access unit's
+  frames (the data rate, each independent substream with its dependent
+  ones and their channel locations, `bsmod` read past the mixing
+  metadata); a sample is an access unit of six blocks: the frames of
+  independent substream 0 until six blocks have come, the other
+  substreams' frames with them.
+
+The times stay the transport stream's: the picture on its 90 kHz clock
+(each sample lasting until the next decodes, the last as the one before),
+the sound at its sample rate (from the first frame's time, each frame as
+long as its codec says), each fragment's `tfdt` where its first sample
+decodes, without an edit list. Natively the decoders then get what a
+fragmented MP4 gives them: the record or sequence header as their
+configuration, length-prefixed units, raw AAC with its
+AudioSpecificConfig, MP3's frames. Nothing decodes AC-3 or E-AC-3
+natively (no oxideav decoder for them is among Stipple's dependencies),
+so there they play on the web only, where the browser has them.
+
+**Packed audio** goes the same way: what isn't MPEG-TS is read for ID3
+tags (v2.3 and v2.4) at its start, whose `PRIV` frame
+`com.apple.streaming.transportStreamTimestamp` gives the first frame's
+time (33 bits of the 90 kHz clock, on the timeline of the playlist's
+MPEG-TS segments), then its frames (ADTS, MPEG audio, AC-3 or E-AC-3, told
+by the first one's sync) are cut by `oxideav-mpegts`'s splitter, as a
+transport stream's are, and written as above. An ID3v1 tag at the end is
+left out.
 
 **On the web** the segments go to the browser through Media Source
 Extensions (`ManagedMediaSource` where that's all there is, as on iOS):
@@ -503,20 +552,30 @@ full buffer (`QuotaExceededError`) drops what's behind and tries again.
 What the buffers hold is told back after each append and as the `<video>`
 plays, and the asking above goes by it. The `<video>`'s `waiting` is
 `Buffering`. `end()` is `endOfStream()` once everything is appended. No
-`SourceBuffer` takes MPEG-TS, so its segments go in remuxed (above), the
-codecs named from the init segment made of them; that needs the `video`
-feature on the web too (it brings `oxideav-mpegts`), and without it
-`ts_segment` is `VideoError::Unsupported`.
+`SourceBuffer` takes MPEG-TS or packed audio, so their segments go in
+remuxed (above), the codecs named from the init segment made of them
+(MP3 as `mp4a.6B` or `mp4a.69`); that needs the `video` feature on the web
+too (it brings `oxideav-mpegts`), and without it `ts_segment` is
+`VideoError::Unsupported`. A video segment whose sound the browser
+refuses (AC-3 where it has no decoder for it) has its picture fed alone,
+and that sound is left out of the segments after it. MPEG-2 has no name
+a browser takes.
 
 Not yet:
 
-- **More of MPEG-TS.** Sound other than AAC in it (MP3, AC-3, E-AC-3) is
-  left out, and HLS's packed audio (ADTS or MP3 files timed by an ID3
-  tag) isn't taken; an ADTS frame of several raw data blocks, or whose
-  channels a program config element gives, is dropped. A PES packet is
-  taken for one access unit (as HLS's segmenters write them). Timed ID3
-  metadata is left out, and captions in the picture's SEI aren't shown. A
-  stream whose 33-bit clock wraps (after 26.5 hours) goes on where `at`
+- **More of MPEG-TS.** AC-3 and E-AC-3 decode on the web only (natively
+  there's no decoder for them yet: the published `oxideav-ac3` would
+  bring one). An ADTS frame of several raw data blocks without a CRC is
+  left out (nothing but its whole syntax says where its blocks start), as
+  is one whose channels a program config element gives that isn't its
+  first element (with no element before it to go by). MPEG
+  audio Layer I and II, DTS, LPCM and AAC in LATM aren't taken. A PES
+  packet is taken for one access unit (as HLS's segmenters write them).
+  Timed ID3 metadata is left out (in the transport stream, and an ID3 tag
+  amid packed audio's frames), and captions in the picture's SEI aren't
+  shown. E-AC-3's dependent substreams' channel locations come from their
+  channel maps as the specification says them, but no clip here has one.
+  A stream whose 33-bit clock wraps (after 26.5 hours) goes on where `at`
   says, as a discontinuity the app didn't mark.
 - **Demuxed packets fed directly**, with their codec parameters, for an
   app that demuxes itself: it would expose oxideav's types, which the API
@@ -534,7 +593,10 @@ them), played 30 times over as one 30 s stream (each pass a
 discontinuity), fetched by a thread of the app's after a network delay as
 the video asks, a quality switch and a slow network at a tick. Natively the
 MPEG-2 renditions and PCM sound; in the browser (on the site) H.264 and AV1
-renditions and AAC sound through Media Source Extensions.
+renditions and AAC sound through Media Source Extensions. With `--ts`
+(natively) the renditions are MPEG-TS segments, as a playlist without
+`EXT-X-MAP` has them: the MPEG-2 clips with their AAC in them, fed with
+`ts_segment` and no init segment.
 
 ## Subtitles
 
@@ -820,9 +882,9 @@ Not yet:
   isn't drawn from its `AHardwareBuffer`: its visible planes are copied on
   the CPU into an NV12 `YuvImage` (converted on the GPU, no longer on the
   CPU), as the external image has no crop rectangle yet.
-- **MPEG-2 in MP4.** `oxideav-mp4` labels an `mp4v` track with an MPEG-2
-  object type as MPEG-4 Part 2, so MPEG-2 plays from Matroska only. A pure
-  MPEG-1 stream (no MPEG-2 extensions) doesn't decode yet either.
+- **MPEG-1.** A pure MPEG-1 stream (no MPEG-2 extensions) doesn't decode
+  yet. (MPEG-2 in MP4 plays: `oxideav-mp4` 0.1 reads an `mp4v` track of an
+  MPEG-2 object type as MPEG-2; `bars-mpeg2.mp4` in the stream tests.)
 - **VA-API without the copy.** Exporting the decoded surface as a `dma-buf`
   (`vaExportSurfaceHandle`, NV12, which the GLES and Vulkan renderers
   already import) would skip the read-back, but `oxideav-vaapi` reuses a
@@ -1155,14 +1217,32 @@ remuxed into fragmented MP4 a fragment per GOP: segments from 0, 0.4 and
   one, and with `audio` AAC as the separate sound;
 - the sound's rendition as `audio_tracks()` describes it (its language
   from `mdhd`, rewritten to `deu`, its codec, channels and rate), another
-  index refused, and a new rendition's init segment taking its place.
+  index refused, and a new rendition's init segment taking its place;
+- MPEG-TS segments cut by ffmpeg's HLS muxer (the commands in the file)
+  and packed audio built from elementary streams (an ID3 tag put before
+  them), remuxed: the init segments against what ffmpeg's MP4 muxer
+  writes for the same streams (`avcC`, `hvcC`, MPEG-2's sequence header,
+  the AudioSpecificConfig with a program config element, `dac3`, `dec3`,
+  MP3's object type) and the samples against the MP4 files' (H.264, HEVC,
+  AAC, MP3, MPEG-2's fragmented clip); a segment without parameter sets
+  given the last one's; ADTS frames of two blocks with their CRC part,
+  E-AC-3 frames of two blocks with a dependent substream; ID3v2.3 and
+  v2.4 tags; what isn't to be taken refused; a backend that refuses AC-3
+  given the picture alone;
+- MPEG-2 in MPEG-TS played across a rendition switch, H.264 with its AAC
+  and with its MP3 heard on the offline mixer (the `h264` and `audio`
+  features), HEVC played; AC-3's picture played natively without it, its
+  sound saying why, and the sound's E-AC-3 segments refused; MPEG-2 in a
+  whole MP4 file (`bars-mpeg2.mp4`) played from 0 to its last frame.
 
 They're on trial (`#[ignore]`d, so the steps that run all of `video::`
 skip them): CI's `check` job runs them with `--ignored` (the `video`
 feature, then the codecs and AAC), then `videostream --selftest`, which
 plays its 30 s stream off screen and muted: the first frame in the window,
 across a discontinuity, the small rendition's frames, a seek to 12.3 s
-where nothing was fed, a network stall waited through. The `visual-site`
+where nothing was fed, a network stall waited through; then its MPEG-TS
+stream: the first frame, across a discontinuity, the small rendition's
+frames. The `visual-site`
 job opens `videostream` in headless Chrome and checks its `<video>`'s
 `MediaSource` is fed from the start, has the stream's duration, plays past
 1.5 s and on from a seek to 12.3 s (`.github/scripts/video-stream-web.py`).

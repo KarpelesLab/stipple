@@ -1520,14 +1520,16 @@ CPU elsewhere, and the CPU is always the fallback.
 - 🚧 Video streams the app feeds (#116, for #120's HLS client).
   *`Video::open_stream(StreamOptions, VideoOptions)` → the `Video` and a
   `VideoFeed`: each track's init and media segments (fragmented MP4,
-  CMAF), or its MPEG-TS segments without an init segment
-  (`TrackFeed::ts_segment`: H.264 or HEVC, and AAC, as older HLS has
-  them), the sound in the video's segments or as a rendition of its own
-  (`StreamOptions::separate_audio`), `on_need(track, from)` asking for
-  what's missing, `end`, `discontinuity`; `VideoStatus::Buffering`,
-  `Video::buffered` and `buffered_ranges`, a seek to where nothing is fed
-  asking for it; another init segment switching rendition (a decoder per
-  rendition, the sound's without a gap). Natively each rendition's
+  CMAF), or its MPEG-TS segments and packed audio without an init segment
+  (`TrackFeed::ts_segment`: H.264, HEVC or MPEG-2, and AAC, MP3, AC-3 or
+  E-AC-3, as older HLS has them; packed audio timed by its ID3 tag's
+  `PRIV` timestamp), the sound in the video's segments or as a rendition
+  of its own (`StreamOptions::separate_audio`), `on_need(track, from)`
+  asking for what's missing, `end`, `discontinuity`;
+  `VideoStatus::Buffering`, `Video::buffered` and `buffered_ranges`, a
+  seek to where nothing is fed asking for it; another init segment
+  switching rendition (a decoder per rendition, the sound's without a
+  gap). Natively each rendition's
   segments are read by oxideav-mp4 0.1's `FragmentDemuxer` as they're fed
   (behind `src/video/fragment.rs`: the init once, each segment pushed, a
   discontinuity passed on), the sound decoded into an `Audio::play_stream`
@@ -1536,15 +1538,22 @@ CPU elsewhere, and the CPU is always the fallback.
   `changeType`, `timestampOffset`). MPEG-TS segments are demuxed by
   oxideav-mpegts and remuxed into fragmented MP4 in Rust, natively and on
   the web (with the `video` feature there): an `avcC`/`hvcC` record from
-  their parameter sets and an AudioSpecificConfig from their ADTS headers
-  in an init segment fed once while they stay the same (another one a
-  rendition switch), the units length-prefixed, the ADTS headers taken
-  off. Unit tests on the committed clips cut into segments (and into
-  MPEG-TS segments by ffmpeg's HLS muxer: remuxed samples against the MP4
-  file's, H.264 with its AAC and HEVC played in software),
-  `examples/videostream`'s self-test and a headless-Chrome check, all on
-  trial on CI; nothing run yet. Left: MPEG-TS's other sound codecs and
-  HLS's packed audio, demuxed packets fed directly. See
+  their parameter sets (MPEG-2's sequence header in an `esds`) and the
+  sound's sample entry from its frames' headers (an AudioSpecificConfig,
+  with a program config element where one gives the channels; MP3's
+  object type; `dac3`; `dec3`) in an init segment fed once while they
+  stay the same (another one a rendition switch; a sound the browser
+  refuses left out of the picture's), the units length-prefixed, ADTS
+  frames split into their raw data blocks, E-AC-3's frames into access
+  units of six blocks; packed audio's frames cut by the same splitter.
+  Unit tests on the committed clips cut into segments (and into MPEG-TS
+  segments by ffmpeg's HLS muxer, and packed audio: init segments and
+  samples against ffmpeg's MP4, H.264 with its AAC or MP3, HEVC and
+  MPEG-2 played in software, MPEG-2 in MP4 played),
+  `examples/videostream`'s self-test (with an MPEG-TS pass) and a
+  headless-Chrome check, all on trial on CI; nothing run yet. Left: AC-3
+  and E-AC-3 decoded natively (the published oxideav-ac3), ADTS frames of
+  several blocks without a CRC, demuxed packets fed directly. See
   [docs/video.md](docs/video.md#streams-the-app-feeds).*
 - 🚧 Subtitles over a video (#120).
   *`Subtitles::parse` (the `subtitles` feature, which `video` turns on:
