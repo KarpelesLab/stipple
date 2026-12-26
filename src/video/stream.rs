@@ -8,9 +8,9 @@
 //! own times may start before zero, as an MP4 edit list puts AAC's
 //! priming).
 //!
-//! MPEG-TS segments ([`TrackFeed::ts_segment`]) are remuxed into
-//! fragmented MP4 (`stream/ts.rs`, with the `video` feature) and fed as
-//! that.
+//! MPEG-TS segments and HLS's packed audio ([`TrackFeed::ts_segment`])
+//! are remuxed into fragmented MP4 (`stream/ts.rs`, their sound
+//! `stream/audio.rs`, with the `video` feature) and fed as that.
 
 use super::VideoError;
 use std::collections::HashMap;
@@ -18,6 +18,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(feature = "video")]
+pub(crate) mod audio;
 #[cfg(feature = "video")]
 pub(crate) mod ts;
 
@@ -140,9 +142,9 @@ pub(crate) trait FeedBackend: Send + Sync {
 
 /// The app's end of a stream it plays ([`Video::open_stream`](super::Video::open_stream)):
 /// it hands over each track's init segment and media segments as it
-/// fetches them (or its MPEG-TS segments, which need no init segment:
-/// [`TrackFeed::ts_segment`]), and hears where more is needed. Clones share
-/// it; it can be used from any thread.
+/// fetches them (or its MPEG-TS segments and packed audio, which need no
+/// init segment: [`TrackFeed::ts_segment`]), and hears where more is
+/// needed. Clones share it; it can be used from any thread.
 ///
 /// ```no_run
 /// use std::time::Duration;
@@ -226,7 +228,7 @@ impl VideoFeed {
 }
 
 /// One track's end of a [`VideoFeed`]: its init segment, then its media
-/// segments (or its MPEG-TS segments alone).
+/// segments (or its MPEG-TS segments, or packed audio, alone).
 #[derive(Clone)]
 pub struct TrackFeed {
     feed: Arc<dyn FeedBackend>,
@@ -273,28 +275,35 @@ impl TrackFeed {
         self.feed.segment(self.track, at, bytes.into())
     }
 
-    /// A media segment of MPEG-TS (an HLS playlist's without
-    /// `EXT-X-MAP`: H.264 or HEVC, and AAC), starting at `at` on the
-    /// stream's timeline, placed as [`segment`](Self::segment) places
-    /// them. It needs no init segment: its codec settings are its own (its
-    /// parameter sets and ADTS headers; one without parameter sets, which
-    /// doesn't start a GOP, has the last segment's), and settings unlike
-    /// the last segment's switch rendition where it begins, as another
-    /// [`init`](Self::init) would. The video's segments carry their sound
-    /// (its AAC; other codecs are left out) unless
+    /// A media segment of an HLS playlist without `EXT-X-MAP`, starting at
+    /// `at` on the stream's timeline, placed as [`segment`](Self::segment)
+    /// places them: MPEG-TS (H.264, HEVC or MPEG-2, and AAC, MP3, AC-3 or
+    /// E-AC-3), or the sound's packed audio (an `.aac`, `.mp3`, `.ac3` or
+    /// `.ec3` segment: the codec's frames after an ID3 tag whose
+    /// `com.apple.streaming.transportStreamTimestamp` places them). It
+    /// needs no init segment: its codec settings are its own (its
+    /// parameter sets or sequence header, its sound's frame headers; one
+    /// without parameter sets, which doesn't start a GOP, has the last
+    /// segment's), and settings unlike the last segment's switch rendition
+    /// where it begins, as another [`init`](Self::init) would. The video's
+    /// segments carry their sound (where it's one of those codecs) unless
     /// [`StreamOptions::separate_audio`] is on; then the sound's segments
-    /// may be MPEG-TS too, and the video's sound is left out of them.
+    /// may be MPEG-TS or packed audio, and the video's sound is left out
+    /// of them.
     ///
     /// It's remuxed into fragmented MP4 in Rust, and played as that:
-    /// natively, and on the web, where Media Source Extensions don't take
-    /// MPEG-TS (there with the `video` feature, which brings the MPEG-TS
-    /// demuxer).
+    /// natively, and on the web, where Media Source Extensions take neither
+    /// (there with the `video` feature, which brings the MPEG-TS demuxer).
+    /// Natively AC-3 and E-AC-3 don't decode: in the video's segments the
+    /// picture plays without them ([`VideoSound::Silent`](super::VideoSound::Silent)
+    /// says why). A browser that refuses the video's sound has its
+    /// picture alone.
     ///
     /// [`VideoError::Unsupported`] for a codec this build or browser can't
     /// play, or on the web without the `video` feature;
-    /// [`VideoError::Decode`] for what isn't an MPEG-TS segment, has no
-    /// picture (the video's) or sound (the sound's), or has no parameter
-    /// sets with none fed before.
+    /// [`VideoError::Decode`] for what is neither, has no picture (the
+    /// video's) or sound (the sound's), has no parameter sets with none fed
+    /// before, or is packed audio without its timestamp.
     ///
     /// ```no_run
     /// use std::time::Duration;

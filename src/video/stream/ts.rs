@@ -1,26 +1,33 @@
-//! MPEG-TS media segments (HLS's before fragmented MP4) as fragmented MP4:
-//! a segment demuxed by oxideav-mpegts, its H.264 or HEVC (Annex B, its
-//! parameter sets among its own bytes) and its AAC (ADTS) written out as an
-//! init segment and a media segment, which then go where a stream's
-//! fragmented MP4 goes: the native player's reader, or the browser's Media
-//! Source Extensions, which don't take MPEG-TS.
+//! MPEG-TS media segments (HLS's before fragmented MP4) and HLS's packed
+//! audio as fragmented MP4: a segment demuxed by oxideav-mpegts (packed
+//! audio's frames cut by its splitter), its picture (H.264 or HEVC in
+//! Annex B, its parameter sets among its own bytes; MPEG-2, its sequence
+//! header there) and its sound (AAC, MP3, AC-3 or E-AC-3: `audio.rs`)
+//! written out as an init segment and a media segment, which then go where
+//! a stream's fragmented MP4 goes: the native player's reader, or the
+//! browser's Media Source Extensions, which take neither.
 //!
 //! The init segment holds the segment's codec settings: its parameter sets
-//! as an `avcC` or `hvcC` record, its ADTS header as an
-//! AudioSpecificConfig. A segment that has no parameter sets of its own
-//! (one that doesn't start a GOP) is written with the last segment's.
-//! While the settings stay the same, so does the init segment, which is fed
-//! once; settings that change (another variant's segments) feed another: a
-//! rendition switch where that segment begins.
+//! as an `avcC` or `hvcC` record, an MPEG-2 sequence header as its `esds`'s
+//! decoder configuration, the sound's as its sample entry has them. A
+//! segment that has no picture settings of its own (one that doesn't start
+//! a GOP) is written with the last segment's. While the settings stay the
+//! same, so does the init segment, which is fed once; settings that change
+//! (another variant's segments) feed another: a rendition switch where
+//! that segment begins. Where the backend refuses a picture's init segment
+//! that has sound (a browser that doesn't play AC-3), the picture goes on
+//! without it.
 //!
 //! Times stay the transport stream's: the picture's on its 90 kHz clock,
 //! the sound's at its sample rate, each fragment's `tfdt` where its first
-//! sample decodes, so the segments go on the timeline as fragmented MP4's
-//! do. The picture's samples are its access units with their units each
-//! after its length (4 bytes), less the access unit delimiters, filler and
-//! the parameter sets the record holds; the sound's are the ADTS frames
-//! without their headers.
+//! sample decodes (packed audio's first frame where its ID3 timestamp
+//! says, on the same clock), so the segments go on the timeline as
+//! fragmented MP4's do. The picture's samples are its access units: H.264's
+//! and HEVC's with their units each after its length (4 bytes), less the
+//! access unit delimiters, filler and the parameter sets the record holds;
+//! MPEG-2's as they are.
 
+use super::audio::{self, AudioConfig, Syntax};
 use super::{FeedBackend, StreamTrack};
 use crate::video::VideoError;
 use oxideav_core::{Demuxer, Error, MediaType, Packet};
@@ -34,12 +41,6 @@ const CLOCK: i64 = 90_000;
 
 /// A frame's time where nothing says (1/30 s).
 const FRAME: u32 = 3_000;
-
-/// ADTS's sampling frequencies, by index.
-const RATES: [u32; 13] = [
-    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
-    7_350,
-];
 
 /// What a stream's backend keeps of the MPEG-TS segments fed, per track.
 #[derive(Default)]
@@ -57,22 +58,24 @@ struct TsTrack {
     init: Option<Vec<u8>>,
     /// The last media segment's `mfhd` sequence number.
     sequence: u32,
+    /// Sound the backend refused with the picture: left out of it.
+    refused: Option<AudioConfig>,
 }
 
 impl TsFeed {
-    /// Feed `ts`, an MPEG-TS segment of `track` starting at `at`, to
-    /// `backend` as fragmented MP4: an init segment where its codec
-    /// settings are new, then a media segment. The picture's segments
-    /// carry their sound unless it comes `separate`ly.
+    /// Feed `bytes`, an MPEG-TS segment (or packed audio) of `track`
+    /// starting at `at`, to `backend` as fragmented MP4: an init segment
+    /// where its codec settings are new, then a media segment. The
+    /// picture's segments carry their sound unless it comes `separate`ly.
     pub(crate) fn feed(
         &self,
         backend: &dyn FeedBackend,
         track: StreamTrack,
         at: Duration,
-        ts: Arc<[u8]>,
+        bytes: Arc<[u8]>,
         separate: bool,
     ) -> Result<(), VideoError> {
-        let want = match track {
+        let mut want = match track {
             StreamTrack::Video => Want {
                 video: true,
                 audio: !separate,
@@ -83,16 +86,39 @@ impl TsFeed {
             },
         };
         let i = track.index();
-        let (video, audio, sequence) = {
+        let (video, audio, sequence, refused) = {
             let tracks = self.lock();
             let t = &tracks[i];
-            (t.video.clone(), t.audio, t.sequence.wrapping_add(1))
+            (
+                t.video.clone(),
+                t.audio.clone(),
+                t.sequence.wrapping_add(1),
+                t.refused.clone(),
+            )
         };
-        let r = remux(ts, want, video.as_ref(), audio.as_ref(), sequence)?;
-        let fresh = self.lock()[i].init.as_deref() != Some(&r.init[..]);
+        let last = Last {
+            video: video.as_ref(),
+            audio: audio.as_ref(),
+            refused: refused.as_ref(),
+        };
+        let mut r = remux_with(bytes.clone(), want, last, sequence)?;
+        let fresh = |r: &Remuxed| self.lock()[i].init.as_deref() != Some(&r.init[..]);
         // (Not with the lock held: the backend's init forgets the last.)
-        if fresh {
-            backend.init(track, r.init.clone().into())?;
+        if fresh(&r) {
+            match backend.init(track, r.init.clone().into()) {
+                Err(VideoError::Unsupported(_)) if want.video && r.audio.is_some() => {
+                    // The picture alone, which may play (a browser that
+                    // doesn't take this sound); else what it says.
+                    let sound = r.audio.take();
+                    want.audio = false;
+                    r = remux_with(bytes, want, last, sequence)?;
+                    if fresh(&r) {
+                        backend.init(track, r.init.clone().into())?;
+                    }
+                    self.lock()[i].refused = sound;
+                }
+                result => result?,
+            }
         }
         {
             let mut tracks = self.lock();
@@ -123,7 +149,16 @@ pub(crate) struct Want {
     pub(crate) audio: bool,
 }
 
-/// An MPEG-TS segment as fragmented MP4.
+/// What a segment is written with besides its own bytes: the last
+/// segment's settings, and sound the backend refused.
+#[derive(Clone, Copy, Default)]
+struct Last<'a> {
+    video: Option<&'a VideoConfig>,
+    audio: Option<&'a AudioConfig>,
+    refused: Option<&'a AudioConfig>,
+}
+
+/// An MPEG-TS segment (or packed audio) as fragmented MP4.
 pub(crate) struct Remuxed {
     /// `ftyp` and `moov`.
     pub(crate) init: Vec<u8>,
@@ -134,20 +169,36 @@ pub(crate) struct Remuxed {
     pub(crate) audio: Option<AudioConfig>,
 }
 
-/// Remux `ts`, the picture's settings `video` and the sound's `audio` where
-/// it has none of its own (those of the segment before).
+/// Remux `bytes` (an MPEG-TS segment, or packed audio), the picture's
+/// settings `video` and the sound's `audio` where it has none of its own
+/// (those of the segment before).
+#[cfg(test)]
 pub(crate) fn remux(
-    ts: Arc<[u8]>,
+    bytes: Arc<[u8]>,
     want: Want,
     video: Option<&VideoConfig>,
     audio: Option<&AudioConfig>,
     sequence: u32,
 ) -> Result<Remuxed, VideoError> {
-    if oxideav_mpegts::detect_packet_layout(&ts).is_none() {
-        return Err(VideoError::Decode("not an MPEG-TS segment".into()));
+    let last = Last {
+        video,
+        audio,
+        refused: None,
+    };
+    remux_with(bytes, want, last, sequence)
+}
+
+fn remux_with(
+    bytes: Arc<[u8]>,
+    want: Want,
+    last: Last<'_>,
+    sequence: u32,
+) -> Result<Remuxed, VideoError> {
+    if oxideav_mpegts::detect_packet_layout(&bytes).is_none() {
+        return remux_packed(&bytes, want, last.audio, sequence);
     }
     let ts_err = |e: Error| VideoError::Decode(format!("MPEG-TS: {e}"));
-    let mut demuxer = MpegTsDemuxer::new(Box::new(Cursor::new(ts))).map_err(ts_err)?;
+    let mut demuxer = MpegTsDemuxer::new(Box::new(Cursor::new(bytes))).map_err(ts_err)?;
     let streams = demuxer.streams().to_vec();
     let mut packets = Vec::new();
     loop {
@@ -166,16 +217,26 @@ pub(crate) fn remux(
             .iter()
             .find(|s| s.params.media_type == MediaType::Video)
             .ok_or_else(|| VideoError::Decode("no picture in this MPEG-TS segment".into()))?;
-        let hevc = match s.params.codec_id.as_str() {
-            "h264" => false,
-            "h265" => true,
+        let (config, samples) = match s.params.codec_id.as_str() {
+            "h264" => video_samples(
+                of(s.index),
+                false,
+                last.video.filter(|c| c.is(Picture::Avc)),
+            )?,
+            "h265" => video_samples(
+                of(s.index),
+                true,
+                last.video.filter(|c| c.is(Picture::Hevc)),
+            )?,
+            "mpeg1video" | "mpeg2video" => {
+                mpeg_samples(of(s.index), last.video.filter(|c| c.is(Picture::Mpeg)))?
+            }
             other => {
                 return Err(VideoError::Unsupported(format!(
-                    "{other} in an MPEG-TS segment (H.264 and HEVC play)"
+                    "{other} in an MPEG-TS segment (H.264, HEVC and MPEG-2 play)"
                 )));
             }
         };
-        let (config, samples) = video_samples(of(s.index), hevc, video.filter(|c| c.hevc == hevc))?;
         if samples.is_empty() {
             return Err(VideoError::Decode(
                 "no picture in this MPEG-TS segment".into(),
@@ -187,11 +248,12 @@ pub(crate) fn remux(
 
     let mut audio_config = None;
     if want.audio {
-        let aac = streams.iter().find(|s| {
-            s.params.media_type == MediaType::Audio && s.params.codec_id.as_str() == "aac"
-        });
-        match aac {
-            Some(s) => {
+        let sound = streams
+            .iter()
+            .filter(|s| s.params.media_type == MediaType::Audio)
+            .find_map(|s| Some((s, Syntax::of_codec(s.params.codec_id.as_str())?)));
+        match sound {
+            Some((s, syntax)) => {
                 let language = s
                     .params
                     .language
@@ -199,12 +261,17 @@ pub(crate) fn remux(
                     .and_then(|l| <[u8; 3]>::try_from(l.as_bytes()).ok())
                     .filter(|l| l.iter().all(u8::is_ascii_lowercase))
                     .unwrap_or(*b"und");
-                let (config, run) = audio_samples(of(s.index), language);
+                let frames = of(s.index).map(|p| (&p.data[..], p.pts.or(p.dts)));
+                let (config, run) = audio::samples(frames, syntax, language, last.audio);
                 // Without frames of its own, the last one's settings keep
                 // the init segment as it was.
-                audio_config = config.or_else(|| audio.copied().filter(|a| a.language == language));
-                if let Some(run) = run {
-                    tracks.push(run);
+                let config =
+                    config.or_else(|| last.audio.cloned().filter(|a| a.language() == language));
+                if want.video && config.is_some() && config.as_ref() == last.refused {
+                    // The picture goes on without it.
+                } else {
+                    audio_config = config;
+                    tracks.extend(run.filter(|_| audio_config.is_some()));
                 }
             }
             None if !want.video => {
@@ -213,7 +280,7 @@ pub(crate) fn remux(
                     .find(|s| s.params.media_type == MediaType::Audio);
                 return Err(match other {
                     Some(s) => VideoError::Unsupported(format!(
-                        "{} sound in an MPEG-TS segment (AAC plays)",
+                        "{} sound in an MPEG-TS segment (AAC, MP3, AC-3 and E-AC-3 play)",
                         s.params.codec_id.as_str()
                     )),
                     None => VideoError::Decode("no sound in this MPEG-TS segment".into()),
@@ -227,15 +294,71 @@ pub(crate) fn remux(
             ));
         }
     }
+    write(video_config, audio_config, tracks, sequence)
+}
 
-    let init = init_segment(video_config.as_ref(), audio_config.as_ref());
+/// Remux HLS's packed audio: the sound's segments alone.
+fn remux_packed(
+    bytes: &[u8],
+    want: Want,
+    last: Option<&AudioConfig>,
+    sequence: u32,
+) -> Result<Remuxed, VideoError> {
+    let neither = || VideoError::Decode("not an MPEG-TS segment, nor packed audio".into());
+    let (time, es) = audio::packed(bytes);
+    // Its first frame at the start, or (after an ID3 tag) a little after.
+    let near = if bytes.starts_with(b"ID3") { 4096 } else { 1 };
+    let start = (0..es.len().min(near))
+        .find(|&i| Syntax::sniff(&es[i..]).is_some())
+        .ok_or_else(neither)?;
+    let es = &es[start..];
+    let syntax = Syntax::sniff(es).ok_or_else(neither)?;
+    if want.video {
+        return Err(VideoError::Decode(
+            "packed audio has no picture: it's the sound's segments \
+             (StreamOptions::separate_audio)"
+                .into(),
+        ));
+    }
+    let time = time.ok_or_else(|| {
+        VideoError::Decode(
+            "packed audio without the ID3 timestamp that places it \
+             (com.apple.streaming.transportStreamTimestamp)"
+                .into(),
+        )
+    })?;
+    if audio::other_layer(es) {
+        return Err(VideoError::Unsupported(
+            "MPEG audio Layer I or II in packed audio (AAC, MP3, AC-3 and E-AC-3 play)".into(),
+        ));
+    }
+    let frames = audio::split(es, syntax, time);
+    let frames = frames.iter().map(|f| (&f.data[..], f.pts));
+    let (config, run) = audio::samples(frames, syntax, *b"und", last);
+    let (Some(config), Some(run)) = (config, run) else {
+        return Err(VideoError::Decode(
+            "no sound in this packed audio segment".into(),
+        ));
+    };
+    write(None, Some(config), vec![run], sequence)
+}
+
+/// An init segment for `video` and `audio`, and a media segment of
+/// `tracks` (their runs).
+fn write(
+    video: Option<VideoConfig>,
+    audio: Option<AudioConfig>,
+    mut tracks: Vec<Run>,
+    sequence: u32,
+) -> Result<Remuxed, VideoError> {
+    let init = init_segment(video.as_ref(), audio.as_ref());
     // The tracks' ids: the picture's first.
     for run in &mut tracks {
         run.track = match run.kind {
             Kind::Video => 1,
-            Kind::Audio => 1 + u32::from(video_config.is_some()),
+            Kind::Audio => 1 + u32::from(video.is_some()),
         };
-        if let (Kind::Audio, Some(a)) = (run.kind, audio_config.as_ref()) {
+        if let (Kind::Audio, Some(a)) = (run.kind, audio.as_ref()) {
             run.base = rescale(run.base, i64::from(a.rate()));
         }
     }
@@ -243,8 +366,8 @@ pub(crate) fn remux(
     Ok(Remuxed {
         init,
         segment,
-        video: video_config,
-        audio: audio_config,
+        video,
+        audio,
     })
 }
 
@@ -256,19 +379,19 @@ fn rescale(t: i64, rate: i64) -> i64 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Video,
     Audio,
 }
 
 /// A track's samples in a media segment.
-struct Run {
-    kind: Kind,
-    track: u32,
+pub(super) struct Run {
+    pub(super) kind: Kind,
+    pub(super) track: u32,
     /// Its first sample's decode time, in its timescale (the sound's: on
     /// the 90 kHz clock until its rate is known).
-    base: i64,
-    samples: Vec<Sample>,
+    pub(super) base: i64,
+    pub(super) samples: Vec<Sample>,
 }
 
 impl Run {
@@ -286,28 +409,48 @@ impl Run {
     }
 }
 
-struct Sample {
-    data: Vec<u8>,
-    dts: i64,
-    duration: u32,
+pub(super) struct Sample {
+    pub(super) data: Vec<u8>,
+    pub(super) dts: i64,
+    pub(super) duration: u32,
     /// Presentation less decode time.
-    offset: i32,
-    sync: bool,
+    pub(super) offset: i32,
+    pub(super) sync: bool,
 }
 
 // --- The picture ------------------------------------------------------------
 
-/// A picture's codec settings: its parameter sets and what they say.
+/// A picture's codec, as this writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Picture {
+    Avc,
+    Hevc,
+    /// MPEG-1 or MPEG-2 video.
+    Mpeg,
+}
+
+/// A picture's codec settings: its parameter sets (or sequence header) and
+/// what they say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VideoConfig {
-    hevc: bool,
+    picture: Picture,
+    /// MPEG's object type indication: 0x60 to 0x65 MPEG-2's profiles, 0x6A
+    /// MPEG-1.
+    oti: u8,
     /// The parameter sets the record holds (HEVC's VPS first, then the
     /// SPS, then the PPS).
     sets: Vec<Vec<u8>>,
-    /// The `avcC` or `hvcC` record (its body).
+    /// The `avcC` or `hvcC` record (its body), or MPEG's sequence header
+    /// with its extensions.
     record: Vec<u8>,
     width: u16,
     height: u16,
+}
+
+impl VideoConfig {
+    fn is(&self, picture: Picture) -> bool {
+        self.picture == picture
+    }
 }
 
 /// What a NAL unit is, as this cares.
@@ -477,7 +620,13 @@ fn video_samples<'a>(
         });
         next_dts = Some(dts);
     }
-    // Each lasts until the next decodes; the last as the one before it.
+    time(&mut samples);
+    Ok((config, samples))
+}
+
+/// Each sample lasts until the next decodes; the last as the one before
+/// it.
+fn time(samples: &mut [Sample]) {
     let mut last_duration = FRAME;
     for i in 0..samples.len() {
         if let Some(next) = samples.get(i + 1).map(|s| s.dts) {
@@ -488,7 +637,6 @@ fn video_samples<'a>(
         }
         samples[i].duration = last_duration;
     }
-    Ok((config, samples))
 }
 
 /// Whether an H.264 slice is of an I (or SI) picture.
@@ -522,7 +670,8 @@ fn video_config(hevc: bool, sets: &[Vec<u8>]) -> Option<VideoConfig> {
     };
     let sets = vps.into_iter().chain(sps).chain(pps).collect();
     Some(VideoConfig {
-        hevc,
+        picture: if hevc { Picture::Hevc } else { Picture::Avc },
+        oti: 0,
         sets,
         record,
         width: u16::try_from(width).unwrap_or(0),
@@ -547,17 +696,17 @@ fn rbsp(b: &[u8]) -> Vec<u8> {
 }
 
 /// Reads bits, the first the highest.
-struct Bits<'a> {
+pub(super) struct Bits<'a> {
     b: &'a [u8],
     at: usize,
 }
 
 impl<'a> Bits<'a> {
-    fn new(b: &'a [u8]) -> Self {
+    pub(super) fn new(b: &'a [u8]) -> Self {
         Self { b, at: 0 }
     }
 
-    fn u(&mut self, n: u32) -> Option<u64> {
+    pub(super) fn u(&mut self, n: u32) -> Option<u64> {
         let mut v = 0u64;
         for _ in 0..n {
             let byte = *self.b.get(self.at / 8)?;
@@ -567,9 +716,19 @@ impl<'a> Bits<'a> {
         Some(v)
     }
 
-    fn skip(&mut self, n: usize) -> Option<()> {
+    pub(super) fn skip(&mut self, n: usize) -> Option<()> {
         self.at += n;
         (self.at <= self.b.len() * 8).then_some(())
+    }
+
+    /// To the next byte (from the start).
+    pub(super) fn align(&mut self) {
+        self.at = self.at.div_ceil(8) * 8;
+    }
+
+    /// How many bits were read.
+    pub(super) fn position(&self) -> usize {
+        self.at
     }
 
     /// An unsigned Exp-Golomb code.
@@ -828,114 +987,120 @@ fn hvcc(s: &HevcSps, arrays: [(u8, &Vec<Vec<u8>>); 3]) -> Vec<u8> {
     c
 }
 
-// --- The sound --------------------------------------------------------------
+/// MPEG-1 and MPEG-2 video's start codes this reads: a picture's, the
+/// sequence header's, an extension's, user data's.
+const PICTURE: u8 = 0x00;
+const SEQUENCE: u8 = 0xb3;
+const EXTENSION: u8 = 0xb5;
+const USER_DATA: u8 = 0xb2;
 
-/// The sound's codec settings: an ADTS header's, and its track's language.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AudioConfig {
-    /// The audio object type (2: AAC-LC).
-    object: u8,
-    /// The index of its rate in [`RATES`].
-    frequency: u8,
-    channels: u8,
-    /// ISO 639-2 (`und` where the stream doesn't say).
-    language: [u8; 3],
+/// Where each start code (`00 00 01`) of `es` is, and its value.
+fn start_codes(es: &[u8]) -> impl Iterator<Item = (usize, u8)> + '_ {
+    es.windows(4)
+        .enumerate()
+        .filter(|(_, w)| w[..3] == [0, 0, 1])
+        .map(|(i, w)| (i, w[3]))
 }
 
-impl AudioConfig {
-    fn rate(self) -> u32 {
-        RATES[usize::from(self.frequency)]
-    }
-
-    /// The channels its configuration (1 to 7) says: 7 is 7.1.
-    fn channel_count(self) -> u16 {
-        match self.channels {
-            7 => 8,
-            c => u16::from(c),
-        }
-    }
-
-    /// Its AudioSpecificConfig (ISO/IEC 14496-3, 1.6.2.1): the object
-    /// type, the rate's index and the channels.
-    fn asc(self) -> [u8; 2] {
-        ((u16::from(self.object) << 11)
-            | (u16::from(self.frequency) << 7)
-            | (u16::from(self.channels) << 3))
-            .to_be_bytes()
-    }
-}
-
-/// An ADTS frame's settings and its raw data block, if it's one this
-/// writes: one block (with or without its CRC), its channels said.
-pub(crate) fn adts(frame: &[u8], language: [u8; 3]) -> Option<(AudioConfig, &[u8])> {
-    // The syncword, any ID, layer 0.
-    if frame.len() < 7 || frame[0] != 0xff || frame[1] & 0xf6 != 0xf0 {
-        return None;
-    }
-    let header = if frame[1] & 1 == 1 { 7 } else { 9 };
-    let frequency = (frame[2] >> 2) & 0x0f;
-    let channels = ((frame[2] & 1) << 2) | (frame[3] >> 6);
-    let len = (usize::from(frame[3] & 3) << 11)
-        | (usize::from(frame[4]) << 3)
-        | usize::from(frame[5] >> 5);
-    let blocks = frame[6] & 3;
-    if usize::from(frequency) >= RATES.len() || channels == 0 || blocks != 0 || len < header {
-        return None;
-    }
-    let config = AudioConfig {
-        object: (frame[2] >> 6) + 1,
-        frequency,
-        channels,
-        language,
-    };
-    Some((config, frame.get(header..len)?))
-}
-
-/// The sound's samples, from its ADTS frames (in order): those with the
-/// first frame's settings, timed from its own.
-fn audio_samples<'a>(
+/// MPEG video's samples, from its pictures (each PES packet's payload, in
+/// decode order), and the settings they're written with: those of the
+/// first sequence header they have, else `last`'s.
+fn mpeg_samples<'a>(
     packets: impl Iterator<Item = &'a Packet>,
-    language: [u8; 3],
-) -> (Option<AudioConfig>, Option<Run>) {
-    let mut config: Option<AudioConfig> = None;
-    let mut base = 0;
-    let mut samples = Vec::new();
+    last: Option<&VideoConfig>,
+) -> Result<(VideoConfig, Vec<Sample>), VideoError> {
+    let packets: Vec<&Packet> = packets.collect();
+    let config = match (packets.iter().find_map(|p| mpeg_config(&p.data)), last) {
+        (Some(c), _) => c,
+        (None, Some(l)) => l.clone(),
+        (None, None) => {
+            return Err(VideoError::Decode(
+                "no sequence header in this MPEG-TS segment or the ones before it".into(),
+            ));
+        }
+    };
+    let mut samples: Vec<Sample> = Vec::with_capacity(packets.len());
+    let mut next_dts = None;
     for p in packets {
-        let Some((c, raw)) = adts(&p.data, language) else {
+        let Some(dts) = p.dts.or(p.pts).or(next_dts) else {
             continue;
         };
-        match config {
-            None => {
-                // Timed from the first frame that says when.
-                let Some(pts) = p.pts.or(p.dts) else {
-                    continue;
-                };
-                config = Some(c);
-                base = pts;
-            }
-            Some(first) if first != c => continue,
-            Some(_) => {}
+        if p.data.is_empty() {
+            continue;
         }
+        // An I picture: picture_coding_type 1, after the 10 bits of
+        // temporal_reference.
+        let sync = start_codes(&p.data)
+            .find(|&(_, code)| code == PICTURE)
+            .and_then(|(at, _)| p.data.get(at + 5))
+            .is_some_and(|b| (b >> 3) & 7 == 1);
         samples.push(Sample {
-            data: raw.to_vec(),
-            dts: 0,
-            duration: 1024,
-            offset: 0,
-            sync: true,
+            data: p.data.clone(),
+            dts,
+            duration: 0,
+            offset: p
+                .pts
+                .unwrap_or(dts)
+                .saturating_sub(dts)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+            sync,
         });
+        next_dts = Some(dts);
     }
-    let run = (!samples.is_empty()).then_some(Run {
-        kind: Kind::Audio,
-        track: 0,
-        base,
-        samples,
-    });
-    (config, run)
+    time(&mut samples);
+    Ok((config, samples))
+}
+
+/// The settings of the sequence header in `es`, if it has one (ISO/IEC
+/// 13818-2, 6.2.2.1 and 6.2.2.3): the header and its extensions (and user
+/// data) up to what follows them, as MP4's decoder configuration; its
+/// picture's size; MPEG-2's profile (MPEG-1 without a sequence extension).
+fn mpeg_config(es: &[u8]) -> Option<VideoConfig> {
+    let mut codes = start_codes(es).skip_while(|&(_, code)| code != SEQUENCE);
+    let (start, _) = codes.next()?;
+    let end = codes
+        .find(|&(_, code)| !matches!(code, EXTENSION | USER_DATA))
+        .map_or(es.len(), |(at, _)| at);
+    let record = es[start..end].to_vec();
+    let h = record.get(4..7)?;
+    let mut width = (u16::from(h[0]) << 4) | u16::from(h[1] >> 4);
+    let mut height = (u16::from(h[1] & 0x0f) << 8) | u16::from(h[2]);
+    // The sequence extension (its identifier 1).
+    let extension = start_codes(&record)
+        .filter(|&(_, code)| code == EXTENSION)
+        .find_map(|(at, _)| record.get(at + 4..at + 7).filter(|e| e[0] >> 4 == 1));
+    let oti = match extension {
+        Some(e) => {
+            // profile_and_level_indication, then progressive_sequence,
+            // chroma_format and the sizes' top bits.
+            let profile_level = ((e[0] & 0x0f) << 4) | (e[1] >> 4);
+            width |= u16::from(((e[1] & 1) << 1) | (e[2] >> 7)) << 12;
+            height |= u16::from((e[2] >> 5) & 3) << 12;
+            match (profile_level >> 7, (profile_level >> 4) & 7) {
+                (0, 5) => 0x60, // Simple
+                (0, 3) => 0x62, // SNR
+                (0, 2) => 0x63, // Spatial
+                (0, 1) => 0x64, // High
+                // 4:2:2 (its escaped codes)
+                (1, _) if matches!(profile_level, 0x82 | 0x85) => 0x65,
+                _ => 0x61, // Main
+            }
+        }
+        None => 0x6a,
+    };
+    Some(VideoConfig {
+        picture: Picture::Mpeg,
+        oti,
+        sets: Vec::new(),
+        record,
+        width,
+        height,
+    })
 }
 
 // --- Writing fragmented MP4 ---------------------------------------------------
 
-fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(super) fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut b = Vec::with_capacity(body.len() + 8);
     b.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
     b.extend_from_slice(kind);
@@ -944,7 +1109,7 @@ fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
 }
 
 /// A full box: its version and flags, then `body`.
-fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+pub(super) fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     let head = ((u32::from(version) << 24) | flags).to_be_bytes();
     bx(kind, &[&head[..], body].concat())
 }
@@ -969,8 +1134,17 @@ fn init_segment(video: Option<&VideoConfig>, audio: Option<&AudioConfig>) -> Vec
     let mut id = 0u32;
     if let Some(v) = video {
         id += 1;
+        let (kind, config) = match v.picture {
+            Picture::Avc => (b"avc1", bx(b"avcC", &v.record)),
+            Picture::Hevc => (b"hvc1", bx(b"hvcC", &v.record)),
+            // A visual stream (4), not upstream.
+            Picture::Mpeg => (
+                b"mp4v",
+                full(b"esds", 0, 0, &es_descriptor(v.oti, 0x11, Some(&v.record))),
+            ),
+        };
         let entry = bx(
-            if v.hevc { b"hvc1" } else { b"avc1" },
+            kind,
             &[
                 &[0u8; 6][..],
                 &1u16.to_be_bytes(), // data_reference_index
@@ -984,7 +1158,7 @@ fn init_segment(video: Option<&VideoConfig>, audio: Option<&AudioConfig>) -> Vec
                 &[0; 32],            // compressorname
                 &0x0018u16.to_be_bytes(),
                 &(-1i16).to_be_bytes(),
-                &bx(if v.hevc { b"hvcC" } else { b"avcC" }, &v.record),
+                &config,
             ]
             .concat(),
         );
@@ -994,27 +1168,7 @@ fn init_segment(video: Option<&VideoConfig>, audio: Option<&AudioConfig>) -> Vec
     }
     if let Some(a) = audio {
         id += 1;
-        let es = es_descriptor(&a.asc());
-        let entry = bx(
-            b"mp4a",
-            &[
-                &[0u8; 6][..],
-                &1u16.to_be_bytes(), // data_reference_index
-                &[0; 8],
-                &a.channel_count().to_be_bytes(),
-                &16u16.to_be_bytes(), // samplesize
-                &[0; 4],
-                &(if a.rate() <= 0xffff {
-                    a.rate() << 16
-                } else {
-                    0
-                })
-                .to_be_bytes(),
-                &full(b"esds", 0, 0, &es),
-            ]
-            .concat(),
-        );
-        traks.push(trak(id, a.rate(), a.language, entry, None));
+        traks.push(trak(id, a.rate(), a.language(), a.sample_entry(), None));
         trexs.push(trex(id));
     }
     let mvhd = full(
@@ -1135,17 +1289,33 @@ fn trex(id: u32) -> Vec<u8> {
     )
 }
 
-/// An `esds` body's ES_Descriptor for AAC whose AudioSpecificConfig is
-/// `asc` (ISO/IEC 14496-1, 7.2.6.5).
-fn es_descriptor(asc: &[u8]) -> Vec<u8> {
-    let descriptor = |tag: u8, body: &[u8]| [&[tag, body.len() as u8][..], body].concat();
+/// An MPEG-4 descriptor (ISO/IEC 14496-1, 8.3.3): its tag, its length in
+/// 7-bit groups (each but the last flagged), its body.
+fn descriptor(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut groups = vec![(body.len() & 0x7f) as u8];
+    let mut rest = body.len() >> 7;
+    while rest > 0 {
+        groups.push(0x80 | (rest & 0x7f) as u8);
+        rest >>= 7;
+    }
+    let mut out = vec![tag];
+    out.extend(groups.iter().rev());
+    out.extend_from_slice(body);
+    out
+}
+
+/// An `esds` body's ES_Descriptor (ISO/IEC 14496-1, 7.2.6.5) for a stream
+/// of object type `oti` and `kind` (its streamType and upStream bits, then
+/// a reserved 1), with its decoder's configuration `dsi`, if it has one
+/// (AAC's AudioSpecificConfig, MPEG-2's sequence header).
+pub(super) fn es_descriptor(oti: u8, kind: u8, dsi: Option<&[u8]>) -> Vec<u8> {
     let config = descriptor(
         0x04,
         &[
-            &[0x40, 0x15][..], // MPEG-4 audio, an audio stream
-            &[0; 3],           // bufferSizeDB
-            &[0; 8],           // max and average bit rates
-            &descriptor(0x05, asc),
+            &[oti, kind][..],
+            &[0; 3], // bufferSizeDB
+            &[0; 8], // max and average bit rates
+            &dsi.map(|d| descriptor(0x05, d)).unwrap_or_default(),
         ]
         .concat(),
     );
