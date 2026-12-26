@@ -99,6 +99,8 @@ mod fed_sound;
 mod fragment;
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod handover;
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+mod light;
 #[cfg(all(feature = "video", target_os = "android"))]
 #[allow(unsafe_code)]
 mod mediacodec;

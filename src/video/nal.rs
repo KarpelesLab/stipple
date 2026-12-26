@@ -48,10 +48,40 @@ pub(super) fn parse_hvcc(r: &[u8]) -> Option<(Vec<Vec<u8>>, i32)> {
     Some((sets, len_size))
 }
 
+/// Every NAL unit of an `hvcC` record's arrays, in order: the parameter
+/// sets, and the SEI messages a stream's headers carry (an HDR10 stream's
+/// light levels). As many as can be read.
+pub(super) fn hvcc_units(r: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let Some(&arrays) = r.get(22).filter(|_| r.first() == Some(&1)) else {
+        return out;
+    };
+    let mut at = 23;
+    let be16 = |at: usize| {
+        Some(usize::from(u16::from_be_bytes([
+            *r.get(at)?,
+            *r.get(at + 1)?,
+        ])))
+    };
+    for _ in 0..arrays {
+        let Some(n) = be16(at + 1) else {
+            return out;
+        };
+        at += 3;
+        for _ in 0..n {
+            let Some(unit) = be16(at).and_then(|l| r.get(at + 2..at + 2 + l)) else {
+                return out;
+            };
+            out.push(unit);
+            at += 2 + unit.len();
+        }
+    }
+    out
+}
+
 /// The NAL units of a packet whose units are each preceded by their
 /// length in `len_size` bytes (big-endian); a truncated last one is
 /// dropped.
-#[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
 pub(super) fn split_units(data: &[u8], len_size: usize) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut at = 0;

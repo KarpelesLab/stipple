@@ -92,6 +92,18 @@ pub(crate) struct Track {
     /// An audio sample entry's channels and rate.
     pub(crate) channels: Option<u16>,
     pub(crate) sample_rate: Option<u32>,
+    /// What a video sample entry's boxes say of its light
+    /// ([`light_boxes`]).
+    pub(crate) light: LightBoxes,
+}
+
+/// What a video sample entry says of its light: its content light level
+/// (MaxCLL and MaxFALL, in cd/m²) and its mastering display's peak and
+/// black (in 0.0001 cd/m²), where it has the boxes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LightBoxes {
+    pub(crate) content: Option<(u16, u16)>,
+    pub(crate) mastering: Option<(u32, u32)>,
 }
 
 /// The tracks of an init segment (`ftyp` and `moov`); `None` without a
@@ -175,6 +187,12 @@ fn track(trak: &[u8]) -> Option<Track> {
         .and_then(|e| be32(e.body, 24))
         .map(|r| r >> 16)
         .filter(|&r| r > 0);
+    // A visual sample entry's child boxes, after its 78 bytes of fields.
+    let light = entry
+        .filter(|_| kind == Kind::Video)
+        .and_then(|e| e.body.get(78..))
+        .map(light_boxes)
+        .unwrap_or_default();
     Some(Track {
         id,
         kind,
@@ -185,7 +203,29 @@ fn track(trak: &[u8]) -> Option<Track> {
         enabled,
         channels,
         sample_rate,
+        light,
     })
+}
+
+/// What a visual sample entry's child boxes say of its light: the content
+/// light level (`clli`: MaxCLL and MaxFALL; VP9's full box `CoLL`), and the
+/// mastering display's peak and black in 0.0001 cd/m² (`mdcv`, as HEVC's
+/// SEI has them after the primaries and white point; VP9's full box
+/// `SmDm`, in 24.8 and 18.14 fixed point cd/m²).
+pub(crate) fn light_boxes(children: &[u8]) -> LightBoxes {
+    let pair16 = |b: &[u8]| Some((be16(b, 0)?, be16(b, 2)?));
+    let content = child(children, b"clli")
+        .and_then(|c| pair16(c.body))
+        .or_else(|| child(children, b"CoLL").and_then(|c| pair16(c.body.get(4..)?)));
+    let mastering = child(children, b"mdcv")
+        .and_then(|m| Some((be32(m.body, 16)?, be32(m.body, 20)?)))
+        .or_else(|| {
+            let b = child(children, b"SmDm")?.body.get(4..)?;
+            let (max, min) = (u64::from(be32(b, 16)?), u64::from(be32(b, 20)?));
+            let max = (max * 10000 / 256).min(u64::from(u32::MAX)) as u32;
+            Some((max, (min * 10000 / 16384) as u32))
+        });
+    LightBoxes { content, mastering }
 }
 
 /// The codec an RFC 6381 audio codec string names, as Stipple names it

@@ -35,6 +35,7 @@ use oxideav_core::{
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 /// The codecs decoded here in this build.
@@ -84,6 +85,11 @@ pub(super) struct SoftDecoder {
     generation: u64,
     /// The container's color signal, for what the bitstream leaves open.
     signal: ColorSignal,
+    /// The peak luminance the stream says, in cd/m² (0: not said yet),
+    /// shared with whoever reads it from the stream ([`sharing_peak`]).
+    ///
+    /// [`sharing_peak`]: Self::sharing_peak
+    peak: Arc<AtomicU16>,
     out: Vec<Decoded>,
 }
 
@@ -101,8 +107,18 @@ impl SoftDecoder {
             shape: None,
             generation: 0,
             signal: params.color_signal,
+            peak: Arc::default(),
             out: Vec::new(),
         })
+    }
+
+    /// Take the stream's peak luminance from `peak` (cd/m², 0 while not
+    /// said), which whoever reads the stream's light levels sets: the
+    /// frames converted here are tone mapped from it, the YUV pictures
+    /// handed over say it.
+    pub(super) fn sharing_peak(mut self, peak: Arc<AtomicU16>) -> Self {
+        self.peak = peak;
+        self
     }
 
     fn next_time(&mut self, stamp: Option<i64>) -> Duration {
@@ -131,8 +147,8 @@ impl SoftDecoder {
                         self.shape = Some(Shape::of(p.as_ref(), self.signal));
                     }
                     let shape = self.shape.unwrap_or_else(|| Shape::of(None, self.signal));
-                    // (No stream says its peak luminance here yet.)
-                    if let Some(image) = to_image(v, &shape, 0) {
+                    let peak = self.peak.load(Ordering::Relaxed);
+                    if let Some(image) = to_image(v, &shape, peak) {
                         self.out.push(Decoded { time, image });
                     }
                 }

@@ -11,6 +11,7 @@
 //! say what is fed (`Video::buffered`) and what is missing (`on_need`).
 
 use super::fragment::{self, SegmentReader};
+use super::light::Light;
 use super::player::{Coded, Decoded, FrameDecoder, Frames, Next, can_decode, make_decoder};
 use super::sound;
 use super::stream::ts::TsFeed;
@@ -43,6 +44,9 @@ pub(super) struct Rendition {
     /// The track's stream, among the reader's.
     stream: u32,
     reader: Arc<dyn SegmentReader>,
+    /// What the init segment says of the video's light (its sample entry's
+    /// `clli` and `mdcv`): its pictures' tone mapping starts from it.
+    pub(super) light: Light,
 }
 
 /// A packet fed, with its times on the timeline (nanoseconds).
@@ -335,6 +339,7 @@ impl Store {
         params: CodecParameters,
         stream: u32,
         reader: &Arc<dyn SegmentReader>,
+        light: Light,
     ) -> Arc<Rendition> {
         let id = st.next_id;
         st.next_id += 1;
@@ -343,6 +348,7 @@ impl Store {
             params,
             stream,
             reader: reader.clone(),
+            light,
         })
     }
 
@@ -422,10 +428,14 @@ impl FeedBackend for Store {
                     (params, a.index, said, decodes)
                 });
                 let mut st = self.lock();
-                let r = self.rendition(&mut st, v.params.clone(), v.index, &reader);
+                // (The reader numbers the tracks as the `moov` has them.)
+                let light = mp4box::init_tracks(&bytes)
+                    .and_then(|t| t.get(v.index as usize).map(Light::of_mp4))
+                    .unwrap_or_default();
+                let r = self.rendition(&mut st, v.params.clone(), v.index, &reader, light);
                 st.tracks[0].rendition = Some(r);
                 let said = sound.map(|(params, index, said, decodes)| {
-                    let r = self.rendition(&mut st, params, index, &reader);
+                    let r = self.rendition(&mut st, params, index, &reader, Light::default());
                     st.tracks[1].rendition = Some(r);
                     st.tracks[1].decodes = Some(decodes);
                     said
@@ -471,7 +481,7 @@ impl FeedBackend for Store {
                     });
                 }
                 self.describe(&bytes, &a.params, &said, true);
-                let r = self.rendition(&mut st, params, a.index, &reader);
+                let r = self.rendition(&mut st, params, a.index, &reader, Light::default());
                 st.tracks[1].rendition = Some(r);
                 st.tracks[1].decodes = Some(true);
                 self.shared.lock().sound = said;
@@ -783,7 +793,7 @@ impl FedVideo {
                 .filter(|d| (Duration::from_millis(2)..=Duration::from_secs(1)).contains(d))
                 .unwrap_or(Duration::from_secs_f64(1.0 / 30.0)),
         };
-        let d = make_decoder(params, self.hardware, self.frame_time)?;
+        let d = make_decoder(params, self.hardware, self.frame_time, seg.rendition.light)?;
         {
             let mut st = self.shared.lock();
             st.decoder = d.name();

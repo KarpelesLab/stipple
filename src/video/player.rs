@@ -13,6 +13,7 @@
 //! waits for the app (`Buffering`), asking it for what's missing.
 
 use super::handover::{Handover, Software};
+use super::light::{self, Light, Lit};
 use super::sound::{self, Selected, Sound};
 use super::{
     Shared, Source, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus, tracks,
@@ -23,6 +24,7 @@ use crate::render::ExternalImage;
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, RuntimeContext, TimeBase};
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::sync::atomic::AtomicU16;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -190,10 +192,29 @@ pub(super) fn can_decode(params: &CodecParameters, hardware: bool) -> Result<(),
 /// do, no device), and with `hardware` off. Where there's a software
 /// decoder too, the platform's hands the stream over to it if it refuses
 /// the stream later ([`Handover`]).
+///
+/// Whichever it is, its stream's light levels are read as it decodes
+/// ([`Lit`]): `light`, what the container says, then what the track's
+/// configuration record and its key frames say over it; its PQ pictures
+/// are tone mapped from the peak they give.
 pub(super) fn make_decoder(
     params: &CodecParameters,
     hardware: bool,
     frame_time: Duration,
+    light: Light,
+) -> Result<Box<dyn FrameDecoder>, VideoError> {
+    let light = light.or(Light::of_track(params));
+    let peak = Arc::new(AtomicU16::new(light.peak()));
+    let decoder = open_decoder(params, hardware, frame_time, &peak)?;
+    Ok(Box::new(Lit::new(decoder, params, light, peak)))
+}
+
+/// [`make_decoder`]'s decoder, a software one sharing `peak`.
+fn open_decoder(
+    params: &CodecParameters,
+    hardware: bool,
+    frame_time: Duration,
+    peak: &Arc<AtomicU16>,
 ) -> Result<Box<dyn FrameDecoder>, VideoError> {
     let codec = params.codec_id.as_str();
     let software = super::soft::decodes(codec);
@@ -202,9 +223,10 @@ pub(super) fn make_decoder(
         match platform_decoder(params, frame_time, software) {
             Some(Ok(d)) if software => {
                 let params = params.clone();
+                let peak = peak.clone();
                 let open: Software = Box::new(move || {
                     super::soft::SoftDecoder::new(&params, frame_time)
-                        .map(|d| Box::new(d) as Box<dyn FrameDecoder>)
+                        .map(|d| Box::new(d.sharing_peak(peak)) as Box<dyn FrameDecoder>)
                 });
                 return Ok(Box::new(Handover::new(d, open)));
             }
@@ -214,7 +236,8 @@ pub(super) fn make_decoder(
         }
     }
     if software {
-        return super::soft::SoftDecoder::new(params, frame_time).map(|d| Box::new(d) as _);
+        return super::soft::SoftDecoder::new(params, frame_time)
+            .map(|d| Box::new(d.sharing_peak(peak.clone())) as _);
     }
     let feature = super::soft::feature_for(codec);
     Err(match (why, feature) {
@@ -452,7 +475,8 @@ impl Stream {
             .filter(|f| (1.0..=480.0).contains(f))
             .unwrap_or(30.0);
         let frame_time = Duration::from_secs_f64(1.0 / fps);
-        let decoder = make_decoder(&info.params, hardware, frame_time)?;
+        let light = light::of_container(&source, container, &info.params, info.index);
+        let decoder = make_decoder(&info.params, hardware, frame_time, light)?;
         let duration = demuxer
             .duration_micros()
             .filter(|&d| d > 0)

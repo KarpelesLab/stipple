@@ -340,7 +340,7 @@ fn labels(source: &Source, container: &str, streams: &[StreamInfo]) -> Vec<Label
 
 /// The body of an MP4 file's `moov` box, read from the file (64 MB at
 /// most).
-fn file_moov(path: &std::path::Path) -> Option<Vec<u8>> {
+pub(super) fn file_moov(path: &std::path::Path) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();

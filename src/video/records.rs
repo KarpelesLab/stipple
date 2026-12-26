@@ -9,20 +9,12 @@ use oxideav_core::{CodecParameters, ColorRange, PixelFormat};
 /// `CodecPrivate`), where `extradata` is one: its marker and version
 /// (`0x81`), three bytes of profile, level and layout, then the
 /// configuration OBUs (the sequence header).
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "ios", target_os = "android")),
-    allow(dead_code)
-)]
 pub(super) fn av1c(extradata: &[u8]) -> Option<&[u8]> {
     (extradata.len() >= 4 && extradata[0] == 0x81).then_some(extradata)
 }
 
 /// An AV1 configuration's OBUs: an `av1C` record's (after its 4 bytes),
 /// or the bytes as they are.
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "windows", test)),
-    allow(dead_code)
-)]
 pub(super) fn av1_config_obus(extradata: &[u8]) -> &[u8] {
     match extradata {
         [0x81, _, _, _, rest @ ..] => rest,
@@ -106,10 +98,6 @@ pub(super) fn vp9_layout(format: Option<PixelFormat>) -> Vp9Layout {
 /// features, often empty: its profile, level and bit depth are taken
 /// where it has them): the layout from the pixel format, the level from
 /// the picture's size, the colors from its signal.
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "ios", test)),
-    allow(dead_code)
-)]
 pub(super) fn vpcc(params: &CodecParameters) -> Vec<u8> {
     let x = &params.extradata;
     if x.len() >= 12 && x[..4] == [1, 0, 0, 0] {
@@ -154,10 +142,6 @@ pub(super) fn vpcc(params: &CodecParameters) -> Vec<u8> {
 /// else its configuration record (`hvcC`'s `bitDepthLumaMinus8`, `av1C`'s
 /// `high_bitdepth` and `twelve_bit`, `vpcC`'s bit depth, an `avcC`'s High
 /// profile extension); 8 where nothing says otherwise.
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "ios", test)),
-    allow(dead_code)
-)]
 pub(super) fn bit_depth(params: &CodecParameters) -> u8 {
     use PixelFormat as F;
     match params.pixel_format {
