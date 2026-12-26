@@ -1,7 +1,7 @@
 //! H.264, HEVC, AV1 and VP9 through VideoToolbox (macOS, iOS), the media
-//! engine's hardware decoder: a `VTDecompressionSession` asked for NV12 (`420v`)
-//! `CVPixelBuffer`s backed by an `IOSurface` and Metal-compatible, each
-//! decoded buffer handed over as an [`ExternalImage`] of its surface
+//! engine's hardware decoder: a `VTDecompressionSession` asked for NV12
+//! (`420v`) `CVPixelBuffer`s backed by an `IOSurface` and Metal-compatible,
+//! each decoded buffer handed over as an [`ExternalImage`] of its surface
 //! (retained until the image goes, so the session's pool doesn't reuse it
 //! while it's drawn). Metal binds the surface's planes as textures and
 //! converts them in its shader: no pixel is copied from the decoder to the
@@ -303,6 +303,9 @@ struct Output {
 
 /// `kVTInvalidSessionErr`: the session is gone (the GPU reset).
 const INVALID_SESSION: i32 = -12903;
+/// `kVTVideoDecoderUnsupportedDataFormatErr`: the decoder doesn't do
+/// what the stream has come to.
+const UNSUPPORTED_DATA: i32 = -12910;
 /// `kVTVideoDecoderMalfunctionErr`, `kVTVideoDecoderNotAvailableNowErr`
 /// (an iOS app in the background): the decoder stopped.
 const MALFUNCTION: i32 = -12911;
@@ -356,9 +359,8 @@ impl VtDecoder {
                     VideoError::Unsupported("AV1 without its configuration record (av1C)".into())
                 })?;
                 let size = sized(params)?;
-                unsafe { atom_format(lib, CODEC_AV1, size, c"av1C", record) }.map_err(|st| {
-                    VideoError::Decode(format!("CMVideoFormatDescriptionCreate: OSStatus {st}"))
-                })?
+                unsafe { atom_format(lib, CODEC_AV1, size, c"av1C", record) }
+                    .map_err(|st| undescribed("AV1", st))?
             }
             Codec::Vp9 => {
                 // The system's VP9 decoder isn't registered until asked
@@ -369,9 +371,8 @@ impl VtDecoder {
                 }
                 let size = sized(params)?;
                 let record = records::vpcc(params);
-                unsafe { atom_format(lib, CODEC_VP9, size, c"vpcC", &record) }.map_err(|st| {
-                    VideoError::Decode(format!("CMVideoFormatDescriptionCreate: OSStatus {st}"))
-                })?
+                unsafe { atom_format(lib, CODEC_VP9, size, c"vpcC", &record) }
+                    .map_err(|st| undescribed("VP9", st))?
             }
         };
         let output: Box<Mutex<Output>> = Box::default();
@@ -415,6 +416,15 @@ impl VtDecoder {
             }
         }
     }
+}
+
+/// A format description CoreMedia wouldn't make of a record: another
+/// decoder may take the stream.
+fn undescribed(codec: &str, st: i32) -> VideoError {
+    VideoError::Unsupported(format!(
+        "VideoToolbox won't describe this {codec} stream (CMVideoFormatDescriptionCreate: \
+         OSStatus {st})"
+    ))
 }
 
 /// The size a track says, which a format description of a record
@@ -638,11 +648,16 @@ impl FrameDecoder for VtDecoder {
             };
             if let Some(st) = status
                 && self.strict
-                && (matches!(st, MALFUNCTION | NOT_AVAILABLE_NOW) || self.refused >= REFUSED_RUN)
+                && (matches!(st, UNSUPPORTED_DATA | MALFUNCTION | NOT_AVAILABLE_NOW)
+                    || self.refused >= REFUSED_RUN)
             {
+                let why = if self.refused >= REFUSED_RUN {
+                    format!("decoded none of the last {} frames", self.refused)
+                } else {
+                    "stopped decoding".into()
+                };
                 return Err(VideoError::Decode(format!(
-                    "VideoToolbox decoded none of the last {} frames (OSStatus {st})",
-                    self.refused
+                    "VideoToolbox {why} (OSStatus {st})"
                 )));
             }
         }

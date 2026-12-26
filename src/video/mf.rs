@@ -3,9 +3,9 @@
 //! where the HEVC Video Extensions are installed, `CLSID_MSH265DecoderMFT`;
 //! VP9's, `CLSID_MSVPxDecoder`; else, and for AV1 with the AV1 Video
 //! Extension, the first synchronous decoder `MFTEnumEx` lists), driven by
-//! hand through its COM vtable. `mfplat.dll` and `d3d11.dll` are loaded when the first video
-//! opens; a Windows without Media Foundation (the N editions, Server without
-//! the feature) says `Unsupported`.
+//! hand through its COM vtable. `mfplat.dll` and `d3d11.dll` are loaded
+//! when the first video opens; a Windows without Media Foundation (the N
+//! editions, Server without the feature) says `Unsupported`.
 //!
 //! The demuxer's length-prefixed access units go in as Annex B (start
 //! codes), the parameter sets of the `avcC`/`hvcC` record before the first
@@ -714,18 +714,16 @@ impl MfDecoder {
             _ => Codec::Hevc,
         };
         let (sets, len_size) = match codec {
-            Codec::H264 | Codec::Hevc => match codec {
-                Codec::H264 => parse_avcc(&params.extradata),
-                _ => parse_hvcc(&params.extradata),
-            }
-            .ok_or_else(|| {
-                VideoError::Unsupported(
-                    "H.264/HEVC without its configuration record (an Annex B stream)".into(),
-                )
-            })?,
-            Codec::Av1 => (vec![av1_config_obus(&params.extradata).to_vec()], 0),
-            Codec::Vp9 => (Vec::new(), 0),
-        };
+            Codec::H264 => parse_avcc(&params.extradata),
+            Codec::Hevc => parse_hvcc(&params.extradata),
+            Codec::Av1 => Some((vec![av1_config_obus(&params.extradata).to_vec()], 0)),
+            Codec::Vp9 => Some((Vec::new(), 0)),
+        }
+        .ok_or_else(|| {
+            VideoError::Unsupported(
+                "H.264/HEVC without its configuration record (an Annex B stream)".into(),
+            )
+        })?;
         let (clsid, subtype, name) = match codec {
             Codec::H264 => (Some(CLSID_MSH264_DECODER), MF_VIDEO_FORMAT_H264, "H.264"),
             Codec::Hevc => (Some(CLSID_MSH265_DECODER), MF_VIDEO_FORMAT_HEVC, "HEVC"),
