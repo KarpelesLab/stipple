@@ -547,11 +547,17 @@ mod tests {
             sources.push(("web/gpu.js (WGSL and GLSL)", js.as_str()));
             // The page has the steps twice: in WGSL and in GLSL ES.
             assert_eq!(js.matches("0.5806889").count(), 2);
+            assert_eq!(js.matches("max(hdr.w, 1.0)").count(), 2);
         }
         for (name, source) in sources {
             for (text, _) in constants {
                 assert!(source.contains(text), "{name} lacks {text}");
             }
+            // The headroom (`top`): at least SDR white, for PQ and HLG.
+            assert!(
+                source.contains("max(hdr.w, 1.0)"),
+                "{name} lacks the headroom"
+            );
             for text in ["0.2627", "0.678", "0.0593", "0.2126", "0.7152", "0.0722"] {
                 assert!(source.contains(text), "{name} lacks {text}");
             }

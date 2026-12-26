@@ -1292,7 +1292,7 @@ impl State {
                 glUniform4f(p.loc(name), r[0], r[1], r[2], r[3]);
             }
             let [transfer, gamut, peak] = convert.hdr;
-            glUniform4f(p.loc("u_hdr"), transfer, gamut, peak, 0.0);
+            glUniform4f(p.loc("u_hdr"), transfer, gamut, peak, convert.headroom);
             self.vertices(p, verts);
             glDrawArrays(GL_TRIANGLES, 0, (verts.len() / QUAD_FLOATS) as GLsizei);
             self.draws += 1;

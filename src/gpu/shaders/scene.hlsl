@@ -192,10 +192,11 @@ float srgb_encode(float c) {
 // R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
 // primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF
 // at 1000 cd/m2), BT.2390's EETF on the brightest channel from the source
-// peak hdr.z (in PQ) down to SDR white, BT.2020 to BT.709, clipped,
-// encoded. The steps and constants are those of
-// src/platform/external/yuv/hdr.rs.
-float3 to_sdr(float3 e, float3 hdr) {
+// peak hdr.z (in PQ) down to SDR white, or on a target with headroom hdr.w
+// (over 1) to that times SDR white, BT.2020 to BT.709, clipped (PQ and HLG
+// at the headroom), encoded (the sRGB transfer carried on past 1). The
+// steps and constants are those of src/platform/external/yuv/hdr.rs.
+float3 to_sdr(float3 e, float4 hdr) {
     bool wide = hdr.y > 0.5;
     float3 l;
     if (hdr.x > 1.5) {
@@ -208,10 +209,12 @@ float3 to_sdr(float3 e, float3 hdr) {
         l = float3(srgb_decode(e.r), srgb_decode(e.g), srgb_decode(e.b));
     }
     float m = max(l.r, max(l.g, l.b));
+    float top = hdr.x > 0.5 ? max(hdr.w, 1.0) : 1.0;
     if (hdr.x > 0.5) {
-        // The knee, KS = 1.5 maxLum - 0.5, maxLum being SDR white (in PQ)
-        // over the peak: light under it is left as it is.
-        float max_lum = 0.5806889 / hdr.z;
+        // The knee, KS = 1.5 maxLum - 0.5, maxLum being the target's peak
+        // (SDR white, or the headroom; in PQ) over the source's: light
+        // under it is left as it is.
+        float max_lum = (top > 1.0 ? pq_inverse(top) : 0.5806889) / hdr.z;
         float ks = 1.5 * max_lum - 0.5;
         float e1 = min(pq_inverse(m) / hdr.z, 1.0);
         if (e1 > ks) {
@@ -228,7 +231,7 @@ float3 to_sdr(float3 e, float3 hdr) {
                    dot(l, float3(-0.1245505, 1.1328999, -0.0083494)),
                    dot(l, float3(-0.0181508, -0.1005789, 1.1187297)));
     }
-    l = saturate(l);
+    l = clamp(l, 0.0, top);
     return float3(srgb_encode(l.r), srgb_encode(l.g), srgb_encode(l.b));
 }
 
@@ -238,7 +241,8 @@ float3 to_sdr(float3 e, float3 hdr) {
 // of their own), Cb from tex1 and Cr from tex2, turned into RGB by the
 // matrix rows u2..u4 (taking [y, cb, cr, 1] to r, g and b). u1.x = nearest;
 // u1.yz the transfer and the gamut flag of a PQ, HLG or BT.2020 picture,
-// which then goes through to_sdr, tone mapped from the source peak u1.w.
+// which then goes through to_sdr, tone mapped from the source peak u1.w to
+// the target's headroom u5.x.
 float4 quad_yuv_ps(QOut i) : SV_Target {
     float clipped = rclip_cov(i.pos.xy);
     if (i.mode < 0.5) {
@@ -261,7 +265,7 @@ float4 quad_yuv_ps(QOut i) : SV_Target {
     }
     float3 rgb = saturate(float3(dot(u2, yuv), dot(u3, yuv), dot(u4, yuv)));
     if (u1.y > 0.5 || u1.z > 0.5) {
-        rgb = to_sdr(rgb, u1.yzw);
+        rgb = to_sdr(rgb, float4(u1.yzw, u5.x));
     }
     float4 c = float4(rgb, 1.0) * i.a3;
     float cov = saturate(min(i.a1.x, i.a1.z) + 0.5) * saturate(min(i.a1.y, i.a1.w) + 0.5);

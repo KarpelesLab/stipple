@@ -132,27 +132,30 @@ pub(crate) const RESOLVE_COLOR: usize = 4;
 pub(crate) const RESOLVE_INV: usize = 8;
 pub(crate) const RESOLVE_TAP: usize = 10;
 /// `quad_yuv.frag`'s matrix: three `vec4` rows (`YuvColor::rows`), with
-/// the HDR parameters (`YuvColor::hdr`) in the places the matrix needs no
-/// float of its own: the two that always hold a zero (red's weight of Cb,
-/// blue's of Cr) and blue's weight of Y, always red's (the rows weigh Y
+/// the HDR parameters (`YuvColor::hdr`) and the target's headroom
+/// (`YuvConvert::headroom`) in the places the matrix needs no float of its
+/// own: the two that always hold a zero (red's weight of Cb, blue's of Cr)
+/// and green's and blue's weights of Y, always red's (the rows weigh Y
 /// alike): [`push_yuv`].
 pub(crate) const YUV_MATRIX: usize = 4;
 /// Where in the matrix the transfer (0 SDR, 1 PQ, 2 HLG), the gamut flag
-/// (1 for BT.2020's primaries) and the tone curve's source peak (in PQ)
-/// go: `m0.y`, `m2.z` and `m2.x`.
+/// (1 for BT.2020's primaries), the tone curve's source peak (in PQ) and
+/// the headroom go: `m0.y`, `m2.z`, `m2.x` and `m1.x`.
 const YUV_TRANSFER: usize = YUV_MATRIX + 1;
 const YUV_GAMUT: usize = YUV_MATRIX + 10;
 const YUV_PEAK: usize = YUV_MATRIX + 8;
+const YUV_HEADROOM: usize = YUV_MATRIX + 4;
 
-/// Put `convert`'s matrix and HDR parameters in `push` for
+/// Put `convert`'s matrix, HDR parameters and headroom in `push` for
 /// `quad_yuv.frag`.
 pub(crate) fn push_yuv(push: &mut Push, convert: crate::platform::external::YuvConvert) {
     let r = &convert.rows;
-    debug_assert!(r[1] == 0.0 && r[10] == 0.0 && r[8] == r[0]);
+    debug_assert!(r[1] == 0.0 && r[10] == 0.0 && r[8] == r[0] && r[4] == r[0]);
     push[YUV_MATRIX..YUV_MATRIX + 12].copy_from_slice(r);
     push[YUV_TRANSFER] = convert.hdr[0];
     push[YUV_GAMUT] = convert.hdr[1];
     push[YUV_PEAK] = convert.hdr[2];
+    push[YUV_HEADROOM] = convert.headroom;
 }
 /// The rounded clips in force (`crate::gpu::ops::RoundSet`, four `vec4`s),
 /// read by `quad.frag`, `quadbox.frag`, `quad_yuv.frag` and
@@ -761,9 +764,10 @@ mod tests {
         }
     }
 
-    /// `quad_yuv.frag`'s push constants carry the whole matrix and the
-    /// three HDR parameters: the shader, putting back the zeros and blue's
-    /// weight of Y (red's), reads the rows `YuvColor::rows` gives.
+    /// `quad_yuv.frag`'s push constants carry the whole matrix, the three
+    /// HDR parameters and the headroom: the shader, putting back the zeros
+    /// and green's and blue's weights of Y (red's), reads the rows
+    /// `YuvColor::rows` gives.
     #[test]
     fn the_yuv_push_constants_carry_the_matrix_and_the_peak() {
         use crate::platform::external::{HALF_CODE_SCALE, YuvColor};
@@ -776,17 +780,21 @@ mod tests {
                     primaries: YuvPrimaries::Bt2020,
                     peak: 400,
                 };
-                let convert = color.convert(scale);
-                let mut push = [0.0; PUSH_FLOATS];
-                push_yuv(&mut push, convert);
-                let m = &push[YUV_MATRIX..YUV_MATRIX + 12];
-                // vec3 hdr = vec3(m0.y, m2.z, m2.x).
-                assert_eq!([m[1], m[10], m[8]], convert.hdr);
-                // m0 = (m0.x, 0, m0.zw), m2 = (m0.x, m2.y, 0, m2.w).
-                let read = [
-                    m[0], 0.0, m[2], m[3], m[4], m[5], m[6], m[7], m[0], m[9], 0.0, m[11],
-                ];
-                assert_eq!(read, convert.rows, "{space:?} at {scale}");
+                for headroom in [1.0, 3.5] {
+                    let convert = color.convert(scale).at(headroom);
+                    let mut push = [0.0; PUSH_FLOATS];
+                    push_yuv(&mut push, convert);
+                    let m = &push[YUV_MATRIX..YUV_MATRIX + 12];
+                    // vec4 hdr = vec4(m0.y, m2.z, m2.x, m1.x).
+                    assert_eq!([m[1], m[10], m[8]], convert.hdr);
+                    assert_eq!(m[4], headroom);
+                    // m0 = (m0.x, 0, m0.zw), m1 = (m0.x, m1.yzw),
+                    // m2 = (m0.x, m2.y, 0, m2.w).
+                    let read = [
+                        m[0], 0.0, m[2], m[3], m[0], m[5], m[6], m[7], m[0], m[9], 0.0, m[11],
+                    ];
+                    assert_eq!(read, convert.rows, "{space:?} at {scale}");
+                }
             }
         }
     }

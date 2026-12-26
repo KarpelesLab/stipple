@@ -180,12 +180,14 @@ pub(super) fn sample_scale(format: ExternalFormat) -> f32 {
 }
 
 /// The YUV fragment shader's uniforms: `[nearest, transfer, gamut, peak]`
-/// (`YuvColor::hdr`), then the matrix's rows (`YuvColor::rows`).
-pub(super) fn yuv_uniforms(nearest: bool, convert: YuvConvert) -> [f32; 16] {
-    let mut u = [0.0; 16];
+/// (`YuvColor::hdr`), then the matrix's rows (`YuvColor::rows`), then the
+/// target's headroom (`YuvConvert::headroom`) and three zeros.
+pub(super) fn yuv_uniforms(nearest: bool, convert: YuvConvert) -> [f32; 20] {
+    let mut u = [0.0; 20];
     u[0] = if nearest { 1.0 } else { 0.0 };
     u[1..4].copy_from_slice(&convert.hdr);
-    u[4..].copy_from_slice(&convert.rows);
+    u[4..16].copy_from_slice(&convert.rows);
+    u[16] = convert.headroom;
     u
 }
 
@@ -195,10 +197,11 @@ pub(super) fn yuv_uniforms(nearest: bool, convert: YuvConvert) -> [f32; 16] {
 /// (`MODE_TEX_PLANAR`: I420, Cb and Cr in planes of their own) Cb from the
 /// chroma texture and Cr from the third. A PQ or HLG picture, or one in
 /// BT.2020's primaries (`flags.y`, `flags.z`), then goes through `to_sdr`,
-/// tone mapped from the source peak `flags.w`: the steps and constants of
+/// tone mapped from the source peak `flags.w` to the target's headroom
+/// `target.x`: the steps and constants of
 /// `src/platform/external/yuv/hdr.rs`.
 pub(super) const MSL_YUV: &str = r#"
-struct YuvU { float4 flags; float4 m0; float4 m1; float4 m2; };
+struct YuvU { float4 flags; float4 m0; float4 m1; float4 m2; float4 target; };
 // PQ's EOTF, to light in units of SDR white (203 cd/m2), and its inverse.
 static float pq_eotf(float e) {
     float p = pow(max(e, 0.0), 0.012683314);
@@ -222,9 +225,10 @@ static float srgb_encode(float c) {
 // R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
 // primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF
 // at 1000 cd/m2), BT.2390's EETF on the brightest channel from the source
-// peak hdr.z (in PQ) down to SDR white, BT.2020 to BT.709, clipped,
-// encoded.
-static float3 to_sdr(float3 e, float3 hdr) {
+// peak hdr.z (in PQ) down to SDR white, or on a target with headroom hdr.w
+// (over 1) to that times SDR white, BT.2020 to BT.709, clipped (PQ and HLG
+// at the headroom), encoded (the sRGB transfer carried on past 1).
+static float3 to_sdr(float3 e, float4 hdr) {
     bool wide = hdr.y > 0.5;
     float3 l;
     if (hdr.x > 1.5) {
@@ -237,10 +241,12 @@ static float3 to_sdr(float3 e, float3 hdr) {
         l = float3(srgb_decode(e.r), srgb_decode(e.g), srgb_decode(e.b));
     }
     float m = max(l.r, max(l.g, l.b));
+    float top = hdr.x > 0.5 ? max(hdr.w, 1.0) : 1.0;
     if (hdr.x > 0.5) {
-        // The knee, KS = 1.5 maxLum - 0.5, maxLum being SDR white (in PQ)
-        // over the peak: light under it is left as it is.
-        float max_lum = 0.5806889 / hdr.z;
+        // The knee, KS = 1.5 maxLum - 0.5, maxLum being the target's peak
+        // (SDR white, or the headroom; in PQ) over the source's: light
+        // under it is left as it is.
+        float max_lum = (top > 1.0 ? pq_inverse(top) : 0.5806889) / hdr.z;
         float ks = 1.5 * max_lum - 0.5;
         float e1 = min(pq_inverse(m) / hdr.z, 1.0);
         if (e1 > ks) {
@@ -257,7 +263,7 @@ static float3 to_sdr(float3 e, float3 hdr) {
                    dot(l, float3(-0.1245505, 1.1328999, -0.0083494)),
                    dot(l, float3(-0.0181508, -0.1005789, 1.1187297)));
     }
-    l = clamp(l, 0.0, 1.0);
+    l = clamp(l, 0.0, top);
     return float3(srgb_encode(l.r), srgb_encode(l.g), srgb_encode(l.b));
 }
 fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(0)]],
@@ -277,7 +283,7 @@ fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(
     float4 yuv = float4(y, c.x, in.mode > 2.5 ? v : c.y, 1.0);
     float3 rgb = clamp(float3(dot(u.m0, yuv), dot(u.m1, yuv), dot(u.m2, yuv)), 0.0, 1.0);
     if (u.flags.y > 0.5 || u.flags.z > 0.5) {
-        rgb = to_sdr(rgb, u.flags.yzw);
+        rgb = to_sdr(rgb, float4(u.flags.yzw, u.target.x));
     }
     float4 col = float4(rgb, 1.0) * in.a3;
     float cov = clamp(min(in.a1.x, in.a1.z) + 0.5, 0.0, 1.0)
@@ -314,7 +320,8 @@ mod tests {
     }
 
     /// The YUV shader's uniforms: nearest, then the transfer, the gamut
-    /// flag and the source peak, then the matrix's rows.
+    /// flag and the source peak, then the matrix's rows, then the target's
+    /// headroom (1 unless an extended-range frame says otherwise).
     #[test]
     fn the_yuv_uniforms_carry_the_peak() {
         let color = YuvColor {
@@ -327,7 +334,9 @@ mod tests {
         let u = yuv_uniforms(true, convert);
         assert_eq!(u[0], 1.0);
         assert_eq!(u[1..4], convert.hdr);
-        assert_eq!(u[4..], convert.rows);
+        assert_eq!(u[4..16], convert.rows);
+        assert_eq!(u[16..], [1.0, 0.0, 0.0, 0.0]);
         assert!(u[3] > 0.9, "4000 cd/m² in PQ: {}", u[3]);
+        assert_eq!(yuv_uniforms(false, convert.at(3.0))[16], 3.0);
     }
 }

@@ -163,8 +163,8 @@ const OP_BLEND: u32 = 12;
 /// Followed by the rounded clips in force (`ops::RoundSet`), 16 floats.
 const OP_CLIP_ROUND: u32 = 13;
 /// A batch of a YUV picture's quads: its planes' textures, nearest, its
-/// matrix's rows (12 floats), its HDR parameters (2 floats), then the
-/// vertices.
+/// matrix's rows (12 floats), its HDR parameters (3 floats) and the
+/// target's headroom, then the vertices.
 const OP_QUADS_YUV: u32 = 14;
 
 /// Header flag: a partial frame, drawn over the last one.
@@ -487,6 +487,7 @@ impl WebExecutor {
                         let convert = y.yuv_color().convert(scale);
                         push_f(&mut buf, &convert.rows);
                         push_f(&mut buf, &convert.hdr);
+                        push_f(&mut buf, &[convert.headroom]);
                         buf.push(q.count);
                         push_f(&mut buf, verts);
                         continue;
@@ -722,7 +723,7 @@ mod tests {
                 OP_RESAMPLED => (7, 0),
                 OP_CLIP_ROUND => (16, 0),
                 OP_QUADS | OP_QUADS_EXTERNAL => (2, QUAD_FLOATS),
-                OP_QUADS_YUV => (19, QUAD_FLOATS),
+                OP_QUADS_YUV => (20, QUAD_FLOATS),
                 _ => panic!("unknown op {op} at {}", p - 1),
             };
             p += fixed;
@@ -892,6 +893,7 @@ mod tests {
         assert_eq!(f(12..24), want);
         let peak = crate::platform::external::hdr::source_peak(YuvTransfer::Pq, 600);
         assert_eq!(f(24..27), [1.0, 1.0, peak], "PQ, BT.2020, 600 cd/m²");
+        assert_eq!(f(27..28), [1.0], "an SDR canvas's headroom");
         assert!((0.69..0.70).contains(&peak), "{peak}");
     }
 

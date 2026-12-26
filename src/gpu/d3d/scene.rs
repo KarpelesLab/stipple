@@ -1242,7 +1242,7 @@ impl D3dExecutor {
             let both = [uv, v];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
                 (u32, u32, *const *mut c_void) -> (), 1, 2, both.as_ptr());
-            let u = quad_yuv_constants(xf, nearest, convert.rows, convert.hdr);
+            let u = quad_yuv_constants(xf, nearest, convert);
             let drawn = self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
             let none: [*mut c_void; 2] = [std::ptr::null_mut(); 2];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,

@@ -488,9 +488,10 @@ unsafe fn free(dpy: EGLDisplay, destroy: Option<DestroyImage>, i: &mut Import) {
 /// (GLES 3), in `.rg`; a quad of mode 3 (`MODE_TEX_PLANAR`: Cb and Cr in
 /// planes of their own) takes its Cr from `u_tex3`. A PQ or HLG picture,
 /// or one in BT.2020's primaries (`u_hdr.xyz`: `YuvColor::hdr`, the
-/// transfer, the gamut flag and the tone curve's source peak; a `vec4` set
-/// with `glUniform4f`, which the GL loader has), then goes through `toSdr`:
-/// the steps and constants of `src/platform/external/yuv/hdr.rs`.
+/// transfer, the gamut flag and the tone curve's source peak; `u_hdr.w`
+/// the target's headroom, `YuvConvert::headroom`; a `vec4` set with
+/// `glUniform4f`, which the GL loader has), then goes through `toSdr`: the
+/// steps and constants of `src/platform/external/yuv/hdr.rs`.
 pub(super) const QUAD_YUV_MAIN: &str = "uniform sampler2D u_tex;\n\
 uniform sampler2D u_tex2;\n\
 uniform sampler2D u_tex3;\n\
@@ -518,7 +519,7 @@ float srgbDecode(float c) {\n\
 float srgbEncode(float c) {\n\
   return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666667) - 0.055;\n\
 }\n\
-vec3 toSdr(vec3 e, vec3 hdr) {\n\
+vec3 toSdr(vec3 e, vec4 hdr) {\n\
   bool wide = hdr.y > 0.5;\n\
   vec3 l;\n\
   if (hdr.x > 1.5) {\n\
@@ -531,8 +532,9 @@ vec3 toSdr(vec3 e, vec3 hdr) {\n\
     l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));\n\
   }\n\
   float m = max(l.r, max(l.g, l.b));\n\
+  float top = hdr.x > 0.5 ? max(hdr.w, 1.0) : 1.0;\n\
   if (hdr.x > 0.5) {\n\
-    float maxLum = 0.5806889 / hdr.z;\n\
+    float maxLum = (top > 1.0 ? pqInverse(top) : 0.5806889) / hdr.z;\n\
     float ks = 1.5 * maxLum - 0.5;\n\
     float e1 = min(pqInverse(m) / hdr.z, 1.0);\n\
     if (e1 > ks) {\n\
@@ -549,7 +551,7 @@ vec3 toSdr(vec3 e, vec3 hdr) {\n\
              dot(l, vec3(-0.1245505, 1.1328999, -0.0083494)),\n\
              dot(l, vec3(-0.0181508, -0.1005789, 1.1187297)));\n\
   }\n\
-  l = clamp(l, 0.0, 1.0);\n\
+  l = clamp(l, 0.0, top);\n\
   return vec3(srgbEncode(l.r), srgbEncode(l.g), srgbEncode(l.b));\n\
 }\n\
 void main() {\n\
@@ -564,7 +566,7 @@ void main() {\n\
     vec4 yuv = vec4(texture2D(u_tex, uv).r, c.x, v_mode > 2.5 ? c3 : c.y, 1.0);\n\
     vec3 rgb = clamp(vec3(dot(u_m0, yuv), dot(u_m1, yuv), dot(u_m2, yuv)), 0.0, 1.0);\n\
     if (u_hdr.x > 0.5 || u_hdr.y > 0.5) {\n\
-      rgb = toSdr(rgb, u_hdr.xyz);\n\
+      rgb = toSdr(rgb, u_hdr);\n\
     }\n\
     vec4 t = vec4(rgb, 1.0) * v_a3;\n\
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)\n\

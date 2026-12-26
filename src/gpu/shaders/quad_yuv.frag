@@ -12,7 +12,8 @@
 // `src/platform/external/yuv/hdr.rs`. The transfer and the gamut flag
 // (`YuvColor::hdr`) ride in the two places the matrix always holds a zero,
 // red's weight of Cb (`m0.y`) and blue's of Cr (`m2.z`); the tone curve's
-// source peak in blue's weight of Y (`m2.x`), which is always red's
+// source peak in blue's weight of Y (`m2.x`) and the target's headroom
+// (`YuvConvert::headroom`) in green's (`m1.x`), both always red's
 // (`m0.x`), as the three rows weigh Y alike.
 layout(location = 0) in vec2 v_p;
 layout(location = 1) in vec4 v_a1;
@@ -99,9 +100,10 @@ float srgbEncode(float c) {
 // R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
 // primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF
 // at 1000 cd/m2), BT.2390's EETF on the brightest channel from the source
-// peak hdr.z (in PQ) down to SDR white, BT.2020 to BT.709, clipped,
-// encoded.
-vec3 toSdr(vec3 e, vec3 hdr) {
+// peak hdr.z (in PQ) down to SDR white, or on a target with headroom hdr.w
+// (over 1) to that times SDR white, BT.2020 to BT.709, clipped (PQ and HLG
+// at the headroom), encoded (the sRGB transfer carried on past 1).
+vec3 toSdr(vec3 e, vec4 hdr) {
     bool wide = hdr.y > 0.5;
     vec3 l;
     if (hdr.x > 1.5) {
@@ -114,10 +116,12 @@ vec3 toSdr(vec3 e, vec3 hdr) {
         l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));
     }
     float m = max(l.r, max(l.g, l.b));
+    float top = hdr.x > 0.5 ? max(hdr.w, 1.0) : 1.0;
     if (hdr.x > 0.5) {
-        // The knee, KS = 1.5 maxLum - 0.5, maxLum being SDR white (in PQ)
-        // over the peak: light under it is left as it is.
-        float maxLum = 0.5806889 / hdr.z;
+        // The knee, KS = 1.5 maxLum - 0.5, maxLum being the target's peak
+        // (SDR white, or the headroom; in PQ) over the source's: light
+        // under it is left as it is.
+        float maxLum = (top > 1.0 ? pqInverse(top) : 0.5806889) / hdr.z;
         float ks = 1.5 * maxLum - 0.5;
         float e1 = min(pqInverse(m) / hdr.z, 1.0);
         if (e1 > ks) {
@@ -134,7 +138,7 @@ vec3 toSdr(vec3 e, vec3 hdr) {
                  dot(l, vec3(-0.1245505, 1.1328999, -0.0083494)),
                  dot(l, vec3(-0.0181508, -0.1005789, 1.1187297)));
     }
-    l = clamp(l, 0.0, 1.0);
+    l = clamp(l, 0.0, top);
     return vec3(srgbEncode(l.r), srgbEncode(l.g), srgbEncode(l.b));
 }
 
@@ -174,10 +178,11 @@ void main() {
     vec2 c = texture(chroma, uv).rg;
     float c2 = texture(chroma2, uv).r;
     vec4 yuv = vec4(texture(luma, uv).r, c.x, v_mode > 2.5 ? c2 : c.y, 1.0);
-    vec3 hdr = vec3(pc.m0.y, pc.m2.z, pc.m2.x);
+    vec4 hdr = vec4(pc.m0.y, pc.m2.z, pc.m2.x, pc.m1.x);
     vec4 m0 = vec4(pc.m0.x, 0.0, pc.m0.zw);
+    vec4 m1 = vec4(pc.m0.x, pc.m1.yzw);
     vec4 m2 = vec4(pc.m0.x, pc.m2.y, 0.0, pc.m2.w);
-    vec3 rgb = clamp(vec3(dot(m0, yuv), dot(pc.m1, yuv), dot(m2, yuv)), 0.0, 1.0);
+    vec3 rgb = clamp(vec3(dot(m0, yuv), dot(m1, yuv), dot(m2, yuv)), 0.0, 1.0);
     if (hdr.x > 0.5 || hdr.y > 0.5) {
         rgb = toSdr(rgb, hdr);
     }
