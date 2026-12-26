@@ -283,7 +283,11 @@ item expands and collapses itself), and it absorbs its content as before.
 (its item "2 of 3" as the bridges count it), keeps a plain row of text one named
 item, and a selectable row's selection beside its button; `core::a11y`'s
 unit tests cover items and cells, and the ARIA and iOS mappings have unit
-tests of their own.
+tests of their own. A row labelled "Card 1" reading as that item, holding
+its buttons, plain or selected (with its UIA Name and its `listitem` label on
+the web), a `table` cell named by its labelled group, which elements give
+their label up, and iOS reading the name with the first control are tested
+too.
 
 ## Relations
 
