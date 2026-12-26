@@ -392,6 +392,20 @@ impl A11yNode {
         path.iter().try_fold(self, |node, &i| node.children.get(i))
     }
 
+    /// Whether one of this list's items (under it, not in a list or an
+    /// item inside) holds content of its own, its children: the controls of
+    /// a row (`core::a11y` gives an item children only then). The web reads
+    /// such a list as a `list` of `listitem`s, which keep their children,
+    /// rather than a `listbox` of `option`s, whose children ARIA makes
+    /// presentational (a row's buttons would be lost).
+    pub(crate) fn items_hold_content(&self) -> bool {
+        self.children.iter().any(|c| match c.role {
+            A11yRole::ListItem => !c.children.is_empty(),
+            A11yRole::List => false,
+            _ => c.items_hold_content(),
+        })
+    }
+
     /// Where focus went, if it moved between the tree `old` (none before)
     /// and this one: the path to the newly focused node, when there is one
     /// and it isn't the node (same identity, same role) focused before,
@@ -523,7 +537,9 @@ pub(crate) fn aria_role(role: A11yRole) -> &'static str {
 /// right to left], "sb": [value, max, sideways], "rv": [value, min, max],
 /// "rt": value text, "tb": [rows, columns], "ce": [row, column], "lb":
 /// labelled-by id (resolved by the caption's "i"), "k": [children]}`, with `r` an ARIA role (see
-/// [`aria_role`]; an unnamed group gets none), the booleans as 0/1, and `s`,
+/// [`aria_role`]; an unnamed group gets none; a list whose items hold
+/// content of their own is a `list` of `listitem`s, see
+/// [`items_hold_content`](A11yNode::items_hold_content)), the booleans as 0/1, and `s`,
 /// `e`, `c`, `sc` (a scroll container's, in whole CSS pixels), `sb` (a
 /// scroll bar's), `rv` and `rt` (a range's), `tb` (a table's), `ce` (a row's
 /// or cell's, from 0), `id` (only on a node another labels itself by), `lb`
@@ -547,16 +563,25 @@ pub(crate) fn aria_json(node: &A11yNode) -> String {
         }
         out.push('"');
     }
+    // `items`: whether the list items here are a `list`'s `listitem`s
+    // rather than a `listbox`'s `option`s.
     fn node_json(
         out: &mut String,
         root: &A11yNode,
         path: &mut Vec<usize>,
         n: &A11yNode,
         identity: u64,
+        items: bool,
     ) {
-        let role = match aria_role(n.role) {
-            "group" if n.name.is_empty() => "",
-            role => role,
+        let items = match n.role {
+            A11yRole::List => n.items_hold_content(),
+            _ => items,
+        };
+        let role = match (n.role, aria_role(n.role)) {
+            (A11yRole::List, _) if items => "list",
+            (A11yRole::ListItem, _) if items || !n.children.is_empty() => "listitem",
+            (_, "group") if n.name.is_empty() => "",
+            (_, role) => role,
         };
         let _ = write!(out, "{{\"u\":\"{identity:x}\",\"r\":");
         string(out, role);
@@ -572,10 +597,12 @@ pub(crate) fn aria_json(node: &A11yNode) -> String {
             h.round(),
             u8::from(n.focused)
         );
+        // (ARIA has no selection on a `listitem`.)
         if matches!(
             n.role,
             A11yRole::ListItem | A11yRole::Row | A11yRole::Cell | A11yRole::TreeItem
-        ) {
+        ) && role != "listitem"
+        {
             let _ = write!(out, ",\"s\":{}", u8::from(n.selected));
         }
         if let Some(e) = n.expanded {
@@ -645,7 +672,14 @@ pub(crate) fn aria_json(node: &A11yNode) -> String {
                     out.push(',');
                 }
                 path.push(i);
-                node_json(out, root, path, c, identity::of_child(identity, i, c));
+                node_json(
+                    out,
+                    root,
+                    path,
+                    c,
+                    identity::of_child(identity, i, c),
+                    items,
+                );
                 path.pop();
             }
             out.push(']');
@@ -653,7 +687,14 @@ pub(crate) fn aria_json(node: &A11yNode) -> String {
         out.push('}');
     }
     let mut out = String::new();
-    node_json(&mut out, node, &mut Vec::new(), node, node.root_identity());
+    node_json(
+        &mut out,
+        node,
+        &mut Vec::new(),
+        node,
+        node.root_identity(),
+        false,
+    );
     out
 }
 
@@ -912,6 +953,49 @@ mod tests {
                 r#"{"r":"combobox","n":"Pick","b":[0,0,0,0],"f":0,"ct":"menu"},"#,
                 r#"{"r":"listbox","n":"","b":[0,0,0,0],"f":0,"i":"menu"},"#,
                 r#"{"r":"","n":"","b":[0,0,0,0],"f":0,"sc":[12,300,0,0]}]}"#,
+            )
+        );
+    }
+
+    #[test]
+    fn a_list_whose_items_hold_controls_is_a_list_of_list_items() {
+        let item = |name: &str, children| A11yNode {
+            children,
+            ..leaf(A11yRole::ListItem, name)
+        };
+        let list = |items| A11yNode {
+            children: items,
+            ..leaf(A11yRole::List, "")
+        };
+        let root = A11yNode {
+            children: vec![
+                // Options, named by their text.
+                list(vec![item("One", vec![]), item("Two", vec![])]),
+                // A row of buttons, and a row of text beside it: ARIA keeps
+                // a `listitem`'s children (an `option`'s are presentational).
+                list(vec![
+                    A11yNode {
+                        selected: true,
+                        ..item("", vec![leaf(A11yRole::Button, "Open")])
+                    },
+                    item("Three", vec![]),
+                ]),
+            ],
+            ..leaf(A11yRole::Window, "")
+        };
+        assert!(!root.children[0].items_hold_content());
+        assert!(root.children[1].items_hold_content());
+        assert_eq!(
+            aria_shape(&root),
+            concat!(
+                r#"{"r":"","n":"","b":[0,0,0,0],"f":0,"k":["#,
+                r#"{"r":"listbox","n":"","b":[0,0,0,0],"f":0,"k":["#,
+                r#"{"r":"option","n":"One","b":[0,0,0,0],"f":0,"s":0,"ps":[1,2]},"#,
+                r#"{"r":"option","n":"Two","b":[0,0,0,0],"f":0,"s":0,"ps":[2,2]}]},"#,
+                r#"{"r":"list","n":"","b":[0,0,0,0],"f":0,"k":["#,
+                r#"{"r":"listitem","n":"","b":[0,0,0,0],"f":0,"ps":[1,2],"k":["#,
+                r#"{"r":"button","n":"Open","b":[0,0,0,0],"f":0}]},"#,
+                r#"{"r":"listitem","n":"Three","b":[0,0,0,0],"f":0,"ps":[2,2]}]}]}"#,
             )
         );
     }

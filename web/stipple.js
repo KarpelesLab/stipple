@@ -161,11 +161,13 @@ function compile(url) {
 }
 
 // Roles a screen reader can move focus to; focusing a text box focuses the
-// app's field.
+// app's field. A list whose rows hold controls of their own is a "list" of
+// "listitem"s (an option's children are presentational), and takes focus as
+// the "listbox" it stands for does.
 const FOCUSABLE = new Set([
   "button", "textbox", "checkbox", "radio", "switch", "combobox", "spinbutton", "option",
-  "listbox", "grid", "row", "gridcell", "columnheader", "tree", "treeitem", "menuitem",
-  "menubar", "menu", "separator",
+  "listbox", "list", "listitem", "grid", "row", "gridcell", "columnheader", "tree", "treeitem",
+  "menuitem", "menubar", "menu", "separator",
 ]);
 const TEXT_ROLES = new Set(["textbox", "spinbutton"]);
 
