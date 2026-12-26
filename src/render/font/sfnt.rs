@@ -419,7 +419,20 @@ pub(crate) mod tests {
     use super::*;
 
     /// Build a minimal single-face sfnt from `(tag, bytes)` tables.
+    ///
+    /// Each table's checksum is in its directory entry, as in a real font:
+    /// a face is known by its header (`Face::stable_id` hashes the first
+    /// 256 bytes and the length), and the glyph caches by that, so two test
+    /// fonts differing only past the header (a sweep's angles deep in
+    /// `COLR`) would otherwise share their glyphs.
     pub(crate) fn build_sfnt(version: u32, tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let checksum = |bytes: &[u8]| {
+            bytes.chunks(4).fold(0u32, |sum, word| {
+                let mut w = [0u8; 4];
+                w[..word.len()].copy_from_slice(word);
+                sum.wrapping_add(u32::from_be_bytes(w))
+            })
+        };
         let mut out = Vec::new();
         out.extend_from_slice(&version.to_be_bytes());
         out.extend_from_slice(&(tables.len() as u16).to_be_bytes());
@@ -428,7 +441,7 @@ pub(crate) mod tests {
         let mut data = Vec::new();
         for (tag, bytes) in tables {
             out.extend_from_slice(*tag);
-            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&checksum(bytes).to_be_bytes());
             out.extend_from_slice(&(data_off as u32).to_be_bytes());
             out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
             data.extend_from_slice(bytes);
