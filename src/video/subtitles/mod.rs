@@ -630,6 +630,9 @@ impl Video {
     /// thread of its own, its cues shown as they come (an MP4's at once;
     /// a Matroska file's are spread through it, read from the start); a
     /// track read whole once is kept, and shows at once when chosen again.
+    /// Choosing another, [`set_subtitles`](Self::set_subtitles) and the
+    /// last handle's drop stop the reading (that thread isn't waited for:
+    /// it closes the file at the block it's at).
     ///
     /// [`VideoError::Unsupported`] for a track the file doesn't have.
     pub fn set_subtitle_track(&self, track: Option<usize>) -> Result<(), VideoError> {
