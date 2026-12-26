@@ -1487,15 +1487,21 @@ impl Sound {
     /// Play from media time `at`, running or held: the voice held for a
     /// seek goes on from there where it can, else a new one starts.
     pub(super) fn start(&mut self, at: Duration, running: bool) {
-        if let Playing::Seeking(mut live) = std::mem::replace(&mut self.playing, Playing::Stopped) {
-            if self.go_on(&mut live, at) {
-                self.playing = Playing::Live(live);
-                self.set_running(running);
-                return;
+        match std::mem::replace(&mut self.playing, Playing::Stopped) {
+            Playing::Seeking(mut live) => {
+                if self.go_on(&mut live, at) {
+                    self.playing = Playing::Live(live);
+                    self.set_running(running);
+                    return;
+                }
+                live.stop();
             }
-            live.stop();
+            // A voice playing is stopped, its thread waited for, not let
+            // go of still playing (a loop turned off mid-pass starts again
+            // here).
+            Playing::Live(live) => live.stop(),
+            Playing::Stopped | Playing::Dead => {}
         }
-        self.stop();
         let Some(track) = self.track else {
             self.playing = Playing::Dead;
             return;
