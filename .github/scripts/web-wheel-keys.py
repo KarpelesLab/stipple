@@ -41,6 +41,13 @@ read the app's log, which a wasm module has no stdout for:
 - textarea: in a text area of two lines, Ctrl+Home
   goes to the text's start and Ctrl+End to its end (Home and End, its
   lines'); Ctrl+Shift+Home selects back to the start.
+- textarea-page (on trial): in a text area of 25 lines, PageDown moves the
+  caret a page (more than three lines of the 200 px area, fewer than 25),
+  PageUp back to the first line, the keypad's PageUp (Num Lock off: the key
+  "PageUp" with the code "Numpad9") too, and Shift+PageDown selects a page.
+- table-page (on trial): with the table focused (a row clicked), PageDown
+  scrolls its rows a page (one vertical bar's value goes up by more than
+  100 px) and PageUp back to the top.
 
 Those run as on Linux, whatever the host: the browser says its platform is
 Linux (Emulation.setUserAgentOverride). Then the same pages again as in a
@@ -71,6 +78,15 @@ conventions:
   Option+Down to its end, then the next one's, Shift+Option+Up selects so;
   Ctrl+V pages down (to the end, a page being more than three lines) and
   Ctrl+Shift+V selects a page, where off a Mac Ctrl+V pastes.
+- mac-textarea-page (on trial): in 25 lines, PageDown scrolls the area's
+  own lines (more than 500 pixels change) and leaves the caret at the
+  start, where typing goes; Option+PageDown moves the caret a page and
+  Shift+PageDown selects one (Cocoa's pageDown: and
+  pageDownAndModifySelection:); End scrolls to the end and Home back, the
+  caret staying (scrollToEndOfDocument:), and Shift+End selects to the
+  text's end.
+- mac-table-page (on trial): table-page in a Mac's browser, where PageDown
+  scrolls (scrollPageDown:).
 
 Screenshots go to OUT (default visual_output). Exits non-zero, printing
 ::error:: lines, when a check fails; a check on trial prints its ::error::
@@ -224,6 +240,8 @@ NAMED = {
     "ArrowDown": ("ArrowDown", 40),
     "Home": ("Home", 36),
     "End": ("End", 35),
+    "PageUp": ("PageUp", 33),
+    "PageDown": ("PageDown", 34),
     "Escape": ("Escape", 27),
 }
 # The editing commands that go with a key, as puppeteer sends them: a Mac's
@@ -353,6 +371,17 @@ class Page:
         for ch in text:
             self.key(ch, *(["shift"] if ch.isupper() else []))
 
+    def keypad(self, name, code):
+        """Named key `name` (see NAMED) from the keypad's key `code`, as a
+        keypad with Num Lock off gives it: its `key` the main block's, its
+        `code` the keypad's (Numpad9 for PageUp), on the keypad
+        (location 3)."""
+        _, vk = NAMED[name]
+        for kind in ("rawKeyDown", "keyUp"):
+            self.dt.call("Input.dispatchKeyEvent", type=kind, key=name, code=code,
+                         windowsVirtualKeyCode=vk, modifiers=0, location=3)
+        time.sleep(0.15)
+
     def modifier(self, name):
         """The modifier key `name` (see MOD_KEYS) pressed and let go alone."""
         key, code, vk = MOD_KEYS[name]
@@ -443,7 +472,7 @@ HELPERS = """window.__wk = {
 
 # Tests on trial: their failures are ::error:: lines that don't fail the
 # run, until they have passed on CI (then they move out of here).
-TRIAL: set[str] = set()
+TRIAL: set[str] = {"textarea-page", "table-page", "mac-textarea-page", "mac-table-page"}
 
 
 class Checks:
@@ -698,6 +727,150 @@ def textarea(page, out, c):
     page.snap("web-textarea", out)
 
 
+def textarea_long(page):
+    """examples/textarea, focused, holding "ab", "cd" and 23 lines of
+    "line" (25 lines, the caret at the end); returns a reader of its
+    lines."""
+    area = textarea_lines(page)
+    for _ in range(23):
+        page.key("Enter")
+        page.type("line")
+    time.sleep(0.3)
+    return lambda: (area() or "").split("\n")
+
+
+def first_line_with(lines, mark):
+    """The index of the first of `lines` starting with `mark`, if any."""
+    return next((i for i, line in enumerate(lines) if line.startswith(mark)), None)
+
+
+def textarea_page(page, out, c):
+    """PageUp and PageDown off a Mac: the caret moves a page."""
+    lines = textarea_long(page)
+    c.check("textarea 25 lines", len(lines()) == 25, f"{len(lines())} lines")
+    page.key("Home", "ctrl")
+    page.key("PageDown")
+    page.type("x")
+    time.sleep(0.3)
+    at = first_line_with(lines(), "x")
+    c.check("textarea pagedown", at is not None and 3 < at < 24,
+            f"Ctrl+Home, PageDown, x: x on line {at} of {len(lines())}")
+    page.key("PageUp")
+    page.type("y")
+    time.sleep(0.3)
+    c.check("textarea pageup", lines()[0] == "ayb", f"PageUp, y: the first line {lines()[0]!r}")
+    # The keypad's 9 with Num Lock off: PageUp, from a page down.
+    page.key("PageDown")
+    page.keypad("PageUp", "Numpad9")
+    page.type("k")
+    time.sleep(0.3)
+    c.check("textarea keypad pageup", lines()[0] == "aykb",
+            f"PageDown, the keypad's PageUp, k: the first line {lines()[0]!r}")
+    # Shift+PageDown selects a page, which typing replaces: the lines it
+    # spanned go.
+    before = len(lines())
+    page.key("PageDown", "shift")
+    page.type("z")
+    time.sleep(0.3)
+    gone = before - len(lines())
+    c.check("textarea shift-pagedown", at is not None and gone == at,
+            f"Shift+PageDown, z: {gone} lines replaced, a page being {at}")
+    page.snap("web-textarea-page", out)
+
+
+def table_page(page, out, c, name="table-page"):
+    """tabledemo's table, a row clicked: PageDown scrolls its rows a page,
+    PageUp back."""
+    page.open("tabledemo", (900, 560))
+    page.click(250, 300)
+    time.sleep(0.5)
+
+    def bars():
+        return [b for b in page.overlay("scrollbars") or [] if b["orientation"] == "vertical"]
+
+    before = bars()
+    page.key("PageDown")
+    page.settle()
+    after = bars()
+    moved = [a["now"] - b["now"] for a, b in zip(after, before)]
+    c.check(f"{name} down", len(after) == len(before) and sum(1 for m in moved if m > 100) == 1
+            and all(m == 0 or m > 100 for m in moved),
+            f"PageDown: the vertical bars {before} -> {after}")
+    page.key("PageUp")
+    page.settle()
+    back = bars()
+    c.check(f"{name} up", [b["now"] for b in back] == [b["now"] for b in before],
+            f"PageUp: the vertical bars {after} -> {back}")
+    page.snap(f"web-{name}", out)
+
+
+def mac_table_page(page, out, c):
+    """table-page in a Mac's browser."""
+    table_page(page, out, c, name="mac-table-page")
+
+
+def mac_textarea_page(page, out, c):
+    """A Mac's page keys and Home and End in text: alone they scroll the
+    area's lines and leave the caret; Option with the page keys moves it and
+    Shift selects."""
+    lines = textarea_long(page)
+    c.check("mac textarea 25 lines", len(lines()) == 25, f"{len(lines())} lines")
+    page.key("ArrowUp", "meta")
+    page.settle()
+    page.snap("web-mac-page-top", out)
+    page.key("PageDown")
+    page.settle()
+    page.snap("web-mac-page-down", out)
+    changed = page.ae("web-mac-page-top", "web-mac-page-down")
+    page.type("x")
+    time.sleep(0.3)
+    c.check("mac pagedown scrolls", changed > 500 and lines()[0] == "xab",
+            f"Cmd+Up, PageDown ({changed} pixels changed), x: the first line {lines()[0]!r}")
+    # End and Home scroll to the text's ends, the caret staying at the
+    # start, where typing goes.
+    page.key("ArrowUp", "meta")
+    page.settle()
+    page.snap("web-mac-home", out)
+    page.key("End")
+    page.settle()
+    page.snap("web-mac-end", out)
+    page.key("Home")
+    page.settle()
+    page.snap("web-mac-home-again", out)
+    to_end = page.ae("web-mac-home", "web-mac-end")
+    back = page.ae("web-mac-home", "web-mac-home-again")
+    page.type("e")
+    time.sleep(0.3)
+    c.check("mac end-home scroll", to_end > 500 and back < to_end // 4 and lines()[0] == "exab",
+            f"End ({to_end} pixels changed), Home ({back} from the top), e: the first line {lines()[0]!r}")
+    # Option+PageDown moves the caret a page; Shift+PageDown selects one.
+    page.key("ArrowUp", "meta")
+    page.key("PageDown", "alt")
+    page.type("y")
+    time.sleep(0.3)
+    at = first_line_with(lines(), "y")
+    c.check("mac option-pagedown", at is not None and 3 < at < 24,
+            f"Cmd+Up, Option+PageDown, y: y on line {at} of {len(lines())}")
+    page.key("ArrowUp", "meta")
+    before = len(lines())
+    page.key("PageDown", "shift")
+    page.type("s")
+    time.sleep(0.3)
+    gone = before - len(lines())
+    c.check("mac shift-pagedown", at is not None and gone == at,
+            f"Cmd+Up, Shift+PageDown, s: {gone} lines replaced, a page being {at}")
+    # Shift+End selects to the text's end.
+    text = "\n".join(lines())
+    page.key("ArrowUp", "meta")
+    page.key("ArrowRight")
+    page.key("End", "shift")
+    page.type("f")
+    time.sleep(0.3)
+    c.check("mac shift-end", "\n".join(lines()) == text[:1] + "f",
+            f"Cmd+Up, Right, Shift+End, f: {lines()!r}")
+    page.snap("web-mac-textarea-page", out)
+
+
 def mac_rawkeys(page, out, c):
     """A Mac's browser: the menu's ⌘T is Cmd+T, which runs its command and
     never reaches the element; Ctrl+T, another key there, does."""
@@ -882,10 +1055,14 @@ TESTS = {
     "clipboard": clipboard,
     "altgr": altgr,
     "textarea": textarea,
+    "textarea-page": textarea_page,
+    "table-page": table_page,
     "mac-rawkeys": mac_rawkeys,
     "mac-menus": mac_menus,
     "mac-clipboard": mac_clipboard,
     "mac-textarea": mac_textarea,
+    "mac-textarea-page": mac_textarea_page,
+    "mac-table-page": mac_table_page,
 }
 
 
