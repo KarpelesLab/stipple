@@ -276,8 +276,8 @@ pub(crate) fn adts(frame: &[u8]) -> Option<AdtsFrame<'_>> {
             let mut starts = vec![first];
             for k in 0..more {
                 let at = 7 + 2 * k;
-                let position = usize::from(u16::from_be_bytes([frame[at], frame[at + 1]]));
-                starts.push(first + position);
+                let position = frame.get(at..at + 2)?;
+                starts.push(first + usize::from(u16::from_be_bytes([position[0], position[1]])));
             }
             starts.push(len);
             // Each ends where the next starts, less its CRC.
@@ -340,18 +340,18 @@ impl BitWriter {
 /// channels it gives, and the bytes it takes in the block (its alignment
 /// the block's, its comment bytes last: it ends on a byte).
 fn pce(block: &[u8]) -> Option<(Vec<u8>, u16, usize)> {
-    struct Copy<'a> {
+    struct Copier<'a> {
         r: Bits<'a>,
         w: BitWriter,
     }
-    impl Copy<'_> {
+    impl Copier<'_> {
         fn copy(&mut self, n: u32) -> Option<u64> {
             let v = self.r.u(n)?;
             self.w.put(v, n);
             Some(v)
         }
     }
-    let mut c = Copy {
+    let mut c = Copier {
         r: Bits::new(block),
         w: BitWriter::default(),
     };
