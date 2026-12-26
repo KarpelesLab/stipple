@@ -337,6 +337,9 @@ struct IosCtx {
     /// Whether the last frame's top-left pixel was light, for the status
     /// bar's icons.
     top_light: Option<bool>,
+    /// The app asked for HDR output (`WindowAttributes::hdr`): the screen's
+    /// brightness changing redraws it (see [`screen::headroom`]).
+    hdr: bool,
 }
 
 thread_local! {
@@ -479,6 +482,9 @@ unsafe fn show_window(window: Id) {
         msg_void_id(root, sel("addSubview:"), view);
         observe_reduce_motion(view);
         screen::observe_keyboard(view);
+        if CTX.with(|c| c.borrow().hdr) {
+            screen::observe_brightness(view);
+        }
         lifecycle::observe(view);
         drop::install(view);
         drag::install(view);
@@ -1454,6 +1460,12 @@ fn register_view_class() -> Class {
             screen::keyboard_changed as *const c_void,
             c"v@:@".as_ptr(),
         );
+        class_addMethod(
+            cls,
+            sel("stippleBrightnessChanged:"),
+            screen::brightness_changed as *const c_void,
+            c"v@:@".as_ptr(),
+        );
         objc_registerClassPair(cls);
         cls
     }
@@ -1590,6 +1602,10 @@ impl Window for IosWindow {
             Some(crate::platform::GpuLayer::Metal(layer.layer()))
         })
     }
+    fn headroom(&self) -> crate::platform::Headroom {
+        let window = CTX.with(|c| c.borrow().window);
+        unsafe { screen::headroom(window) }
+    }
     fn drop_gpu_layer(&self) {
         let (layer, view) = CTX.with(|c| {
             let mut c = c.borrow_mut();
@@ -1670,6 +1686,7 @@ where
         c.handler = boxed;
         c.edge_to_edge = attrs.edge_to_edge;
         c.orientations = attrs.orientations.map_or(0, |o| o.ios_mask());
+        c.hdr = attrs.hdr;
     });
     // A launch after the system ended the app in the background: hand its
     // saved state to the app's first event. With scenes, that waits for the

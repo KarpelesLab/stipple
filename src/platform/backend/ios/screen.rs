@@ -14,6 +14,10 @@
 //! [`Orientations`](crate::platform::Orientations) (UIKit's own default
 //! until it sets some), and `preferredStatusBarStyle` dark or light icons
 //! from the color the app draws at the top-left corner.
+//!
+//! For an app that asked for HDR output, the screen's EDR headroom
+//! ([`headroom`]) is read before each GPU frame, and a change of the
+//! screen's brightness, which moves it, redraws the frame.
 
 use std::ffi::c_void;
 
@@ -185,6 +189,72 @@ pub(super) unsafe fn observe_keyboard(view: Id) {
                 std::ptr::null_mut(),
             );
         }
+    }
+}
+
+/// How far past SDR white the screen `window` is on (the main one without
+/// it) shows light, in multiples of SDR white: at most and now
+/// (`UIScreen`'s `potentialEDRHeadroom` and `currentEDRHeadroom`, iOS 16;
+/// an SDR screen's before).
+pub(super) unsafe fn headroom(window: Id) -> crate::platform::Headroom {
+    use crate::platform::Headroom;
+    use crate::platform::native::objc::Bool;
+    unsafe {
+        let mut screen = if window.is_null() {
+            std::ptr::null_mut()
+        } else {
+            msg_id(window, sel("screen"))
+        };
+        if screen.is_null() {
+            screen = msg_id(class("UIScreen"), sel("mainScreen"));
+        }
+        if screen.is_null() {
+            return Headroom::SDR;
+        }
+        let responds: unsafe extern "C" fn(Id, Sel, Sel) -> Bool =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let read = |name: &str| {
+            let s = sel(name);
+            responds(screen, sel("respondsToSelector:"), s)
+                .is_yes()
+                .then(|| super::msg_f64(screen, s) as f32)
+        };
+        match (read("potentialEDRHeadroom"), read("currentEDRHeadroom")) {
+            (Some(potential), Some(current)) => Headroom { potential, current },
+            _ => Headroom::SDR,
+        }
+    }
+}
+
+/// `stippleBrightnessChanged:`, for `UIScreenBrightnessDidChangeNotification`
+/// in an app that asked for HDR output: the screen's EDR headroom follows
+/// its brightness, so the frame is drawn again for it.
+pub(super) extern "C" fn brightness_changed(this: Id, _cmd: Sel, _notification: Id) {
+    unsafe { super::msg_void_bool(this, sel("setNeedsDisplay"), true) };
+}
+
+/// Have `view` hear the screen's brightness change (an app that asked for
+/// HDR output).
+///
+/// # Safety
+/// `view` must be a live `StippleUIView`, which stays alive for the process.
+pub(super) unsafe fn observe_brightness(view: Id) {
+    #[link(name = "UIKit", kind = "framework")]
+    unsafe extern "C" {
+        static UIScreenBrightnessDidChangeNotification: Id;
+    }
+    let add: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe {
+        let center = msg_id(class("NSNotificationCenter"), sel("defaultCenter"));
+        add(
+            center,
+            sel("addObserver:selector:name:object:"),
+            view,
+            sel("stippleBrightnessChanged:"),
+            UIScreenBrightnessDidChangeNotification,
+            std::ptr::null_mut(),
+        );
     }
 }
 

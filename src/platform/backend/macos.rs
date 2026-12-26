@@ -1542,6 +1542,9 @@ struct MacWindow {
     leaving_normal: Cell<bool>,
     /// The app closed it (or AppKit did): drop it once the handler returns.
     closing: Cell<bool>,
+    /// It asked for HDR output (`WindowAttributes::hdr`): it redraws when
+    /// its display's headroom may have changed (see `geometry::headroom`).
+    hdr: bool,
 }
 
 // Cocoa is single-threaded (main thread); the backend runs there.
@@ -1680,6 +1683,9 @@ impl Window for MacWindow {
                 msg_void_bool(self.view, sel("setNeedsDisplay:"), true);
             }
         }
+    }
+    fn headroom(&self) -> crate::platform::Headroom {
+        unsafe { geometry::headroom(self.window) }
     }
     fn clipboard(&self) -> Option<String> {
         crate::platform::clipboard::text()
@@ -2081,7 +2087,11 @@ unsafe fn create_window(attrs: &WindowAttributes) -> Result<Rc<MacWindow>, Platf
             normal: Cell::new(None),
             leaving_normal: Cell::new(false),
             closing: Cell::new(false),
+            hdr: attrs.hdr,
         });
+        if attrs.hdr {
+            geometry::observe_screens(view);
+        }
         w.set_min_size(attrs.min_size);
         w.set_max_size(attrs.max_size);
         if attrs.icon.is_some() {
@@ -2145,6 +2155,9 @@ unsafe fn close_windows() {
         unsafe {
             // No more callbacks into a window we no longer know.
             msg_void_id(w.window, sel("setDelegate:"), std::ptr::null_mut());
+            if w.hdr {
+                geometry::forget_screens(w.view);
+            }
             owned::closing(&w);
             msg_void_id(w.window, sel("orderOut:"), std::ptr::null_mut());
             msg_void(w.window, sel("close"));

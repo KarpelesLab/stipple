@@ -1,7 +1,9 @@
 //! Window geometry and state on macOS: where a window is, its size, whether
 //! it is zoomed, miniaturized or fullscreen, and the work area of its screen
 //! ([`WindowInfo`]), kept up to date from the window delegate's
-//! notifications; and moving, resizing and resize increments.
+//! notifications; moving, resizing and resize increments; and how far past
+//! SDR white its screen shows light ([`headroom`]), for a window that asked
+//! for HDR output.
 //!
 //! AppKit's desktop coordinates have their origin at the bottom-left of the
 //! primary screen with y going up; Stipple's have it at the top-left with y
@@ -12,13 +14,13 @@ use std::ffi::c_void;
 
 use super::{
     CTX, CgPoint, CgSize, Class, Id, MacWindow, Sel, class, class_addMethod, msg_bool, msg_f64,
-    msg_id, msg_id_u64, msg_rect, msg_u64, msg_void_size, nsstring_to_string, objc_msgSend, sel,
-    window_for_view,
+    msg_id, msg_id_u64, msg_rect, msg_u64, msg_void_bool, msg_void_size, nsstring_to_string,
+    objc_msgSend, responds_to, sel, window_for_view,
 };
 use crate::geometry::{Point, Rect, ScaleFactor, Size};
-use crate::platform::WindowAttributes;
 use crate::platform::event::Event;
 use crate::platform::window::{WindowInfo, debug_window};
+use crate::platform::{Headroom, WindowAttributes};
 
 /// `NSWindowStyleMaskFullScreen`.
 const STYLE_FULLSCREEN: u64 = 1 << 14;
@@ -273,6 +275,83 @@ extern "C" fn state_changed(this: Id, _cmd: Sel, _notification: Id) {
     }
 }
 
+/// `windowDidChangeScreen:`, and for a window that asked for HDR output
+/// `stippleScreenChanged:` (`NSApplicationDidChangeScreenParametersNotification`:
+/// a display came, went or changed, its EDR headroom among what it posts
+/// for): the window's state, and for such a window a redraw, whose frame
+/// reads its display's headroom again.
+extern "C" fn screen_changed(this: Id, _cmd: Sel, _notification: Id) {
+    if let Some(w) = window_for_view(this) {
+        w.refresh_info();
+        if w.hdr {
+            unsafe { msg_void_bool(this, sel("setNeedsDisplay:"), true) };
+        }
+    }
+}
+
+/// How far past SDR white `window`'s screen shows light, in multiples of
+/// SDR white: at most (`NSScreen`'s
+/// `maximumPotentialExtendedDynamicRangeColorComponentValue`, macOS 10.15)
+/// and now (`maximumExtendedDynamicRangeColorComponentValue`, which stays 1
+/// until a window on it wants EDR, then follows the brightness). An SDR
+/// screen's off any screen.
+pub(super) unsafe fn headroom(window: Id) -> Headroom {
+    unsafe {
+        let screen = msg_id(window, sel("screen"));
+        if screen.is_null() {
+            return Headroom::SDR;
+        }
+        let read = |name: &str| {
+            let s = sel(name);
+            responds_to(screen, s).then(|| msg_f64(screen, s) as f32)
+        };
+        let current = read("maximumExtendedDynamicRangeColorComponentValue").unwrap_or(1.0);
+        let potential =
+            read("maximumPotentialExtendedDynamicRangeColorComponentValue").unwrap_or(current);
+        Headroom { potential, current }
+    }
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSApplicationDidChangeScreenParametersNotification: Id;
+}
+
+/// Have a window that asked for HDR output (its `view`) hear the displays'
+/// parameters change ([`screen_changed`]); its own screen changing it hears
+/// as the window's delegate.
+pub(super) unsafe fn observe_screens(view: Id) {
+    let add: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe {
+        let center = msg_id(class("NSNotificationCenter"), sel("defaultCenter"));
+        add(
+            center,
+            sel("addObserver:selector:name:object:"),
+            view,
+            sel("stippleScreenChanged:"),
+            NSApplicationDidChangeScreenParametersNotification,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+/// Stop [`observe_screens`] for `view` (its window is closing).
+pub(super) unsafe fn forget_screens(view: Id) {
+    let remove: unsafe extern "C" fn(Id, Sel, Id, Id, Id) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe {
+        let center = msg_id(class("NSNotificationCenter"), sel("defaultCenter"));
+        remove(
+            center,
+            sel("removeObserver:name:object:"),
+            view,
+            NSApplicationDidChangeScreenParametersNotification,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
 /// `windowShouldZoom:toFrame:` and `windowWillEnterFullScreen:` — the window
 /// is about to leave its normal bounds (if it is in them): remember them.
 /// Zooming is always allowed.
@@ -327,12 +406,19 @@ pub(super) unsafe fn add_methods(cls: Class) {
             "windowDidDeminiaturize:",
             "windowDidEnterFullScreen:",
             "windowDidExitFullScreen:",
-            "windowDidChangeScreen:",
         ] {
             class_addMethod(
                 cls,
                 sel(name),
                 state_changed as *const c_void,
+                c"v@:@".as_ptr(),
+            );
+        }
+        for name in ["windowDidChangeScreen:", "stippleScreenChanged:"] {
+            class_addMethod(
+                cls,
+                sel(name),
+                screen_changed as *const c_void,
                 c"v@:@".as_ptr(),
             );
         }
