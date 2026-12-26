@@ -386,6 +386,13 @@ pub(crate) struct Asking {
 }
 
 impl Asking {
+    /// Let go of the callback (the video is closed): it may hold the feed,
+    /// which holds this.
+    pub(crate) fn clear(&self) {
+        let f = self.f.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(f);
+    }
+
     pub(crate) fn set(&self, f: NeedFn) {
         *self.f.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
         // Asked again, now that someone hears.

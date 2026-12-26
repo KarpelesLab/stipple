@@ -67,8 +67,14 @@ pub(super) fn close(id: u32) {
     if let Some(map) = OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&id);
     }
-    if let Some(map) = FEEDS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        map.remove(&id);
+    let feed = FEEDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|map| map.remove(&id));
+    if let Some(feed) = feed {
+        // Its callback may hold the feed.
+        feed.asking.clear();
     }
     js::video_close(id);
 }

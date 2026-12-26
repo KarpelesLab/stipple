@@ -141,7 +141,9 @@ fn cut(file: &[u8]) -> Clip {
         } else {
             be32(tfdt, 4)
         };
-        let at = Duration::from_secs_f64(ticks as f64 / timescale as f64);
+        let at = Duration::from_nanos(
+            (u128::from(ticks) * 1_000_000_000 / u128::from(timescale)) as u64,
+        );
         segments.push((at, file[tops[i].0..tops[mdat].1].to_vec()));
         i = mdat + 1;
     }

@@ -75,7 +75,9 @@ fn cut(file: &[u8]) -> Cut {
         let end = boxes[mdat].body_start + boxes[mdat].body.len();
         let bytes = file[boxes[i].start..end].to_vec();
         let ticks = mp4box::decode_time(&bytes, track.id).expect("a tfdt");
-        let at = Duration::from_secs_f64(ticks as f64 / f64::from(track.timescale));
+        let at = Duration::from_nanos(
+            (u128::from(ticks) * 1_000_000_000 / u128::from(track.timescale)) as u64,
+        );
         segments.push((at, bytes));
         i = mdat + 1;
     }
@@ -569,10 +571,12 @@ struct Rig {
 }
 
 impl Rig {
+    /// (The clips' picture starts at 0.1 s, where the sound starts with
+    /// it: that's the limit before anything is rendered.)
     fn new(stream: StreamOptions, options: VideoOptions) -> Rig {
         let audio = Audio::offline(RATE);
         let (video, feed) = Video::open_stream_with_audio(stream, options, &audio).unwrap();
-        let limit = Arc::new(AtomicU64::new(0));
+        let limit = Arc::new(AtomicU64::new(100_000));
         let shown = Arc::new(Mutex::new(Vec::new()));
         let (l, s) = (limit.clone(), shown.clone());
         video.on_frame(move |f| {

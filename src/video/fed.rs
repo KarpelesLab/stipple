@@ -717,6 +717,14 @@ impl FedVideo {
     }
 }
 
+impl Drop for FedVideo {
+    fn drop(&mut self) {
+        // The video is closed: nobody will be asked again, and the app's
+        // callback (which may hold the feed, which holds the store) goes.
+        self.store.asking.clear();
+    }
+}
+
 impl Frames for FedVideo {
     fn next(&mut self) -> Result<Next, VideoError> {
         if !self.placed {
