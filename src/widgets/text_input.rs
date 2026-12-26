@@ -834,6 +834,24 @@ mod tests {
         .logical_size(Size::new(300.0, 400.0))
     }
 
+    /// The system's font, for a test whose text has to take room: a text
+    /// area's lines that overflow it and scroll. With no font, text is laid
+    /// out at no size ([`App::no_font`]), so no lines ever overflow. `None`,
+    /// and the test is skipped, when there is none.
+    fn font() -> Option<crate::render::Font> {
+        let f = crate::render::Font::system_default();
+        if f.is_none() {
+            eprintln!("skipping: no system font");
+        }
+        f
+    }
+
+    /// [`keys_app`] drawing its text in `font`, so the text area's lines
+    /// take room (see [`font`]).
+    fn keys_app_in(font: &crate::render::Font) -> App<Keys> {
+        keys_app().font(font.clone())
+    }
+
     /// In a field on an Apple host (macOS, iOS, a browser on a Mac or an
     /// iPad), Control and a letter is Cocoa's binding, and Cmd+A selects
     /// all; elsewhere Ctrl+A selects all and Ctrl+E, H, K edit nothing.
@@ -1232,11 +1250,13 @@ mod tests {
         pane.scroll_offsets.get(&id).copied().unwrap_or(0.0)
     }
 
-    /// Whether the focused text area's caret shows in its lines.
+    /// Whether the focused text area's caret shows in its lines (placed in
+    /// the app's font, as the App places it).
     fn caret_shown<S: 'static>(app: &App<S>) -> bool {
         let pane = &app.panes[0];
         let tree = pane.tree.as_ref().expect("built");
-        let (caret, _, _) = crate::core::focused_caret(tree, pane.focused, None).expect("a caret");
+        let (caret, _, _) =
+            crate::core::focused_caret(tree, pane.focused, app.font.get()).expect("a caret");
         let shown = crate::core::find_focus(tree, pane.focused.expect("focused"))
             .and_then(crate::core::held_scroll)
             .expect("its lines")
@@ -1245,11 +1265,12 @@ mod tests {
     }
 
     /// How far below the top of the focused text area's own lines its caret
-    /// shows.
+    /// shows (placed in the app's font).
     fn caret_in_lines<S: 'static>(app: &App<S>) -> f64 {
         let pane = &app.panes[0];
         let tree = pane.tree.as_ref().expect("built");
-        let (caret, _, _) = crate::core::focused_caret(tree, pane.focused, None).expect("a caret");
+        let (caret, _, _) =
+            crate::core::focused_caret(tree, pane.focused, app.font.get()).expect("a caret");
         let shown = crate::core::find_focus(tree, pane.focused.expect("focused"))
             .and_then(crate::core::held_scroll)
             .expect("its lines")
@@ -1267,13 +1288,14 @@ mod tests {
     /// scroll its own lines a page (their height less a little) and leave
     /// the caret, which no build then brings back into view; typing does.
     /// Elsewhere they move the caret a page, and its line scrolls into
-    /// view inside the area.
+    /// view inside the area. (In a font: with none the lines take no room.)
     #[test]
     fn page_keys_scroll_a_text_areas_own_lines() {
         use crate::platform::{KeyCode, Modifiers};
+        let Some(font) = font() else { return };
         let none = Modifiers::NONE;
         crate::platform::with_apple_keys(true, || {
-            let mut app = keys_app();
+            let mut app = keys_app_in(&font);
             app.render_once();
             app.focus_next();
             app.focus_next();
@@ -1299,11 +1321,11 @@ mod tests {
             app.render_once();
             assert_eq!(own_lines(&app).0, 0.0, "typing does");
             // A page: as many lines as the area's lines show.
-            let line = viewport / app.panes[0].page_lines(&app.theme, None) as f64;
+            let line = viewport / app.panes[0].page_lines(&app.theme, app.font.get()) as f64;
             assert!(line > 5.0 && line < 40.0, "{line}");
         });
         crate::platform::with_apple_keys(false, || {
-            let mut app = keys_app();
+            let mut app = keys_app_in(&font);
             app.render_once();
             app.focus_next();
             app.focus_next();
@@ -1312,7 +1334,7 @@ mod tests {
             app.press_key_code(KeyCode::Home, Modifiers::CTRL);
             app.render_once();
             assert_eq!(own_lines(&app).0, 0.0);
-            let lines = app.panes[0].page_lines(&app.theme, None);
+            let lines = app.panes[0].page_lines(&app.theme, app.font.get());
             assert!(app.press_key_code(KeyCode::PageDown, none));
             assert_eq!(app.state().area.buffer().caret(), 4 * lines);
             app.render_once();
@@ -1326,10 +1348,12 @@ mod tests {
     /// lines by as much, so the caret keeps its place on screen, as
     /// Windows' edit control, GTK's text view, a browser's textarea and
     /// AppKit's `pageDown:` do. At the text's end the lines go no further,
-    /// and the caret goes on to the end, in view.
+    /// and the caret goes on to the end, in view. (In a font: with none the
+    /// lines take no room.)
     #[test]
     fn a_page_key_scrolls_a_text_areas_lines_with_its_caret() {
         use crate::platform::{KeyCode, Modifiers};
+        let Some(font) = font() else { return };
         for apple in [false, true] {
             // The key that moves the caret a page on the host.
             let moves = if apple {
@@ -1338,13 +1362,16 @@ mod tests {
                 Modifiers::NONE
             };
             crate::platform::with_apple_keys(apple, || {
-                let mut app = keys_app();
+                let mut app = keys_app_in(&font);
                 app.render_once();
                 app.focus_next();
                 app.focus_next();
                 app.state_mut().area.set_text(sixty_lines());
                 app.render_once();
+                // To the top (the lines scroll there with the caret, from
+                // the end), then two lines down, which shows already.
                 app.press_key(KeyInput::DocumentStart);
+                app.render_once();
                 app.press_key(KeyInput::Down);
                 app.press_key(KeyInput::Down);
                 app.render_once();
@@ -1352,7 +1379,7 @@ mod tests {
                 let place = caret_in_lines(&app);
                 assert!(place > 0.0, "two lines down: {place}");
                 let kept = |app: &App<Keys>| (caret_in_lines(app) - place).abs() < 0.5;
-                let lines = app.panes[0].page_lines(&app.theme, None);
+                let lines = app.panes[0].page_lines(&app.theme, app.font.get());
                 assert!(app.press_key_code(KeyCode::PageDown, moves));
                 app.render_once();
                 assert_eq!(app.state().area.buffer().caret(), 4 * (2 + lines));
@@ -1394,10 +1421,12 @@ mod tests {
     /// Apple host: PageDown scrolls the area's own lines page after page,
     /// the form staying, and once they are at their end, the form (a page
     /// of its 200 px less a little: 180). The wheel over the area scrolls
-    /// its lines; over a short one, whose lines fit, the form.
+    /// its lines; over a short one, whose lines fit, the form. (In a font:
+    /// with none the lines take no room.)
     #[test]
     fn a_text_areas_lines_scroll_before_the_form_around_it() {
         use crate::platform::{KeyCode, Modifiers};
+        let Some(font) = font() else { return };
         let none = Modifiers::NONE;
         let app = || {
             App::new(Keys::default(), |s: &Keys, cx: &mut Cx<Keys>| {
@@ -1406,7 +1435,7 @@ mod tests {
                     crate::widgets::spacer().height(600.0),
                 ])
             })
-            .no_font()
+            .font(font.clone())
             .logical_size(Size::new(300.0, 200.0))
         };
         crate::platform::with_apple_keys(true, || {
@@ -1465,14 +1494,16 @@ mod tests {
     /// and leave the caret, which typing brings back into view; with Shift
     /// they select to the text's start and end. In a field they move no
     /// caret either. On a slider (which edits no text) they are Home and
-    /// End. Elsewhere they move the caret to the line's start and end.
+    /// End. Elsewhere they move the caret to the line's start and end. (In
+    /// a font: with none the area's lines take no room.)
     #[test]
     fn home_and_end_scroll_a_text_area_on_an_apple_host() {
         use crate::platform::{KeyCode, Modifiers};
+        let Some(font) = font() else { return };
         let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
         let (home, end) = (KeyCode::Home, KeyCode::End);
         crate::platform::with_apple_keys(true, || {
-            let mut app = keys_app();
+            let mut app = keys_app_in(&font);
             app.render_once();
             // The field: no caret moves.
             app.focus_next();
