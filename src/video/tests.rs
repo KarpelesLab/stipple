@@ -639,6 +639,72 @@ fn media_codec_hands_hardware_buffers_over() {
     note_native(&[]);
 }
 
+/// The HDR10 clip (`gray-pq-hevc10-cll.mp4`: HEVC Main 10, PQ, BT.2020,
+/// MaxCLL 1000; see `light.rs`) through whichever decoder takes it: the
+/// platform's where it decodes HEVC Main 10 (VideoToolbox's 10-bit
+/// surfaces, Media Foundation's and `MediaCodec`'s P010), else the software
+/// one. Every picture says PQ, BT.2020's primaries and the stream's peak,
+/// and is drawn tone mapped as the software decoder's are: its grays of
+/// 100 cd/m² about as the sRGB of their light over SDR white, 203 cd/m² at
+/// 78% of white, 1000 cd/m² white. Where nothing here decodes it, or the
+/// platform's decoder refuses it before its first picture, it skips.
+#[test]
+fn an_hdr10_clip_is_tone_mapped_whichever_decoder_takes_it() {
+    use crate::render::external::{YuvPrimaries, YuvTransfer};
+    let clip: &[u8] = include_bytes!("testdata/gray-pq-hevc10-cll.mp4");
+    let mut s = match Stream::open(Source::Bytes(clip.into()), true) {
+        Ok(s) => s,
+        Err(VideoError::Unsupported(why)) => {
+            eprintln!("skipping: no HEVC Main 10 decoder here: {why}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let srgb = |l: f64| ((1.055 * l.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8;
+    let stripes = [(12, srgb(100.0 / 203.0)), (36, srgb(0.7835)), (56, 255)];
+    let mut frames = 0;
+    loop {
+        let decoder = s.decoder_name();
+        let f = match s.next() {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) if frames == 0 && decoder != "software" => {
+                eprintln!("skipping: {decoder} refused the 10-bit stream: {e}");
+                return;
+            }
+            Err(e) => panic!("{decoder}, frame {frames}: {e}"),
+        };
+        let image = &f.image;
+        let decoder = s.decoder_name();
+        if frames == 0 {
+            let layout = match image.yuv_image() {
+                Some(yuv) => format!("a {:?} picture", yuv.format()),
+                None => format!("{:?}", image.format()),
+            };
+            eprintln!("{decoder}: the HDR10 clip's pictures are {layout}");
+        }
+        assert_eq!(image.yuv_transfer(), YuvTransfer::Pq, "{decoder}");
+        assert_eq!(image.yuv_primaries(), YuvPrimaries::Bt2020, "{decoder}");
+        assert_eq!(
+            image.yuv_peak_luminance(),
+            Some(1000),
+            "{decoder}, frame {frames}"
+        );
+        let px = on_cpu(image);
+        for (x, want) in stripes {
+            let p = px.pixel(x, 24).unwrap();
+            for c in 0..3 {
+                assert!(
+                    p[c].abs_diff(want) <= 4,
+                    "{decoder}, frame {frames} at {x}: {p:?} vs {want}"
+                );
+            }
+        }
+        frames += 1;
+    }
+    assert_eq!(frames, 3);
+}
+
 /// VideoToolbox decodes the H.264 clip into `IOSurface`s: NV12 buffers
 /// (no copy made), drawn by the software renderer from the locked surface.
 #[cfg(any(target_os = "macos", target_os = "ios"))]

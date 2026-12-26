@@ -2238,6 +2238,9 @@ mod tests {
         let inside = CropRect::xywh(4, 2, 12, 10);
         check(ExternalFormat::Rgba8, inside, [4.5, 2.5, 15.5, 11.5]);
         check(ExternalFormat::Nv12, inside, [5.0, 3.0, 15.0, 11.0]);
+        // P010 in the renderers' shaders (an IOSurface's, a DXGI
+        // texture's) as NV12.
+        check(ExternalFormat::P010, inside, [5.0, 3.0, 15.0, 11.0]);
         check(ExternalFormat::Yuv420, inside, [5.0, 3.0, 14.5, 10.5]);
         // 12 of 16 lines, as 1080 of 1088: only the bottom is inside.
         let lines = CropRect::xywh(0, 0, 20, 12);
@@ -2254,6 +2257,28 @@ mod tests {
                 .crop_clamp()
                 .is_none()
         );
+    }
+
+    /// A DXGI shared texture of P010 (a 10-bit stream's frame) is an
+    /// image of two planes, its luma two bytes a texel and its chroma four
+    /// (half the width, rounded up); `Yuv420` has no DXGI texture.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_shared_p010_texture_has_sixteen_bit_planes() {
+        // A legacy handle isn't owned: never closed, so any value will do.
+        let handle = 0x40usize as *mut std::ffi::c_void;
+        let size = PhysicalSize::new(37, 22);
+        let img =
+            unsafe { ExternalImage::dxgi_shared_handle(handle, false, size, ExternalFormat::P010) }
+                .unwrap();
+        assert_eq!(img.format(), ExternalFormat::P010);
+        let strides: Vec<u32> = img.planes().iter().map(|p| p.stride).collect();
+        assert_eq!(strides, [74, 76]);
+        assert!(!img.driver_converted(), "converted in the shader");
+        let yuv420 = unsafe {
+            ExternalImage::dxgi_shared_handle(handle, false, size, ExternalFormat::Yuv420)
+        };
+        assert!(matches!(yuv420, Err(ExternalError::UnsupportedFormat(_))));
     }
 
     #[test]
