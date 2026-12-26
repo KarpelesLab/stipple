@@ -12,6 +12,7 @@
 //! loop: its frames and its sound may run out of data, and then playback
 //! waits for the app (`Buffering`), asking it for what's missing.
 
+use super::handover::{Handover, Software};
 use super::sound::{self, Selected, Sound};
 use super::{
     Shared, Source, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus, tracks,
@@ -32,10 +33,14 @@ pub(super) struct Decoded {
 }
 
 /// A packet's payload and timing, handed to a decoder.
+#[derive(Clone, Copy)]
 pub(super) struct Coded<'a> {
     pub(super) data: &'a [u8],
     /// Its presentation time, where the container says.
     pub(super) pts: Option<Duration>,
+    /// A sync sample (a key frame), as the container says: decoding can
+    /// start here.
+    pub(super) key: bool,
 }
 
 /// A video decoder behind the player.
@@ -182,48 +187,33 @@ pub(super) fn can_decode(params: &CodecParameters, hardware: bool) -> Result<(),
 /// the codec (and `hardware` allows), else a software one where this
 /// build has one: when the platform has no decoder for the codec, when its
 /// decoder can't be opened or refuses the stream (a profile it doesn't
-/// do, no device), and with `hardware` off.
+/// do, no device), and with `hardware` off. Where there's a software
+/// decoder too, the platform's hands the stream over to it if it refuses
+/// the stream later ([`Handover`]).
 pub(super) fn make_decoder(
     params: &CodecParameters,
     hardware: bool,
     frame_time: Duration,
 ) -> Result<Box<dyn FrameDecoder>, VideoError> {
     let codec = params.codec_id.as_str();
-    // No hardware decoder in static fullrust builds (VA-API is loaded by
-    // oxideav-vaapi, through the C library).
-    #[cfg_attr(target_os = "fullrust", allow(unused_mut))]
+    let software = super::soft::decodes(codec);
     let mut why: Option<VideoError> = None;
     if hardware {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if matches!(codec, "h264" | "hevc" | "h265") {
-            match super::vt::VtDecoder::new(params) {
-                Ok(d) => return Ok(Box::new(d)),
-                Err(e) => why = Some(e),
+        match platform_decoder(params, frame_time) {
+            Some(Ok(d)) if software => {
+                let params = params.clone();
+                let open: Software = Box::new(move || {
+                    super::soft::SoftDecoder::new(&params, frame_time)
+                        .map(|d| Box::new(d) as Box<dyn FrameDecoder>)
+                });
+                return Ok(Box::new(Handover::new(d, open)));
             }
-        }
-        #[cfg(target_os = "linux")]
-        if matches!(codec, "h264" | "hevc" | "h265" | "av1") {
-            match super::vaapi::VaDecoder::new(params) {
-                Ok(d) => return Ok(Box::new(d)),
-                Err(e) => why = Some(e),
-            }
-        }
-        #[cfg(target_os = "windows")]
-        if matches!(codec, "h264" | "hevc" | "h265") {
-            match super::mf::MfDecoder::new(params, frame_time) {
-                Ok(d) => return Ok(Box::new(d)),
-                Err(e) => why = Some(e),
-            }
-        }
-        #[cfg(target_os = "android")]
-        if matches!(codec, "h264" | "hevc" | "h265") {
-            match super::mediacodec::CodecDecoder::new(params) {
-                Ok(d) => return Ok(Box::new(d)),
-                Err(e) => why = Some(e),
-            }
+            Some(Ok(d)) => return Ok(d),
+            Some(Err(e)) => why = Some(e),
+            None => {}
         }
     }
-    if super::soft::decodes(codec) {
+    if software {
         return super::soft::SoftDecoder::new(params, frame_time).map(|d| Box::new(d) as _);
     }
     let feature = super::soft::feature_for(codec);
@@ -240,6 +230,43 @@ pub(super) fn make_decoder(
         )),
         (Some(e), _) => e,
     })
+}
+
+/// The platform's decoder for `params`, where it has one for the codec
+/// (`None` where it hasn't: no hardware decoder in static fullrust builds,
+/// where VA-API would be loaded through the C library).
+#[allow(unused_variables)]
+fn platform_decoder(
+    params: &CodecParameters,
+    frame_time: Duration,
+) -> Option<Result<Box<dyn FrameDecoder>, VideoError>> {
+    let codec = params.codec_id.as_str();
+    #[cfg(test)]
+    if let Some(after) = super::handover::REFUSE_AFTER.with(|r| r.get())
+        && super::soft::decodes(codec)
+    {
+        return Some(
+            super::handover::Refusing::new(params, frame_time, after)
+                .map(|d| Box::new(d) as Box<dyn FrameDecoder>),
+        );
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if matches!(codec, "h264" | "hevc" | "h265") {
+        return Some(super::vt::VtDecoder::new(params).map(|d| Box::new(d) as _));
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(codec, "h264" | "hevc" | "h265" | "av1") {
+        return Some(super::vaapi::VaDecoder::new(params).map(|d| Box::new(d) as _));
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(codec, "h264" | "hevc" | "h265") {
+        return Some(super::mf::MfDecoder::new(params, frame_time).map(|d| Box::new(d) as _));
+    }
+    #[cfg(target_os = "android")]
+    if matches!(codec, "h264" | "hevc" | "h265") {
+        return Some(super::mediacodec::CodecDecoder::new(params).map(|d| Box::new(d) as _));
+    }
+    None
 }
 
 /// What the player gets when it asks for a frame.
@@ -263,6 +290,12 @@ pub(super) trait Frames: Send {
     fn seek(&mut self, at: Duration) -> Result<Next, VideoError>;
     /// One frame's time (from the frame rate; 1/30 s if unknown).
     fn frame_time(&self) -> Duration;
+    /// What decodes the frames now, where a decoder is open
+    /// ([`Video::decoder`](super::Video::decoder)): the platform's may
+    /// have handed the stream over to the software one.
+    fn decoder(&self) -> Option<&'static str> {
+        None
+    }
     /// Whether playing on from `at` has what it needs (a stream: fed far
     /// enough ahead, picture and sound); a file always has.
     fn ready(&mut self, _at: Duration) -> bool {
@@ -348,6 +381,9 @@ impl Frames for Stream {
     }
     fn frame_time(&self) -> Duration {
         self.frame_time
+    }
+    fn decoder(&self) -> Option<&'static str> {
+        Some(self.decoder.name())
     }
 }
 
@@ -442,7 +478,11 @@ impl Stream {
             match self.demuxer.next_packet() {
                 Ok(p) if p.stream_index == self.stream => {
                     let pts = p.pts.map(|t| to_duration(t, p.time_base));
-                    self.decoder.send(Coded { data: &p.data, pts })?;
+                    self.decoder.send(Coded {
+                        data: &p.data,
+                        pts,
+                        key: p.flags.keyframe,
+                    })?;
                 }
                 Ok(_) => {}
                 Err(Error::Eof) => {
@@ -1012,6 +1052,10 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
             let mut st = shared.lock();
             if st.size.width == 0 {
                 st.size = frame.image.size();
+            }
+            // (The platform's decoder may have handed the stream over.)
+            if let Some(name) = stream.decoder() {
+                st.decoder = name;
             }
         }
         last_time = frame.time;

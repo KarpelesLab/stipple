@@ -97,6 +97,8 @@ mod fed;
 mod fed_sound;
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod fragment;
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+mod handover;
 #[cfg(all(feature = "video", target_os = "android"))]
 #[allow(unsafe_code)]
 mod mediacodec;
@@ -1070,6 +1072,13 @@ impl Video {
     /// What decodes it: `"VideoToolbox"`, `"VA-API"`, `"Media Foundation"`,
     /// `"MediaCodec"`, `"software"` (oxideav's decoders: MPEG-1/2, and
     /// H.264, HEVC and AV1 with their features) or `"browser"`.
+    ///
+    /// A platform decoder that takes the stream and refuses it later (a
+    /// profile, a size change or a feature it turns out not to do, a
+    /// device lost) hands it over to the software decoder where this build
+    /// has one for the codec: playback goes on from the last sync sample,
+    /// and this says `"software"` from the next frame shown (the reason is
+    /// written to stderr). Without one, the video fails.
     pub fn decoder(&self) -> &'static str {
         self.inner.shared.lock().decoder
     }

@@ -848,6 +848,7 @@ impl Frames for FedVideo {
                     d.send(Coded {
                         data: &p.packet.data,
                         pts: Some(dur(p.pts)),
+                        key: p.packet.flags.keyframe,
                     })?;
                 }
                 Pull::Wait => return Ok(Next::Wait),
@@ -903,6 +904,10 @@ impl Frames for FedVideo {
 
     fn frame_time(&self) -> Duration {
         self.frame_time
+    }
+
+    fn decoder(&self) -> Option<&'static str> {
+        self.decoder.as_ref().map(|(_, d)| d.name())
     }
 
     fn ready(&mut self, at: Duration) -> bool {
