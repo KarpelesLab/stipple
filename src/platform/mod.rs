@@ -105,6 +105,8 @@ pub mod frame;
 mod fullrust;
 /// Gamepads: connection, buttons and axes on a standard layout, rumble.
 pub(crate) mod gamepad;
+/// Game sign-in, achievements and leaderboards: Game Center, Play Games.
+pub(crate) mod games;
 /// URLs that open the app (custom schemes, universal links, App Links), for
 /// `App::on_open_url`.
 pub(crate) mod incoming_url;
@@ -143,6 +145,8 @@ pub mod permission;
 /// A window's placement, kept across runs (`App::remember_window`).
 pub(crate) mod placement;
 mod pointer;
+/// The store's review prompt: StoreKit, Google Play's In-App Review.
+pub(crate) mod review;
 // Public only for the repository's `contentproc` harness example.
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 #[doc(hidden)]
@@ -204,6 +208,7 @@ pub use event::{
     file_uri_to_path, parse_uri_list, path_to_file_uri, uri_list,
 };
 pub use extension::{extension_main, shared_dir};
+pub use games::{GamePlayer, GameServices, GameServicesError, GameServicesKind, game_services};
 pub(crate) use input_hints::InputHints;
 pub use input_hints::{Autocapitalize, Autofill, EnterAction, InputKind};
 pub use instance::{Launch, forward_launch};
@@ -221,6 +226,7 @@ pub use placement::WindowPlacement;
 pub use pointer::{
     DoubleClick, double_click, pointer_modifiers, set_double_click, set_pointer_modifiers,
 };
+pub use review::{ReviewRequest, request_review};
 pub use saved_state::{save_state, take_restored_state};
 pub use screen::{Orientation, Orientations};
 pub(crate) use secure::PasswordFocus;

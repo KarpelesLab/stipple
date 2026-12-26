@@ -536,6 +536,11 @@ pub enum Event {
     /// [`App::on_network`](crate::App::on_network) or a first
     /// [`network`](crate::platform::network) call.
     Network(crate::platform::NetworkStatus),
+    /// The game service's player changed: its first answer after
+    /// [`GameServices::authenticate`](crate::platform::GameServices::authenticate),
+    /// a sign-in, a sign-out. See
+    /// [`App::on_game_player`](crate::App::on_game_player).
+    GamePlayer(crate::platform::GamePlayer),
     /// A command from the system's media controls, a media key or a
     /// headset, for the app's [`MediaSession`](crate::platform::MediaSession):
     /// play, pause, skip, seek. Sent whether or not a window has the focus.

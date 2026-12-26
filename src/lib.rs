@@ -53,6 +53,7 @@ mod app_dnd;
 mod app_focus;
 mod app_follow;
 mod app_frame;
+mod app_game_player;
 mod app_gamepad;
 mod app_gpu;
 mod app_instance;
@@ -284,6 +285,8 @@ pub struct App<S> {
     gamepad_nav: Option<app_gamepad::GamepadNav<S>>,
     // `on_network`'s hook.
     network: Option<app_network::NetworkFn<S>>,
+    // `on_game_player`'s hook.
+    game_player: Option<app_game_player::GamePlayerFn<S>>,
     // `on_media_command`'s hook.
     media: Option<app_media::MediaFn<S>>,
     /// What draws the frames, for windows opened later ([`App::renderer`]).
@@ -845,6 +848,7 @@ impl<S: 'static> App<S> {
             gamepad: None,
             gamepad_nav: None,
             network: None,
+            game_player: None,
             media: None,
             renderer: Default::default(),
         }
@@ -3714,6 +3718,7 @@ impl<S: 'static> App<S> {
             for event in posted {
                 match event {
                     Event::Transaction(t) => ran |= self.transaction(&t),
+                    Event::GamePlayer(p) => ran |= self.game_player_changed(&p),
                     Event::OpenUrl(url) => ran |= self.open_url(&url),
                     Event::Launch(launch) => ran |= self.launched(&launch),
                     Event::OpenFiles(files) => ran |= self.open_files(&files),
@@ -4369,6 +4374,7 @@ impl<S: 'static> App<S> {
                     | Event::ThemeChanged
                     | Event::LocaleChanged
                     | Event::Network(_)
+                    | Event::GamePlayer(_)
                     | Event::MediaCommand(_)
                     | Event::Lifecycle(_)
                     | Event::Occluded(_)
@@ -4842,6 +4848,12 @@ impl<S: 'static> App<S> {
                 }
                 Event::Network(ref status) => {
                     if self.network_changed(status) && !self.in_background() {
+                        present(&mut self, &mut surfaces, idx, window, false);
+                    }
+                    ControlFlow::Wait
+                }
+                Event::GamePlayer(ref player) => {
+                    if self.game_player_changed(player) && !self.in_background() {
                         present(&mut self, &mut surfaces, idx, window, false);
                     }
                     ControlFlow::Wait

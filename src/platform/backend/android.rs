@@ -112,6 +112,10 @@ pub(crate) mod permission;
 mod permission_state;
 /// The Storage Access Framework's document picker.
 mod pick;
+/// Google Play's In-App Review, and the task listeners of Play's libraries.
+pub(crate) mod play;
+/// Play Games Services v2: sign-in, achievements, leaderboards.
+pub(crate) mod play_games;
 /// The app's activity-result requests by request code (JVM-free, tested on
 /// hosts).
 mod requests;
