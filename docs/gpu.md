@@ -182,10 +182,11 @@ renderer does, and turns it into device-space draw operations:
   clips, a picture with rounded corners) is a scissor around it plus an
   analytic clip that every shader drawing into the frame or a layer applies:
   the clip's center, axis, half size and radius go to the shader (a
-  uniform, push constants, a constant buffer), and what a draw covers is
-  multiplied by `clamp(0.5 - d, 0, 1)` of the pixel's signed distance `d` to
-  it, as a rounded box is shaded, so its edge is antialiased as the software
-  renderer's is. It turns and scales with a layer (evenly; stretched one way
+  uniform, push constants, a constant buffer), and a draw covers a pixel by
+  the least of its own coverage and `clamp(0.5 - d, 0, 1)` of the pixel's
+  signed distance `d` to the clip (as a rounded box is shaded, and as the
+  software renderer intersects a clip's mask with a shape's), so the edge is
+  antialiased as the software renderer's is. It turns and scales with a layer (evenly; stretched one way
   it is a stencil polygon). Two are in force at once (the coverage is the
   least of theirs, as the software renderer intersects clips); one that
   clips nothing the others don't is left out, and a third that does is

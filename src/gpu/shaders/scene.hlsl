@@ -86,7 +86,7 @@ float sdf(float2 p, float2 h, float r) {
     float2 d = abs(p) - (h - float2(r, r));
     return length(max(d, float2(0.0, 0.0))) + min(max(d.x, d.y), 0.0) - r;
 }
-float4 quad_box(QOut i) {
+float4 quad_box(QOut i, float clipped) {
     float2 c = (i.a1.xy + i.a1.zw) * 0.5;
     float2 h = (i.a1.zw - i.a1.xy) * 0.5;
     float2 p = i.p - c;
@@ -109,13 +109,15 @@ float4 quad_box(QOut i) {
             cov = saturate(0.5 - d);
         }
     }
-    return i.a2 * cov;
+    return i.a2 * min(cov, clipped);
 }
 
 // The rounded clips in force (`RoundSet` in src/gpu/ops.rs): two, each
-// rclip[2i] = center, axis and rclip[2i + 1] = half size, radius, on. What is
-// drawn is multiplied by the least of their coverages, from the signed
-// distance of the pixel's center (SV_Position: device pixels) to each.
+// rclip[2i] = center, axis and rclip[2i + 1] = half size, radius, on.
+// rclip_cov is the least of their coverages, from the signed distance of the
+// pixel's center (SV_Position: device pixels) to each; a draw's coverage is
+// the least of its own and that, as the software renderer intersects a
+// clip's mask with a shape's.
 float rclip_one(float4 a, float4 b, float2 p) {
     if (b.w < 0.5) {
         return 1.0;
@@ -133,7 +135,7 @@ float rclip_cov(float2 p) {
 // Boxes only (a batch without a texture): textured quads are left out.
 float4 quadbox_ps(QOut i) : SV_Target {
     if (i.mode < 0.5) {
-        return quad_box(i) * rclip_cov(i.pos.xy);
+        return quad_box(i, rclip_cov(i.pos.xy));
     }
     return float4(0.0, 0.0, 0.0, 0.0);
 }
@@ -144,7 +146,7 @@ float4 quadbox_ps(QOut i) : SV_Target {
 float4 quad_ps(QOut i) : SV_Target {
     float clipped = rclip_cov(i.pos.xy);
     if (i.mode < 0.5) {
-        return quad_box(i) * clipped;
+        return quad_box(i, clipped);
     }
     float2 uv = clamp(i.p, i.a2.xy, i.a2.zw);
     float4 c;
@@ -158,7 +160,7 @@ float4 quad_ps(QOut i) : SV_Target {
     }
     c *= i.a3;
     float cov = saturate(min(i.a1.x, i.a1.z) + 0.5) * saturate(min(i.a1.y, i.a1.w) + 0.5);
-    return c * (cov * clipped);
+    return c * min(cov, clipped);
 }
 
 // `quad_ps` sampling NV12 (an external image): luma from tex0 (.r), chroma
@@ -167,7 +169,7 @@ float4 quad_ps(QOut i) : SV_Target {
 float4 quad_yuv_ps(QOut i) : SV_Target {
     float clipped = rclip_cov(i.pos.xy);
     if (i.mode < 0.5) {
-        return quad_box(i) * clipped;
+        return quad_box(i, clipped);
     }
     float2 uv = clamp(i.p, i.a2.xy, i.a2.zw);
     float4 yuv;
@@ -181,7 +183,7 @@ float4 quad_yuv_ps(QOut i) : SV_Target {
     float4 c = float4(saturate(float3(dot(u2, yuv), dot(u3, yuv), dot(u4, yuv))), 1.0);
     c *= i.a3;
     float cov = saturate(min(i.a1.x, i.a1.z) + 0.5) * saturate(min(i.a1.y, i.a1.w) + 0.5);
-    return c * (cov * clipped);
+    return c * min(cov, clipped);
 }
 
 // A flat color (u1): the stencil and cover passes, and stencil clips.
@@ -199,5 +201,5 @@ float4 resolve_ps(VOut i) : SV_Target {
             + tex0.SampleLevel(smp_bilinear, (i.aux + float2( tap, -tap)) * inv, 0.0).r
             + tex0.SampleLevel(smp_bilinear, (i.aux + float2(-tap,  tap)) * inv, 0.0).r
             + tex0.SampleLevel(smp_bilinear, (i.aux + float2( tap,  tap)) * inv, 0.0).r;
-    return u1 * (c * 0.25 * rclip_cov(i.pos.xy));
+    return u1 * min(c * 0.25, rclip_cov(i.pos.xy));
 }

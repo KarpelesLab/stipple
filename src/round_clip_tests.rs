@@ -6,7 +6,7 @@
 use crate::core::{BoxStyle, Element, LayoutNode, layout, paint};
 use crate::geometry::{Insets, PhysicalSize, Rect, ScaleFactor, Size};
 use crate::render::{Color, ImageFit, Pixmap, Scene, SoftwareRenderer};
-use crate::widgets::{column, image};
+use crate::widgets::{column, image, row};
 use std::sync::Arc;
 
 /// What shows where nothing is drawn.
@@ -164,9 +164,9 @@ fn green(w: f64) -> Element {
 
 #[test]
 fn a_rounded_card_clips_children_that_overflow_it() {
-    // A child twice the card's width, past its right edge: only the
-    // rounded card shows.
-    let el = column(vec![green(640.0)])
+    // A child twice the card's width (a row's children keep their widths),
+    // past its right edge: only the rounded card shows.
+    let el = row(vec![green(640.0)])
         .width(320.0)
         .height(180.0)
         .radius(10.0)
@@ -180,7 +180,7 @@ fn a_rounded_card_clips_children_that_overflow_it() {
 fn a_rounded_card_without_a_clip_lets_children_overflow() {
     // The radius alone rounds the card's own fill and picture, not its
     // children: `.clip()` is what clips them.
-    let el = column(vec![green(640.0)])
+    let el = row(vec![green(640.0)])
         .width(320.0)
         .height(180.0)
         .radius(10.0);

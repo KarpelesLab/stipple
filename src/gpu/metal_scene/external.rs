@@ -160,7 +160,7 @@ fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(
                             constant YuvU& u [[buffer(0)]],
                             constant Clips& k [[buffer(1)]]) {
     float clipped = clipcov(k, in.pos.xy);
-    if (in.mode < 0.5) { return quad_box(in) * clipped; }
+    if (in.mode < 0.5) { return quad_box(in, clipped); }
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     constexpr sampler near(filter::nearest, address::clamp_to_edge);
     float2 uv = clamp(in.p, in.a2.xy, in.a2.zw);
@@ -173,6 +173,6 @@ fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(
     col *= in.a3;
     float cov = clamp(min(in.a1.x, in.a1.z) + 0.5, 0.0, 1.0)
               * clamp(min(in.a1.y, in.a1.w) + 0.5, 0.0, 1.0);
-    return col * (cov * clipped);
+    return col * min(cov, clipped);
 }
 "#;

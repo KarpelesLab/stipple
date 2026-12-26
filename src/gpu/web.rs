@@ -48,8 +48,8 @@
 //! A rounded clip (13) replaces the rounded clips in force in the target
 //! with `set` (`ops::RoundSet`, four `vec4`s), until its pop (6) puts back
 //! the set before; every draw into the frame or a layer hands the set to
-//! its shader, which multiplies what it covers by the least of the clips'
-//! coverages. A layer starts with none.
+//! its shader, which covers a pixel by the least of its own coverage and the
+//! clips'. A layer starts with none.
 //!
 //! `flags` bit 0 says the frame is partial ([`Plan::limit`]): it redraws only
 //! what changed (its ops are clipped to that) over the last frame, which the

@@ -51,7 +51,7 @@ const OP_PATH = 2, OP_CLIP_RECT = 4, OP_CLIP_POLY = 5,
 // The rounded clips in force in a target (src/gpu/ops.rs's RoundSet): two,
 // each two vec4s, [cx, cy, ux, uy] and [hx, hy, radius, on] in device
 // pixels. Every draw into the frame or a layer gets them in its uniforms
-// (`clip`), and multiplies what it covers by the least of their coverages.
+// (`clip`), and covers a pixel by the least of its own coverage and theirs.
 // A layer starts with none.
 const NO_ROUNDS = new Float32Array(16);
 
@@ -545,7 +545,7 @@ fn sdf(p: vec2f, h: vec2f, r: f32) -> f32 {
   let d = abs(p) - (h - vec2f(r));
   return length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0) - r;
 }
-fn quad_box(i: QOut) -> vec4f {
+fn quad_box(i: QOut, clipped: f32) -> vec4f {
   let c = (i.a1.xy + i.a1.zw) * 0.5;
   let h = (i.a1.zw - i.a1.xy) * 0.5;
   let p = i.p - c;
@@ -564,12 +564,14 @@ fn quad_box(i: QOut) -> vec4f {
       cov = clamp(0.5 - d, 0.0, 1.0);
     }
   }
-  return i.a2 * cov;
+  return i.a2 * min(cov, clipped);
 }
 
-// The rounded clips in force (NO_ROUNDS above): what is drawn is multiplied
-// by the least of their coverages, from the signed distance of the pixel's
-// center (@builtin(position): device pixels) to each.
+// The rounded clips in force (NO_ROUNDS above): clipcov is the least of
+// their coverages, from the signed distance of the pixel's center
+// (@builtin(position): device pixels) to each; a draw's coverage is the least
+// of its own and that, as the software renderer intersects a clip's mask
+// with a shape's.
 fn clip1(a: vec4f, b: vec4f, p: vec2f) -> f32 {
   if (b.w < 0.5) { return 1.0; }
   let d = p - a.xy;
@@ -584,7 +586,7 @@ fn clipcov(p: vec2f) -> f32 {
 
 // Boxes only (a batch without a texture): textured quads are left out.
 @fragment fn quadbox_fs(i: QOut) -> @location(0) vec4f {
-  if (i.mode < 0.5) { return quad_box(i) * clipcov(i.pos.xy); }
+  if (i.mode < 0.5) { return quad_box(i, clipcov(i.pos.xy)); }
   return vec4f(0.0);
 }
 
@@ -598,12 +600,12 @@ fn clipcov(p: vec2f) -> f32 {
   let a = textureSample(t, lin, uv);
   let b = textureSample(t, near, uv);
   let clipped = clipcov(i.pos.xy);
-  if (i.mode < 0.5) { return quad_box(i) * clipped; }
+  if (i.mode < 0.5) { return quad_box(i, clipped); }
   var c = select(a, b, u.p1.w > 0.5);
   if (i.mode < 1.5) { c = vec4f(c.rgb * c.a, c.a); }
   c = c * i.a3;
   let cov = clamp(min(i.a1.x, i.a1.z) + 0.5, 0.0, 1.0) * clamp(min(i.a1.y, i.a1.w) + 0.5, 0.0, 1.0);
-  return c * (cov * clipped);
+  return c * min(cov, clipped);
 }
 
 // A flat color: the stencil and cover passes, and stencil clips.
@@ -618,7 +620,7 @@ fn clipcov(p: vec2f) -> f32 {
         + textureSample(t, lin, (i.aux + vec2f(k, -k)) * inv).r
         + textureSample(t, lin, (i.aux + vec2f(-k, k)) * inv).r
         + textureSample(t, lin, (i.aux + vec2f(k, k)) * inv).r;
-  return u.color * (c * 0.25 * clipcov(i.pos.xy));
+  return u.color * min(c * 0.25, clipcov(i.pos.xy));
 }
 `;
 
@@ -634,10 +636,10 @@ const WGSL_EXT = WGSL.slice(0, WGSL.indexOf("// Every program shares one vertex 
   let a = textureSampleBaseClampToEdge(te, lin, uv);
   let b = textureSampleBaseClampToEdge(te, near, uv);
   let clipped = clipcov(i.pos.xy);
-  if (i.mode < 0.5) { return quad_box(i) * clipped; }
+  if (i.mode < 0.5) { return quad_box(i, clipped); }
   let c = vec4f(select(a, b, u.p1.w > 0.5).rgb, 1.0) * i.a3;
   let cov = clamp(min(i.a1.x, i.a1.z) + 0.5, 0.0, 1.0) * clamp(min(i.a1.y, i.a1.w) + 0.5, 0.0, 1.0);
-  return c * (cov * clipped);
+  return c * min(cov, clipped);
 }
 `;
 
@@ -1115,7 +1117,7 @@ float sdf(vec2 p, vec2 h, float r) {
   vec2 d = abs(p) - (h - vec2(r));
   return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0) - r;
 }
-vec4 quadBox() {
+vec4 quadBox(float clipped) {
   vec2 c = (v_a1.xy + v_a1.zw) * 0.5;
   vec2 h = (v_a1.zw - v_a1.xy) * 0.5;
   vec2 p = v_p - c;
@@ -1129,11 +1131,12 @@ vec4 quadBox() {
     cov = stroke > 0.0 ? clamp(0.5 - (d - w), 0.0, 1.0) - clamp(0.5 - (d + w), 0.0, 1.0)
                        : clamp(0.5 - d, 0.0, 1.0);
   }
-  return v_a2 * cov;
+  return v_a2 * min(cov, clipped);
 }
-// The rounded clips in force (NO_ROUNDS above), from the pixel's center in
-// device pixels: gl_FragCoord's rows run up the canvas (u_flip 1; its
-// height is 2 / |xf.y|) and down an offscreen target (u_flip -1).
+// The rounded clips in force (NO_ROUNDS above): the least of their
+// coverages, from the pixel's center in device pixels (gl_FragCoord's rows
+// run up the canvas, u_flip 1, its height 2 / |xf.y|, and down an offscreen
+// target, u_flip -1); a draw's coverage is the least of its own and that.
 uniform float u_flip;
 float clip1(vec4 a, vec4 b, vec2 p) {
   if (b.w < 0.5) { return 1.0; }
@@ -1152,15 +1155,16 @@ float clipcov() {
 const GLSL_QUAD_FS = {
   quad: `
 void main() {
-  if (v_mode < 0.5) { o = quadBox() * clipcov(); return; }
+  float clipped = clipcov();
+  if (v_mode < 0.5) { o = quadBox(clipped); return; }
   vec4 c = texture(u_tex, clamp(v_p, v_a2.xy, v_a2.zw));
   if (v_mode < 1.5) { c.rgb *= c.a; }
   c *= v_a3;
   float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0) * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);
-  o = c * (cov * clipcov());
+  o = c * min(cov, clipped);
 }`,
   quadbox: `
-void main() { o = v_mode < 0.5 ? quadBox() * clipcov() : vec4(0.0); }`,
+void main() { o = v_mode < 0.5 ? quadBox(clipcov()) : vec4(0.0); }`,
 };
 
 // The fragment shaders: the WGSL ones above, in GLSL ES 3.0.
@@ -1171,9 +1175,10 @@ layout(std140) uniform U { vec4 xf; vec4 rect; vec4 color; vec4 uv; vec4 clampr;
 uniform sampler2D u_tex;
 in vec2 v_aux;
 out vec4 o;
-// The rounded clips in force (NO_ROUNDS above), from the pixel's center in
-// device pixels: gl_FragCoord's rows run up the canvas (u_flip 1; its
-// height is 2 / |xf.y|) and down an offscreen target (u_flip -1).
+// The rounded clips in force (NO_ROUNDS above): the least of their
+// coverages, from the pixel's center in device pixels (gl_FragCoord's rows
+// run up the canvas, u_flip 1, its height 2 / |xf.y|, and down an offscreen
+// target, u_flip -1); a draw's coverage is the least of its own and that.
 uniform float u_flip;
 float clip1(vec4 a, vec4 b, vec2 p) {
   if (b.w < 0.5) { return 1.0; }
@@ -1200,7 +1205,7 @@ void main() {
           + texture(u_tex, (v_aux + vec2(k, -k)) * inv).r
           + texture(u_tex, (v_aux + vec2(-k, k)) * inv).r
           + texture(u_tex, (v_aux + vec2(k, k)) * inv).r;
-  o = color * (c * 0.25 * clipcov());
+  o = color * min(c * 0.25, clipcov());
 }`,
 };
 

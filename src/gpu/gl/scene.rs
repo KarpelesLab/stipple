@@ -171,9 +171,10 @@ void main() {\n\
 
 // The rounded clips in force (`crate::gpu::ops::RoundSet`): two of them,
 // `u_clip[2i]` = center, axis and `u_clip[2i + 1]` = half size, radius, on.
-// What a draw covers is multiplied by the least of their coverages, from
-// the signed distance of the pixel's center (`gl_FragCoord`: device pixels,
-// as device row 0 is GL row 0 in these targets) to each.
+// `clipcov` is the least of their coverages, from the signed distance of the
+// pixel's center (`gl_FragCoord`: device pixels, as device row 0 is GL row 0
+// in these targets) to each; a draw's coverage is the least of its own and
+// that, as the software renderer intersects a clip's mask with a shape's.
 const CLIP_FS: &str = "uniform vec4 u_clip[4];\n\
 float clip1(vec4 a, vec4 b, vec2 p) {\n\
   if (b.w < 0.5) { return 1.0; }\n\
@@ -208,7 +209,7 @@ float sdf(vec2 p, vec2 h, float r) {\n\
   vec2 d = abs(p) - (h - vec2(r));\n\
   return length(max(d, vec2(0.0))) + min(max(d.x, d.y), 0.0) - r;\n\
 }\n\
-vec4 quadBox() {\n\
+vec4 quadBox(float clipped) {\n\
   float radius = v_a3.x;\n\
   float stroke = v_a3.y;\n\
   vec2 c = (v_a1.xy + v_a1.zw) * 0.5;\n\
@@ -231,12 +232,12 @@ vec4 quadBox() {\n\
       cov = clamp(0.5 - d, 0.0, 1.0);\n\
     }\n\
   }\n\
-  return v_a2 * cov;\n\
+  return v_a2 * min(cov, clipped);\n\
 }\n";
 
 // Boxes only (a batch without a texture): textured quads are left out.
 const QUADBOX_MAIN: &str = "void main() {\n\
-  gl_FragColor = (v_mode < 0.5 ? quadBox() : vec4(0.0)) * clipcov();\n\
+  gl_FragColor = v_mode < 0.5 ? quadBox(clipcov()) : vec4(0.0);\n\
 }\n";
 
 // Boxes and textured quads. A textured quad: `v_p` is the texture
@@ -245,17 +246,17 @@ const QUADBOX_MAIN: &str = "void main() {\n\
 // coverage); `v_a3` the tint times the opacity (premultiplied).
 const QUAD_MAIN: &str = "uniform sampler2D u_tex;\n\
 void main() {\n\
+  float clipped = clipcov();\n\
   if (v_mode < 0.5) {\n\
-    gl_FragColor = quadBox();\n\
+    gl_FragColor = quadBox(clipped);\n\
   } else {\n\
     vec4 t = texture2D(u_tex, clamp(v_p, v_a2.xy, v_a2.zw));\n\
     if (v_mode < 1.5) { t.rgb *= t.a; }\n\
     t *= v_a3;\n\
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)\n\
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);\n\
-    gl_FragColor = t * cov;\n\
+    gl_FragColor = t * min(cov, clipped);\n\
   }\n\
-  gl_FragColor *= clipcov();\n\
 }\n";
 
 // A flat color: the stencil and cover passes, and stencil clips.
@@ -274,7 +275,7 @@ void main() {\n\
           + texture2D(u_tex, (v_aux + vec2( u_tap, -u_tap)) * u_inv).r\n\
           + texture2D(u_tex, (v_aux + vec2(-u_tap,  u_tap)) * u_inv).r\n\
           + texture2D(u_tex, (v_aux + vec2( u_tap,  u_tap)) * u_inv).r;\n\
-  gl_FragColor = u_color * (c * 0.25 * clipcov());\n\
+  gl_FragColor = u_color * min(c * 0.25, clipcov());\n\
 }\n";
 
 /// The path, clip and resolve programs' attributes: `(name, floats)`, packed
@@ -1399,6 +1400,13 @@ impl State {
             let p = &self.quads;
             glUseProgram(p.id);
             glUniform4f(p.loc("u_xf"), 2.0 / sw as f32, -2.0 / sh as f32, -1.0, 1.0);
+            // No rounded clip (the program keeps the last draw's).
+            let none = NO_ROUNDS;
+            glUniform4fv(
+                p.loc("u_clip"),
+                none.len() as GLsizei,
+                none.as_ptr() as *const f32,
+            );
             let mut v = Vec::with_capacity(batch::QUAD_VERTICES * QUAD_FLOATS);
             batch::tex_quad(
                 &mut v,

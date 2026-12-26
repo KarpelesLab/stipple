@@ -15,9 +15,11 @@ layout(push_constant) uniform Push {
 } pc;
 
 // The rounded clips in force (`RoundSet` in `src/gpu/ops.rs`): two, each
-// `clip[2i]` = center, axis and `clip[2i + 1]` = half size, radius, on. What
-// is drawn is multiplied by the least of their coverages, from the signed
-// distance of the pixel's center (`gl_FragCoord`: device pixels) to each.
+// `clip[2i]` = center, axis and `clip[2i + 1]` = half size, radius, on.
+// `clipcov` is the least of their coverages, from the signed distance of the
+// pixel's center (`gl_FragCoord`: device pixels) to each; a draw's coverage
+// is the least of its own and that, as the software renderer intersects a
+// clip's mask with a shape's.
 float clip1(vec4 a, vec4 b, vec2 p) {
     if (b.w < 0.5) {
         return 1.0;
@@ -39,5 +41,5 @@ void main() {
             + texture(tex, (aux + vec2( pc.tap, -pc.tap)) * pc.inv).r
             + texture(tex, (aux + vec2(-pc.tap,  pc.tap)) * pc.inv).r
             + texture(tex, (aux + vec2( pc.tap,  pc.tap)) * pc.inv).r;
-    outColor = pc.color * (c * 0.25 * clipcov());
+    outColor = pc.color * min(c * 0.25, clipcov());
 }

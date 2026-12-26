@@ -212,7 +212,7 @@ static float sdf(float2 p, float2 h, float r) {
     float2 d = abs(p) - (h - float2(r));
     return length(max(d, float2(0.0))) + min(max(d.x, d.y), 0.0) - r;
 }
-static float4 quad_box(QOut in) {
+static float4 quad_box(QOut in, float clipped) {
     float4 rect = in.a1;
     float radius = in.a3.x;
     float stroke = in.a3.y;
@@ -229,14 +229,15 @@ static float4 quad_box(QOut in) {
         cov = stroke > 0.0 ? clamp(0.5 - (d - w), 0.0, 1.0) - clamp(0.5 - (d + w), 0.0, 1.0)
                            : clamp(0.5 - d, 0.0, 1.0);
     }
-    return in.a2 * cov;
+    return in.a2 * min(cov, clipped);
 }
 
 // The rounded clips in force (`RoundSet` in `ops.rs`), at fragment buffer
 // 1: two, `c[2i]` = center, axis and `c[2i + 1]` = half size, radius, on.
-// What is drawn is multiplied by the least of their coverages, from the
-// signed distance of the pixel's center (`[[position]]`: device pixels) to
-// each.
+// `clipcov` is the least of their coverages, from the signed distance of the
+// pixel's center (`[[position]]`: device pixels) to each; a draw's coverage
+// is the least of its own and that, as the software renderer intersects a
+// clip's mask with a shape's.
 struct Clips { float4 c[4]; };
 static float clip1(float4 a, float4 b, float2 p) {
     if (b.w < 0.5) { return 1.0; }
@@ -252,7 +253,7 @@ static float clipcov(constant Clips& k, float2 p) {
 
 // Boxes only (a batch without a texture): textured quads are left out.
 fragment float4 quadbox_fs(QOut in [[stage_in]], constant Clips& k [[buffer(1)]]) {
-    return in.mode < 0.5 ? quad_box(in) * clipcov(k, in.pos.xy) : float4(0.0);
+    return in.mode < 0.5 ? quad_box(in, clipcov(k, in.pos.xy)) : float4(0.0);
 }
 
 // Boxes and textured quads: `p` is the texture coordinate, kept within
@@ -262,7 +263,7 @@ fragment float4 quad_fs(QOut in [[stage_in]], texture2d<float> t [[texture(0)]],
                         constant float& nearest [[buffer(0)]],
                         constant Clips& k [[buffer(1)]]) {
     float clipped = clipcov(k, in.pos.xy);
-    if (in.mode < 0.5) { return quad_box(in) * clipped; }
+    if (in.mode < 0.5) { return quad_box(in, clipped); }
     constexpr sampler lin(filter::linear, address::clamp_to_edge);
     constexpr sampler near(filter::nearest, address::clamp_to_edge);
     float2 uv = clamp(in.p, in.a2.xy, in.a2.zw);
@@ -271,7 +272,7 @@ fragment float4 quad_fs(QOut in [[stage_in]], texture2d<float> t [[texture(0)]],
     c *= in.a3;
     float cov = clamp(min(in.a1.x, in.a1.z) + 0.5, 0.0, 1.0)
               * clamp(min(in.a1.y, in.a1.w) + 0.5, 0.0, 1.0);
-    return c * (cov * clipped);
+    return c * min(cov, clipped);
 }
 
 // A flat color: the stencil and cover passes, and stencil clips.
@@ -288,7 +289,7 @@ fragment float4 resolve_fs(VOut in [[stage_in]], texture2d<float> t [[texture(0)
             + t.sample(lin, (in.aux + float2( u.tap, -u.tap)) * u.inv).r
             + t.sample(lin, (in.aux + float2(-u.tap,  u.tap)) * u.inv).r
             + t.sample(lin, (in.aux + float2( u.tap,  u.tap)) * u.inv).r;
-    return u.color * (c * 0.25 * clipcov(k, in.pos.xy));
+    return u.color * min(c * 0.25, clipcov(k, in.pos.xy));
 }
 "#;
 const _: () = assert!(ROUND_CLIPS == 2, "the MSL tests two rounded clips");

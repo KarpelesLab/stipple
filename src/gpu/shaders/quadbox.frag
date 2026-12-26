@@ -32,9 +32,11 @@ float sdf(vec2 p, vec2 h, float r) {
 }
 
 // The rounded clips in force (`RoundSet` in `src/gpu/ops.rs`): two, each
-// `clip[2i]` = center, axis and `clip[2i + 1]` = half size, radius, on. What
-// is drawn is multiplied by the least of their coverages, from the signed
-// distance of the pixel's center (`gl_FragCoord`: device pixels) to each.
+// `clip[2i]` = center, axis and `clip[2i + 1]` = half size, radius, on.
+// `clipcov` is the least of their coverages, from the signed distance of the
+// pixel's center (`gl_FragCoord`: device pixels) to each; a draw's coverage
+// is the least of its own and that, as the software renderer intersects a
+// clip's mask with a shape's.
 float clip1(vec4 a, vec4 b, vec2 p) {
     if (b.w < 0.5) {
         return 1.0;
@@ -51,7 +53,7 @@ float clipcov() {
     return min(clip1(pc.clip[0], pc.clip[1], p), clip1(pc.clip[2], pc.clip[3], p));
 }
 
-vec4 quadBox() {
+vec4 quadBox(float clipped) {
     float radius = v_a3.x;
     float stroke = v_a3.y;
     vec2 c = (v_a1.xy + v_a1.zw) * 0.5;
@@ -74,9 +76,9 @@ vec4 quadBox() {
             cov = clamp(0.5 - d, 0.0, 1.0);
         }
     }
-    return v_a2 * cov;
+    return v_a2 * min(cov, clipped);
 }
 
 void main() {
-    outColor = v_mode < 0.5 ? quadBox() * clipcov() : vec4(0.0);
+    outColor = v_mode < 0.5 ? quadBox(clipcov()) : vec4(0.0);
 }

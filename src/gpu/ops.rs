@@ -275,8 +275,9 @@ pub(crate) enum Clip {
     /// Rounded rectangles, antialiased: what follows is drawn with the
     /// rounded clips of `set` in force (this one and those of the target it
     /// is nested in that still clip anything), in place of the set before,
-    /// which the matching [`Op::PopClip`] puts back. Every draw into the
-    /// target multiplies its coverage by the least of theirs; a layer
+    /// which the matching [`Op::PopClip`] puts back. A draw into the target
+    /// covers a pixel by the least of its own coverage and theirs (as the
+    /// software renderer intersects a clip's mask with a shape's); a layer
     /// starts with none ([`NO_ROUNDS`]), and is clipped by its parent's
     /// when it is composited. The walker pushes a [`Clip::Rect`] around it
     /// first, so the scissor keeps the draws to its box.
@@ -292,9 +293,10 @@ pub(crate) const ROUND_CLIPS: usize = 2;
 /// `vec4`s per clip, `[cx, cy, ux, uy]` (its center, in device pixels, and
 /// the unit vector along its width) and `[hx, hy, radius, on]` (half its
 /// width and height and its corner radius, in device pixels; `on` is 1, or
-/// 0 for a slot holding none). A pixel's coverage is the least of the
-/// clips', each `clamp(0.5 - d, 0, 1)` of the signed distance `d` from the
-/// pixel's center to its edge (as [`Op::Box`] shades a rounded box):
+/// 0 for a slot holding none). A draw's coverage of a pixel is the least of
+/// its own and the clips', each `clamp(0.5 - d, 0, 1)` of the signed
+/// distance `d` from the pixel's center to its edge (as [`Op::Box`] shades a
+/// rounded box):
 ///
 /// ```text
 /// q = rotate(p - c, u);  e = abs(q) - (h - r);

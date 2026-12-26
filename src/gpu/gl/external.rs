@@ -484,8 +484,9 @@ uniform vec4 u_m0;\n\
 uniform vec4 u_m1;\n\
 uniform vec4 u_m2;\n\
 void main() {\n\
+  float clipped = clipcov();\n\
   if (v_mode < 0.5) {\n\
-    gl_FragColor = quadBox();\n\
+    gl_FragColor = quadBox(clipped);\n\
   } else {\n\
     vec2 uv = clamp(v_p, v_a2.xy, v_a2.zw);\n\
     vec4 yuv = vec4(texture2D(u_tex, uv).r, texture2D(u_tex2, uv).rg, 1.0);\n\
@@ -493,9 +494,8 @@ void main() {\n\
     t *= v_a3;\n\
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)\n\
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);\n\
-    gl_FragColor = t * cov;\n\
+    gl_FragColor = t * min(cov, clipped);\n\
   }\n\
-  gl_FragColor *= clipcov();\n\
 }\n";
 
 /// What the external-texture program needs first.
@@ -506,15 +506,15 @@ pub(super) const OES_EXTENSION: &str = "#extension GL_OES_EGL_image_external : r
 /// is, straight).
 pub(super) const QUAD_EXT_MAIN: &str = "uniform samplerExternalOES u_tex;\n\
 void main() {\n\
+  float clipped = clipcov();\n\
   if (v_mode < 0.5) {\n\
-    gl_FragColor = quadBox();\n\
+    gl_FragColor = quadBox(clipped);\n\
   } else {\n\
     vec4 t = texture2D(u_tex, clamp(v_p, v_a2.xy, v_a2.zw));\n\
     if (v_mode < 1.5) { t.rgb *= t.a; }\n\
     t *= v_a3;\n\
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)\n\
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);\n\
-    gl_FragColor = t * cov;\n\
+    gl_FragColor = t * min(cov, clipped);\n\
   }\n\
-  gl_FragColor *= clipcov();\n\
 }\n";
