@@ -13,7 +13,7 @@
 //! file states, else the codec's order).
 
 use super::AudioError;
-use super::downmix::{Downmix, Order};
+use super::downmix::Downmix;
 use std::sync::Arc;
 
 /// Frames per chunk read from a WAV file.
@@ -261,7 +261,8 @@ pub(crate) fn encode_wav(samples: &[f32], channels: u16, rate: u32) -> Vec<u8> {
 pub(crate) mod oxide {
     //! Everything else, through oxideav's demuxers and decoders.
 
-    use super::{AudioError, Downmix, Order, PcmStream};
+    use super::{AudioError, Downmix, PcmStream};
+    use crate::audio::downmix::Order;
     use oxideav_core::{
         CodecParameters, Decoder, Demuxer, Error, Frame, MediaType, Packet, RuntimeContext,
         SampleFormat,

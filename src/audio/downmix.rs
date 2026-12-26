@@ -227,6 +227,10 @@ impl Downmix {
     }
 
     /// Samples in a frame of the stream.
+    #[cfg_attr(
+        not(any(feature = "audio", all(feature = "video", not(target_arch = "wasm32")))),
+        allow(dead_code)
+    )]
     pub(crate) fn channels(&self) -> usize {
         self.channels
     }
