@@ -11,7 +11,11 @@
 //! [`Role::Text`]; the rest are [`Role::Group`] containers (with the tree root
 //! reported as the [`Role::Window`]). Interactive nodes absorb their text
 //! descendants as their `name`, and purely decorative containers (no name, no
-//! children) are dropped, so the tree stays small and meaningful.
+//! children) are dropped, so the tree stays small and meaningful. A list item
+//! or a table cell absorbs its content while that is text, and reads as one
+//! node named by it; one holding controls of its own (a row's buttons, a
+//! cell's check box) exposes its content as its children instead, as a row
+//! does its cells, and is named by its label only.
 //!
 //! Widgets whose semantics can't be inferred (lists, tables, trees, a select,
 //! a toolbar) declare them with [`Element::role`](crate::core::Element::role),
@@ -230,13 +234,17 @@ pub enum Role {
     /// A list of selectable items (also the open list of a
     /// [`ComboBox`](Role::ComboBox)).
     List,
-    /// One item of a [`Role::List`].
+    /// One item of a [`Role::List`]. Named by its text while its content is
+    /// text; one holding controls of its own (a row's buttons) has its
+    /// content as its children, and only its label as its name.
     ListItem,
     /// A table / data grid: rows of cells under column headers.
     Table,
     /// One row of a [`Role::Table`], holding [`Role::Cell`]s (or headers).
     Row,
-    /// One cell of a table row.
+    /// One cell of a table row: named by its text, or holding its content
+    /// as its children when that holds a control (a check box), as a
+    /// [`ListItem`](Role::ListItem) does.
     Cell,
     /// A column header of a table (often clickable to sort).
     ColumnHeader,
@@ -320,6 +328,14 @@ impl Role {
                 | Role::TabList
                 | Role::Dialog
         )
+    }
+
+    /// An item of a list or a table: it reads as one node named by its text
+    /// while its content is text, and exposes its content as its children
+    /// (as a row its cells) once that holds a control of its own (see
+    /// [`content_of_item`]).
+    fn is_item(self) -> bool {
+        matches!(self, Role::ListItem | Role::Cell)
     }
 }
 
@@ -636,17 +652,17 @@ fn build(node: &LayoutNode, cx: &Ctx<'_>, at: Option<(ElementKey, usize)>) -> Ac
     // descendants; containers recurse and expose their meaningful children.
     let label = node.semantics.as_ref().and_then(|s| s.label.clone());
     let (mut caret, mut text_selection) = (None, None);
+    // A list item or a table cell holding controls of its own is named, as
+    // a row is, by its label only: its text is among its children.
+    let content = if role.is_item() {
+        content_of_item(node, cx, own)
+    } else {
+        None
+    };
     let (name, children) = if role.is_container() {
-        (
-            label.unwrap_or_default(),
-            node.children
-                .iter()
-                .filter(|c| !c.ghost)
-                .enumerate()
-                .map(|(i, c)| build(c, cx, Some((own, i))))
-                .filter(|a| !a.is_prunable())
-                .collect(),
-        )
+        (label.unwrap_or_default(), children_of(node, cx, own))
+    } else if let Some(content) = content {
+        (label.unwrap_or_default(), content)
     } else {
         let labelled = label.is_some();
         let mut name = label.unwrap_or_else(|| text_of(node));
@@ -755,6 +771,39 @@ fn flatten_plain(nodes: Vec<AccessNode>) -> Vec<AccessNode> {
         }
     }
     out
+}
+
+/// The accessibility nodes of `node`'s children (ghosts left out, the ones
+/// with nothing to say dropped), `node`'s element being `own`.
+fn children_of(node: &LayoutNode, cx: &Ctx<'_>, own: ElementKey) -> Vec<AccessNode> {
+    node.children
+        .iter()
+        .filter(|c| !c.ghost)
+        .enumerate()
+        .map(|(i, c)| build(c, cx, Some((own, i))))
+        .filter(|a| !a.is_prunable())
+        .collect()
+}
+
+/// The content of the list item or table cell `node` (its element `own`)
+/// as its children, when it holds a control of its own: a plain list's row
+/// of buttons, a selectable row's delete button, a cell's check box. They
+/// come through the plain groups that lay them out, as a row's cells do,
+/// with the item's text beside them; the item keeps its own place (its
+/// position in its set, its selection, its tap). `None` for content that is
+/// only text (and decoration): the item then reads as one node named by
+/// that text, its content absorbed.
+fn content_of_item(node: &LayoutNode, cx: &Ctx<'_>, own: ElementKey) -> Option<Vec<AccessNode>> {
+    let content = flatten_plain(children_of(node, cx, own));
+    content.iter().any(holds_control).then_some(content)
+}
+
+/// Whether `n` is or holds more than text to read: a control (a button, a
+/// field, a check box, a slider…), a list of its own, a progress bar, a
+/// scroll bar.
+fn holds_control(n: &AccessNode) -> bool {
+    !matches!(n.role, Role::Text | Role::Group | Role::Separator)
+        || n.children.iter().any(holds_control)
 }
 
 /// The scroll bars of scroll container `node` at `offsets`, as
@@ -1182,6 +1231,77 @@ mod tests {
         // Without the app's offsets, it reads as at its start.
         let fresh = accessibility_tree(&laid, None);
         assert_eq!(fresh.children[0].scroll.map(|s| s.offset), Some(0.0));
+    }
+
+    #[test]
+    fn an_item_holding_controls_exposes_its_content() {
+        let theme = Theme::light();
+        let mut cx = Cx::<()>::new(&theme);
+        let text = |t: &str| Element::text(t, 14.0, Color::BLACK);
+        // Text only: one item, named by its first text.
+        let plain = Element::stack(
+            Axis::Horizontal,
+            vec![Element::stack(
+                Axis::Vertical,
+                vec![text("Song"), text("Artist")],
+            )],
+        )
+        .role(Role::ListItem)
+        .a11y_position(0, 2);
+        // A button beside the text: the item holds the text and the button,
+        // through the group that lays them out, and keeps its place.
+        let play =
+            Element::stack(Axis::Horizontal, vec![text("Play")]).on_tap(&mut cx, |_: &mut ()| {});
+        let with_button = Element::stack(
+            Axis::Horizontal,
+            vec![Element::stack(
+                Axis::Horizontal,
+                vec![text("Other song"), play],
+            )],
+        )
+        .role(Role::ListItem)
+        .a11y_position(1, 2)
+        .selected(true);
+        // A cell holding a check box.
+        let done = Element::stack(Axis::Horizontal, vec![text("Done")])
+            .role(Role::CheckBox)
+            .checked(true)
+            .on_tap(&mut cx, |_: &mut ()| {});
+        let cell = Element::stack(Axis::Horizontal, vec![done]).role(Role::Cell);
+        let list = Element::stack(Axis::Vertical, vec![plain, with_button]).role(Role::List);
+        let row = Element::stack(Axis::Horizontal, vec![cell, text("x").role(Role::Cell)])
+            .role(Role::Row);
+        let table = Element::stack(Axis::Vertical, vec![row]).role(Role::Table);
+        let root = Element::stack(Axis::Vertical, vec![list, table]);
+        let laid = layout(&root, Rect::from_xywh(0.0, 0.0, 300.0, 200.0), None);
+        let a = accessibility_tree(&laid, None);
+
+        let items = &a.children[0].children;
+        assert_eq!(items[0].name, "Song");
+        assert!(items[0].children.is_empty());
+        let item = &items[1];
+        assert_eq!(item.role, Role::ListItem);
+        assert_eq!(item.name, "", "its text is among its children");
+        assert!(item.selected);
+        assert_eq!(item.position, Some(AccessPosition::new(1, 2)));
+        let content: Vec<_> = item
+            .children
+            .iter()
+            .map(|c| (c.role, c.name.as_str()))
+            .collect();
+        assert_eq!(
+            content,
+            [(Role::Text, "Other song"), (Role::Button, "Play")]
+        );
+
+        let cells = &a.children[1].children[0].children;
+        assert_eq!(cells[0].role, Role::Cell);
+        assert_eq!(cells[0].children.len(), 1);
+        assert_eq!(cells[0].children[0].role, Role::CheckBox);
+        assert_eq!(cells[0].children[0].checked, Some(true));
+        assert_eq!(cells[0].cell, Some(AccessCell { row: 0, column: 0 }));
+        assert_eq!((cells[1].name.as_str(), cells[1].children.len()), ("x", 0));
+        assert_eq!(cells[1].cell, Some(AccessCell { row: 0, column: 1 }));
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! `virtual_list` through the `App`: scrolling to a row from code, following
 //! the end as rows are appended, filling the parent, plain rows, the
-//! near-the-end hook, and keyed scroll containers.
+//! near-the-end hook, keyed scroll containers, and the controls a row holds
+//! as assistive technologies see them.
 
 use crate::App;
-use crate::core::{AccessNode, Cx, Element, Role};
+use crate::core::{AccessNode, AccessPosition, Axis, Cx, Element, Role};
 use crate::geometry::{Point, Size};
 use crate::render::Color;
-use crate::widgets::{ListState, ScrollAlign, SelectionMode, VirtualList, column, virtual_list};
+use crate::widgets::{
+    ListState, ScrollAlign, SelectionMode, VirtualList, button, column, virtual_list,
+};
 
 const ROW: f64 = 24.0;
 
@@ -281,4 +284,177 @@ fn a_keyed_list_keeps_its_offset_when_containers_come_and_go_before_it() {
     // Another scroll container now comes first: the list's id doesn't move.
     update(&mut app, |s| s.banner = true);
     assert_eq!(shown(&app).first().map(String::as_str), Some("Row 500"));
+}
+
+/// A plain list's rows of buttons (issue #121): each row's `Open` and
+/// `Share`.
+struct Cards {
+    list: ListState,
+    taps: u32,
+}
+
+fn cards(s: &Cards, cx: &mut Cx<Cards>) -> Element {
+    let spec = VirtualList::fixed(3, 48.0).plain(true);
+    virtual_list(
+        cx,
+        &s.list,
+        |s| &mut s.list,
+        spec,
+        |cx, row| {
+            let i = row.index;
+            Element::stack(
+                Axis::Horizontal,
+                vec![
+                    button(cx, format!("Open {i}")).on_tap(cx, |s: &mut Cards| s.taps += 1),
+                    button(cx, format!("Share {i}")).on_tap(cx, |s: &mut Cards| s.taps += 1),
+                ],
+            )
+        },
+    )
+}
+
+#[test]
+fn a_plain_rows_controls_are_its_items_children() {
+    let mut app = App::new(
+        Cards {
+            list: ListState::new(SelectionMode::None),
+            taps: 0,
+        },
+        cards,
+    )
+    .logical_size(Size::new(400.0, 300.0));
+    app.render_once();
+    let tree = app.accessibility_tree().unwrap();
+    let shape: Vec<String> = tree
+        .descendants()
+        .iter()
+        .map(|n| format!("{:?} {:?}", n.role, n.name))
+        .collect();
+    assert!(app.find(Role::Button, "Open 1").is_some(), "{shape:#?}");
+    assert!(app.click(Role::Button, "Open 1"));
+    assert_eq!(app.state().taps, 1);
+    assert!(app.click(Role::Button, "Share 2"));
+    assert_eq!(app.state().taps, 2);
+
+    // Each row's item holds its two buttons, and keeps its place.
+    let tree = app.accessibility_tree().unwrap();
+    let items: Vec<&AccessNode> = tree
+        .descendants()
+        .into_iter()
+        .filter(|n| n.role == Role::ListItem)
+        .collect();
+    assert_eq!(items.len(), 3, "{shape:#?}");
+    for (i, item) in items.iter().enumerate() {
+        let held: Vec<(Role, &str)> = item
+            .children
+            .iter()
+            .map(|c| (c.role, c.name.as_str()))
+            .collect();
+        let (open, share) = (format!("Open {i}"), format!("Share {i}"));
+        assert_eq!(
+            held,
+            [
+                (Role::Button, open.as_str()),
+                (Role::Button, share.as_str())
+            ]
+        );
+        assert_eq!(item.position, Some(AccessPosition::new(i, 3)));
+        // Within the row.
+        for c in &item.children {
+            assert!(item.bounds.contains(c.bounds.center()), "{c:?} in {item:?}");
+        }
+    }
+    // The platforms read the second as "2 of 3".
+    let platform = crate::to_platform_a11y(&tree);
+    let paths = platform.find_paths(&|n| n.name == "Open 1");
+    let button = paths.last().expect("the button is in the tree");
+    let item = &button[..button.len() - 1];
+    assert_eq!(
+        platform.at_path(item).unwrap().role,
+        crate::platform::A11yRole::ListItem
+    );
+    let at = platform.set_position(item).unwrap();
+    assert_eq!((at.position, at.size), (2, 3));
+}
+
+#[test]
+fn a_plain_row_of_text_stays_one_named_item() {
+    let mut app = app(Feed::new(50), |s| {
+        VirtualList::fixed(s.rows, ROW).height(240.0).plain(true)
+    });
+    app.render_once();
+    let rows = items(&app);
+    assert!(rows.len() >= 10, "{rows:?}");
+    for (i, item) in rows.iter().enumerate() {
+        assert_eq!(item.name, format!("Row {i}"));
+        assert!(item.children.is_empty(), "{item:?}");
+        assert_eq!(item.position, Some(AccessPosition::new(i, 50)));
+    }
+    assert!(app.find(Role::ListItem, "Row 3").is_some());
+    // Nothing of a row is left over beside its item.
+    let tree = app.accessibility_tree().unwrap();
+    assert!(!tree.descendants().iter().any(|n| n.role == Role::Text));
+}
+
+/// A selectable list whose rows have a delete button beside their text.
+struct Inbox {
+    list: ListState,
+    deleted: Vec<usize>,
+}
+
+#[test]
+fn a_selectable_rows_button_is_reachable_and_the_row_keeps_its_selection() {
+    let mut app = App::new(
+        Inbox {
+            list: ListState::new(SelectionMode::Single),
+            deleted: Vec::new(),
+        },
+        |s: &Inbox, cx: &mut Cx<Inbox>| {
+            let spec = VirtualList::fixed(5, 40.0).height(200.0);
+            virtual_list(
+                cx,
+                &s.list,
+                |s| &mut s.list,
+                spec,
+                |cx, row| {
+                    let i = row.index;
+                    Element::stack(
+                        Axis::Horizontal,
+                        vec![
+                            Element::text(format!("Mail {i}"), 14.0, Color::BLACK).grow(1.0),
+                            button(cx, "Delete").on_tap(cx, move |s: &mut Inbox| s.deleted.push(i)),
+                        ],
+                    )
+                },
+            )
+        },
+    )
+    .no_font()
+    .logical_size(Size::new(320.0, 300.0));
+    app.render_once();
+    // Select the second row from code: its item says so, and holds its
+    // text and its button.
+    app.handle().update(|s: &mut Inbox| s.list.select(1));
+    assert!(app.run_pending());
+    app.render_once();
+    let tree = app.accessibility_tree().unwrap();
+    let items: Vec<&AccessNode> = tree
+        .descendants()
+        .into_iter()
+        .filter(|n| n.role == Role::ListItem)
+        .collect();
+    assert_eq!(items.len(), 5);
+    let second = items[1];
+    assert!(second.selected);
+    assert_eq!(second.position, Some(AccessPosition::new(1, 5)));
+    let held: Vec<(Role, &str)> = second
+        .children
+        .iter()
+        .map(|c| (c.role, c.name.as_str()))
+        .collect();
+    assert_eq!(held, [(Role::Text, "Mail 1"), (Role::Button, "Delete")]);
+    // The third row's button deletes the third row.
+    let delete = app.find_all(Role::Button, "Delete")[2].bounds.center();
+    assert!(app.click_at(delete));
+    assert_eq!(app.state().deleted, [2]);
 }
