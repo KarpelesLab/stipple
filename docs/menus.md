@@ -127,6 +127,16 @@ released on its own (the keyboard is then on the bar), after F10, Alt+letter,
 the Menu key or Shift+F10, and once a key is used in an open menu; they go when
 the menus close, or when Alt was used for something else (Alt+X, Alt+Tab).
 
+**In full screen.** A fullscreen window's view has the whole window, as a
+macOS app's has in full screen: the drawn bar is put away, and comes back over
+the top of the view (which isn't laid out again) while it's in use: while Alt
+is held, once the keyboard is on it (Alt released on its own, F10), and while
+one of its menus is open. A click on it between its titles, or closing its
+menus, puts it away again. The shortcuts and Alt+letter work all the time.
+Out of full screen the bar is back above the view, and
+[`Cx::window_size`](https://docs.rs/stipple/latest/stipple/core/struct.Cx.html#method.window_size)
+is the window's, the bar included.
+
 To have Stipple draw the menus on macOS and Windows too (to match a custom
 theme, say), call `.menu_bar_in_window(true)`: the menu bar and the context
 menus are then drawn, in the theme's colors, as on Linux.

@@ -867,6 +867,12 @@ impl<'a, S> Cx<'a, S> {
     /// widget that fits itself to the window (a [`tab_bar`] deciding how many
     /// tabs fit) measures against. Zero outside a running app.
     ///
+    /// Where Stipple draws the menu bar in the window (Linux, or
+    /// [`App::menu_bar_in_window`](crate::App::menu_bar_in_window)) it's the
+    /// window's size, the bar included: the view has the bar's height less.
+    /// In full screen the bar is put away and the view has the whole window
+    /// (see `docs/menus.md`).
+    ///
     /// [`tab_bar`]: crate::widgets::tab_bar
     pub fn window_size(&self) -> Size {
         self.window_size_read.set(true);

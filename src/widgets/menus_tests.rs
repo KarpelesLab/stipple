@@ -510,3 +510,69 @@ fn a_mirrored_ui_mirrors_the_bar_its_menus_and_their_keys() {
     let menu = &nodes(&app, Role::Menu)[0];
     assert_eq!((menu.bounds.max_x(), menu.bounds.min_y()), (at.x, at.y));
 }
+
+/// In full screen the view has the whole window: the bar is put away, its
+/// shortcuts still work, and it comes back over the view (not moving it)
+/// while it's in use, until a click on it or Escape puts it away.
+#[test]
+fn a_fullscreen_window_puts_the_bar_away_until_it_is_used() {
+    crate::platform::with_apple_keys(false, a_fullscreen_window_puts_the_bar_away_off_apple_hosts);
+}
+
+fn a_fullscreen_window_puts_the_bar_away_off_apple_hosts() {
+    let mut app = app();
+    app.panes[0].info.fullscreen = true;
+    app.panes[0].dirty = true;
+    app.render_once();
+    let none = Modifiers::default();
+    assert!(
+        nodes(&app, Role::MenuBar).is_empty(),
+        "no bar in full screen"
+    );
+    let top = find(&app, Role::Text, "Body").bounds.min_y();
+    assert!(top < 1.0, "the view starts at the top: {top}");
+    // The shortcuts work without it.
+    assert!(app.press_key_code(KeyCode::F5, none));
+    assert!(app.state().wrap);
+
+    // F10: the bar, over the view, which stays where it was.
+    assert!(app.press_key_code(KeyCode::F10, none));
+    app.render_once();
+    assert_eq!(nodes(&app, Role::MenuBar).len(), 1);
+    let file = find(&app, Role::MenuItem, "File");
+    assert_eq!(find(&app, Role::Text, "Body").bounds.min_y(), top);
+    assert!(file.bounds.min_y() < 1.0, "the bar at the top");
+    // Escape leaves it: put away.
+    assert!(app.press_key_code(KeyCode::Escape, none));
+    app.render_once();
+    assert!(nodes(&app, Role::MenuBar).is_empty());
+
+    // Alt+letter opens a menu below its title, and a pick puts it all away.
+    assert!(app.press_key_code(KeyCode::Char('f'), Modifiers { alt: true, ..none }));
+    app.render_once();
+    let menu = find(&app, Role::Menu, "File");
+    assert!(menu.bounds.min_y() >= find(&app, Role::MenuItem, "File").bounds.max_y());
+    click_on(&mut app, Role::MenuItem, "New");
+    assert_eq!(app.state().log, vec!["new"]);
+    assert!(nodes(&app, Role::MenuBar).is_empty());
+
+    // A click on the bar between its titles puts it away, and doesn't
+    // reach the view.
+    assert!(app.press_key_code(KeyCode::F10, none));
+    app.render_once();
+    let bar = nodes(&app, Role::MenuBar).remove(0);
+    let at = Point::new(bar.bounds.max_x() - 4.0, bar.bounds.center().y);
+    app.hover_at(at);
+    app.click_at(at);
+    app.render_once();
+    assert!(nodes(&app, Role::MenuBar).is_empty());
+    assert_eq!(app.state().log, vec!["new"]);
+
+    // Out of full screen: above the view again.
+    app.panes[0].info.fullscreen = false;
+    app.panes[0].dirty = true;
+    app.render_once();
+    assert_eq!(nodes(&app, Role::MenuBar).len(), 1);
+    let file = find(&app, Role::MenuItem, "File");
+    assert!(find(&app, Role::Text, "Body").bounds.min_y() >= file.bounds.max_y());
+}

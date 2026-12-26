@@ -384,12 +384,19 @@ impl MenuUi {
 
 /// Put an in-window menu bar for `bar` above `content`, and declare the open
 /// bar menu (if any) as overlays.
+///
+/// In a `fullscreen` window the view keeps the whole window, as a native
+/// bar leaves it on macOS: the bar is drawn only while it's in use (Alt
+/// held, the keyboard on it after F10 or Alt, a menu open), over the top of
+/// the view, and a click on it outside its titles puts it away. Its
+/// shortcuts and Alt+letter work all the same.
 pub(crate) fn with_bar<S: 'static>(
     cx: &mut Cx<S>,
     theme: &Theme,
     bar: &MenuBar<S>,
     ui: &Rc<RefCell<MenuUi>>,
     content: Element,
+    fullscreen: bool,
 ) -> Element {
     let p = &theme.palette;
     let (root, focus, cues) = {
@@ -444,7 +451,25 @@ pub(crate) fn with_bar<S: 'static>(
     let menubar = Element::stack(Axis::Vertical, vec![strip, line])
         .fill(p.surface)
         .role(Role::MenuBar);
-    Element::stack(Axis::Vertical, vec![menubar, content.grow(1.0)])
+    if !fullscreen {
+        return Element::stack(Axis::Vertical, vec![menubar, content.grow(1.0)]);
+    }
+    let in_use = {
+        let u = ui.borrow();
+        u.is_active() || u.cues
+    };
+    if !in_use {
+        return content;
+    }
+    // Over the view, which isn't laid out again; a click on the bar between
+    // its titles doesn't reach what's under it.
+    let ui2 = ui.clone();
+    let menubar = menubar.on_tap(cx, move |_| ui2.borrow_mut().close());
+    let rest = Element::boxed(BoxStyle::default()).grow(1.0);
+    Element::layers(vec![
+        Element::stack(Axis::Vertical, vec![content.grow(1.0)]),
+        Element::stack(Axis::Vertical, vec![menubar, rest]),
+    ])
 }
 
 /// Declare the open context menu (if any) as overlays, from the context menus

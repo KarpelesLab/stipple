@@ -1687,8 +1687,14 @@ impl<S: 'static> Pane<S> {
         match self.menu_bar.clone() {
             Some(menu) => {
                 let bar = menu(state);
-                element =
-                    crate::widgets::menus::with_bar(&mut cx, &theme, &bar, &self.menu_ui, element);
+                element = crate::widgets::menus::with_bar(
+                    &mut cx,
+                    &theme,
+                    &bar,
+                    &self.menu_ui,
+                    element,
+                    self.info.fullscreen,
+                );
             }
             None => {
                 let mut ui = self.menu_ui.borrow_mut();
@@ -5092,11 +5098,15 @@ impl<S: 'static> App<S> {
                 let insets_changed = info.safe_area != pane.info.safe_area;
                 // The keyboard moving changes where the view is laid out.
                 let keyboard_moved = info.keyboard_inset != pane.info.keyboard_inset;
+                // A drawn menu bar is put away in full screen, and back out
+                // of it.
+                let bar_moved = pane.menu_bar.is_some() && info.fullscreen != pane.info.fullscreen;
                 pane.info = info;
                 pane.placement.note(&info);
                 self.handle.set_window_info(id, Some(info));
                 let mut redraw = pane.info_read
                     || keyboard_moved
+                    || bar_moved
                     || ((pane.safe_area_read || keyboard_moved) && insets_changed);
                 if let Some(f) = self.on_window_change.as_mut() {
                     f(&mut self.state, id, &info);
