@@ -1458,6 +1458,32 @@ CPU elsewhere, and the CPU is always the fallback.
   yet. Left: the `FragmentDemuxer` swap, MPEG-TS segments, demuxed
   packets fed directly, a choice of audio track and a playback rate. See
   [docs/video.md](docs/video.md#streams-the-app-feeds).*
+- 🚧 Subtitles over a video (#120).
+  *`Subtitles::parse` (the `subtitles` feature, which `video` turns on:
+  `oxideav-subtitle`'s SRT and WebVTT parsers, wrapped) → `Cue`s: their
+  times, their text without markup, their tags as `SpanStyle` spans (bold,
+  italic, underline, strikethrough, SRT's font color, WebVTT's color
+  classes), WebVTT's `line`, `position`, `size` and `align` and SRT's
+  `{\an8}` as a `CuePlacement`; `Subtitles::from_cues` for the app's own;
+  `active_at(t)`. `Video::set_subtitles` shows them over every
+  `video_view`, which draws the cues active at the frame it shows with
+  Stipple's text stack (wrapped within 80 % of the picture, centred at its
+  bottom on a translucent box, or where the cue says), in a
+  `SubtitleLook` set with `VideoView::subtitle_look`; the cues showing are
+  an `Alert` node (a live region) in the accessibility tree, the paint
+  asking for one rebuild when they change. A file's own text tracks
+  (MP4 `tx3g` and `wvtt`, Matroska `S_TEXT/UTF8`, `WEBVTT`, `ASS`, `SSA`)
+  are listed by `Video::subtitle_tracks` (oxideav-mp4 and oxideav-mkv
+  0.0.12 surface them) and read on a thread by `set_subtitle_track`. On
+  the web the same overlay (the `<video>` is hidden; a `<track>` would show
+  nowhere). Tests of the parsing, the active cues, the tracks' samples and
+  a software-rendered `video_view` (its pixels and its alert): written,
+  compile-checked, not run yet. Left: a real file with a subtitle track to
+  play (none committed), WebVTT's `STYLE` and `REGION` blocks and cue
+  collision avoidance, ASS styling, bitmap subtitles (PGS, VobSub), an MP4
+  edit list on the subtitle track, a Matroska track read without reading
+  the whole file, the in-file tracks on the web. See
+  [docs/video.md](docs/video.md#subtitles).*
 - 🚧 Natively drawn controls (`Theme::native()`) kept as cached textures, so
   the native theme works under the GPU renderers.
   *The bitmaps the OS draws, cached by control, value, state, appearance,

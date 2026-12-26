@@ -63,10 +63,11 @@ let app = App::new(State { video }, view);
 - `set_volume`, `set_muted` and `sound` are its sound's: see
   [Sound](#sound).
 - `video_view(cx, &video)` is the element: the current frame letterboxed in
-  its box (black bars around it), black until the first frame. It grows to
-  fill its parent; size it like any element. It repaints by itself as frames
-  come, without the view being rebuilt (it's a canvas the player
-  invalidates, as the camera's preview is).
+  its box (black bars around it), black until the first frame, and over it
+  the video's [subtitles](#subtitles). It grows to fill its parent; size it
+  like any element. It repaints by itself as frames come, without the view
+  being rebuilt (it's a canvas the player invalidates, as the camera's
+  preview is).
 - `Video::frame()` is the current `VideoFrame`: its `timestamp` and its
   `image`, an `ExternalImage` to draw with `Scene::draw_external` (in a
   canvas of your own, rotated, faded, under other things) or to show in a
@@ -359,6 +360,142 @@ discontinuity), fetched by a thread of the app's after a network delay as
 the video asks, a quality switch and a slow network at a tick. Natively the
 MPEG-2 renditions and PCM sound; in the browser (on the site) H.264 and AV1
 renditions and AAC sound through Media Source Extensions.
+
+## Subtitles
+
+```rust,no_run
+use stipple::prelude::*;
+use stipple::video::{SubtitleLook, Subtitles, Video, VideoOptions, VideoView};
+
+struct State {
+    video: Video,
+}
+
+fn view(state: &State, cx: &mut Cx<State>) -> Element {
+    let video = state.video.clone();
+    column(vec![
+        VideoView::new(&state.video)
+            .subtitle_look(SubtitleLook::new().size(0.06))
+            .view(cx),
+        button(cx, "Subtitles off").on_tap(cx, move |_| video.set_subtitles(None)),
+    ])
+}
+
+let video = Video::open_file("clip.mp4", VideoOptions::new().autoplay(true)).unwrap();
+let srt = std::fs::read("clip.en.srt").unwrap();
+video.set_subtitles(Some(Subtitles::parse(&srt).unwrap()));
+let app = App::new(State { video }, view);
+```
+
+- `Subtitles::parse(bytes)` reads a WebVTT file (one that starts
+  `WEBVTT`) or else an SRT one; `parse_srt` and `parse_webvtt` read one
+  format. UTF-8 with or without a byte order mark, UTF-16 with one, lines
+  ending in LF, CRLF or CR. It needs the **`subtitles` feature**, which
+  `video` turns on (on the web, where video plays without `video`, add
+  `subtitles` alone); without it, `SubtitleError::Unsupported`.
+- A `Cue` is its `start` and `end` (the end not shown), its `text` without
+  markup (lines separated by `\n`), its `spans` (byte ranges of the text,
+  each a `SpanStyle`) and its `placement`. The tags come through as spans:
+  `<b>`, `<i>`, `<u>`, SRT's `<s>` and `<font color>`, WebVTT's
+  `<c.yellow>` and the other color classes (and `bg_` backgrounds);
+  WebVTT's `<v>`, `<lang>` and `<ruby>` keep their text, entities are
+  decoded. WebVTT's `line` (a percentage or a line number), `position`,
+  `size` and `align` cue settings are the `CuePlacement`, as is SRT's
+  `{\an8}` (and the other ASS `\an` positions; other ASS override blocks
+  are left out). Not read: WebVTT's `STYLE` and `REGION` blocks, its
+  `vertical` text and the alignment suffixes of `line` and `position`.
+- `Subtitles::from_cues` makes them from the app's own `Cue`s (in any
+  order); `cues()` lists them, `active_at(t)` gives those showing at `t`.
+  A stream's subtitles (HLS's WebVTT segments) are the app's to fetch and
+  parse: join the segments' cues with `from_cues` and set the result again.
+- `Video::set_subtitles(Some(subs))` shows them over every view of the
+  video, `set_subtitles(None)` turns them off; `subtitles()` is what's
+  shown and `active_cues()` the cues showing at the position, for an app
+  that draws them itself.
+
+**Drawing.** Each `video_view` draws the cues active at the frame it
+shows (at the position a stream's seek is waiting at), in the same paint
+as the frame, so they follow a pause, a seek and the playback rate, and a
+frame and its cue are on screen together. They're drawn by Stipple's text
+stack (shaping, bidi, font fallbacks), over the picture: the area the frame
+fills in the view, its letterboxing left out (the whole view before the
+first frame). The default `SubtitleLook`: white text on a translucent
+black box behind each line, a twentieth of the picture's height (at least
+10 logical pixels), wrapping within 80 % of its width, centred, the
+bottom cue a twentieth of its height above its bottom edge and the cues
+showing together stacked up from there in order of their start. A cue's
+placement moves it: `line` down the picture (a percentage, or a line
+number from the top or, negative, from the bottom), `position` and `size`
+across, `align` its lines within its box (start and end following each
+line's direction). Overlapping placed cues aren't moved apart.
+`VideoView::new(&video).subtitle_look(look).view(cx)` draws them in
+another look: its font, size, text color, box (or none), an outline (or
+none), wrap width and margin; `video_view(cx, &video)` is
+`VideoView::new(&video).view(cx)`. A span's own color or background wins
+over the look's.
+
+**Screen readers.** The cues showing are in the accessibility tree as an
+alert, a node over the view named by their text (the cues on lines of
+their own), which platforms announce as a polite live region each time
+its text changes (see [accessibility.md](accessibility.md#toasts)). The
+view's paint notices when the cues it draws aren't those the tree was
+built with and asks the app for a rebuild once, which builds the tree
+again; with no cue showing there's no node.
+
+**A video file's own tracks.** `Video::subtitle_tracks()` lists the text
+subtitle tracks in the video's file (a `SubtitleTrack`: its `codec`, its
+`language` and its `name` where the file gives them), and
+`Video::set_subtitle_track(Some(i))` shows one (`None`: none), in place
+of subtitles set otherwise; `subtitle_track()` is the one shown.
+
+| Container | Track | Read as |
+|---|---|---|
+| MP4 | `tx3g` (3GPP timed text, QuickTime's `text`): `"mov_text"` | the text (UTF-8, or UTF-16), its `styl` box's bold, italic and underline |
+| MP4 | `wvtt` (WebVTT in ISO BMFF): `"webvtt"` | each `vttc`'s `payl` and `sttg`, as a WebVTT cue |
+| Matroska | `S_TEXT/UTF8`: `"subrip"` | an SRT cue's text, its tags |
+| Matroska | `S_TEXT/WEBVTT`: `"webvtt"` | a WebVTT cue's text (its settings, in block additions, aren't read) |
+| Matroska | `S_TEXT/ASS`, `S_TEXT/SSA`: `"ass"`, `"ssa"` | the event's text alone, `\N` a line break, `\an` a position; no styles |
+
+oxideav-mp4 0.0.12 and oxideav-mkv 0.0.12 list these tracks (their
+language from MP4's `mdhd` and Matroska's `Language` or
+`LanguageBCP47`, Matroska's track name) and their samples; bitmap tracks
+(PGS, VobSub, DVB) aren't listed. The first `subtitle_tracks()` call
+opens the file's header again on the calling thread (as `open_file` did)
+and the list is kept. A chosen track is read on a thread of its own and
+its cues shown as they come: an MP4's samples are read where its sample
+table says, at once; a Matroska file's blocks are spread through its
+clusters, so it's read from the start, through the picture and the sound
+(oxideav-mkv 0.0.12 reads every block: a large file takes as long as
+reading it from the disk), the cues shown every quarter of a second. A
+track read whole is kept, and shows at once when chosen again. The edit
+list of an MP4 isn't applied to its subtitle track's times. None of this
+for a stream (its subtitles are the app's, above) or on the web.
+
+**On the web** the cues are drawn the same way, by the same code: the
+browser plays the file in a hidden `<video>` whose pictures the renderer
+draws into the page's canvas, so a `<track>` the browser rendered would
+show nowhere, and the cues would be out of the app's tree for screen
+readers. A video file's own tracks aren't listed there (`subtitle_tracks()`
+is empty): parse the file's subtitles in the app and `set_subtitles`.
+
+`src/video/subtitles/tests.rs` checks SRT (a byte order mark, CRLF, `<i>`,
+`<b>`, `<u>`, `<font color>`, a line break, `{\an8}`, two cues
+overlapping, and the same file in UTF-16) and WebVTT (a header, a `NOTE`,
+a cue identifier, `<v>`, `<c.yellow>`, `&amp;`, two lines, the `line`,
+`position`, `size` and `align` settings, overlapping cues, CRLF with a
+byte order mark, `align` left out), what isn't subtitles refused, the
+cues showing at times around their starts and ends (a long cue over short
+ones, given out of order), the cue bodies a file's tracks carry (an MP4
+`tx3g` sample with style records over a two-byte character, Matroska's
+SRT, WebVTT with settings and ASS with a drawing), and the MPEG-2 clip in
+a `video_view` drawn in software at 320×240: a cue showing changes pixels
+in its lower third and none in its upper half, another look draws
+otherwise, the alert is named by the cue, and with the subtitles off the
+frame is the bare picture again with no alert; the paint asks for a
+rebuild once per change of the cues showing. They run with the rest of
+`video::` (`cargo test --features video video::`); not run yet when this
+was written. A real file with a subtitle track hasn't been played: there
+is none among the committed clips.
 
 ## What plays where
 

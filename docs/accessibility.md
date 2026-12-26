@@ -434,6 +434,15 @@ notification node, which is also a polite live region (`live`,
 `touchdemo` on a desktop raises one, "Row 2 tapped", when "Row 2" is tapped,
 for the out-of-process checks below.
 
+**Subtitles** reach screen readers the same way. A `video_view` showing
+subtitles (`stipple::video`, see [video.md](video.md#subtitles)) holds an
+`Alert` node over the video named by the cues showing, a line each, and no
+such node while none is: each new cue is a name the tree didn't have, which
+each platform announces as above (a polite live region on Linux, an ARIA
+`alert` on the web). The cues are drawn as frames come, without a rebuild;
+when the view's paint draws cues other than those the tree was built with,
+it asks the app for one rebuild, which brings the tree up to date.
+
 ## Range values, tables and captions
 
 **Range values.** A slider, a progress bar and a number input carry their
