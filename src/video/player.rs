@@ -668,6 +668,10 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
     // Playing, waiting for data (a stream's picture or sound ran out): on
     // once what's needed is fed.
     let mut buffering = false;
+    // The frames were sought ahead to catch up, and none shown since: the
+    // next is shown however late it is, so a decoder far too slow still
+    // shows a picture each time it catches up.
+    let mut caught_up = false;
     loop {
         let (playing, looping, seek, generation, gain, new_rate, select) = {
             let mut st = shared.lock();
@@ -940,13 +944,14 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                     (now - due, a.media_at(now))
                 }
             };
-            if late > CATCH_UP {
+            if late > CATCH_UP && !caught_up {
                 // The decoder can't keep up (at this rate): skip ahead to
                 // where the clock will be once the seek has decoded its way
                 // there, rather than decode every frame between. The sound
                 // plays on.
                 let to = clock + CATCH_UP_LEAD.mul_f64(f64::from(rate));
                 if stream.ready(to) {
+                    caught_up = true;
                     match stream.seek(to) {
                         Ok(Next::Frame(f)) => {
                             pending = Some(f);
@@ -975,7 +980,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                     }
                 }
             }
-            if late > LATE && now - last_shown < Duration::from_millis(250) {
+            if late > LATE && now - last_shown < Duration::from_millis(250) && !caught_up {
                 // Behind: skip this one for the next, unless it is the last
                 // (playback ends on the last frame however late it is) or
                 // the next isn't fed yet.
@@ -1004,6 +1009,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
             }
         }
         last_time = frame.time;
+        caught_up = false;
         shared.show(VideoFrame {
             timestamp: frame.time,
             image: frame.image,

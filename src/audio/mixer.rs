@@ -682,7 +682,7 @@ pub(crate) struct VoiceRt {
     speed: f32,
     /// Plays it at a tempo, once one was asked for.
     stretch: Option<Box<Stretch>>,
-    /// Frames the source gave the stretcher.
+    /// Frames the source gave (through the stretcher or not).
     fed: u64,
     /// Source frames per output frame at speed 1.
     base_step: f64,
@@ -714,18 +714,17 @@ impl VoiceRt {
             return [0.0; 2];
         }
         let source = &mut self.source;
-        let next = match &mut self.stretch {
-            Some(stretch) => {
-                let fed = &mut self.fed;
-                stretch.next(&mut || {
-                    let p = source.pull(shared);
-                    if p != Pulled::End {
-                        *fed += 1;
-                    }
-                    p
-                })
+        let fed = &mut self.fed;
+        let mut pull = || {
+            let p = source.pull(shared);
+            if p != Pulled::End {
+                *fed += 1;
             }
-            None => match source.pull(shared) {
+            p
+        };
+        let next = match &mut self.stretch {
+            Some(stretch) => stretch.next(&mut pull),
+            None => match pull() {
                 Pulled::Frame(f) | Pulled::Jump(f) | Pulled::Dry(f) => Some(f),
                 Pulled::End => None,
             },
