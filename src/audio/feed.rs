@@ -10,6 +10,7 @@
 //! fades to silence over 5 ms while the frames after the break rise from
 //! it over the same time.
 
+use super::downmix::{Downmix, Order};
 use super::stream::{Progress, Ring, StreamClock};
 use super::stretch::Pulled;
 use std::fmt;
@@ -60,6 +61,8 @@ pub struct StreamWriter {
     ring: Arc<Ring>,
     rate: u32,
     channels: u16,
+    /// How a frame folds down to the ring's stereo.
+    mix: Downmix,
 }
 
 impl fmt::Debug for StreamWriter {
@@ -89,6 +92,7 @@ impl StreamWriter {
             ring: Ring::new(frames),
             rate,
             channels,
+            mix: Downmix::new(usize::from(channels), None, Order::Wave),
         }
     }
 
@@ -123,9 +127,12 @@ impl StreamWriter {
 
     /// Write interleaved samples, `channels` a frame, as many whole frames as
     /// there's room for; returns how many samples it took (so the rest is
-    /// `&samples[taken..]`). It never waits. Of more than two channels the
-    /// first two (front left and right) play. Samples that aren't numbers
-    /// (NaN, infinities) play as silence.
+    /// `&samples[taken..]`). It never waits. More than two channels are
+    /// folded down to stereo, taken in WAVE's order (L R C LFE Ls Rs Lb Rb;
+    /// 3.0, quad, 5.0, 6.1 for those counts): the centre and the surrounds
+    /// at -3 dB into their side, the LFE dropped, as ITU-R BS.775 has it,
+    /// and scaled so it doesn't clip. Samples that aren't numbers (NaN,
+    /// infinities) play as silence.
     ///
     /// It takes nothing once the voice is over ([`is_closed`](Self::is_closed)).
     pub fn write(&mut self, samples: &[f32]) -> usize {
@@ -134,10 +141,10 @@ impl StreamWriter {
         }
         let ch = usize::from(self.channels);
         let frames = samples.len() / ch;
+        let mix = &self.mix;
         let n = self.ring.push_frames(frames, |i| {
             let f = &samples[i * ch..];
-            let l = clean(f[0]);
-            [l, if ch > 1 { clean(f[1]) } else { l }]
+            mix.stereo(|c| clean(f[c]))
         });
         n * ch
     }

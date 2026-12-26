@@ -318,23 +318,82 @@ fn wav_round_trips_in_every_plain_encoding() {
     let s = Sound::from_samples(RATE, 2, src.clone());
     let back = Sound::decode(&s.to_wav()).unwrap();
     assert_eq!((back.channels(), back.rate(), back.frames()), (2, RATE, 32));
-    // More than two channels keep the first two.
+    // More than two channels fold down to stereo: four, in no layout a
+    // mask states, as quad (L R Ls Rs), the surrounds at -3 dB into their
+    // side, scaled by 1 + 1/√2 so it doesn't clip.
     let quad: Vec<f32> = (0..16).map(|i| i as f32 / 16.0).collect();
     let s = Sound::decode(&wav(&quad, 4, RATE, 3, 32)).unwrap();
     assert_eq!(s.channels(), 2);
-    assert_eq!(
-        s.samples(),
-        &[
-            0.0,
-            1.0 / 16.0,
-            4.0 / 16.0,
-            5.0 / 16.0,
-            8.0 / 16.0,
-            9.0 / 16.0,
-            12.0 / 16.0,
-            13.0 / 16.0
-        ]
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let want: Vec<f32> = quad
+        .chunks(4)
+        .flat_map(|f| [(f[0] + h * f[2]) / (1.0 + h), (f[1] + h * f[3]) / (1.0 + h)])
+        .collect();
+    assert_eq!(s.samples().len(), want.len());
+    for (a, b) in s.samples().iter().zip(&want) {
+        assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+    }
+}
+
+/// A float WAVE_FORMAT_EXTENSIBLE file of `channels`, its channel mask
+/// `mask`.
+fn wav_extensible(samples: &[f32], channels: u16, rate: u32, mask: u32) -> Vec<u8> {
+    let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+    let align = channels * 4;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(4 + 48 + 8 + data.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt \x28\x00\x00\x00");
+    out.extend_from_slice(&0xFFFEu16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * u32::from(align)).to_le_bytes());
+    out.extend_from_slice(&align.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    // cbSize, the valid bits, the mask, and the sub-format: IEEE float.
+    out.extend_from_slice(&22u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&mask.to_le_bytes());
+    out.extend_from_slice(&[
+        3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71,
+    ]);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&data);
+    out
+}
+
+/// A WAVE file's channel mask says where its channels stand: 5.1 (with
+/// side surrounds, 0x60F) folds down as ITU-R BS.775 has it, the LFE
+/// dropped; four channels masked as 4.0 (L R C and a back centre, 0x107)
+/// are not quad.
+#[test]
+fn surround_wav_folds_down_to_stereo_as_its_mask_says() {
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+    // L R C LFE Ls Rs, the LFE loud: it isn't heard.
+    let frame = [0.1f32, 0.2, 0.3, 0.9, 0.5, 0.6];
+    let five_one: Vec<f32> = frame.iter().copied().cycle().take(6 * 8).collect();
+    let s = Sound::decode(&wav_extensible(&five_one, 6, RATE, 0x60F)).unwrap();
+    assert_eq!((s.channels(), s.frames()), (2, 8));
+    let k = 1.0 / (1.0 + 2.0 * h);
+    let (l, r) = (s.samples()[0], s.samples()[1]);
+    assert!(close(l, k * (0.1 + h * 0.3 + h * 0.5)), "left {l}");
+    assert!(close(r, k * (0.2 + h * 0.3 + h * 0.6)), "right {r}");
+    // All six at full scale stays at full scale.
+    let loud = Sound::decode(&wav_extensible(&[1.0; 6], 6, RATE, 0x60F)).unwrap();
+    assert!(
+        loud.samples().iter().all(|&x| close(x, 1.0)),
+        "{:?}",
+        loud.samples()
     );
+
+    let four = [0.1f32, 0.2, 0.3, 0.4];
+    let s = Sound::decode(&wav_extensible(&four, 4, RATE, 0x107)).unwrap();
+    let k = 1.0 / (1.0 + h + 0.5);
+    let (l, r) = (s.samples()[0], s.samples()[1]);
+    assert!(close(l, k * (0.1 + h * 0.3 + 0.5 * 0.4)), "left {l}");
+    assert!(close(r, k * (0.2 + h * 0.3 + 0.5 * 0.4)), "right {r}");
 }
 
 #[test]

@@ -12,12 +12,16 @@
 //! The rate and the channels are the decoder's, as its first frame has
 //! them, not the container's: HE-AAC's sample entry may state its core's
 //! rate (half the one decoded, SBR doubling it) and one channel where
-//! parametric stereo makes two.
+//! parametric stereo makes two. More than two channels are folded down to
+//! stereo ([`Downmix`]), by the layout the decoder states, else the
+//! codec's order.
 
 use super::player::{open_demuxer, open_input, to_ticks};
 use super::tracks::{self, AudioTrack};
 use super::{Source, VideoSound, mp4box};
-use crate::audio::{Audio, AudioError, Group, PcmStream, PlayParams, StreamClock, Voice};
+use crate::audio::{
+    Audio, AudioError, Downmix, Group, Order, PcmStream, PlayParams, StreamClock, Voice,
+};
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
 use std::time::{Duration, Instant};
 
@@ -82,15 +86,12 @@ impl Pcm {
         }
     }
 
-    /// A packet's samples, interleaved, the first two of `channels`.
-    fn decode(&self, data: &[u8], channels: usize) -> Vec<f32> {
-        let frame = self.bytes * channels;
-        let out_ch = channels.min(2);
-        let mut out = Vec::with_capacity(data.len() / frame * out_ch);
+    /// A packet's samples, interleaved, its channels folded down by `mix`.
+    fn decode(&self, data: &[u8], mix: &Downmix) -> Vec<f32> {
+        let frame = self.bytes * mix.channels();
+        let mut out = Vec::with_capacity(data.len() / frame * mix.out_channels());
         for f in data.chunks_exact(frame) {
-            for c in 0..out_ch {
-                out.push(self.sample(&f[c * self.bytes..]));
-            }
+            mix.fold(|c| self.sample(&f[c * self.bytes..]), &mut out);
         }
         out
     }
@@ -106,6 +107,9 @@ enum Dec {
         /// Whether a frame has come out: the shape the decoder states
         /// from then on is its frames'.
         started: bool,
+        /// The order the codec gives its channels in, where the decoder
+        /// states no layout.
+        order: Order,
     },
 }
 
@@ -174,6 +178,7 @@ fn decoder(params: &CodecParameters) -> Result<Dec, String> {
                 decoder,
                 format: crate::audio::emitted_format(params),
                 started: false,
+                order: Order::of_codec(codec),
             }),
             Err(e) => Err(format!("{codec} audio: {e}")),
         };
@@ -368,8 +373,9 @@ pub(super) struct TrackStream {
     dec: Dec,
     /// The decoder's rate (the container's until its first frame).
     rate: u32,
-    /// Channels decoded (one or two come out); the decoder's, as `rate`.
-    channels: usize,
+    /// How the channels decoded (the decoder's, as `rate`) fold down to
+    /// the one or two that play.
+    mix: Downmix,
     /// Where the stream starts.
     at: Duration,
     /// The first packet, read to learn its time.
@@ -439,7 +445,7 @@ impl TrackStream {
             index: info.index,
             dec,
             rate,
-            channels: usize::from(params.channels.unwrap_or(2).max(1)),
+            mix: mix_of(&params),
             at,
             first: None,
             ready: None,
@@ -512,6 +518,7 @@ impl TrackStream {
                 decoder,
                 format,
                 started,
+                order,
             } = &mut self.dec
             {
                 match decoder.receive_frame() {
@@ -525,12 +532,12 @@ impl TrackStream {
                                 if let Some(rate) = p.sample_rate.filter(|&r| r > 0) {
                                     self.rate = rate;
                                 }
-                                shape(&p, &mut self.channels, format);
+                                crate::audio::reshape_frames(&p, &mut self.mix, format, *order);
                             }
                         }
                         let out = crate::audio::convert_frame(
                             *format,
-                            self.channels,
+                            &self.mix,
                             &a.data,
                             a.samples as usize,
                         );
@@ -543,7 +550,7 @@ impl TrackStream {
                     // others). The channels follow; the rate stays the
                     // first one's, the voice's.
                     Ok(oxideav_core::Frame::StreamParams(p)) => {
-                        shape(&p, &mut self.channels, format);
+                        crate::audio::reshape_frames(&p, &mut self.mix, format, *order);
                         continue;
                     }
                     Ok(_) => continue,
@@ -558,7 +565,7 @@ impl TrackStream {
             let packet = self.packet()?;
             match (&mut self.dec, packet) {
                 (Dec::Pcm(pcm), Some(p)) => {
-                    let out = pcm.decode(&p.data, self.channels);
+                    let out = pcm.decode(&p.data, &self.mix);
                     if !out.is_empty() {
                         return Ok(Some(out));
                     }
@@ -582,7 +589,7 @@ impl TrackStream {
 }
 
 /// Samples decoded from a stream's packet: interleaved, `channels` (one
-/// or two) a frame.
+/// or two: more are folded down) a frame.
 pub(super) struct Chunk {
     pub(super) samples: Vec<f32>,
     pub(super) channels: usize,
@@ -593,8 +600,8 @@ pub(super) struct AudioDec {
     dec: Dec,
     /// The decoder's rate (the container's until its first frame).
     rate: u32,
-    /// Channels decoded (one or two come out); the decoder's, as `rate`.
-    channels: usize,
+    /// How the channels decoded fold down to the one or two that play.
+    mix: Downmix,
 }
 
 impl AudioDec {
@@ -609,7 +616,7 @@ impl AudioDec {
         Ok(Self {
             dec,
             rate,
-            channels: usize::from(params.channels.unwrap_or(2).max(1)),
+            mix: mix_of(params),
         })
     }
 
@@ -623,11 +630,11 @@ impl AudioDec {
     pub(super) fn decode(&mut self, packet: &Packet, out: &mut Vec<Chunk>) {
         match &mut self.dec {
             Dec::Pcm(pcm) => {
-                let samples = pcm.decode(&packet.data, self.channels);
+                let samples = pcm.decode(&packet.data, &self.mix);
                 if !samples.is_empty() {
                     out.push(Chunk {
                         samples,
-                        channels: self.channels.min(2),
+                        channels: self.mix.out_channels(),
                     });
                 }
             }
@@ -656,6 +663,7 @@ impl AudioDec {
             decoder,
             format,
             started,
+            order,
         } = &mut self.dec
         else {
             return;
@@ -669,24 +677,24 @@ impl AudioDec {
                             if let Some(rate) = p.sample_rate.filter(|&r| r > 0) {
                                 self.rate = rate;
                             }
-                            shape(&p, &mut self.channels, format);
+                            crate::audio::reshape_frames(&p, &mut self.mix, format, *order);
                         }
                     }
                     let samples = crate::audio::convert_frame(
                         *format,
-                        self.channels,
+                        &self.mix,
                         &a.data,
                         a.samples as usize,
                     );
                     if !samples.is_empty() {
                         out.push(Chunk {
                             samples,
-                            channels: self.channels.min(2),
+                            channels: self.mix.out_channels(),
                         });
                     }
                 }
                 Ok(oxideav_core::Frame::StreamParams(p)) => {
-                    shape(&p, &mut self.channels, format);
+                    crate::audio::reshape_frames(&p, &mut self.mix, format, *order);
                 }
                 Ok(_) => {}
                 // NeedMore, the end, or a frame that won't decode.
@@ -696,15 +704,14 @@ impl AudioDec {
     }
 }
 
-/// The channels and sample format a decoder states for its frames.
-#[cfg(feature = "audio")]
-fn shape(p: &CodecParameters, channels: &mut usize, format: &mut oxideav_core::SampleFormat) {
-    if let Some(ch) = p.channels.filter(|&c| c > 0) {
-        *channels = usize::from(ch);
-    }
-    if let Some(f) = p.sample_format {
-        *format = f;
-    }
+/// How a track of `params` folds its channels down, before its decoder
+/// says (the container's channels and layout, the codec's order).
+fn mix_of(params: &CodecParameters) -> Downmix {
+    Downmix::new(
+        usize::from(params.channels.unwrap_or(2).max(1)),
+        params.channel_layout,
+        Order::of_codec(params.codec_id.as_str()),
+    )
 }
 
 impl PcmStream for TrackStream {
@@ -713,11 +720,11 @@ impl PcmStream for TrackStream {
     }
 
     fn channels(&self) -> u16 {
-        self.channels.min(2) as u16
+        self.mix.out_channels() as u16
     }
 
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
-        let out_ch = self.channels.min(2);
+        let out_ch = self.mix.out_channels();
         if self.lead > 0 {
             let n = self.lead.min(SILENCE_CHUNK);
             self.lead -= n;
@@ -732,7 +739,7 @@ impl PcmStream for TrackStream {
                 return Ok(None);
             };
             // (The channels the chunk was decoded with.)
-            let out_ch = self.channels.min(2);
+            let out_ch = self.mix.out_channels();
             if self.skip > 0 {
                 let n = self.skip.min((chunk.len() / out_ch) as u64);
                 self.skip -= n;

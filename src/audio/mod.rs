@@ -42,6 +42,7 @@
 //! `docs/audio.md`.
 
 mod decode;
+mod downmix;
 mod feed;
 mod mixer;
 mod output;
@@ -72,7 +73,14 @@ pub(crate) use decode::PcmStream;
     not(all(feature = "video", not(target_arch = "wasm32"))),
     allow(unused_imports)
 )]
-pub(crate) use decode::oxide::{convert as convert_frame, decoder_for, emitted_format};
+pub(crate) use decode::oxide::{
+    convert as convert_frame, decoder_for, emitted_format, reshape as reshape_frames,
+};
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(unused_imports)
+)]
+pub(crate) use downmix::{Downmix, Order};
 
 use mixer::{Renderer, Shared, Source};
 use std::fmt;
@@ -364,7 +372,8 @@ impl Audio {
     ///
     /// `params` are a sound's ([`Audio::play`]'s), [`looping`](PlayParams::looping)
     /// aside (a stream has no end to loop from). A mono stream pans as a
-    /// mono sound does; of more than two channels the first two play.
+    /// mono sound does; more than two channels are folded down to stereo
+    /// (see [`StreamWriter::write`]).
     /// [`paused`](PlayParams::paused) holds it at its first frame, so the
     /// app can write some before it starts.
     ///

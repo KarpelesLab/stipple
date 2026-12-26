@@ -157,6 +157,55 @@ fn compressed_tracks_decode_from_any_time() {
     );
 }
 
+/// `surround-pcm.mkv` and `surround-flac.mkv`: a quarter of a second of
+/// 5.1 at 8 kHz alone in Matroska, a 440 Hz sine in each channel at 0.1
+/// to 0.6 (L R C LFE Ls Rs):
+///
+/// ```text
+/// ffmpeg -f lavfi -i "aevalsrc=exprs=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)|\
+///   0.3*sin(2*PI*440*t)|0.4*sin(2*PI*440*t)|0.5*sin(2*PI*440*t)|\
+///   0.6*sin(2*PI*440*t):c=5.1:s=8000:d=0.25" -c:a pcm_s16le -bitexact surround-pcm.mkv
+/// ```
+///
+/// (and `-c:a flac` for the other). The track plays folded down to stereo:
+/// L + C/√2 + Ls/√2 on the left, the LFE dropped, scaled by 1/(1 + √2) so
+/// it doesn't clip.
+fn check_surround(clip: &'static [u8], name: &str) {
+    let mut s = TrackStream::open(&Source::Bytes(clip.into()), Duration::ZERO).unwrap();
+    assert_eq!((s.rate(), s.channels()), (8_000, 2), "{name}");
+    let mut out = Vec::new();
+    while let Some(chunk) = s.next_chunk().unwrap() {
+        assert_eq!(s.channels(), 2, "{name}");
+        out.extend(chunk);
+    }
+    let frames = out.len() / 2;
+    assert!((1_900..=2_100).contains(&frames), "{name}: {frames} frames");
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let k = 1.0 / (1.0 + 2.0 * h);
+    let want = [k * (0.1 + h * 0.3 + h * 0.5), k * (0.2 + h * 0.3 + h * 0.6)];
+    for (ch, want) in want.into_iter().enumerate() {
+        let side: Vec<f32> = out.iter().skip(ch).step_by(2).copied().collect();
+        let mid = &side[frames / 5..frames * 4 / 5];
+        let peak = mid.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(
+            (peak - want).abs() < 0.002,
+            "{name}, channel {ch}: peak {peak}, not about {want}"
+        );
+        assert_pitch(mid, 8_000, 440.0, name);
+    }
+}
+
+#[test]
+fn a_surround_pcm_track_plays_folded_down_to_stereo() {
+    check_surround(include_bytes!("testdata/surround-pcm.mkv"), "5.1 PCM");
+}
+
+#[cfg(feature = "audio")]
+#[test]
+fn a_surround_flac_track_plays_folded_down_to_stereo() {
+    check_surround(include_bytes!("testdata/surround-flac.mkv"), "5.1 FLAC");
+}
+
 /// HE-AAC comes out at twice its core's rate (SBR), and parametric stereo
 /// makes two channels of a mono core: the track plays at the decoder's
 /// rate and channels, whatever the container says.

@@ -7,10 +7,13 @@
 //! into samples. The rate and channels are the decoder's, as its first
 //! frame has them (HE-AAC's are not what its container says).
 //!
-//! Every stream comes out as one or two channels: mono stays mono, and of
-//! more than two channels the first two (front left and right) are kept.
+//! Every stream comes out as one or two channels: mono and stereo stay as
+//! they are, and more are folded down to stereo ([`downmix`](super::downmix):
+//! 5.1 and 7.1 as ITU-R BS.775 has it, by the layout the decoder or the
+//! file states, else the codec's order).
 
 use super::AudioError;
+use super::downmix::{Downmix, Order};
 use std::sync::Arc;
 
 /// Frames per chunk read from a WAV file.
@@ -94,8 +97,9 @@ enum WavFormat {
 struct Wav {
     data: Arc<[u8]>,
     format: WavFormat,
-    /// Channels in the file.
+    /// Channels in the file, and how they fold down to what plays.
     file_channels: usize,
+    mix: Downmix,
     rate: u32,
     /// The sample data's byte range, and the read position in it.
     start: usize,
@@ -135,12 +139,14 @@ impl Wav {
                     let channels = u16_at(c, 2).ok_or_else(|| bad("short fmt chunk"))?;
                     let rate = u32_at(c, 4).ok_or_else(|| bad("short fmt chunk"))?;
                     let bits = u16_at(c, 14).ok_or_else(|| bad("short fmt chunk"))?;
+                    let mut mask = 0;
                     if tag == 0xFFFE {
-                        // WAVE_FORMAT_EXTENSIBLE: the real tag opens the
-                        // sub-format GUID.
+                        // WAVE_FORMAT_EXTENSIBLE: the speakers' mask, then
+                        // the real tag opening the sub-format GUID.
+                        mask = u32_at(c, 20).unwrap_or(0);
                         tag = u16_at(c, 24).unwrap_or(0);
                     }
-                    fmt = Some((tag, channels, rate, bits));
+                    fmt = Some((tag, channels, rate, bits, mask));
                 }
                 b"data" => {
                     body = Some((start, end));
@@ -153,7 +159,7 @@ impl Wav {
             // Chunks are padded to an even size.
             at = start.saturating_add(size).saturating_add(size & 1);
         }
-        let (tag, channels, rate, bits) = fmt.ok_or_else(|| bad("no fmt chunk"))?;
+        let (tag, channels, rate, bits, mask) = fmt.ok_or_else(|| bad("no fmt chunk"))?;
         let (start, end) = body.ok_or_else(|| bad("no data chunk"))?;
         let format = match (tag, bits) {
             (1, 8 | 16 | 24 | 32) => WavFormat::Int(usize::from(bits / 8)),
@@ -167,6 +173,7 @@ impl Wav {
             data,
             format,
             file_channels: usize::from(channels),
+            mix: Downmix::of_wave_mask(usize::from(channels), mask),
             rate,
             start,
             end,
@@ -199,7 +206,7 @@ impl PcmStream for Wav {
     }
 
     fn channels(&self) -> u16 {
-        self.file_channels.min(2) as u16
+        self.mix.out_channels() as u16
     }
 
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
@@ -211,13 +218,10 @@ impl PcmStream for Wav {
         if frames == 0 {
             return Ok(None);
         }
-        let out_ch = usize::from(self.channels());
-        let mut out = Vec::with_capacity(frames * out_ch);
+        let mut out = Vec::with_capacity(frames * self.mix.out_channels());
         for f in 0..frames {
             let at = self.pos + f * frame;
-            for c in 0..out_ch {
-                out.push(self.sample(at + c * bytes));
-            }
+            self.mix.fold(|c| self.sample(at + c * bytes), &mut out);
         }
         self.pos += frames * frame;
         Ok(Some(out))
@@ -257,7 +261,7 @@ pub(crate) fn encode_wav(samples: &[f32], channels: u16, rate: u32) -> Vec<u8> {
 pub(crate) mod oxide {
     //! Everything else, through oxideav's demuxers and decoders.
 
-    use super::{AudioError, PcmStream};
+    use super::{AudioError, Downmix, Order, PcmStream};
     use oxideav_core::{
         CodecParameters, Decoder, Demuxer, Error, Frame, MediaType, Packet, RuntimeContext,
         SampleFormat,
@@ -308,8 +312,11 @@ pub(crate) mod oxide {
         decoder: Box<dyn Decoder>,
         stream: u32,
         format: SampleFormat,
-        /// Channels decoded: the decoder's, as `rate`.
-        file_channels: usize,
+        /// How the channels decoded (the decoder's, as `rate`) fold down
+        /// to what plays, and the order the codec gives them in where the
+        /// decoder states no layout.
+        mix: Downmix,
+        order: Order,
         /// The decoder's rate (the container's until its first frame).
         rate: u32,
         flushed: bool,
@@ -352,7 +359,12 @@ pub(crate) mod oxide {
                 .sample_rate
                 .filter(|&r| r > 0)
                 .ok_or_else(|| AudioError::Decode("no sample rate".into()))?;
-            let file_channels = usize::from(params.channels.unwrap_or(2).max(1));
+            let order = Order::of_codec(&codec);
+            let mix = Downmix::new(
+                usize::from(params.channels.unwrap_or(2).max(1)),
+                params.channel_layout,
+                order,
+            );
             let format = emitted_format(&params);
             let decoder = decoder_for(&params)?;
             let mut me = Self {
@@ -361,7 +373,8 @@ pub(crate) mod oxide {
                 decoder,
                 stream,
                 format,
-                file_channels,
+                mix,
+                order,
                 rate,
                 flushed: false,
                 first: None,
@@ -424,8 +437,7 @@ pub(crate) mod oxide {
                                 self.shape(&p);
                             }
                         }
-                        let out =
-                            convert(self.format, self.file_channels, &a.data, a.samples as usize);
+                        let out = convert(self.format, &self.mix, &a.data, a.samples as usize);
                         if out.is_empty() {
                             continue;
                         }
@@ -459,14 +471,10 @@ pub(crate) mod oxide {
             }
         }
 
-        /// The channels and sample format the decoder states.
+        /// The channels (and their layout) and the sample format the
+        /// decoder states.
         fn shape(&mut self, p: &CodecParameters) {
-            if let Some(ch) = p.channels.filter(|&c| c > 0) {
-                self.file_channels = usize::from(ch);
-            }
-            if let Some(f) = p.sample_format {
-                self.format = f;
-            }
+            reshape(p, &mut self.mix, &mut self.format, self.order);
         }
     }
 
@@ -492,6 +500,26 @@ pub(crate) mod oxide {
         context().codecs.first_decoder(params).map_err(err)
     }
 
+    /// What a decoder states of its frames (`p`, its output parameters or
+    /// a change of them) applied: the channels and their layout to `mix`,
+    /// the sample format to `format`. A layout it doesn't state is the
+    /// codec's `order`.
+    pub(crate) fn reshape(
+        p: &CodecParameters,
+        mix: &mut Downmix,
+        format: &mut SampleFormat,
+        order: Order,
+    ) {
+        let channels = p
+            .channels
+            .filter(|&c| c > 0)
+            .map_or(mix.channels(), usize::from);
+        *mix = Downmix::new(channels, p.channel_layout, order);
+        if let Some(f) = p.sample_format {
+            *format = f;
+        }
+    }
+
     /// The sample format the decoder for `params` emits.
     pub(crate) fn emitted_format(params: &CodecParameters) -> SampleFormat {
         match params.codec_id.as_str() {
@@ -502,16 +530,15 @@ pub(crate) mod oxide {
         }
     }
 
-    /// Convert one decoded frame (of a stream with `file_channels`, in
-    /// `format`) to interleaved `f32`, one or two channels.
+    /// Convert one decoded frame (of a stream whose channels `mix` folds
+    /// down, in `format`) to interleaved `f32`, one or two channels.
     pub(crate) fn convert(
         format: SampleFormat,
-        file_channels: usize,
+        mix: &Downmix,
         planes: &[Vec<u8>],
         samples: usize,
     ) -> Vec<f32> {
-        let ch = file_channels.max(1);
-        let out_ch = ch.min(2);
+        let ch = mix.channels();
         let planar = planes.len() > 1 || (format.is_planar() && ch == 1);
         // Trust the sizes over the declared format where they disagree.
         let per_plane = if planar { samples } else { samples * ch };
@@ -542,17 +569,17 @@ pub(crate) mod oxide {
         if width == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(samples * out_ch);
+        let mut out = Vec::with_capacity(samples * mix.out_channels());
         for i in 0..samples {
-            for c in 0..out_ch {
+            let sample = |c: usize| {
                 let (plane, at) = if planar {
                     (planes.get(c).or(planes.first()), i * width)
                 } else {
                     (planes.first(), (i * ch + c.min(ch - 1)) * width)
                 };
-                let v = plane.and_then(|p| p.get(at..at + width)).map_or(0.0, read);
-                out.push(v);
-            }
+                plane.and_then(|p| p.get(at..at + width)).map_or(0.0, read)
+            };
+            mix.fold(sample, &mut out);
         }
         out
     }
@@ -563,7 +590,7 @@ pub(crate) mod oxide {
         }
 
         fn channels(&self) -> u16 {
-            self.file_channels.min(2) as u16
+            self.mix.out_channels() as u16
         }
 
         fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
@@ -576,7 +603,7 @@ pub(crate) mod oxide {
                     return Ok(None);
                 };
                 if self.skip > 0 {
-                    let ch = self.file_channels.min(2);
+                    let ch = self.mix.out_channels();
                     let n = self.skip.min((chunk.len() / ch) as u64);
                     self.skip -= n;
                     chunk.drain(..n as usize * ch);
@@ -636,6 +663,40 @@ mod aac_tests {
                 let hz = ups as f64 / (mid.len() as f64 / 44_100.0);
                 assert!((hz - 440.0).abs() < 15.0, "{name}, channel {ch}: {hz} Hz");
             }
+        }
+    }
+
+    /// `sine440-4.0.m4a`: ffmpeg's AAC-LC in 4.0 (L R C and a back
+    /// centre: `channelConfiguration` 4), half a second at 48 kHz, a
+    /// 440 Hz sine in each channel at 0.1, 0.2, 0.3 and 0.4:
+    ///
+    /// ```text
+    /// ffmpeg -f lavfi -i "aevalsrc=exprs=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)|\
+    ///   0.3*sin(2*PI*440*t)|0.4*sin(2*PI*440*t):c=4.0:s=48000:d=0.5" \
+    ///   -c:a aac -aac_coder fast -b:a 256k -bitexact sine440-4.0.m4a
+    /// ```
+    ///
+    /// The decoder states the layout, and the channels fold down by it:
+    /// the centre at -3 dB and the back centre at -6 dB into both sides,
+    /// not as WAVE's four channels (quad, L R Ls Rs) would.
+    #[test]
+    fn a_layout_the_decoder_states_folds_its_channels_down() {
+        let s = Sound::decode(include_bytes!("testdata/sine440-4.0.m4a")).unwrap();
+        assert_eq!((s.rate(), s.channels()), (48_000, 2));
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let k = 1.0 / (1.0 + h + 0.5);
+        let want = [
+            k * (0.1 + h * 0.3 + 0.5 * 0.4),
+            k * (0.2 + h * 0.3 + 0.5 * 0.4),
+        ];
+        for (ch, want) in want.into_iter().enumerate() {
+            let side: Vec<f32> = s.samples().iter().skip(ch).step_by(2).copied().collect();
+            let mid = &side[side.len() / 5..side.len() * 4 / 5];
+            let peak = mid.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(
+                (peak - want).abs() < 0.01,
+                "channel {ch}: peak {peak}, not about {want}"
+            );
         }
     }
 

@@ -59,7 +59,9 @@ impl Sound {
     /// `.m4a`; HE-AAC at the rate and channels it decodes to). The format is
     /// recognized from the bytes.
     ///
-    /// More than two channels keep the first two (front left and right).
+    /// More than two channels are folded down to stereo: 5.1 and 7.1 as
+    /// ITU-R BS.775 has it (the centre and the surrounds at -3 dB into
+    /// their side, the LFE dropped), scaled so it doesn't clip.
     pub fn decode(bytes: &[u8]) -> Result<Sound, AudioError> {
         let (samples, channels, rate) = decode::decode_all(Arc::from(bytes))?;
         Ok(Self::from_samples(rate, channels, samples))
