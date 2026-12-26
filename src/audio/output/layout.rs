@@ -79,7 +79,7 @@ fn output(mut at: Vec<Option<ChannelPosition>>) -> Option<Speakers> {
         at.pop();
     }
     let s = Speakers::new(&at)?;
-    (s.output() == s).then_some(s)
+    (s.len() > 2 && s.output() == s).then_some(s)
 }
 
 /// A Core Audio `AudioChannelLayout`, as its bytes (macOS: the device's
