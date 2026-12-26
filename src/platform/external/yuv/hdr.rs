@@ -403,7 +403,8 @@ mod tests {
         let gray = |e: f32, t, p| map([e; 3], t, p);
         let g100 = gray(0.508_078, Pq, Bt2020);
         assert!(near(g100[0], srgb_encode(100.0 / 203.0), 1e-3), "{g100:?}");
-        assert!(g100[0] == g100[1] && g100[1] == g100[2]);
+        // A gray stays gray (to an f32's rounding through the matrix).
+        assert!(near(g100[0], g100[1], 1e-6) && near(g100[1], g100[2], 1e-6));
         let white = |rgb: [f32; 3]| rgb.iter().all(|&c| near(c, 1.0, 1e-3));
         assert!(white(gray(PQ_PEAK, Pq, Bt2020)), "the peak");
         assert!(white(gray(1.0, Pq, Bt709)), "past the peak");
