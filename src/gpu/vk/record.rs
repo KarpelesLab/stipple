@@ -131,8 +131,23 @@ pub(crate) const FLAT_COLOR: usize = 4;
 pub(crate) const RESOLVE_COLOR: usize = 4;
 pub(crate) const RESOLVE_INV: usize = 8;
 pub(crate) const RESOLVE_TAP: usize = 10;
-/// `quad_yuv.frag`'s matrix: three `vec4` rows (`YuvColorSpace::rows`).
+/// `quad_yuv.frag`'s matrix: three `vec4` rows (`YuvColor::rows`), with
+/// the HDR parameters (`YuvColor::hdr`) in the two places the matrix
+/// always holds a zero (red's weight of Cb, blue's of Cr): [`push_yuv`].
 pub(crate) const YUV_MATRIX: usize = 4;
+/// Where in the matrix the transfer (0 SDR, 1 PQ, 2 HLG) and the gamut
+/// flag (1 for BT.2020's primaries) go: `m0.y` and `m2.z`.
+const YUV_TRANSFER: usize = YUV_MATRIX + 1;
+const YUV_GAMUT: usize = YUV_MATRIX + 10;
+
+/// Put `convert`'s matrix and HDR parameters in `push` for
+/// `quad_yuv.frag`.
+pub(crate) fn push_yuv(push: &mut Push, convert: crate::platform::external::YuvConvert) {
+    debug_assert!(convert.rows[1] == 0.0 && convert.rows[10] == 0.0);
+    push[YUV_MATRIX..YUV_MATRIX + 12].copy_from_slice(&convert.rows);
+    push[YUV_TRANSFER] = convert.hdr[0];
+    push[YUV_GAMUT] = convert.hdr[1];
+}
 /// The rounded clips in force (`crate::gpu::ops::RoundSet`, four `vec4`s),
 /// read by `quad.frag`, `quadbox.frag`, `quad_yuv.frag` and
 /// `resolve.frag`.

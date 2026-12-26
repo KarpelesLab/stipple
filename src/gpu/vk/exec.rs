@@ -2295,14 +2295,14 @@ impl VkExecutor {
                 None => None,
             };
             // An NV12 image's quads go through the YUV shader, its matrix
-            // in the push constants.
+            // and HDR parameters in the push constants.
             let mut push = d.push;
             let mut pipe = d.pipe;
-            if let Some(color) = set.and_then(|s| s.yuv)
+            if let Some(convert) = set.and_then(|s| s.yuv)
                 && pipe == Pipe::Quads
             {
                 pipe = Pipe::QuadsYuv;
-                push[record::YUV_MATRIX..record::YUV_MATRIX + 12].copy_from_slice(&color.rows());
+                record::push_yuv(&mut push, convert);
             }
             // A hardware buffer's quads, through its conversion's pipeline
             // and layout.

@@ -20,8 +20,8 @@
 )]
 
 use super::*;
+use crate::platform::external::YuvConvert;
 use crate::platform::external::{DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, Handle as Ext};
-use crate::render::external::YuvColorSpace;
 use crate::render::{ExternalFormat, ExternalImage};
 
 /// The instance extensions the device ones below need on a 1.0 instance.
@@ -153,7 +153,7 @@ pub(super) struct Import {
 pub(super) enum ExtView {
     Imported(VkImageView),
     /// NV12's luma and chroma, and how to convert them.
-    Yuv(VkImageView, VkImageView, YuvColorSpace),
+    Yuv(VkImageView, VkImageView, YuvConvert),
     /// A hardware buffer sampled through a YCbCr conversion (`ahb`): its
     /// descriptor set, and the pipeline and layout made for its immutable
     /// sampler.
@@ -168,14 +168,14 @@ pub(super) enum ExtView {
     Nothing,
 }
 
-/// A texture's descriptor set, for an NV12 image the color space its
-/// quads are converted with (by [`Pipe::QuadsYuv`]), and for a hardware
+/// A texture's descriptor set, for an NV12 image how its quads are
+/// converted (by [`Pipe::QuadsYuv`]), and for a hardware
 /// buffer sampled through a YCbCr conversion the pipeline and layout its
 /// quads are drawn with.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Set {
     pub set: VkDescriptorSet,
-    pub yuv: Option<YuvColorSpace>,
+    pub yuv: Option<YuvConvert>,
     pub own: Option<(VkPipeline, VkPipelineLayout)>,
 }
 
@@ -286,7 +286,7 @@ impl VkExecutor {
                 views.push(match i.made[..] {
                     [(_, _, view)] => ExtView::Imported(view),
                     [(_, _, luma), (_, _, chroma)] => {
-                        ExtView::Yuv(luma, chroma, image.yuv_color_space())
+                        ExtView::Yuv(luma, chroma, image.yuv_color().convert(1.0))
                     }
                     _ => match image.pixmap() {
                         Some(p)

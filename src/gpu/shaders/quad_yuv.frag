@@ -7,7 +7,11 @@
 // `src/gpu/batch.rs`: Cb and Cr in planes of their own) Cb from the chroma
 // texture and Cr from `chroma2`, and turned into RGB by the matrix in the
 // push constants (rows taking `[y, cb, cr, 1]` to r, g and b:
-// `YuvColorSpace::rows`).
+// `YuvColor::rows`). A PQ or HLG picture, or one in BT.2020's primaries,
+// then goes through `toSdr`: the steps and constants of
+// `src/platform/external/yuv/hdr.rs`. The transfer and the gamut flag
+// (`YuvColor::hdr`) ride in the two places the matrix always holds a zero:
+// red's weight of Cb (`m0.y`) and blue's of Cr (`m2.z`).
 layout(location = 0) in vec2 v_p;
 layout(location = 1) in vec4 v_a1;
 layout(location = 2) in vec4 v_a2;
@@ -17,8 +21,8 @@ layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D luma;
 layout(set = 0, binding = 1) uniform sampler2D chroma;
 layout(set = 0, binding = 2) uniform sampler2D chroma2;
-// The push-constant offsets match `YUV_MATRIX` and `CLIPS` in
-// `src/gpu/vk/record.rs`.
+// The push-constant offsets match `YUV_MATRIX` (and `push_yuv`) and `CLIPS`
+// in `src/gpu/vk/record.rs`.
 layout(push_constant) uniform Push {
     layout(offset = 16) vec4 m0;
     vec4 m1;
@@ -65,6 +69,66 @@ float clipcov() {
     return min(clip1(pc.clip[0], pc.clip[1], p), clip1(pc.clip[2], pc.clip[3], p));
 }
 
+// PQ's EOTF, to light in units of SDR white (203 cd/m2), and its inverse.
+float pqEotf(float e) {
+    float p = pow(max(e, 0.0), 0.012683314);
+    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 6.2773946) * 49.261084;
+}
+
+float pqInverse(float l) {
+    float y = pow(max(l / 49.261084, 0.0), 0.15930176);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+
+// HLG's inverse OETF, to scene light.
+float hlgInverse(float e) {
+    e = clamp(e, 0.0, 1.0);
+    return e <= 0.5 ? e * e / 3.0 : (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+
+float srgbDecode(float c) {
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
+
+float srgbEncode(float c) {
+    return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666667) - 0.055;
+}
+
+// R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
+// primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF
+// at 1000 cd/m2), BT.2390's EETF on the brightest channel down to SDR
+// white, BT.2020 to BT.709, clipped, encoded.
+vec3 toSdr(vec3 e, vec2 hdr) {
+    bool wide = hdr.y > 0.5;
+    vec3 l;
+    if (hdr.x > 1.5) {
+        vec3 s = vec3(hlgInverse(e.r), hlgInverse(e.g), hlgInverse(e.b));
+        float ys = dot(s, wide ? vec3(0.2627, 0.678, 0.0593) : vec3(0.2126, 0.7152, 0.0722));
+        l = s * (4.9261084 * pow(max(ys, 0.0), 0.2));
+    } else if (hdr.x > 0.5) {
+        l = vec3(pqEotf(e.r), pqEotf(e.g), pqEotf(e.b));
+    } else {
+        l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));
+    }
+    float m = max(l.r, max(l.g, l.b));
+    if (hdr.x > 0.5 && m > 0.43269097) {
+        float e1 = min(pqInverse(m) / 0.7518271, 1.0);
+        float t = (e1 - 0.65855537) / 0.34144463;
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463
+                 + (3.0 * t2 - 2.0 * t3) * 0.77237025;
+        l *= pqEotf(e2 * 0.7518271) / m;
+    }
+    if (wide) {
+        l = vec3(dot(l, vec3(1.660491, -0.5876411, -0.0728499)),
+                 dot(l, vec3(-0.1245505, 1.1328999, -0.0083494)),
+                 dot(l, vec3(-0.0181508, -0.1005789, 1.1187297)));
+    }
+    l = clamp(l, 0.0, 1.0);
+    return vec3(srgbEncode(l.r), srgbEncode(l.g), srgbEncode(l.b));
+}
+
 vec4 quadBox(float clipped) {
     float radius = v_a3.x;
     float stroke = v_a3.y;
@@ -101,7 +165,13 @@ void main() {
     vec2 c = texture(chroma, uv).rg;
     float c2 = texture(chroma2, uv).r;
     vec4 yuv = vec4(texture(luma, uv).r, c.x, v_mode > 2.5 ? c2 : c.y, 1.0);
-    vec3 rgb = clamp(vec3(dot(pc.m0, yuv), dot(pc.m1, yuv), dot(pc.m2, yuv)), 0.0, 1.0);
+    vec2 hdr = vec2(pc.m0.y, pc.m2.z);
+    vec4 m0 = vec4(pc.m0.x, 0.0, pc.m0.zw);
+    vec4 m2 = vec4(pc.m2.xy, 0.0, pc.m2.w);
+    vec3 rgb = clamp(vec3(dot(m0, yuv), dot(pc.m1, yuv), dot(m2, yuv)), 0.0, 1.0);
+    if (hdr.x > 0.5 || hdr.y > 0.5) {
+        rgb = toSdr(rgb, hdr);
+    }
     vec4 t = vec4(rgb, 1.0) * v_a3;
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)
               * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);

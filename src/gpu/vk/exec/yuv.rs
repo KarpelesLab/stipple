@@ -1,12 +1,14 @@
 //! YUV pictures in memory ([`YuvImage`]) on Vulkan: a sampled image per
-//! plane (`R8`, and `R8G8` for NV12's interleaved chroma), kept by the
-//! picture's identity, each copied into again from a staging buffer of its
-//! own when its plane's version moves (only that plane), and sampled by
-//! `quad_yuv.frag` with the picture's color space's matrix.
+//! plane (`R8`, and `R8G8` for NV12's interleaved chroma; `R16_SFLOAT` and
+//! `R16G16_SFLOAT` holding a 10-bit picture's codes, formats every device
+//! samples and filters), kept by the picture's identity, each copied into
+//! again from a staging buffer of its own when its plane's version moves
+//! (only that plane), and sampled by `quad_yuv.frag` with the picture's
+//! matrix (and its tone mapping, for PQ and HLG).
 
 use super::*;
+use crate::platform::external::{HALF_CODE_SCALE, YuvConvert};
 use crate::render::YuvImage;
-use crate::render::external::YuvColorSpace;
 
 /// A YUV picture's images, one a plane, each holding its plane as of
 /// `versions`.
@@ -14,6 +16,8 @@ pub(super) struct YuvTex {
     image: Weak<YuvImage>,
     planes: Vec<Image>,
     versions: Vec<u64>,
+    /// Half floats (10-bit samples' codes), else 8-bit.
+    half: bool,
     used: u64,
     pub(super) bytes: usize,
 }
@@ -24,7 +28,7 @@ pub(super) enum YuvView {
     /// Its planes' views: the luma, the chroma (Cb and Cr, or Cb), and Cr
     /// where it's a plane of its own (else the chroma again); and how to
     /// convert them.
-    Planes([VkImageView; 3], YuvColorSpace),
+    Planes([VkImageView; 3], YuvConvert),
     /// Nothing (past the size limit, as an image that big is left out).
     Nothing,
 }
@@ -62,13 +66,16 @@ impl VkExecutor {
                     views.push(YuvView::Nothing);
                     continue;
                 }
+                let half = image.deep();
+                let bytes_per = if half { 2 } else { 1 };
                 if !self.yuvs.contains_key(&key) {
                     let mut made = Vec::with_capacity(planes.len());
                     for &(w, h, channels) in &planes {
-                        let format = if channels == 2 {
-                            FORMAT_R8G8_UNORM
-                        } else {
-                            FORMAT_R8_UNORM
+                        let format = match (channels, half) {
+                            (2, false) => FORMAT_R8G8_UNORM,
+                            (_, false) => FORMAT_R8_UNORM,
+                            (2, true) => FORMAT_R16G16_SFLOAT,
+                            (_, true) => FORMAT_R16_SFLOAT,
                         };
                         let usage = USAGE_SAMPLED | USAGE_TRANSFER_DST;
                         match self.image(format, w as i32, h as i32, usage, ASPECT_COLOR, true) {
@@ -81,13 +88,17 @@ impl VkExecutor {
                             }
                         }
                     }
-                    let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+                    let bytes = planes
+                        .iter()
+                        .map(|&(w, h, c)| (w * h * c) as usize * bytes_per)
+                        .sum();
                     self.yuvs.insert(
                         key,
                         YuvTex {
                             image: Arc::downgrade(image),
                             versions: vec![u64::MAX; made.len()],
                             planes: made,
+                            half,
                             used: count,
                             bytes,
                         },
@@ -97,13 +108,14 @@ impl VkExecutor {
                 t.used = count;
                 most += planes
                     .iter()
-                    .map(|&(w, h, c)| ((w * h * c) as usize).next_multiple_of(16))
+                    .map(|&(w, h, c)| ((w * h * c) as usize * bytes_per).next_multiple_of(16))
                     .sum::<usize>();
                 let v = |i: usize| t.planes.get(i).map_or(NULL, |p| p.view);
                 let chroma = v(1);
+                let scale = if t.half { HALF_CODE_SCALE } else { 1.0 };
                 views.push(YuvView::Planes(
                     [v(0), chroma, t.planes.get(2).map_or(chroma, |p| p.view)],
-                    image.yuv_color_space(),
+                    image.yuv_color().convert(scale),
                 ));
             }
             if most == 0 {
@@ -122,6 +134,7 @@ impl VkExecutor {
                 let read = image.read();
                 let planes = image.textures();
                 let t = &self.yuvs[&key];
+                let half = t.half;
                 let moved: Vec<usize> = (0..planes.len())
                     .filter(|&i| t.versions[i] != read.version(i))
                     .collect();
@@ -143,10 +156,14 @@ impl VkExecutor {
                 let ptr = self.yuv_staging.as_ref().unwrap().ptr;
                 for i in moved {
                     let (w, h, c) = planes[i];
-                    let row = (w * c) as usize;
+                    let row = (w * c) as usize * if half { 2 } else { 1 };
                     let len = row * h as usize;
                     let dst = std::slice::from_raw_parts_mut(ptr.add(staged), len);
-                    read.copy8(i, dst, row);
+                    if half {
+                        read.copy_half(i, dst, row);
+                    } else {
+                        read.copy8(i, dst, row);
+                    }
                     copies.push((key, i, staged, (w, h)));
                     staged += len.next_multiple_of(16);
                     self.yuvs.get_mut(&key).unwrap().versions[i] = read.version(i);
