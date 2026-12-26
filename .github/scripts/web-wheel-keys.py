@@ -66,7 +66,7 @@ conventions:
   menu's shortcut labels, so the Edit menu's ⌘D is in a screenshot
   (web-mac-menu.png), not checked.
 - mac-clipboard: Cmd+A selects all, which typing replaces; Cmd+A, Cmd+C,
-  End, Cmd+V doubles the field (with the browser's selectAll, copy and paste
+  Right, Cmd+V doubles the field (with the browser's selectAll, copy and paste
   commands, see MAC_COMMANDS); Option+Left moves back a word, Cmd+Right to
   the end of the line; Ctrl+A goes to the line's start and Ctrl+E to its
   end (Cocoa's bindings, where off a Mac Ctrl+A selects all).
@@ -945,10 +945,12 @@ def mac_clipboard(page, out, c):
     page.key("a", "meta")
     page.key("c", "meta")
     time.sleep(0.3)
-    page.key("End")
+    # Right collapses the selection to its end (End, on a Mac, would only
+    # scroll: scrollToEndOfDocument:).
+    page.key("ArrowRight")
     page.key("v", "meta")
     time.sleep(0.5)
-    c.check("mac copy-paste", field() == "ClipClip", f"Cmd+A, Clip, Cmd+A, Cmd+C, End, Cmd+V: {field()!r}")
+    c.check("mac copy-paste", field() == "ClipClip", f"Cmd+A, Clip, Cmd+A, Cmd+C, Right, Cmd+V: {field()!r}")
     # Option moves by word (off a Mac, Alt+Left is a plain Left), and
     # Cmd+Right goes to the end of the line (off a Mac, one character).
     page.key("ArrowLeft", "alt")

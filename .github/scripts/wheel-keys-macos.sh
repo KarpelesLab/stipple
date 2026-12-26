@@ -21,7 +21,8 @@
 #   the menu's Cmd+T runs its command and never reaches it.
 # - clipboarddemo: Shift+Left twice selects two characters, which typing
 #   replaces; Cmd+A selects all, which typing replaces; Cmd+A, Cmd+C puts the
-#   field on the pasteboard (pbpaste reads it), End, Cmd+V doubles it; the
+#   field on the pasteboard (pbpaste reads it), Cmd+Right, Cmd+V doubles it
+#   (End only scrolls on a Mac, as Cocoa's scrollToEndOfDocument:); the
 #   layout's dead key (Option+E, then E) types é; Ctrl+A goes to the line's
 #   start and Ctrl+E to its end (Cocoa's bindings; on trial: a miss is an
 #   ::error:: line that doesn't fail the run). The app prints each change
@@ -245,7 +246,8 @@ if run_app clipboarddemo 640 240; then
   "$helper" keys tab +300            # focus the field ("Clip")
   shot mac-clip-before
   a=$(area mac-clip-before)
-  "$helper" keys end shift+left shift+left X
+  # Cmd+Right to the line's end (End, on a Mac, moves no caret).
+  "$helper" keys cmd+right shift+left shift+left X
   expect '^field: ClX$' "Shift+Left twice selected two characters, which X replaced"
   "$helper" keys cmd+a Y y
   expect '^field: Yy$' "Cmd+A selected all, which Yy replaced"
@@ -254,8 +256,8 @@ if run_app clipboarddemo 640 240; then
   "$helper" keys cmd+a cmd+c +500
   clip=$(pbpaste)
   check "$clip" = "Copy" -- "Cmd+C put the field on the pasteboard: '$clip'"
-  "$helper" keys end cmd+v
-  expect '^field: CopyCopy$' "End, Cmd+V doubled the field"
+  "$helper" keys cmd+right cmd+v
+  expect '^field: CopyCopy$' "Cmd+Right, Cmd+V doubled the field"
   # The layout's dead key goes through the input method: Option+E marks ´,
   # E commits é.
   "$helper" keys alt+e e
