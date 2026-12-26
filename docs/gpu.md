@@ -798,9 +798,10 @@ layer that never wanted EDR is left as it was made. Should the
 extended-range pipelines fail to be made, such windows are drawn SDR.
 The headroom comes from the window's screen through the backend
 (`Window::headroom`); [video.md](video.md#hdr-output) has the rest.
-Vulkan and OpenGL ES on Android and WebGPU in a browser draw such frames
-the same way, into half-float targets holding the encoded values, each
-presenting them its own way: see [Presenting](#presenting),
+Direct3D 11, Vulkan and OpenGL ES on Android, and WebGPU in a browser
+draw such frames the same way, into half-float targets holding the
+encoded values, each presenting them its own way: see
+[HDR output in scRGB](#hdr-output-in-scrgb), [Presenting](#presenting),
 [OpenGL ES on a window](#opengl-es-on-a-window) and [The web](#the-web).
 
 ### How fast
