@@ -141,6 +141,11 @@ fn item(node: &A11yNode) -> Item {
         // scrolls with three fingers (`accessibilityScroll:`).
         Separator | ScrollBar => false,
         _ if is_container(role) => node.children.is_empty() && !node.name.is_empty(),
+        // A list item or a table cell holding controls of its own (they are
+        // its children) reads through them, as a container does: VoiceOver
+        // stops on its text and its buttons, which an element spanning them
+        // would hide from a finger exploring the row.
+        ListItem | Cell if !node.children.is_empty() => false,
         Text => !node.name.is_empty(),
         _ => true,
     };
@@ -258,14 +263,25 @@ pub(crate) fn vended_by(items: &[Item], container: Option<usize>) -> Vec<usize> 
 
 /// The cell (or column header) of table item `table` at `row` and
 /// `column`, by index: `accessibilityDataTableCellElementForRow:column:`.
-/// `None` for a row the table hasn't built.
+/// `None` for a row the table hasn't built. A cell holding controls of its
+/// own isn't an element (see [`item`]): the first element inside it (its
+/// check box) stands for it.
 pub(crate) fn cell_at(items: &[Item], table: usize, row: usize, column: usize) -> Option<usize> {
-    (0..items.len()).find(|&i| {
+    let cell = (0..items.len()).find(|&i| {
         let it = &items[i];
         it.container == Some(table)
             && matches!(it.role, A11yRole::Cell | A11yRole::ColumnHeader)
             && it.cell.is_some_and(|c| c.row == row && c.column == column)
-    })
+    })?;
+    if items[cell].is_element {
+        return Some(cell);
+    }
+    // Its descendants follow it, in reading order.
+    let inside = &items[cell].path;
+    let first = (cell + 1..items.len())
+        .take_while(|&i| items[i].path.starts_with(inside))
+        .find(|&i| items[i].is_element);
+    Some(first.unwrap_or(cell))
 }
 
 /// The column headers of table item `table` over `column`, by index:
@@ -721,6 +737,64 @@ mod tests {
         );
         assert_eq!(items[named("Item 5")].path, [1, 1, 0, 0]);
         assert_eq!(items[named("Name")].traits & HEADER, HEADER);
+    }
+
+    #[test]
+    fn an_item_holding_controls_reads_through_them() {
+        let with = |role, children| A11yNode {
+            children,
+            ..node(role, "")
+        };
+        let tree = window(vec![
+            with(
+                A11yRole::List,
+                vec![
+                    node(A11yRole::ListItem, "Text only"),
+                    with(
+                        A11yRole::ListItem,
+                        vec![node(A11yRole::Text, "Song"), node(A11yRole::Button, "Play")],
+                    ),
+                ],
+            ),
+            A11yNode {
+                table: Some(A11yTable {
+                    rows: 1,
+                    columns: 1,
+                    frozen: 0,
+                }),
+                ..with(
+                    A11yRole::Table,
+                    vec![with(
+                        A11yRole::Row,
+                        vec![A11yNode {
+                            cell: Some(A11yCell { row: 0, column: 0 }),
+                            ..with(A11yRole::Cell, vec![node(A11yRole::CheckBox, "Done")])
+                        }],
+                    )],
+                )
+            },
+        ]);
+        let items = flatten(&tree);
+        let summary: Vec<_> = items
+            .iter()
+            .map(|i| (i.role, i.is_element, i.label.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (A11yRole::List, false, ""),
+                (A11yRole::ListItem, true, "Text only"),
+                (A11yRole::ListItem, false, ""),
+                (A11yRole::Text, true, "Song"),
+                (A11yRole::Button, true, "Play"),
+                (A11yRole::Table, false, ""),
+                (A11yRole::Row, false, ""),
+                (A11yRole::Cell, false, ""),
+                (A11yRole::CheckBox, true, "Done"),
+            ]
+        );
+        // The table's cell is found as the check box it holds.
+        assert_eq!(cell_at(&items, 5, 0, 0), Some(8));
     }
 
     #[test]
