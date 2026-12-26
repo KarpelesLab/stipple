@@ -9,9 +9,22 @@
 //! renderer draws it into a 2D canvas and reads it back. Everything runs on
 //! the page's thread.
 //!
+//! A stream the app feeds ([`Video::open_stream`](super::Video::open_stream))
+//! plays the same way, its `<video>`'s source a `MediaSource` (Media Source
+//! Extensions): a `SourceBuffer` per track takes the init segments
+//! (`changeType` for another codec) and the media segments, each placed by
+//! its `timestampOffset`, and says what it holds, from which the app is
+//! asked for more. What plays is what `MediaSource.isTypeSupported` says,
+//! for the codecs named from the init segment.
+//!
 //! The page script (`web/stipple.js`) implements the imports; see the table
 //! in [`backend::web`](crate::platform::backend::web).
 
+use super::mp4box::{self, Kind};
+use super::stream::{
+    Asking, FeedBackend, NeedFn, Span, StreamOptions, StreamTrack, Timeline, merge, ns, ranges,
+    wanted,
+};
 use super::{Shared, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus};
 use crate::geometry::PhysicalSize;
 use crate::platform::backend::web as js;
@@ -54,6 +67,9 @@ pub(super) fn close(id: u32) {
     if let Some(map) = OPEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         map.remove(&id);
     }
+    if let Some(map) = FEEDS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        map.remove(&id);
+    }
     js::video_close(id);
 }
 
@@ -62,7 +78,15 @@ pub(super) fn play(id: u32, on: bool) {
 }
 
 pub(super) fn seek(id: u32, at: Duration) {
+    if let Some(shared) = shared(id) {
+        let mut st = shared.lock();
+        if st.stream {
+            // Where it goes, until the page shows a frame there.
+            st.target = Some(at);
+        }
+    }
     js::video_seek(id, at.as_secs_f64());
+    check(id);
 }
 
 pub(super) fn set_looping(id: u32, on: bool) {
@@ -107,6 +131,7 @@ pub(crate) fn frame(id: u32, source: u32, width: u32, height: u32, seconds: f64,
         let mut st = shared.lock();
         st.size = size;
         st.seek = None;
+        st.target = None;
         st.playing = !paused;
     }
     shared.show(VideoFrame {
@@ -118,6 +143,7 @@ pub(crate) fn frame(id: u32, source: u32, width: u32, height: u32, seconds: f64,
     } else {
         VideoStatus::Playing
     });
+    check(id);
 }
 
 /// Video `id` reached its end.
@@ -137,4 +163,263 @@ pub(crate) fn failed(id: u32, code: u32) {
             _ => VideoError::Io("the browser couldn't read the video".into()),
         }));
     }
+}
+
+/// The page waits for data to play on (`waiting`): a stream's
+/// `MediaSource` hasn't been fed far enough.
+pub(crate) fn waiting(id: u32) {
+    let Some(shared) = shared(id) else {
+        return;
+    };
+    let wait = {
+        let st = shared.lock();
+        st.playing && !matches!(st.status, VideoStatus::Ended | VideoStatus::Failed(_))
+    };
+    if wait {
+        shared.set_status(VideoStatus::Buffering);
+    }
+    check(id);
+}
+
+/// What a stream's `SourceBuffer` `track` holds now (2: the `<video>`'s
+/// own, where all of them have data): `bytes` is pairs of little-endian
+/// `f64` seconds, start and end.
+pub(crate) fn buffered(id: u32, track: u32, bytes: &[u8]) {
+    let spans: Vec<Span> = bytes
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|c| {
+            let f = |b: &[u8]| f64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+            let s = |secs: f64| (secs.max(0.0) * 1e9).min(i64::MAX as f64) as i64;
+            (s(f(&c[..8])), s(f(&c[8..])))
+        })
+        .collect();
+    let spans = merge(spans);
+    if track == 2 {
+        if let Some(shared) = shared(id) {
+            shared.lock().buffered = ranges(&spans);
+        }
+        return;
+    }
+    if let Some(feed) = feed(id)
+        && let Some(i) = [0usize, 1].into_iter().find(|&i| i as u32 == track)
+    {
+        let mut st = feed.st.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&(_, end)) = spans.last() {
+            st.reach[i] = Some(st.reach[i].map_or(end, |r| r.max(end)));
+        }
+        st.spans[i] = spans;
+    }
+    check(id);
+}
+
+/// The open streams, by the id the page knows their `<video>` by.
+static FEEDS: Mutex<Option<HashMap<u32, Arc<WebFeed>>>> = Mutex::new(None);
+
+fn feed(id: u32) -> Option<Arc<WebFeed>> {
+    FEEDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(&id)
+        .cloned()
+}
+
+/// Ask the app for what stream `id` needs, from where it stands.
+fn check(id: u32) {
+    let (Some(feed), Some(shared)) = (feed(id), shared(id)) else {
+        return;
+    };
+    let position = {
+        let st = shared.lock();
+        st.target
+            .or_else(|| st.frame.as_ref().map(|f| f.timestamp))
+            .unwrap_or(Duration::ZERO)
+    };
+    feed.check(ns(position));
+}
+
+/// A stream the page plays: its `MediaSource`, a `SourceBuffer` per track
+/// (the video's, and the sound's when it's separate), fed what the app
+/// feeds, each media segment placed on the timeline by its
+/// `timestampOffset`.
+pub(super) struct WebFeed {
+    id: u32,
+    options: StreamOptions,
+    st: Mutex<WebFeedState>,
+    asking: Asking,
+}
+
+#[derive(Default)]
+struct WebFeedState {
+    /// Each track's own track (video, audio) in its init segment: its id
+    /// and timescale, which its segments' `tfdt` is in.
+    main: [Option<(u32, u32)>; 2],
+    epoch: [u64; 2],
+    timeline: Timeline,
+    /// What each `SourceBuffer` holds, as the page last said.
+    spans: [Vec<Span>; 2],
+    /// The furthest end each has held.
+    reach: [Option<i64>; 2],
+    ended: bool,
+}
+
+impl WebFeed {
+    fn tracks(&self) -> &'static [StreamTrack] {
+        if self.options.separate_audio {
+            &[StreamTrack::Video, StreamTrack::Audio]
+        } else {
+            &[StreamTrack::Video]
+        }
+    }
+
+    fn check(&self, position: i64) {
+        let asks: Vec<(StreamTrack, i64)> = {
+            let st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            let ahead = ns(self.options.ahead);
+            self.tracks()
+                .iter()
+                .filter_map(|&track| {
+                    let i = track.index();
+                    let said = st.ended.then(|| st.reach[i]).flatten();
+                    let end = match (said, self.options.duration.map(ns)) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    wanted(&st.spans[i], position, ahead, end).map(|from| (track, from))
+                })
+                .collect()
+        };
+        for (track, from) in asks {
+            self.asking.ask(track, from);
+        }
+    }
+}
+
+impl FeedBackend for WebFeed {
+    fn init(&self, track: StreamTrack, bytes: Arc<[u8]>) -> Result<(), VideoError> {
+        if track == StreamTrack::Audio && !self.options.separate_audio {
+            return Err(VideoError::Unsupported(
+                "this stream's sound is in its video segments \
+                 (StreamOptions::separate_audio is off)"
+                    .into(),
+            ));
+        }
+        let tracks = mp4box::init_tracks(&bytes)
+            .ok_or_else(|| VideoError::Decode("not an init segment (no `moov` box)".into()))?;
+        let own = if track == StreamTrack::Video {
+            Kind::Video
+        } else {
+            Kind::Audio
+        };
+        let main = tracks
+            .iter()
+            .find(|t| t.kind == own)
+            .ok_or_else(|| VideoError::Decode(format!("no {own:?} track in this init segment")))?;
+        let kinds: &[Kind] = match (track, self.options.separate_audio) {
+            (StreamTrack::Video, false) => &[Kind::Video, Kind::Audio],
+            (StreamTrack::Video, true) => &[Kind::Video],
+            _ => &[Kind::Audio],
+        };
+        let mime = mp4box::mime(&tracks, kinds).ok_or_else(|| {
+            VideoError::Unsupported("a codec Stipple can't name to the browser".into())
+        })?;
+        if !js::video_stream_init(self.id, track.index() as u32, &mime, &bytes) {
+            return Err(VideoError::Unsupported(format!(
+                "{mime}: this browser doesn't play it"
+            )));
+        }
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).main[track.index()] =
+            Some((main.id, main.timescale.max(1)));
+        Ok(())
+    }
+
+    fn segment(
+        &self,
+        track: StreamTrack,
+        at: Duration,
+        bytes: Arc<[u8]>,
+    ) -> Result<(), VideoError> {
+        let i = track.index();
+        let offset = {
+            let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
+            let (id, timescale) = st.main[i].ok_or_else(|| {
+                VideoError::Decode("a segment fed before its track's init segment".into())
+            })?;
+            let decode = mp4box::decode_time(&bytes, id).ok_or_else(|| {
+                VideoError::Decode("not a media segment of the track (no `tfdt` for it)".into())
+            })?;
+            let first = (i128::from(decode) * 1_000_000_000 / i128::from(timescale))
+                .min(i128::from(i64::MAX)) as i64;
+            let epoch = st.epoch[i];
+            st.timeline.place(epoch, ns(at), first)
+        };
+        js::video_stream_append(self.id, i as u32, offset as f64 / 1e9, &bytes);
+        Ok(())
+    }
+
+    fn discontinuity(&self, track: StreamTrack, sequence: u64) {
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).epoch[track.index()] = sequence;
+    }
+
+    fn end(&self) {
+        self.st.lock().unwrap_or_else(|e| e.into_inner()).ended = true;
+        js::video_stream_end(self.id);
+    }
+
+    fn on_need(&self, f: NeedFn) {
+        self.asking.set(f);
+        check(self.id);
+    }
+}
+
+/// Play a stream as video `id`, through the page's Media Source
+/// Extensions.
+pub(super) fn open_stream(
+    shared: Arc<Shared>,
+    options: &VideoOptions,
+    stream: &StreamOptions,
+) -> Result<(u32, Arc<dyn FeedBackend>), VideoError> {
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut st = shared.lock();
+        st.decoder = "browser";
+        st.stream = true;
+        st.duration = stream.duration;
+        st.sound = VideoSound::Plays {
+            codec: "browser".into(),
+        };
+    }
+    let duration = stream.duration.map_or(-1.0, |d| d.as_secs_f64());
+    let opened = js::video_stream_open(
+        id,
+        options.autoplay,
+        options.looping,
+        options.muted,
+        duration,
+        stream.separate_audio,
+        stream.behind.as_secs_f64(),
+    );
+    if !opened {
+        return Err(VideoError::Unsupported(
+            "this browser has no Media Source Extensions".into(),
+        ));
+    }
+    OPEN.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(id, shared);
+    let feed = Arc::new(WebFeed {
+        id,
+        options: *stream,
+        st: Mutex::new(WebFeedState::default()),
+        asking: Asking::default(),
+    });
+    FEEDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(id, feed.clone());
+    Ok((id, feed))
 }

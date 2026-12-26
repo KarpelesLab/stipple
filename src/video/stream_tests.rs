@@ -1,0 +1,888 @@
+//! Streams the app feeds ([`Video::open_stream`]): the committed fragmented
+//! MP4 clips cut here, as a stream's server has them, into an init segment
+//! (everything before the first `moof`) and media segments (each `moof`
+//! with the `mdat` after it, starting at its `tfdt`), and fed through a
+//! [`VideoFeed`].
+//!
+//! The clips are the `bars-*` and `tones-*` ones (see `tests.rs` and
+//! `sound_tests.rs`), remuxed by ffmpeg into fragmented MP4 a fragment per
+//! GOP (`-movflags +frag_keyframe+empty_moov+default_base_moof`):
+//! `bars-mpeg2-frag.mp4` (MPEG-2 in MP4, which decodes in software
+//! everywhere; three segments from 0, 0.4 and 0.8 s, its frames shown from
+//! 0.1 s, a B-frame later), `bars-mpeg2-small-frag.mp4` (the same,
+//! re-encoded at 80×60: another rendition, segment for segment),
+//! `tones-pcm-frag.mp4` (the PCM sound alone, from 0, 0.508 and 0.996 s)
+//! and `bars-h264-frag.mp4`; `bars-av1.mp4` and `tones-aac-frag.mp4` were
+//! fragmented already.
+//!
+//! Every test here is on trial (`#[ignore]`d, so the steps that run all of
+//! `video::` skip them): CI's on-trial steps run them with `--ignored`
+//! until they have passed on the runners.
+
+use super::mp4box;
+use super::stream::{Timeline, covered, intersect, merge, run_end, wanted};
+use super::*;
+use crate::audio::Audio;
+use crate::geometry::{Rect, ScaleFactor, Size};
+use crate::render::{Color, Pixmap, Scene, SoftwareRenderer};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+const MPEG2: &[u8] = include_bytes!("testdata/bars-mpeg2-frag.mp4");
+const MPEG2_SMALL: &[u8] = include_bytes!("testdata/bars-mpeg2-small-frag.mp4");
+const PCM: &[u8] = include_bytes!("testdata/tones-pcm-frag.mp4");
+
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const LIME: [u8; 3] = [0, 255, 0];
+const YELLOW: [u8; 3] = [255, 255, 0];
+
+/// The offline mixer's rate.
+const RATE: u32 = 48_000;
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// A fragmented MP4 as a server has it.
+struct Cut {
+    init: Vec<u8>,
+    /// Where each starts (its first sample's decode time), and its bytes.
+    segments: Vec<(Duration, Vec<u8>)>,
+}
+
+/// Cut `file` into its init segment and its media segments, finding the
+/// `moof` and `mdat` boxes.
+fn cut(file: &[u8]) -> Cut {
+    let boxes: Vec<_> = mp4box::boxes(file).collect();
+    let first = boxes
+        .iter()
+        .position(|b| &b.kind == b"moof")
+        .expect("a fragmented MP4");
+    let init = file[..boxes[first].start].to_vec();
+    let tracks = mp4box::init_tracks(&init).expect("an init segment");
+    let track = &tracks[0];
+    let mut segments = Vec::new();
+    let mut i = first;
+    while i < boxes.len() {
+        if &boxes[i].kind != b"moof" {
+            i += 1;
+            continue;
+        }
+        let mdat = (i + 1..boxes.len())
+            .find(|&j| &boxes[j].kind == b"mdat")
+            .expect("an mdat after the moof");
+        let end = boxes[mdat].body_start + boxes[mdat].body.len();
+        let bytes = file[boxes[i].start..end].to_vec();
+        let ticks = mp4box::decode_time(&bytes, track.id).expect("a tfdt");
+        let at = Duration::from_secs_f64(ticks as f64 / f64::from(track.timescale));
+        segments.push((at, bytes));
+        i = mdat + 1;
+    }
+    Cut { init, segments }
+}
+
+/// How long a test waits for another thread: only a test that would hang
+/// runs into it.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Wait for `ok` of a video, failing at once if the video does.
+fn reached(video: &Video, what: &str, mut ok: impl FnMut() -> bool) {
+    wait_until(what, || {
+        if let VideoStatus::Failed(e) = video.status() {
+            panic!("waiting for {what}: the video failed: {e}");
+        }
+        ok()
+    });
+}
+
+fn on_cpu(image: &Arc<ExternalImage>) -> Pixmap {
+    let size = image.size();
+    let (w, h) = (size.width as f64, size.height as f64);
+    let mut scene = Scene::new(Size::new(w, h));
+    scene.draw_external(Rect::from_xywh(0.0, 0.0, w, h), image);
+    SoftwareRenderer::new()
+        .background(Color::BLACK)
+        .render(scene, ScaleFactor::IDENTITY)
+}
+
+/// The left and right halves' colors are about `left` and `right`.
+fn assert_halves(image: &Arc<ExternalImage>, left: [u8; 3], right: [u8; 3], what: &str) {
+    let p = on_cpu(image);
+    let (w, h) = (p.size().width, p.size().height);
+    for (x, want) in [(w / 4, left), (w * 3 / 4, right)] {
+        let px = p.pixel(x, h / 2).expect("a pixel");
+        let off = (0..3).map(|i| px[i].abs_diff(want[i])).max().unwrap();
+        assert!(
+            off <= 40,
+            "{what}: pixel ({x}, {}) is {px:?}, not about {want:?}",
+            h / 2
+        );
+    }
+}
+
+/// The frames a video shows, as they're shown.
+fn record(video: &Video) -> Arc<Mutex<Vec<VideoFrame>>> {
+    let shown = Arc::new(Mutex::new(Vec::new()));
+    let s = shown.clone();
+    video.on_frame(move |f| s.lock().unwrap().push(f.clone()));
+    shown
+}
+
+/// What `on_need` asked for.
+fn asks(feed: &VideoFeed) -> Arc<Mutex<Vec<(StreamTrack, Duration)>>> {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let a = asked.clone();
+    feed.on_need(move |track, from| a.lock().unwrap().push((track, from)));
+    asked
+}
+
+fn times(frames: &[VideoFrame]) -> Vec<u128> {
+    frames.iter().map(|f| f.timestamp.as_millis()).collect()
+}
+
+/// Frames played by the clock: in order, from `first` to `last` (a frame
+/// may be dropped on a loaded machine, never the first or the last).
+fn assert_played(frames: &[VideoFrame], first: u128, last: u128) {
+    let t = times(frames);
+    assert!(t.len() >= 5, "only {t:?} shown");
+    assert!(t.windows(2).all(|w| w[0] < w[1]), "out of order: {t:?}");
+    assert_eq!((t[0], t[t.len() - 1]), (first, last), "{t:?}");
+}
+
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn clips_cut_into_segments_where_their_fragments_start() {
+    let c = cut(MPEG2);
+    let at: Vec<u128> = c.segments.iter().map(|s| s.0.as_millis()).collect();
+    assert_eq!(at, [0, 400, 800]);
+    let c = cut(PCM);
+    let at: Vec<u128> = c.segments.iter().map(|s| s.0.as_millis()).collect();
+    assert_eq!(at, [0, 508, 996]);
+    assert_eq!(
+        cut(include_bytes!("testdata/bars-av1.mp4")).segments.len(),
+        2
+    );
+    assert_eq!(
+        cut(include_bytes!("testdata/tones-aac-frag.mp4"))
+            .segments
+            .len(),
+        1
+    );
+}
+
+/// What Media Source Extensions are told: the RFC 6381 codecs of an init
+/// segment's tracks, and a segment's decode time.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn init_segments_name_their_codecs() {
+    let codecs = |file: &[u8]| -> Vec<Option<String>> {
+        mp4box::init_tracks(file)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.codec)
+            .collect()
+    };
+    assert_eq!(
+        codecs(include_bytes!("testdata/bars-h264-frag.mp4")),
+        [Some("avc1.4D400A".to_owned())]
+    );
+    assert_eq!(
+        codecs(include_bytes!("testdata/bars-av1.mp4")),
+        [Some("av01.0.00M.08".to_owned())]
+    );
+    assert_eq!(
+        codecs(include_bytes!("testdata/bars-hevc.mp4")),
+        [Some("hvc1.1.6.L30.90".to_owned())]
+    );
+    assert_eq!(
+        codecs(include_bytes!("testdata/tones-aac-frag.mp4")),
+        [Some("mp4a.40.2".to_owned())]
+    );
+    // MPEG-2 and PCM have no name a browser takes.
+    assert_eq!(codecs(MPEG2), [None]);
+    let opus = mp4box::init_tracks(include_bytes!("testdata/tones-opus.mp4")).unwrap();
+    assert_eq!(
+        mp4box::mime(&opus, &[mp4box::Kind::Video, mp4box::Kind::Audio]).as_deref(),
+        Some("video/mp4; codecs=\"avc1.4D400A,opus\"")
+    );
+    assert_eq!(
+        mp4box::mime(&opus, &[mp4box::Kind::Audio]).as_deref(),
+        Some("audio/mp4; codecs=\"opus\"")
+    );
+    let av1 = cut(include_bytes!("testdata/bars-av1.mp4"));
+    assert_eq!(mp4box::decode_time(&av1.segments[1].1, 1), Some(5120));
+    assert_eq!(mp4box::decode_time(&av1.segments[1].1, 2), None);
+}
+
+/// A segment cut from a file whose `tfhd`s state their offsets (in the
+/// file) gets its `moof`'s new place there.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_stated_base_offset_follows_the_segment() {
+    // A moof (mfhd, then a traf with a tfhd stating a base offset of
+    // 5000) and an empty mdat.
+    let tfhd = [
+        &[0, 0, 0, 24][..],
+        b"tfhd",
+        &[0, 0, 0, 1],
+        &[0, 0, 0, 1],
+        &5000u64.to_be_bytes(),
+    ]
+    .concat();
+    let traf = [&[0, 0, 0, 8 + tfhd.len() as u8][..], b"traf", &tfhd].concat();
+    let mfhd = [&[0, 0, 0, 16][..], b"mfhd", &[0; 8]].concat();
+    let moof = [
+        &[0, 0, 0, (8 + mfhd.len() + traf.len()) as u8][..],
+        b"moof",
+        &mfhd,
+        &traf,
+    ]
+    .concat();
+    let mut segment = [&moof[..], &[0, 0, 0, 8], b"mdat"].concat();
+    assert!(mp4box::rebase(&mut segment, 700));
+    let at = 8 + mfhd.len() + 8 + 16;
+    assert_eq!(
+        u64::from_be_bytes(segment[at..at + 8].try_into().unwrap()),
+        700
+    );
+    // Without one stated (default-base-is-moof), nothing changes.
+    let mut plain = cut(MPEG2).segments[0].1.clone();
+    let before = plain.clone();
+    assert!(!mp4box::rebase(&mut plain, 700));
+    assert_eq!(plain, before);
+}
+
+/// The spans fed, what's asked for, and where segments go.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn spans_needs_and_the_timeline() {
+    let s = |a: u64, b: u64| (ms(a).as_nanos() as i64, ms(b).as_nanos() as i64);
+    let t = |a: u64| ms(a).as_nanos() as i64;
+    // Joined within 200 ms, and sorted.
+    let spans = merge(vec![
+        s(4000, 6000),
+        s(0, 2000),
+        s(2100, 4000),
+        s(9000, 10000),
+    ]);
+    assert_eq!(spans, [s(0, 6000), s(9000, 10000)]);
+    assert_eq!(run_end(&spans, t(100)), Some(t(6000)));
+    assert_eq!(run_end(&spans, t(7000)), None);
+    // (A span starting a B-frame late holds the time before it.)
+    assert_eq!(run_end(&[s(100, 500)], 0), Some(t(500)));
+    assert!(covered(&spans, t(1000), t(5000)));
+    assert!(!covered(&spans, t(5000), t(9500)));
+    assert_eq!(
+        intersect(&spans, &[s(1000, 9500)]),
+        [s(1000, 6000), s(9000, 9500)]
+    );
+    // Asked from the end of what holds the position when it's nearer than
+    // `ahead`; from the position when nothing holds it; nothing at the end.
+    assert_eq!(wanted(&spans, t(1000), t(10_000), None), Some(t(6000)));
+    assert_eq!(wanted(&spans, t(1000), t(3000), None), None);
+    assert_eq!(wanted(&spans, t(7000), t(3000), None), Some(t(7000)));
+    assert_eq!(wanted(&spans, t(1000), t(10_000), Some(t(6000))), None);
+    // The first segment of a discontinuity places it; the next go by their
+    // own times; one 10 s off where the app says goes where it says.
+    let mut tl = Timeline::default();
+    assert_eq!(tl.place(0, t(0), t(36_000_000)), -t(36_000_000));
+    assert_eq!(tl.place(0, t(4000), t(36_004_002)), -t(36_000_000));
+    assert_eq!(tl.place(0, t(60_000), t(10)), t(59_990));
+    assert_eq!(tl.place(1, t(90_000), t(0)), t(90_000));
+}
+
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_fed_stream_plays_its_segments_in_order() {
+    let c = cut(MPEG2);
+    let (video, feed) = Video::open_stream(
+        StreamOptions::new().duration(ms(1000)),
+        VideoOptions::new().autoplay(true),
+    )
+    .unwrap();
+    assert_eq!(video.status(), VideoStatus::Loading);
+    let shown = record(&video);
+    feed.video().init(c.init.clone()).unwrap();
+    assert_eq!(video.size(), PhysicalSize::new(160, 120));
+    for (at, bytes) in &c.segments {
+        feed.video().segment(*at, bytes.clone()).unwrap();
+    }
+    feed.end();
+    assert_eq!(video.buffered_ranges(), [ms(100)..ms(1100)]);
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    assert_eq!(video.decoder(), "software");
+    assert_eq!(video.sound(), VideoSound::None);
+    let shown = shown.lock().unwrap();
+    assert_played(&shown, 100, 1000);
+    assert_halves(&shown[0].image, RED, BLUE, "the first frame");
+    assert_halves(
+        &shown[shown.len() - 1].image,
+        LIME,
+        YELLOW,
+        "the last frame",
+    );
+    assert_eq!(video.position(), ms(1000));
+}
+
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_stream_waits_for_data_and_asks_for_it() {
+    let c = cut(MPEG2);
+    let (video, feed) = Video::open_stream(
+        StreamOptions::new().duration(ms(1000)).ahead(ms(300)),
+        VideoOptions::new().autoplay(true),
+    )
+    .unwrap();
+    let shown = record(&video);
+    let asked = asks(&feed);
+    feed.video().init(c.init.clone()).unwrap();
+    // Nothing fed: the start is asked for, and the video is loading.
+    wait_until("the start asked for", || {
+        asked
+            .lock()
+            .unwrap()
+            .contains(&(StreamTrack::Video, Duration::ZERO))
+    });
+    assert_eq!(video.status(), VideoStatus::Loading);
+    feed.video()
+        .segment(c.segments[0].0, c.segments[0].1.clone())
+        .unwrap();
+    // It plays what's fed (up to 0.4 s; the decoder holds back the last
+    // reference frame until the next segment's), asks for what follows as
+    // it nears the end, and waits there.
+    reached(&video, "buffering", || {
+        video.status() == VideoStatus::Buffering
+    });
+    assert!(video.is_playing());
+    assert!(video.position() >= ms(300) && video.position() < ms(500));
+    assert_eq!(video.buffered(), ms(500));
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .contains(&(StreamTrack::Video, ms(500))),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    // Fed on: it plays to the end.
+    for (at, bytes) in &c.segments[1..] {
+        feed.video().segment(*at, bytes.clone()).unwrap();
+    }
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    assert_played(&shown.lock().unwrap(), 100, 1000);
+    // Nothing past the end was asked for.
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, from)| *from < ms(1000))
+    );
+}
+
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_seek_where_nothing_is_fed_asks_for_it_and_lands_when_it_comes() {
+    let c = cut(MPEG2);
+    let (video, feed) =
+        Video::open_stream(StreamOptions::new().duration(ms(1000)), VideoOptions::new()).unwrap();
+    let asked = asks(&feed);
+    feed.video().init(c.init.clone()).unwrap();
+    feed.video()
+        .segment(c.segments[0].0, c.segments[0].1.clone())
+        .unwrap();
+    reached(&video, "the first frame", || {
+        video.frame().is_some() && video.status() == VideoStatus::Paused
+    });
+    assert_eq!(video.position(), ms(100));
+    video.seek(ms(850));
+    reached(&video, "buffering", || {
+        video.status() == VideoStatus::Buffering
+    });
+    assert_eq!(video.position(), ms(850));
+    assert!(!video.is_playing());
+    wait_until("the seek's segment asked for", || {
+        asked
+            .lock()
+            .unwrap()
+            .contains(&(StreamTrack::Video, ms(850)))
+    });
+    // The segment that holds it: the seek lands, paused.
+    feed.video()
+        .segment(c.segments[2].0, c.segments[2].1.clone())
+        .unwrap();
+    reached(&video, "the seek's frame", || {
+        video.status() == VideoStatus::Paused && video.position() == ms(900)
+    });
+    assert_halves(
+        &video.frame().unwrap().image,
+        LIME,
+        YELLOW,
+        "after the seek",
+    );
+    // Back where it was fed: at once.
+    video.seek(ms(200));
+    reached(&video, "the seek back", || video.position() == ms(200));
+    assert_halves(
+        &video.frame().unwrap().image,
+        RED,
+        BLUE,
+        "after seeking back",
+    );
+}
+
+/// Another rendition from a segment on: a new decoder for it, the frames
+/// in order across, at its size.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn another_rendition_switches_the_decoder_where_its_segments_begin() {
+    let (big, small) = (cut(MPEG2), cut(MPEG2_SMALL));
+    let (video, feed) = Video::open_stream(
+        StreamOptions::new().duration(ms(1000)),
+        VideoOptions::new().autoplay(true),
+    )
+    .unwrap();
+    let shown = record(&video);
+    feed.video().init(big.init.clone()).unwrap();
+    feed.video()
+        .segment(big.segments[0].0, big.segments[0].1.clone())
+        .unwrap();
+    // The smaller rendition, for the same timeline, from 0.4 s.
+    feed.video().init(small.init.clone()).unwrap();
+    for (at, bytes) in &small.segments[1..] {
+        feed.video().segment(*at, bytes.clone()).unwrap();
+    }
+    feed.end();
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    let shown = shown.lock().unwrap();
+    assert_played(&shown, 100, 1000);
+    for f in shown.iter() {
+        let want = if f.timestamp < ms(500) {
+            PhysicalSize::new(160, 120)
+        } else {
+            PhysicalSize::new(80, 60)
+        };
+        assert_eq!(f.image.size(), want, "the frame at {:?}", f.timestamp);
+    }
+    assert_halves(
+        &shown[0].image,
+        RED,
+        BLUE,
+        "the first rendition's first frame",
+    );
+    let last = &shown[shown.len() - 1];
+    assert_halves(
+        &last.image,
+        LIME,
+        YELLOW,
+        "the second rendition's last frame",
+    );
+    assert_eq!(video.size(), PhysicalSize::new(80, 60));
+}
+
+/// A fed segment over others (a better rendition fed again ahead of
+/// playback) takes their place.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_segment_fed_again_takes_the_place_of_the_last() {
+    let (big, small) = (cut(MPEG2), cut(MPEG2_SMALL));
+    let (video, feed) =
+        Video::open_stream(StreamOptions::new().duration(ms(1000)), VideoOptions::new()).unwrap();
+    let shown = record(&video);
+    feed.video().init(small.init.clone()).unwrap();
+    for (at, bytes) in &small.segments {
+        feed.video().segment(*at, bytes.clone()).unwrap();
+    }
+    reached(&video, "the first frame", || video.frame().is_some());
+    // The big one from 0.4 s, over the small one's.
+    feed.video().init(big.init.clone()).unwrap();
+    for (at, bytes) in &big.segments[1..] {
+        feed.video().segment(*at, bytes.clone()).unwrap();
+    }
+    feed.end();
+    assert_eq!(video.buffered_ranges(), [ms(100)..ms(1100)]);
+    video.play();
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    let shown = shown.lock().unwrap();
+    assert_played(&shown, 100, 1000);
+    assert_eq!(shown[0].image.size(), PhysicalSize::new(80, 60));
+    assert_eq!(
+        shown[shown.len() - 1].image.size(),
+        PhysicalSize::new(160, 120)
+    );
+}
+
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn what_isnt_a_stream_is_refused() {
+    let c = cut(MPEG2);
+    let (_video, feed) = Video::open_stream(StreamOptions::new(), VideoOptions::new()).unwrap();
+    assert!(matches!(
+        feed.video()
+            .segment(Duration::ZERO, c.segments[0].1.clone()),
+        Err(VideoError::Decode(_))
+    ));
+    assert!(matches!(
+        feed.video().init(b"not an init segment".to_vec()),
+        Err(VideoError::Decode(_))
+    ));
+    // The sound is the video segments' own unless it's separate.
+    assert!(matches!(
+        feed.audio().init(cut(PCM).init),
+        Err(VideoError::Unsupported(_))
+    ));
+    // A media segment where an init should be, and the other way round.
+    assert!(feed.video().init(c.segments[0].1.clone()).is_err());
+    feed.video().init(c.init.clone()).unwrap();
+    assert!(
+        feed.video()
+            .segment(Duration::ZERO, c.init.clone())
+            .is_err()
+    );
+    // A video init that has no video.
+    let (_video, feed) = Video::open_stream(StreamOptions::new(), VideoOptions::new()).unwrap();
+    assert!(matches!(
+        feed.video().init(cut(PCM).init),
+        Err(VideoError::Decode(_))
+    ));
+}
+
+/// A stream on an offline mixer, with what the test rendered of it (as
+/// `sound_tests.rs`'s rig).
+struct Rig {
+    audio: Audio,
+    video: Video,
+    feed: VideoFeed,
+    /// The latest media time the sound rendered allows, in microseconds.
+    limit: Arc<AtomicU64>,
+    /// Frames shown: their time, and the limit then.
+    shown: Arc<Mutex<Vec<(Duration, Duration)>>>,
+}
+
+impl Rig {
+    fn new(stream: StreamOptions, options: VideoOptions) -> Rig {
+        let audio = Audio::offline(RATE);
+        let (video, feed) = Video::open_stream_with_audio(stream, options, &audio).unwrap();
+        let limit = Arc::new(AtomicU64::new(0));
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let (l, s) = (limit.clone(), shown.clone());
+        video.on_frame(move |f| {
+            let limit = Duration::from_micros(l.load(Ordering::SeqCst));
+            s.lock().unwrap().push((f.timestamp, limit));
+        });
+        Rig {
+            audio,
+            video,
+            feed,
+            limit,
+            shown,
+        }
+    }
+
+    /// The sound starts at `at`.
+    fn start(&self, at: Duration) {
+        self.limit.store(at.as_micros() as u64, Ordering::SeqCst);
+    }
+
+    /// Render `time` of the mix: its left channel.
+    fn render(&self, time: Duration) -> Vec<f32> {
+        self.limit
+            .fetch_add(time.as_micros() as u64, Ordering::SeqCst);
+        let frames = (time.as_secs_f64() * f64::from(RATE)).round() as usize;
+        let mut out = vec![0.0; frames * 2];
+        assert!(self.audio.render(&mut out));
+        out.chunks(2).map(|f| f[0]).collect()
+    }
+
+    /// No frame was shown before the sound got to it.
+    fn assert_never_ahead(&self) {
+        for (time, limit) in self.shown.lock().unwrap().iter() {
+            assert!(
+                *time <= *limit + ms(1),
+                "the frame at {time:?} was shown with {limit:?} of sound rendered"
+            );
+        }
+    }
+
+    fn feed_all(&self, video: &Cut, sound: &Cut) {
+        self.feed.video().init(video.init.clone()).unwrap();
+        for (at, bytes) in &video.segments {
+            self.feed.video().segment(*at, bytes.clone()).unwrap();
+        }
+        self.feed.audio().init(sound.init.clone()).unwrap();
+        for (at, bytes) in &sound.segments {
+            self.feed.audio().segment(*at, bytes.clone()).unwrap();
+        }
+    }
+}
+
+/// The pitch of `samples`, from its zero crossings.
+fn pitch(samples: &[f32]) -> f64 {
+    let crossings = samples
+        .windows(2)
+        .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+        .count();
+    crossings as f64 / 2.0 / (samples.len() as f64 / f64::from(RATE))
+}
+
+fn assert_pitch(samples: &[f32], want: f64, what: &str) {
+    let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(peak > 0.1, "{what}: silent (peak {peak})");
+    let got = pitch(samples);
+    assert!(
+        (got - want).abs() < want * 0.06,
+        "{what}: {got:.0} Hz, not about {want} Hz"
+    );
+}
+
+/// `samples` from `from` to `to` seconds into a render.
+fn part(samples: &[f32], from: f64, to: f64) -> &[f32] {
+    let at = |t: f64| (t * f64::from(RATE)) as usize;
+    &samples[at(from)..at(to).min(samples.len())]
+}
+
+/// The sound as segments of its own: it plays from the first frame, and
+/// the picture follows it.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn separate_sound_plays_with_the_picture() {
+    let rig = Rig::new(
+        StreamOptions::new().duration(ms(1000)).separate_audio(true),
+        VideoOptions::new(),
+    );
+    rig.feed_all(&cut(MPEG2), &cut(PCM));
+    rig.feed.end();
+    assert_eq!(
+        rig.video.sound(),
+        VideoSound::Plays {
+            codec: "pcm_s16le".into()
+        }
+    );
+    // Both fed: the picture's span and the sound's.
+    assert_eq!(rig.video.buffered_ranges(), [ms(100)..ms(1000)]);
+    reached(&rig.video, "the first frame", || {
+        rig.video.frame().is_some() && rig.video.status() == VideoStatus::Paused
+    });
+    rig.start(ms(100));
+    rig.video.play();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    // From 0.1 s: the first tone until 0.5 s.
+    let out = rig.render(ms(350));
+    assert_pitch(part(&out, 0.05, 0.3), 440.0, "the start");
+    reached(&rig.video, "the frame at 0.4 s", || {
+        rig.video.position() == ms(400)
+    });
+    let out = rig.render(ms(400));
+    assert_pitch(part(&out, 0.1, 0.35), 880.0, "the second half");
+    reached(&rig.video, "the frame at 0.8 s", || {
+        rig.video.position() == ms(800)
+    });
+    rig.assert_never_ahead();
+}
+
+/// The sound runs out of what was fed: the picture waits with it, the app
+/// is asked, and both go on once it's fed.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_separate_sound_that_runs_out_holds_the_picture() {
+    // (Playback goes on once 0.3 s is fed past where it waits.)
+    let rig = Rig::new(
+        StreamOptions::new()
+            .duration(ms(1000))
+            .separate_audio(true)
+            .ahead(ms(300)),
+        VideoOptions::new().autoplay(true),
+    );
+    let asked = asks(&rig.feed);
+    let (pictures, sound) = (cut(MPEG2), cut(PCM));
+    rig.feed.video().init(pictures.init.clone()).unwrap();
+    for (at, bytes) in &pictures.segments {
+        rig.feed.video().segment(*at, bytes.clone()).unwrap();
+    }
+    // The picture is fed, the sound isn't: the first frame shows, then it
+    // waits for the sound.
+    reached(&rig.video, "buffering", || {
+        rig.video.status() == VideoStatus::Buffering
+    });
+    assert_eq!(rig.video.position(), ms(100));
+    wait_until("the sound asked for", || {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, from)| *t == StreamTrack::Audio && *from <= ms(100))
+    });
+    rig.feed.audio().init(sound.init.clone()).unwrap();
+    rig.feed
+        .audio()
+        .segment(sound.segments[0].0, sound.segments[0].1.clone())
+        .unwrap();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    rig.start(ms(100));
+    // 0.1 s to 0.508 s of sound fed: it plays, then runs out.
+    let out = rig.render(ms(300));
+    assert_pitch(part(&out, 0.05, 0.25), 440.0, "the start");
+    let _ = rig.render(ms(300));
+    reached(&rig.video, "buffering again", || {
+        rig.video.status() == VideoStatus::Buffering
+    });
+    assert!(
+        rig.video.position() <= ms(500),
+        "{:?}",
+        rig.video.position()
+    );
+    wait_until("more sound asked for", || {
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, from)| *t == StreamTrack::Audio && *from >= ms(500))
+    });
+    // (What rendered while it waited was silence: the sound carries on
+    // from where it ran out.)
+    rig.start(ms(508));
+    for (at, bytes) in &sound.segments[1..] {
+        rig.feed.audio().segment(*at, bytes.clone()).unwrap();
+    }
+    reached(&rig.video, "playing again", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    let out = rig.render(ms(300));
+    assert_pitch(part(&out, 0.05, 0.25), 880.0, "after the wait");
+    let _ = rig.render(ms(400));
+    reached(&rig.video, "the end", || {
+        rig.video.status() == VideoStatus::Ended
+    });
+    assert_eq!(rig.video.position(), ms(1000));
+}
+
+/// The sound's init segment again between two segments (another audio
+/// rendition): a new decoder takes over, the sound goes on.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn another_sound_rendition_goes_on_without_a_gap() {
+    let rig = Rig::new(
+        StreamOptions::new().duration(ms(1000)).separate_audio(true),
+        VideoOptions::new(),
+    );
+    let (pictures, sound) = (cut(MPEG2), cut(PCM));
+    rig.feed.video().init(pictures.init.clone()).unwrap();
+    for (at, bytes) in &pictures.segments {
+        rig.feed.video().segment(*at, bytes.clone()).unwrap();
+    }
+    for (at, bytes) in &sound.segments {
+        rig.feed.audio().init(sound.init.clone()).unwrap();
+        rig.feed.audio().segment(*at, bytes.clone()).unwrap();
+    }
+    rig.feed.end();
+    reached(&rig.video, "the first frame", || {
+        rig.video.frame().is_some()
+    });
+    rig.start(ms(100));
+    rig.video.play();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    let out = rig.render(ms(800));
+    // Across the switch at 0.508 s (0.408 s into the render): no silence.
+    let across = part(&out, 0.3, 0.5);
+    for (n, w) in across.chunks(RATE as usize / 400).enumerate() {
+        let peak = w.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak > 0.1, "silent around {:.3} s", 0.4 + n as f64 / 400.0);
+    }
+    assert_pitch(part(&out, 0.5, 0.75), 880.0, "after the switch");
+    reached(&rig.video, "the frame at 0.8 s", || {
+        rig.video.position() == ms(800)
+    });
+    rig.assert_never_ahead();
+}
+
+/// AV1 then H.264 for the same timeline: a decoder of the other codec
+/// where its segments begin.
+#[cfg(all(feature = "av1", feature = "h264"))]
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_rendition_of_another_codec() {
+    let av1 = cut(include_bytes!("testdata/bars-av1.mp4"));
+    let h264 = cut(include_bytes!("testdata/bars-h264-frag.mp4"));
+    let (video, feed) = Video::open_stream(
+        StreamOptions::new().duration(ms(1000)),
+        VideoOptions::new().hardware(false).autoplay(true),
+    )
+    .unwrap();
+    let shown = record(&video);
+    feed.video().init(av1.init.clone()).unwrap();
+    feed.video()
+        .segment(av1.segments[0].0, av1.segments[0].1.clone())
+        .unwrap();
+    feed.video().init(h264.init.clone()).unwrap();
+    feed.video()
+        .segment(h264.segments[1].0, h264.segments[1].1.clone())
+        .unwrap();
+    feed.end();
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    let shown = shown.lock().unwrap();
+    // AV1's frames from 0 to 0.4 s, then H.264's from its second GOP (shown
+    // from 0.7 s to 1.1 s: its frames are two B-frames late, and there's no
+    // edit list).
+    assert_played(&shown, 0, 1100);
+    assert!(times(&shown).iter().any(|&t| (500..=1000).contains(&t)));
+    assert_halves(&shown[0].image, RED, BLUE, "AV1's first frame");
+    assert_halves(
+        &shown[shown.len() - 1].image,
+        LIME,
+        YELLOW,
+        "H.264's last frame",
+    );
+}
+
+/// AAC as the separate sound (the `audio` feature's decoder).
+#[cfg(feature = "audio")]
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_separate_aac_sound_plays_with_the_picture() {
+    let rig = Rig::new(
+        StreamOptions::new().duration(ms(1000)).separate_audio(true),
+        VideoOptions::new(),
+    );
+    rig.feed_all(
+        &cut(MPEG2),
+        &cut(include_bytes!("testdata/tones-aac-frag.mp4")),
+    );
+    rig.feed.end();
+    assert_eq!(
+        rig.video.sound(),
+        VideoSound::Plays {
+            codec: "aac".into()
+        }
+    );
+    reached(&rig.video, "the first frame", || {
+        rig.video.frame().is_some()
+    });
+    rig.start(ms(100));
+    rig.video.play();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    let out = rig.render(ms(350));
+    assert_pitch(part(&out, 0.05, 0.3), 440.0, "the start");
+    let out = rig.render(ms(400));
+    assert_pitch(part(&out, 0.1, 0.35), 880.0, "the second half");
+    reached(&rig.video, "the frame at 0.8 s", || {
+        rig.video.position() == ms(800)
+    });
+    rig.assert_never_ahead();
+}

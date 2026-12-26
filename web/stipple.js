@@ -378,6 +378,150 @@ export async function start(canvas, wasmUrl, options = {}) {
     };
     next();
   };
+  // A video's hidden <video> playing `url` (video_open, video_stream_open),
+  // registered as an external source, its frames and its state told to
+  // the module; `setup` adds to it before it starts.
+  const videoElement = (id, url, autoplay, looping, muted, setup) => {
+    const video = document.createElement("video");
+    video.muted = muted !== 0;
+    video.playsInline = true;
+    video.loop = looping !== 0;
+    video.preload = "auto";
+    video.setAttribute("aria-hidden", "true");
+    Object.assign(video.style, {
+      position: "fixed", left: "0", top: "0", width: "1px", height: "1px",
+      opacity: "0", pointerEvents: "none",
+    });
+    document.body.appendChild(video);
+    const v = { video, url, closed: false, source: externalSource(video) };
+    // Mute and play on: what a refused start with sound falls back to.
+    v.muteAndPlay = () => {
+      if (v.closed) return;
+      video.muted = true;
+      e?.stipple_video_muted?.(id, 1);
+      video.play().catch(() => {});
+    };
+    v.play = () => video.play().catch((err) => {
+      if (!video.muted && err?.name === "NotAllowedError") v.muteAndPlay();
+    });
+    videos.set(id, v);
+    const frame = (meta) => {
+      const w = video.videoWidth, h = video.videoHeight;
+      if (v.closed || !w || !h || video.readyState < 2 || !e) return;
+      e.stipple_video_frame?.(id, v.source, w, h, meta?.mediaTime ?? video.currentTime,
+        video.paused ? 1 : 0);
+    };
+    const pump = () => {
+      if (v.closed) return;
+      if (video.requestVideoFrameCallback) {
+        video.requestVideoFrameCallback((_, meta) => { frame(meta); pump(); });
+      } else {
+        requestAnimationFrame(() => { if (!video.paused) frame(null); pump(); });
+      }
+    };
+    video.addEventListener("loadedmetadata", () => e?.stipple_video_meta?.(id,
+      video.videoWidth, video.videoHeight, Number.isFinite(video.duration) ? video.duration : -1));
+    for (const ev of ["loadeddata", "seeked", "play", "pause"]) {
+      video.addEventListener(ev, () => frame(null));
+    }
+    video.addEventListener("ended", () => e?.stipple_video_ended?.(id));
+    video.addEventListener("error", () => e?.stipple_video_failed?.(id, video.error?.code ?? 0));
+    setup?.(video);
+    video.src = url;
+    if (autoplay !== 0) v.play();
+    pump();
+    return v;
+  };
+  // Tell the module what a stream's SourceBuffer `track` holds (-1: all of
+  // them), and the <video>'s own (track 2).
+  const streamReport = (v, track) => {
+    const s = v.stream;
+    if (!s || v.closed || !e?.stipple_video_buffered) return;
+    const tell = (t, ranges) => {
+      const pairs = [];
+      try {
+        for (let i = 0; i < ranges.length; i++) pairs.push(ranges.start(i), ranges.end(i));
+      } catch (err) { return; }
+      const [ptr, len] = pass(new Uint8Array(new Float64Array(pairs).buffer));
+      e.stipple_video_buffered(videoId(v), t, ptr, len);
+    };
+    for (let t = 0; t < s.tracks; t++) {
+      if ((track < 0 || track === t) && s.sbs[t]) tell(t, s.sbs[t].buffered);
+    }
+    tell(2, v.video.buffered);
+  };
+  const videoId = (v) => {
+    for (const [id, w] of videos) if (w === v) return id;
+    return 0;
+  };
+  // Append what a stream's queues hold, a buffer at a time.
+  const streamPump = (v) => {
+    const s = v.stream, ms = v.ms;
+    if (!s || v.closed || ms.readyState === "closed") return;
+    if (!s.made) {
+      // Every track's first init segment, then the SourceBuffers (a
+      // MediaSource may refuse a buffer added after another has data).
+      const firsts = [];
+      for (let t = 0; t < s.tracks; t++) firsts.push(s.queues[t].find((op) => op.kind === "init"));
+      if (firsts.some((f) => !f) || ms.readyState !== "open") return;
+      try {
+        for (let t = 0; t < s.tracks; t++) {
+          const sb = ms.addSourceBuffer(firsts[t].mime);
+          s.sbs[t] = sb;
+          s.mimes[t] = firsts[t].mime;
+          sb.addEventListener("updateend", () => { streamReport(v, t); streamPump(v); });
+        }
+      } catch (err) {
+        console.warn("stipple: video stream: no SourceBuffer", err);
+        e?.stipple_video_failed?.(videoId(v), 4);
+        return;
+      }
+      s.made = true;
+    }
+    const now = v.video.currentTime;
+    for (let t = 0; t < s.tracks; t++) {
+      const sb = s.sbs[t], q = s.queues[t];
+      if (!sb || sb.updating || !q.length) continue;
+      const op = q[0];
+      try {
+        if (op.kind === "init") {
+          if (op.mime !== s.mimes[t] && sb.changeType) {
+            sb.changeType(op.mime);
+            s.mimes[t] = op.mime;
+          }
+          sb.appendBuffer(op.bytes);
+        } else if (op.kind === "media") {
+          // Let go of what's long played first.
+          const cut = now - s.behind;
+          if (!op.trimmed && cut > 1 && sb.buffered.length && sb.buffered.start(0) < cut - 1) {
+            op.trimmed = true;
+            sb.remove(0, cut);
+            continue;
+          }
+          if (sb.timestampOffset !== op.offset) sb.timestampOffset = op.offset;
+          sb.appendBuffer(op.bytes);
+        } else {
+          sb.remove(op.start, op.end);
+        }
+        q.shift();
+      } catch (err) {
+        if (err?.name === "QuotaExceededError" && op.kind === "media" && !op.retried && now > 2) {
+          // Full: what's behind goes, then the segment again.
+          op.retried = true;
+          q.unshift({ kind: "remove", start: 0, end: now - 2 });
+        } else {
+          console.warn("stipple: video stream: a segment wasn't taken", err);
+          q.shift();
+        }
+        // (The next try comes with this buffer's updateend, or now.)
+        if (!sb.updating) queueMicrotask(() => streamPump(v));
+      }
+    }
+    const idle = s.sbs.every((sb) => !sb || !sb.updating) && s.queues.every((q) => !q.length);
+    if (s.end && idle && ms.readyState === "open") {
+      try { ms.endOfStream(); } catch (err) { /* again after the next append */ }
+    }
+  };
   let pendingCopy = null;
   let pendingHtml = null;
   let storageOut = new Uint8Array(0); // see storage_get
@@ -1190,53 +1334,66 @@ export async function start(canvas, wasmUrl, options = {}) {
       // and the module is told (stipple_video_muted).
       video_open(id, ptr, len, autoplay, looping, muted) {
         const url = URL.createObjectURL(new Blob([new Uint8Array(e.memory.buffer, ptr, len).slice()]));
-        const video = document.createElement("video");
-        video.muted = muted !== 0;
-        video.playsInline = true;
-        video.loop = looping !== 0;
-        video.preload = "auto";
-        video.setAttribute("aria-hidden", "true");
-        Object.assign(video.style, {
-          position: "fixed", left: "0", top: "0", width: "1px", height: "1px",
-          opacity: "0", pointerEvents: "none",
-        });
-        document.body.appendChild(video);
-        const v = { video, url, closed: false, source: externalSource(video) };
-        // Mute and play on: what a refused start with sound falls back to.
-        v.muteAndPlay = () => {
-          if (v.closed) return;
-          video.muted = true;
-          e?.stipple_video_muted?.(id, 1);
-          video.play().catch(() => {});
-        };
-        v.play = () => video.play().catch((err) => {
-          if (!video.muted && err?.name === "NotAllowedError") v.muteAndPlay();
-        });
-        videos.set(id, v);
-        const frame = (meta) => {
-          const w = video.videoWidth, h = video.videoHeight;
-          if (v.closed || !w || !h || video.readyState < 2 || !e) return;
-          e.stipple_video_frame?.(id, v.source, w, h, meta?.mediaTime ?? video.currentTime,
-            video.paused ? 1 : 0);
-        };
-        const pump = () => {
-          if (v.closed) return;
-          if (video.requestVideoFrameCallback) {
-            video.requestVideoFrameCallback((_, meta) => { frame(meta); pump(); });
-          } else {
-            requestAnimationFrame(() => { if (!video.paused) frame(null); pump(); });
+        videoElement(id, url, autoplay, looping, muted);
+      },
+      // A stream the app feeds (Video::open_stream): the <video>'s source a
+      // MediaSource (Media Source Extensions; ManagedMediaSource where
+      // that's all there is, as on iOS), a SourceBuffer per track. Each
+      // init and media segment is queued for its buffer and appended when
+      // it isn't updating, a media segment at the timestampOffset the
+      // module placed it at; after each, what the buffers hold is told
+      // (stipple_video_buffered), and what ended more than `behind` seconds
+      // before the position is removed.
+      video_stream_open(id, autoplay, looping, muted, duration, separate, behind) {
+        const MS = globalThis.MediaSource ?? globalThis.ManagedMediaSource;
+        if (!MS) return 0;
+        let ms;
+        try { ms = new MS(); } catch (err) { return 0; }
+        const url = URL.createObjectURL(ms);
+        const v = videoElement(id, url, autoplay, looping, muted, (video) => {
+          // A ManagedMediaSource plays only with remote playback off.
+          if (!globalThis.MediaSource) video.disableRemotePlayback = true;
+          video.addEventListener("waiting", () => e?.stipple_video_waiting?.(id));
+          for (const ev of ["timeupdate", "seeking", "progress"]) {
+            video.addEventListener(ev, () => streamReport(v, -1));
           }
+        });
+        v.ms = ms;
+        v.MS = MS;
+        v.stream = {
+          sbs: [null, null], mimes: [null, null], queues: [[], []],
+          tracks: separate !== 0 ? 2 : 1, made: false, end: false, behind,
         };
-        video.addEventListener("loadedmetadata", () => e?.stipple_video_meta?.(id,
-          video.videoWidth, video.videoHeight, Number.isFinite(video.duration) ? video.duration : -1));
-        for (const ev of ["loadeddata", "seeked", "play", "pause"]) {
-          video.addEventListener(ev, () => frame(null));
-        }
-        video.addEventListener("ended", () => e?.stipple_video_ended?.(id));
-        video.addEventListener("error", () => e?.stipple_video_failed?.(id, video.error?.code ?? 0));
-        video.src = url;
-        if (autoplay !== 0) v.play();
-        pump();
+        ms.addEventListener("sourceopen", () => {
+          if (duration >= 0 && !Number.isNaN(duration)) {
+            try { ms.duration = duration; } catch (err) { /* set again by the segments */ }
+          }
+          streamPump(v);
+        });
+        return 1;
+      },
+      video_stream_init(id, track, mptr, mlen, ptr, len) {
+        const v = videos.get(id);
+        if (!v?.stream) return 0;
+        const mime = str(mptr, mlen);
+        let ok = false;
+        try { ok = v.MS.isTypeSupported(mime); } catch (err) { ok = false; }
+        if (!ok) return 0;
+        v.stream.queues[track].push({ kind: "init", mime, bytes: new Uint8Array(e.memory.buffer, ptr, len).slice() });
+        streamPump(v);
+        return 1;
+      },
+      video_stream_append(id, track, offset, ptr, len) {
+        const v = videos.get(id);
+        if (!v?.stream) return;
+        v.stream.queues[track].push({ kind: "media", offset, bytes: new Uint8Array(e.memory.buffer, ptr, len).slice() });
+        streamPump(v);
+      },
+      video_stream_end(id) {
+        const v = videos.get(id);
+        if (!v?.stream) return;
+        v.stream.end = true;
+        streamPump(v);
       },
       video_play(id, on) {
         const v = videos.get(id);

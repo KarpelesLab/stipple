@@ -110,7 +110,13 @@ enum Dec {
 
 /// The track's parameters as its decoder wants them.
 fn decoder_params(info: &StreamInfo) -> CodecParameters {
-    let mut params = info.params.clone();
+    decoder_params_of(&info.params)
+}
+
+/// An audio track's parameters (a stream's, from its init segment) as its
+/// decoder wants them.
+pub(super) fn decoder_params_of(params: &CodecParameters) -> CodecParameters {
+    let mut params = params.clone();
     if params.codec_id.as_str() == "opus" {
         // Opus always decodes at 48 kHz; the header's rate is only the
         // original input's.
@@ -199,14 +205,19 @@ pub(super) fn probe(demuxer: &dyn Demuxer) -> VideoSound {
     let Some(info) = audio_stream(demuxer) else {
         return VideoSound::None;
     };
-    let params = decoder_params(info);
+    probe_params(&decoder_params(info))
+}
+
+/// Whether this build decodes an audio track of `params` (as
+/// [`decoder_params_of`] gives them).
+pub(super) fn probe_params(params: &CodecParameters) -> VideoSound {
     let codec = params.codec_id.as_str().to_owned();
     if params.sample_rate.is_none_or(|r| r == 0) {
         return VideoSound::Silent {
             reason: format!("{codec} audio: no sample rate"),
         };
     }
-    match decoder(&params) {
+    match decoder(params) {
         Ok(_) => VideoSound::Plays { codec },
         Err(reason) => VideoSound::Silent { reason },
     }
@@ -405,6 +416,121 @@ impl TrackStream {
                         .flush()
                         .map_err(|e| AudioError::Decode(e.to_string()))?;
                 }
+            }
+        }
+    }
+}
+
+/// Samples decoded from a stream's packet: interleaved, `channels` (one
+/// or two) a frame.
+pub(super) struct Chunk {
+    pub(super) samples: Vec<f32>,
+    pub(super) channels: usize,
+}
+
+/// An audio track's packets decoded one at a time, as a stream's are fed.
+pub(super) struct AudioDec {
+    dec: Dec,
+    /// The decoder's rate (the container's until its first frame).
+    rate: u32,
+    /// Channels decoded (one or two come out); the decoder's, as `rate`.
+    channels: usize,
+}
+
+impl AudioDec {
+    /// A decoder for a track of `params` (as [`decoder_params_of`] gives
+    /// them), or why there's none.
+    pub(super) fn new(params: &CodecParameters) -> Result<Self, String> {
+        let dec = decoder(params)?;
+        let rate = params
+            .sample_rate
+            .filter(|&r| r > 0)
+            .ok_or_else(|| "no sample rate".to_owned())?;
+        Ok(Self {
+            dec,
+            rate,
+            channels: usize::from(params.channels.unwrap_or(2).max(1)),
+        })
+    }
+
+    /// Its rate: the decoder's once a frame has come out.
+    pub(super) fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Decode `packet`; what it gave goes to `out`. A packet that won't
+    /// decode is skipped, as players do.
+    pub(super) fn decode(&mut self, packet: &Packet, out: &mut Vec<Chunk>) {
+        match &mut self.dec {
+            Dec::Pcm(pcm) => {
+                let samples = pcm.decode(&packet.data, self.channels);
+                if !samples.is_empty() {
+                    out.push(Chunk {
+                        samples,
+                        channels: self.channels.min(2),
+                    });
+                }
+            }
+            #[cfg(feature = "audio")]
+            Dec::Codec { decoder, .. } => {
+                let _ = decoder.send_packet(packet);
+                self.receive(out);
+            }
+        }
+    }
+
+    /// No more packets (the track ends, or another rendition's follow):
+    /// what the decoder holds goes to `out`.
+    pub(super) fn flush(&mut self, out: &mut Vec<Chunk>) {
+        #[cfg(feature = "audio")]
+        if let Dec::Codec { decoder, .. } = &mut self.dec {
+            let _ = decoder.flush();
+            self.receive(out);
+        }
+        let _ = out;
+    }
+
+    #[cfg(feature = "audio")]
+    fn receive(&mut self, out: &mut Vec<Chunk>) {
+        let Dec::Codec {
+            decoder,
+            format,
+            started,
+        } = &mut self.dec
+        else {
+            return;
+        };
+        loop {
+            match decoder.receive_frame() {
+                Ok(oxideav_core::Frame::Audio(a)) => {
+                    if !*started {
+                        *started = true;
+                        if let Some(p) = decoder.output_params() {
+                            if let Some(rate) = p.sample_rate.filter(|&r| r > 0) {
+                                self.rate = rate;
+                            }
+                            shape(&p, &mut self.channels, format);
+                        }
+                    }
+                    let samples = crate::audio::convert_frame(
+                        *format,
+                        self.channels,
+                        &a.data,
+                        a.samples as usize,
+                    );
+                    if !samples.is_empty() {
+                        out.push(Chunk {
+                            samples,
+                            channels: self.channels.min(2),
+                        });
+                    }
+                }
+                Ok(oxideav_core::Frame::StreamParams(p)) => {
+                    shape(&p, &mut self.channels, format);
+                }
+                Ok(_) => {}
+                // NeedMore, the end, or a frame that won't decode.
+                Err(_) => return,
             }
         }
     }

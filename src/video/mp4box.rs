@@ -1,0 +1,338 @@
+//! Just enough of ISO BMFF (MP4) to stream fragmented MP4 without a
+//! demuxer: walking boxes, what an init segment's tracks are (their kind,
+//! timescale and RFC 6381 codec string, which Media Source Extensions want),
+//! a media segment's decode time (`tfdt`), and moving a `tfhd`'s explicit
+//! base offset for a segment read somewhere else than where it was cut
+//! from. The native player demuxes with oxideav-mp4; the web hands the
+//! bytes to the browser, which only needs these.
+
+use std::fmt::Write as _;
+
+/// One box: its type, its body, and where the box starts in the bytes it
+/// was read from.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Mp4Box<'a> {
+    pub(crate) kind: [u8; 4],
+    pub(crate) body: &'a [u8],
+    /// The box's first byte (its size field), in the bytes walked.
+    pub(crate) start: usize,
+    /// Where its body starts, in the bytes walked.
+    pub(crate) body_start: usize,
+}
+
+/// The boxes of `bytes`, in order, up to the first that doesn't fit.
+pub(crate) fn boxes(bytes: &[u8]) -> impl Iterator<Item = Mp4Box<'_>> {
+    let mut at = 0usize;
+    std::iter::from_fn(move || {
+        let head = bytes.get(at..at.checked_add(8)?)?;
+        let size32 = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        let kind = [head[4], head[5], head[6], head[7]];
+        let (size, header) = match size32 {
+            0 => (bytes.len() - at, 8),
+            1 => {
+                let big = bytes.get(at + 8..at + 16)?;
+                let s = u64::from_be_bytes(big.try_into().ok()?);
+                (usize::try_from(s).ok()?, 16)
+            }
+            s => (s as usize, 8),
+        };
+        if size < header {
+            return None;
+        }
+        let end = at.checked_add(size)?;
+        let body = bytes.get(at + header..end)?;
+        let b = Mp4Box {
+            kind,
+            body,
+            start: at,
+            body_start: at + header,
+        };
+        at = end;
+        Some(b)
+    })
+}
+
+/// The first child box of kind `kind` in `body`.
+pub(crate) fn child<'a>(body: &'a [u8], kind: &[u8; 4]) -> Option<Mp4Box<'a>> {
+    boxes(body).find(|b| &b.kind == kind)
+}
+
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn be64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// What a track of an init segment is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Video,
+    Audio,
+    Other,
+}
+
+/// A track of an init segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Track {
+    pub(crate) id: u32,
+    pub(crate) kind: Kind,
+    pub(crate) timescale: u32,
+    /// Its codec as RFC 6381 says (`avc1.64001F`, `mp4a.40.2`), where the
+    /// sample entry is one this knows.
+    pub(crate) codec: Option<String>,
+}
+
+/// The tracks of an init segment (`ftyp` and `moov`); `None` without a
+/// `moov`.
+pub(crate) fn init_tracks(bytes: &[u8]) -> Option<Vec<Track>> {
+    let moov = child(bytes, b"moov")?;
+    let mut out = Vec::new();
+    for trak in boxes(moov.body).filter(|b| &b.kind == b"trak") {
+        let Some(t) = track(trak.body) else {
+            continue;
+        };
+        out.push(t);
+    }
+    Some(out)
+}
+
+fn track(trak: &[u8]) -> Option<Track> {
+    let tkhd = child(trak, b"tkhd")?.body;
+    // Version 1 has 64-bit times before the id.
+    let id = be32(tkhd, if tkhd.first() == Some(&1) { 20 } else { 12 })?;
+    let mdia = child(trak, b"mdia")?.body;
+    let mdhd = child(mdia, b"mdhd")?.body;
+    let timescale = be32(mdhd, if mdhd.first() == Some(&1) { 20 } else { 12 })?;
+    let handler = child(mdia, b"hdlr").and_then(|h| h.body.get(8..12));
+    let kind = match handler {
+        Some(b"vide") => Kind::Video,
+        Some(b"soun") => Kind::Audio,
+        _ => Kind::Other,
+    };
+    let stsd = child(mdia, b"minf")
+        .and_then(|m| child(m.body, b"stbl"))
+        .and_then(|s| child(s.body, b"stsd"));
+    // (Version and flags, then the entry count.)
+    let entry = stsd.and_then(|s| boxes(s.body.get(8..)?).next());
+    let codec = entry.and_then(|e| codec_string(&e, kind));
+    Some(Track {
+        id,
+        kind,
+        timescale,
+        codec,
+    })
+}
+
+/// A sample entry's codec string.
+fn codec_string(entry: &Mp4Box<'_>, kind: Kind) -> Option<String> {
+    // The fields before a sample entry's child boxes.
+    let skip = match kind {
+        Kind::Video => 78,
+        // QuickTime's sound descriptions 1 and 2 are longer.
+        Kind::Audio => match entry.body.get(8..10) {
+            Some([0, 1]) => 44,
+            Some([0, 2]) => 64,
+            _ => 28,
+        },
+        Kind::Other => return None,
+    };
+    let children = entry.body.get(skip..)?;
+    let config = |k: &[u8; 4]| child(children, k).map(|b| b.body);
+    match &entry.kind {
+        b"avc1" | b"avc3" => {
+            let c = config(b"avcC")?;
+            let name = std::str::from_utf8(&entry.kind).ok()?;
+            Some(format!(
+                "{name}.{:02X}{:02X}{:02X}",
+                c.get(1)?,
+                c.get(2)?,
+                c.get(3)?
+            ))
+        }
+        b"hvc1" | b"hev1" => {
+            let c = config(b"hvcC")?;
+            let name = std::str::from_utf8(&entry.kind).ok()?;
+            hevc_string(name, c)
+        }
+        b"av01" => {
+            let c = config(b"av1C")?;
+            let (b1, b2) = (*c.get(1)?, *c.get(2)?);
+            let profile = b1 >> 5;
+            let level = b1 & 0x1F;
+            let tier = if b2 & 0x80 != 0 { 'H' } else { 'M' };
+            let depth = match (b2 & 0x40 != 0, b2 & 0x20 != 0) {
+                (true, true) => 12,
+                (true, false) => 10,
+                _ => 8,
+            };
+            Some(format!("av01.{profile}.{level:02}{tier}.{depth:02}"))
+        }
+        b"vp09" => {
+            let c = config(b"vpcC")?;
+            // Version 1: version and flags, then profile, level, bit depth.
+            let depth = c.get(6)? >> 4;
+            Some(format!("vp09.{:02}.{:02}.{depth:02}", c.get(4)?, c.get(5)?))
+        }
+        b"mp4a" => {
+            let esds = config(b"esds")?;
+            mp4a_string(esds.get(4..)?)
+        }
+        b"Opus" => Some("opus".into()),
+        b"fLaC" => Some("flac".into()),
+        b"ac-3" => Some("ac-3".into()),
+        b"ec-3" => Some("ec-3".into()),
+        _ => None,
+    }
+}
+
+/// `hvc1.1.6.L93.B0`: ISO/IEC 14496-15, annex E.
+fn hevc_string(name: &str, c: &[u8]) -> Option<String> {
+    let b1 = *c.get(1)?;
+    let space = ["", "A", "B", "C"][usize::from(b1 >> 6)];
+    let tier = if b1 & 0x20 != 0 { 'H' } else { 'L' };
+    let profile = b1 & 0x1F;
+    let compat = be32(c, 2)?.reverse_bits();
+    let level = *c.get(12)?;
+    let mut s = format!("{name}.{space}{profile}.{compat:X}.{tier}{level}");
+    let constraints = c.get(6..12)?;
+    let used = constraints
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(0, |i| i + 1);
+    for b in &constraints[..used] {
+        let _ = write!(s, ".{b:X}");
+    }
+    Some(s)
+}
+
+/// `mp4a.40.2` from an `esds` body (after its version and flags).
+fn mp4a_string(es: &[u8]) -> Option<String> {
+    // MPEG-4 descriptors: a tag, a length in 7-bit groups, the body.
+    fn descriptor(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let tag = *b.first()?;
+        let mut len = 0usize;
+        let mut i = 1;
+        loop {
+            let byte = *b.get(i)?;
+            len = (len << 7) | usize::from(byte & 0x7F);
+            i += 1;
+            if byte & 0x80 == 0 || i > 4 {
+                break;
+            }
+        }
+        let body = b.get(i..i.checked_add(len)?)?;
+        Some((tag, body, &b[i + len..]))
+    }
+    let (tag, es_body, _) = descriptor(es)?;
+    if tag != 0x03 {
+        return None;
+    }
+    // ES_ID, then flags saying what optional fields follow.
+    let flags = *es_body.get(2)?;
+    let mut at = 3;
+    if flags & 0x80 != 0 {
+        at += 2;
+    }
+    if flags & 0x40 != 0 {
+        at += 1 + usize::from(*es_body.get(at)?);
+    }
+    if flags & 0x20 != 0 {
+        at += 2;
+    }
+    let (tag, config, _) = descriptor(es_body.get(at..)?)?;
+    if tag != 0x04 {
+        return None;
+    }
+    let oti = *config.first()?;
+    if oti != 0x40 {
+        return Some(format!("mp4a.{oti:02X}"));
+    }
+    // The AudioSpecificConfig's object type: 5 bits, 31 escaping to 6 more.
+    let aot = descriptor(config.get(13..)?)
+        .filter(|d| d.0 == 0x05)
+        .and_then(|(_, asc, _)| {
+            let a = *asc.first()?;
+            let t = a >> 3;
+            if t == 31 {
+                let b = *asc.get(1)?;
+                Some(32 + (((a & 0x07) << 3) | (b >> 5)))
+            } else {
+                Some(t)
+            }
+        })
+        .unwrap_or(2);
+    Some(format!("mp4a.40.{aot}"))
+}
+
+/// The MIME type Media Source Extensions take for an init segment's tracks
+/// of `kinds`: `video/mp4; codecs="avc1.64001F,mp4a.40.2"`. `None` when a
+/// track's codec isn't known here.
+pub(crate) fn mime(tracks: &[Track], kinds: &[Kind]) -> Option<String> {
+    let used: Vec<&Track> = tracks.iter().filter(|t| kinds.contains(&t.kind)).collect();
+    if used.is_empty() {
+        return None;
+    }
+    let codecs = used
+        .iter()
+        .map(|t| t.codec.clone())
+        .collect::<Option<Vec<_>>>()?;
+    let video = used.iter().any(|t| t.kind == Kind::Video);
+    Some(format!(
+        "{}/mp4; codecs=\"{}\"",
+        if video { "video" } else { "audio" },
+        codecs.join(",")
+    ))
+}
+
+/// The decode time (`tfdt`) of track `id`'s first fragment in a media
+/// segment, in the track's timescale.
+pub(crate) fn decode_time(segment: &[u8], id: u32) -> Option<u64> {
+    for moof in boxes(segment).filter(|b| &b.kind == b"moof") {
+        for traf in boxes(moof.body).filter(|b| &b.kind == b"traf") {
+            let Some(tfhd) = child(traf.body, b"tfhd") else {
+                continue;
+            };
+            if be32(tfhd.body, 4) != Some(id) {
+                continue;
+            }
+            let tfdt = child(traf.body, b"tfdt")?.body;
+            return if tfdt.first() == Some(&1) {
+                be64(tfdt, 4)
+            } else {
+                be32(tfdt, 4).map(u64::from)
+            };
+        }
+    }
+    None
+}
+
+/// For a media segment read at `offset` in other bytes (after its init
+/// segment, as the demuxer is given it): each `tfhd` that states its base
+/// offset (a file position, where the segment was cut from) is given the
+/// position its `moof` now has. A writer that states it (ffmpeg without
+/// `default_base_moof`) states its `moof`'s own position, which is what the
+/// sample offsets count from. Whether anything was changed.
+#[cfg_attr(any(not(feature = "video"), target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn rebase(segment: &mut [u8], offset: usize) -> bool {
+    let mut writes = Vec::new();
+    for moof in boxes(segment).filter(|b| &b.kind == b"moof") {
+        for traf in boxes(moof.body).filter(|b| &b.kind == b"traf") {
+            let Some(tfhd) = child(traf.body, b"tfhd") else {
+                continue;
+            };
+            let flags = be32(tfhd.body, 0).unwrap_or(0) & 0x00FF_FFFF;
+            if flags & 1 != 0 && tfhd.body.len() >= 16 {
+                // Body offsets are relative to the box walked: moof's
+                // body, then traf's body.
+                let at = moof.body_start + traf.body_start + tfhd.body_start + 8;
+                writes.push((at, (offset + moof.start) as u64));
+            }
+        }
+    }
+    for (at, value) in &writes {
+        segment[*at..*at + 8].copy_from_slice(&value.to_be_bytes());
+    }
+    !writes.is_empty()
+}

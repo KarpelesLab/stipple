@@ -7,6 +7,10 @@
 //! comes, waking the views that draw it. The time is the sound's while the
 //! file's audio track plays (what the output has played of it: see
 //! [`sound`](super::sound)), else the clock's from where playback started.
+//!
+//! A stream the app feeds ([`fed`](super::fed)) plays through the same
+//! loop: its frames and its sound may run out of data, and then playback
+//! waits for the app (`Buffering`), asking it for what's missing.
 
 use super::sound::{self, Sound};
 use super::{Shared, Source, VideoError, VideoFrame, VideoOptions, VideoSound, VideoStatus};
@@ -131,12 +135,48 @@ pub(super) fn to_ticks(t: Duration, tb: TimeBase) -> i64 {
     (t.as_nanos() as i128 * den / (num * 1_000_000_000)).min(i64::MAX as i128) as i64
 }
 
+/// Whether the platform has a decoder Stipple drives for `codec`.
+fn platform_decodes(codec: &str) -> bool {
+    let linux = cfg!(target_os = "linux");
+    let others = cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        target_os = "android"
+    ));
+    match codec {
+        "h264" | "hevc" | "h265" => linux || others,
+        "av1" => linux,
+        _ => false,
+    }
+}
+
+/// Whether `params`' codec has a decoder in this build and on this
+/// platform, without opening one (a stream's init segment says so at once;
+/// the decoder opens where its segments begin). The errors are
+/// [`make_decoder`]'s.
+pub(super) fn can_decode(params: &CodecParameters, hardware: bool) -> Result<(), VideoError> {
+    let codec = params.codec_id.as_str();
+    if super::soft::decodes(codec) || (hardware && platform_decodes(codec)) {
+        return Ok(());
+    }
+    Err(match super::soft::feature_for(codec) {
+        None => VideoError::Unsupported(format!("the {codec} codec")),
+        Some(f) if !hardware => {
+            VideoError::Unsupported(format!("{codec} in software needs stipple's `{f}` feature"))
+        }
+        Some(f) => VideoError::Unsupported(format!(
+            "{codec}: no decoder for it on this platform without stipple's `{f}` feature"
+        )),
+    })
+}
+
 /// The decoder for `params`: the platform's hardware one where it takes
 /// the codec (and `hardware` allows), else a software one where this
 /// build has one: when the platform has no decoder for the codec, when its
 /// decoder can't be opened or refuses the stream (a profile it doesn't
 /// do, no device), and with `hardware` off.
-fn make_decoder(
+pub(super) fn make_decoder(
     params: &CodecParameters,
     hardware: bool,
     frame_time: Duration,
@@ -193,6 +233,98 @@ fn make_decoder(
         )),
         (Some(e), _) => e,
     })
+}
+
+/// What the player gets when it asks for a frame.
+pub(super) enum Next {
+    /// The next frame in presentation order (a seek's: the one at the
+    /// time asked for).
+    Frame(Decoded),
+    /// No more: the end (a seek's: nothing at or after the time, and
+    /// nothing before it either).
+    End,
+    /// A stream whose data for it isn't fed yet: ask again when it is.
+    Wait,
+}
+
+/// Where the player's frames come from: a file, or a stream the app feeds.
+pub(super) trait Frames: Send {
+    /// The next frame.
+    fn next(&mut self) -> Result<Next, VideoError>;
+    /// Go to `at`: the frame to show there (the first at or after it, or
+    /// the last one if it's past the end).
+    fn seek(&mut self, at: Duration) -> Result<Next, VideoError>;
+    /// One frame's time (from the frame rate; 1/30 s if unknown).
+    fn frame_time(&self) -> Duration;
+    /// Whether playing on from `at` has what it needs (a stream: fed far
+    /// enough ahead, picture and sound); a file always has.
+    fn ready(&mut self, _at: Duration) -> bool {
+        true
+    }
+    /// Playback stands at `at`: a stream asks the app for what will be
+    /// needed, and lets go of what's long played.
+    fn look_ahead(&mut self, _at: Duration) {}
+}
+
+/// The sound the picture follows: a file's audio track, or a stream's.
+pub(super) trait SoundOut: Send {
+    /// Whether there's no voice (one has to be started to play).
+    fn stopped(&self) -> bool;
+    /// Start a voice at media time `at`, running or held.
+    fn start(&mut self, at: Duration, running: bool);
+    /// Stop the voice (a seek, a loop, the video closing).
+    fn stop(&mut self);
+    /// Hold the voice where it is, or carry on.
+    fn set_running(&mut self, running: bool);
+    /// The voice's volume (the video's, zero while muted).
+    fn set_gain(&mut self, gain: f32);
+    /// The media time being heard, while a voice plays; `None` without one
+    /// (the player keeps time by the clock).
+    fn now(&self) -> Option<Duration>;
+    /// A stream's sound that has run out of what was fed (or found none
+    /// where it had to start): playback waits.
+    fn starving(&self) -> bool {
+        false
+    }
+}
+
+impl SoundOut for Sound {
+    fn stopped(&self) -> bool {
+        Sound::stopped(self)
+    }
+    fn start(&mut self, at: Duration, running: bool) {
+        Sound::start(self, at, running);
+    }
+    fn stop(&mut self) {
+        Sound::stop(self);
+    }
+    fn set_running(&mut self, running: bool) {
+        Sound::set_running(self, running);
+    }
+    fn set_gain(&mut self, gain: f32) {
+        Sound::set_gain(self, gain);
+    }
+    fn now(&self) -> Option<Duration> {
+        Sound::now(self)
+    }
+}
+
+impl Frames for Stream {
+    fn next(&mut self) -> Result<Next, VideoError> {
+        Ok(match Stream::next(self)? {
+            Some(d) => Next::Frame(d),
+            None => Next::End,
+        })
+    }
+    fn seek(&mut self, at: Duration) -> Result<Next, VideoError> {
+        Ok(match Stream::seek(self, at)? {
+            Some(d) => Next::Frame(d),
+            None => Next::End,
+        })
+    }
+    fn frame_time(&self) -> Duration {
+        self.frame_time
+    }
 }
 
 /// A video's file, decoded frame by frame in presentation order.
@@ -364,13 +496,34 @@ pub(super) fn start(
         st.decoder = stream.decoder_name();
         st.sound = stream.sound.clone();
     }
+    spawn(stream, shared, sound)
+}
+
+/// Start the player's thread for a stream the app feeds: nothing is known
+/// of it yet (its init segments come later), so nothing can fail here but
+/// the thread.
+pub(super) fn start_stream(
+    store: Arc<super::fed::Store>,
+    shared: Arc<Shared>,
+    options: &VideoOptions,
+) -> Result<std::thread::JoinHandle<()>, VideoError> {
+    let frames = super::fed::FedVideo::new(store.clone(), shared.clone(), options.hardware);
+    let sound = super::fed_sound::FedSound::new(store, options.group);
+    spawn(frames, shared, Some(sound))
+}
+
+fn spawn<F: Frames + 'static, S: SoundOut + 'static>(
+    frames: F,
+    shared: Arc<Shared>,
+    sound: Option<S>,
+) -> Result<std::thread::JoinHandle<()>, VideoError> {
     std::thread::Builder::new()
         .name("stipple-video".into())
         .spawn(move || {
             // Said once `run` has returned (or panicked) and dropped the
             // decoder and the sound: what the last handle's drop waits for.
             let _exited = Exited(shared.clone());
-            run(stream, shared, sound);
+            run(frames, shared, sound);
         })
         .map_err(|e| VideoError::Decode(format!("no thread for the player: {e}")))
 }
@@ -394,7 +547,11 @@ const LATE: Duration = Duration::from_millis(60);
 /// an interruption, an underrun), so the frame's time can't just be slept to.
 const SOUND_POLL: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(10));
 
-fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
+/// How often a stream waiting for data looks again (besides as each
+/// segment is fed): its sound's thread writes what's fed without telling.
+const BUFFER_POLL: Duration = Duration::from_millis(20);
+
+fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Option<S>) {
     // The next frame, decoded, not shown yet.
     let mut pending: Option<Decoded> = None;
     // The wall-clock instant a media time is due at, while playing without
@@ -415,6 +572,12 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
     // The generation playback ended at: what's left of the sound plays out
     // until the app does something.
     let mut tail: Option<u64> = None;
+    // A seek whose frame isn't fed yet (a stream): tried again as data
+    // comes.
+    let mut seeking: Option<Duration> = None;
+    // Playing, waiting for data (a stream's picture or sound ran out): on
+    // once what's needed is fed.
+    let mut buffering = false;
     loop {
         let (playing, looping, seek, generation, gain) = {
             let mut st = shared.lock();
@@ -427,16 +590,51 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
         if let Some(s) = &mut sound {
             s.set_gain(gain);
         }
+        let wait = |timeout: Option<Duration>| {
+            let st = shared.lock();
+            let still = |st: &mut super::State| st.generation == generation && !st.quit;
+            match timeout {
+                Some(t) => drop(shared.changed.wait_timeout_while(st, t, still)),
+                None => drop(shared.changed.wait_while(st, still)),
+            }
+        };
+        // Buffering, not Loading, once something has been shown.
+        let set_waiting = || {
+            let change = {
+                let st = shared.lock();
+                st.frame.is_some() && st.status != VideoStatus::Buffering
+            };
+            if change {
+                shared.set_status(VideoStatus::Buffering);
+            }
+        };
         if let Some(at) = seek {
             ended = false;
             anchor = None;
             heard = None;
             tail = None;
+            buffering = false;
             if let Some(s) = &mut sound {
                 s.stop();
             }
+            seeking = Some(at);
+        }
+        if let Some(at) = seeking {
             match stream.seek(at) {
-                Ok(frame) => {
+                Ok(Next::Wait) => {
+                    shared.lock().target = Some(at);
+                    set_waiting();
+                    stream.look_ahead(at);
+                    wait(None);
+                    continue;
+                }
+                Ok(next) => {
+                    seeking = None;
+                    shared.lock().target = None;
+                    let frame = match next {
+                        Next::Frame(f) => Some(f),
+                        _ => None,
+                    };
                     sound_at = Some(frame.as_ref().map_or(at, |f| f.time));
                     pending = frame;
                     show_now = true;
@@ -447,20 +645,12 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
                 }
             }
         }
-        let wait = |timeout: Option<Duration>| {
-            let st = shared.lock();
-            let still = |st: &mut super::State| st.generation == generation && !st.quit;
-            match timeout {
-                Some(t) => drop(shared.changed.wait_timeout_while(st, t, still)),
-                None => drop(shared.changed.wait_while(st, still)),
-            }
-        };
         if ended && pending.is_none() {
             if looping && playing {
                 // The last frame shows for its time, by the sound's clock
                 // while there's sound.
-                let end = last_time + stream.frame_time;
-                if let Some(t) = sound.as_ref().and_then(Sound::now)
+                let end = last_time + stream.frame_time();
+                if let Some(t) = sound.as_ref().and_then(|s| s.now())
                     && t < end
                 {
                     heard = Some(t);
@@ -469,7 +659,17 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
                 }
                 ended = false;
                 match stream.seek(Duration::ZERO) {
-                    Ok(frame) => pending = frame,
+                    Ok(Next::Frame(f)) => pending = Some(f),
+                    Ok(Next::End) => pending = None,
+                    Ok(Next::Wait) => {
+                        // A stream whose start was let go of: asked for
+                        // again, as a seek there.
+                        if let Some(s) = &mut sound {
+                            s.stop();
+                        }
+                        seeking = Some(Duration::ZERO);
+                        continue;
+                    }
                     Err(e) => {
                         shared.set_status(VideoStatus::Failed(e));
                         return;
@@ -484,7 +684,7 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
                 heard = None;
                 anchor = pending
                     .as_ref()
-                    .map(|f| (last_shown + stream.frame_time, f.time));
+                    .map(|f| (last_shown + stream.frame_time(), f.time));
                 continue;
             }
             if shared.lock().status != VideoStatus::Ended {
@@ -507,21 +707,61 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
         if !playing && !show_now {
             anchor = None;
             heard = None;
+            buffering = false;
             if let Some(s) = &mut sound {
                 s.set_running(false);
             }
-            if shared.lock().status == VideoStatus::Playing {
+            if matches!(
+                shared.lock().status,
+                VideoStatus::Playing | VideoStatus::Buffering
+            ) {
                 shared.set_status(VideoStatus::Paused);
             }
             wait(None);
             continue;
         }
+        if buffering {
+            // (A sound that couldn't start for lack of data is started
+            // again below; one that ran out goes on once its thread has
+            // written what was fed.)
+            let sound_ok = sound.as_ref().is_none_or(|s| s.stopped() || !s.starving());
+            if sound_ok && stream.ready(last_time) {
+                buffering = false;
+                anchor = None;
+                heard = None;
+                if shared.lock().status == VideoStatus::Buffering {
+                    shared.set_status(VideoStatus::Playing);
+                }
+            } else {
+                // Held, picture and sound, until the app has fed enough.
+                if let Some(s) = &mut sound {
+                    s.set_running(false);
+                }
+                anchor = None;
+                heard = None;
+                set_waiting();
+                stream.look_ahead(last_time);
+                wait(Some(BUFFER_POLL));
+                continue;
+            }
+        }
+        stream.look_ahead(last_time);
         if pending.is_none() {
             match stream.next() {
-                Ok(Some(f)) => pending = Some(f),
-                Ok(None) => {
+                Ok(Next::Frame(f)) => pending = Some(f),
+                Ok(Next::End) => {
                     ended = true;
                     show_now = false;
+                    continue;
+                }
+                Ok(Next::Wait) => {
+                    if playing && !show_now {
+                        buffering = true;
+                    } else {
+                        // The first frame (or a paused one) isn't fed yet:
+                        // wait for it.
+                        wait(None);
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -539,6 +779,11 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
             } else {
                 s.set_running(true);
             }
+            if s.starving() && !show_now {
+                // A stream's sound ran out of what was fed.
+                buffering = true;
+                continue;
+            }
         }
         sound_at.get_or_insert(frame.time);
         let now = Instant::now();
@@ -547,7 +792,7 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
             if shared.lock().status == VideoStatus::Paused {
                 shared.set_status(VideoStatus::Playing);
             }
-            let late = match sound.as_ref().and_then(Sound::now) {
+            let late = match sound.as_ref().and_then(|s| s.now()) {
                 Some(t) => {
                     anchor = None;
                     heard = Some(t);
@@ -571,13 +816,15 @@ fn run(mut stream: Stream, shared: Arc<Shared>, mut sound: Option<Sound>) {
             };
             if late && now - last_shown < Duration::from_millis(250) {
                 // Behind: skip this one for the next, unless it is the last
-                // (playback ends on the last frame however late it is).
+                // (playback ends on the last frame however late it is) or
+                // the next isn't fed yet.
                 match stream.next() {
-                    Ok(Some(next)) => {
+                    Ok(Next::Frame(next)) => {
                         pending = Some(next);
                         continue;
                     }
-                    Ok(None) => ended = true,
+                    Ok(Next::End) => ended = true,
+                    Ok(Next::Wait) => {}
                     Err(e) => {
                         shared.set_status(VideoStatus::Failed(e));
                         return;

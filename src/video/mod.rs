@@ -40,6 +40,12 @@
 //!   [`ExternalImage`] to draw with
 //!   [`Scene::draw_external`](crate::render::Scene::draw_external), or to
 //!   show in a viewport. [`Video::on_frame`] hears each frame as it's shown.
+//! - [`Video::open_stream`] plays a stream the app feeds segment by segment
+//!   (fragmented MP4: HLS's and DASH's CMAF renditions), each track's init
+//!   segment and media segments through a [`VideoFeed`]; it asks for what's
+//!   missing ([`VideoFeed::on_need`]), says [`VideoStatus::Buffering`] while
+//!   it waits, and [`Video::buffered`] how far what's fed goes. On the web
+//!   the segments go to the browser through Media Source Extensions.
 //!
 //! | | Containers | Decoded by | Frames |
 //! |---|---|---|---|
@@ -60,8 +66,20 @@
 //! or AAC (HE-AAC and HE-AAC v2 included); without it the track is left
 //! silent, the picture playing on. See `docs/video.md`.
 
+// (The web reads init and media segments itself; natively oxideav does,
+// but for an offset a segment's `tfhd` may state.)
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+mod mp4box;
+#[cfg_attr(not(any(feature = "video", target_arch = "wasm32")), allow(dead_code))]
+mod stream;
 mod view;
 
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+mod fed;
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+mod fed_sound;
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+mod fragment;
 #[cfg(all(feature = "video", target_os = "android"))]
 #[allow(unsafe_code)]
 mod mediacodec;
@@ -92,14 +110,18 @@ pub(crate) mod web;
 #[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
 mod sound_tests;
 #[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
+mod stream_tests;
+#[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
 mod tests;
 
+pub use stream::{StreamOptions, StreamTrack, TrackFeed, VideoFeed};
 pub use view::video_view;
 
 use crate::audio::Group;
 use crate::geometry::PhysicalSize;
 use crate::render::ExternalImage;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -220,6 +242,10 @@ pub enum VideoStatus {
     Paused,
     /// Playing.
     Playing,
+    /// Playing (or showing a seek's frame), waiting for data a stream's
+    /// app hasn't fed yet ([`Video::open_stream`]): the picture and the
+    /// sound hold until it comes, and go on by themselves.
+    Buffering,
     /// At the end (and not looping).
     Ended,
     /// It stopped: the decoder failed.
@@ -291,6 +317,12 @@ pub(crate) struct State {
     /// The sound's volume (linear) and whether it's muted.
     pub(crate) volume: f32,
     pub(crate) muted: bool,
+    /// A stream the app feeds ([`Video::open_stream`]).
+    pub(crate) stream: bool,
+    /// A stream's spans fed, picture and sound.
+    pub(crate) buffered: Vec<Range<Duration>>,
+    /// A seek whose frame isn't fed yet: the position meanwhile.
+    pub(crate) target: Option<Duration>,
     /// Repaints each [`video_view`] showing it, by canvas id.
     wakes: Vec<(u32, WakeFn)>,
     on_frame: Option<FrameFn>,
@@ -319,6 +351,9 @@ impl Shared {
                 sound: VideoSound::None,
                 volume: 1.0,
                 muted: options.muted,
+                stream: false,
+                buffered: Vec::new(),
+                target: None,
                 wakes: Vec::new(),
                 on_frame: None,
             }),
@@ -540,6 +575,90 @@ impl Video {
         })
     }
 
+    /// Play a stream the app feeds, segment by segment: HLS's and DASH's
+    /// fragmented MP4 (CMAF) renditions, fetched by the app (the network
+    /// stays the app's). Returns the video, and the [`VideoFeed`] each
+    /// track's init segment and media segments go to.
+    ///
+    /// Natively the segments are demuxed as they come, and decoded and
+    /// played as a file's packets are: picture and sound together, the
+    /// sound as the video segments' audio track or, with
+    /// [`StreamOptions::separate_audio`], as segments of its own. The video
+    /// shows its first frame once the video's init segment and the segment
+    /// at the start (0) are fed; to start elsewhere,
+    /// [`seek`](Self::seek) there first. Where data runs out it says
+    /// [`VideoStatus::Buffering`] and asks for more
+    /// ([`VideoFeed::on_need`]), as it does for a seek to a time not fed.
+    /// A new init segment switches rendition where its segments begin.
+    ///
+    /// On the web the segments go to the browser's Media Source
+    /// Extensions: a `SourceBuffer` per track, the codecs whatever
+    /// `MediaSource.isTypeSupported` says (an init segment it doesn't is
+    /// [`VideoError::Unsupported`]).
+    ///
+    /// [`VideoError::Unsupported`] natively without the `video` feature,
+    /// and on the web where there are no Media Source Extensions.
+    pub fn open_stream(
+        stream: StreamOptions,
+        options: VideoOptions,
+    ) -> Result<(Video, VideoFeed), VideoError> {
+        Self::open_stream_with(stream, options, None)
+    }
+
+    fn open_stream_with(
+        stream: StreamOptions,
+        options: VideoOptions,
+        audio: Option<crate::audio::Audio>,
+    ) -> Result<(Video, VideoFeed), VideoError> {
+        let shared = Arc::new(Shared::new(&options));
+        let (backend, feed) = Self::start_stream(stream, &shared, &options, audio)?;
+        let video = Video {
+            inner: Arc::new(Inner {
+                id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+                shared,
+                backend,
+            }),
+        };
+        Ok((video, feed))
+    }
+
+    #[allow(unused_variables)]
+    fn start_stream(
+        stream: StreamOptions,
+        shared: &Arc<Shared>,
+        options: &VideoOptions,
+        audio: Option<crate::audio::Audio>,
+    ) -> Result<(Backend, VideoFeed), VideoError> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (id, feed) = web::open_stream(shared.clone(), options, &stream)?;
+            Ok((Backend::Web(id), VideoFeed { inner: feed }))
+        }
+        #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+        {
+            let store = fed::Store::new(shared.clone(), stream, options.hardware, audio);
+            let thread = player::start_stream(store.clone(), shared.clone(), options)?;
+            Ok((Backend::Thread(Some(thread)), VideoFeed { inner: store }))
+        }
+        #[cfg(not(any(feature = "video", target_arch = "wasm32")))]
+        {
+            Err(VideoError::Unsupported(
+                "playing video needs stipple's `video` feature".into(),
+            ))
+        }
+    }
+
+    /// [`open_stream`](Self::open_stream), its sound through `audio`: an
+    /// offline mixer, which a test renders at its own pace.
+    #[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
+    pub(crate) fn open_stream_with_audio(
+        stream: StreamOptions,
+        options: VideoOptions,
+        audio: &crate::audio::Audio,
+    ) -> Result<(Video, VideoFeed), VideoError> {
+        Self::open_stream_with(stream, options, Some(audio.clone()))
+    }
+
     /// [`open`](Self::open), its sound through `audio` rather than the
     /// process's: an offline mixer, which a test renders at its own pace.
     #[cfg(all(test, feature = "video", not(target_arch = "wasm32")))]
@@ -629,7 +748,10 @@ impl Video {
     }
 
     /// Show the frame at `at` (the nearest at or after it), playing on
-    /// from there if it was playing.
+    /// from there if it was playing. A stream that has nothing fed there
+    /// asks for it ([`VideoFeed::on_need`]) and says
+    /// [`VideoStatus::Buffering`] until it comes; its
+    /// [`position`](Self::position) is `at` meanwhile.
     pub fn seek(&self, at: Duration) {
         self.inner.shared.update(|st| st.seek = Some(at));
         #[cfg(target_arch = "wasm32")]
@@ -699,14 +821,42 @@ impl Video {
         self.inner.shared.lock().sound.clone()
     }
 
-    /// The time of the frame showing (zero before the first).
+    /// The time of the frame showing (zero before the first; a stream's
+    /// seek waiting for data: where it goes).
     pub fn position(&self) -> Duration {
-        self.inner
-            .shared
-            .lock()
-            .frame
-            .as_ref()
-            .map_or(Duration::ZERO, |f| f.timestamp)
+        let st = self.inner.shared.lock();
+        st.target
+            .or_else(|| st.frame.as_ref().map(|f| f.timestamp))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// How far the video can play from its position without waiting: for
+    /// a stream, the end of what's fed (picture and sound) that runs on
+    /// from the position (the position itself where nothing is fed there);
+    /// for a file, its end. A seek bar's buffered mark.
+    pub fn buffered(&self) -> Duration {
+        let position = self.position();
+        let st = self.inner.shared.lock();
+        if !st.stream {
+            return st.duration.unwrap_or(position).max(position);
+        }
+        let join = Duration::from_nanos(stream::JOIN as u64);
+        st.buffered
+            .iter()
+            .find(|r| r.start.saturating_sub(join) <= position && position < r.end)
+            .map_or(position, |r| r.end)
+    }
+
+    /// What's fed of a stream, picture and sound, as spans of its timeline
+    /// in order (a file: all of it, where its duration is known). A seek
+    /// bar draws them.
+    pub fn buffered_ranges(&self) -> Vec<Range<Duration>> {
+        let st = self.inner.shared.lock();
+        if st.stream {
+            st.buffered.clone()
+        } else {
+            st.duration.map(|d| Duration::ZERO..d).into_iter().collect()
+        }
     }
 
     /// How long it is, where the file says.

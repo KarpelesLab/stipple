@@ -371,6 +371,23 @@ macro_rules! web_app {
                 glue::video_failed(id, code);
             }
 
+            #[unsafe(no_mangle)]
+            pub extern "C" fn stipple_video_waiting(id: u32) {
+                glue::video_waiting(id);
+            }
+
+            /// # Safety
+            /// `ptr`/`len` come from one `stipple_alloc(len)`.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn stipple_video_buffered(
+                id: u32,
+                track: u32,
+                ptr: *mut u8,
+                len: usize,
+            ) {
+                glue::video_buffered(id, track, unsafe { glue::take_bytes(ptr, len) });
+            }
+
             /// # Safety
             /// `ptr`/`len` come from one `stipple_alloc(len)`.
             #[unsafe(no_mangle)]

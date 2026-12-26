@@ -63,6 +63,8 @@
 //! | `camera_torch(id, on)`, `camera_zoom(id, factor)`, `camera_focus(id, x, y)` | `applyConstraints` with `torch`, `zoom`, `pointsOfInterest` |
 //! | `video_open(id, ptr, len, autoplay, looping, muted)` | plays the file's bytes (a Blob URL) in a hidden `<video>` (registered as an external source), muted or not; reports `stipple_video_meta(id, width, height, seconds)` (-1: unknown duration), each new frame (and a seek's, a play's, a pause's) through `stipple_video_frame(id, source, width, height, seconds, paused)`, `stipple_video_ended(id)` and `stipple_video_failed(id, code)` (`MediaError.code`) |
 //! | `video_play(id, on)`, `video_seek(id, seconds)`, `video_loop(id, on)` | `play()` or `pause()`, `currentTime`, `loop`. A `play()` the browser refuses because the video has sound and the page hasn't been interacted with is tried again muted, and `stipple_video_muted(id, 1)` says so |
+//! | `video_stream_open(id, autoplay, looping, muted, duration, separate, behind)` | a stream (`Video::open_stream`): a hidden `<video>` whose source is a `MediaSource` (`ManagedMediaSource` where that's all there is); 0 without either. Its duration is set once it opens (negative: unknown); with `separate` its `SourceBuffer`s (video, sound) are made once both init segments are in. Reports as `video_open` does, plus `stipple_video_waiting(id)` and what each `SourceBuffer` (track 0, 1) and the `<video>` (track 2) hold, `stipple_video_buffered(id, track, ptr, len)` (pairs of `f64` seconds); what ended more than `behind` seconds ago is removed |
+//! | `video_stream_init(id, track, mime, mime_len, ptr, len)`, `video_stream_append(id, track, offset, ptr, len)`, `video_stream_end(id)` | an init segment of type `mime` (0 if `MediaSource.isTypeSupported` says no; another codec than the last goes through `changeType`), a media segment appended at `timestampOffset` `offset` seconds, each queued while the buffer is updating; `endOfStream()` once all are in |
 //! | `video_mute(id, on)`, `video_volume(id, volume)` | `muted`, `volume` (0 to 1). A playing video the browser pauses for being unmuted without the user's doing goes back to muted and plays on (`stipple_video_muted(id, 1)`) |
 //! | `video_close(id)` | lets go of the `<video>` and its URL |
 //! | `media_session`, `media_metadata`, `media_playback`, `media_actions` | `navigator.mediaSession` for a [`MediaSession`](crate::platform::MediaSession) (see `src/platform/media/web.rs`); its action handlers call `stipple_media_command(kind, seconds)` |
@@ -175,6 +177,25 @@ mod js {
         pub fn video_seek(id: u32, seconds: f64);
         pub fn video_loop(id: u32, on: u32);
         pub fn video_close(id: u32);
+        pub fn video_stream_open(
+            id: u32,
+            autoplay: u32,
+            looping: u32,
+            muted: u32,
+            duration: f64,
+            separate: u32,
+            behind: f64,
+        ) -> u32;
+        pub fn video_stream_init(
+            id: u32,
+            track: u32,
+            mime: *const u8,
+            mime_len: usize,
+            ptr: *const u8,
+            len: usize,
+        ) -> u32;
+        pub fn video_stream_append(id: u32, track: u32, offset: f64, ptr: *const u8, len: usize);
+        pub fn video_stream_end(id: u32);
     }
 }
 
@@ -1277,6 +1298,57 @@ pub(crate) fn video_close(id: u32) {
     unsafe { js::video_close(id) }
 }
 
+/// Play a stream as video `id`: a `MediaSource` in a hidden `<video>`.
+/// `false` where the page has no Media Source Extensions. A `duration`
+/// below zero is unknown.
+pub(crate) fn video_stream_open(
+    id: u32,
+    autoplay: bool,
+    looping: bool,
+    muted: bool,
+    duration: f64,
+    separate: bool,
+    behind: f64,
+) -> bool {
+    unsafe {
+        js::video_stream_open(
+            id,
+            u32::from(autoplay),
+            u32::from(looping),
+            u32::from(muted),
+            duration,
+            u32::from(separate),
+            behind,
+        ) != 0
+    }
+}
+
+/// Stream `id`'s `track` (0 video, 1 sound) takes the init segment
+/// `bytes` of type `mime`; `false` where the browser doesn't play it.
+pub(crate) fn video_stream_init(id: u32, track: u32, mime: &str, bytes: &[u8]) -> bool {
+    unsafe {
+        js::video_stream_init(
+            id,
+            track,
+            mime.as_ptr(),
+            mime.len(),
+            bytes.as_ptr(),
+            bytes.len(),
+        ) != 0
+    }
+}
+
+/// Stream `id`'s `track` takes the media segment `bytes`, its times
+/// moved by `offset` seconds.
+pub(crate) fn video_stream_append(id: u32, track: u32, offset: f64, bytes: &[u8]) {
+    unsafe { js::video_stream_append(id, track, offset, bytes.as_ptr(), bytes.len()) }
+}
+
+/// Stream `id` ends once what was appended is in.
+pub(crate) fn video_stream_end(id: u32) {
+    unsafe { js::video_stream_end(id) }
+}
+
 /// Video `id`'s header was read.
 #[doc(hidden)]
 pub fn video_meta(id: u32, width: u32, height: u32, seconds: f64) {
@@ -1311,6 +1383,21 @@ pub fn video_muted(id: u32, muted: bool) {
 #[doc(hidden)]
 pub fn video_failed(id: u32, code: u32) {
     crate::video::web::failed(id, code);
+    drain();
+}
+
+/// Video `id` (a stream) waits for data (`waiting`).
+#[doc(hidden)]
+pub fn video_waiting(id: u32) {
+    crate::video::web::waiting(id);
+    drain();
+}
+
+/// Stream `id`'s `SourceBuffer` `track` (2: the `<video>`) holds the spans
+/// in `bytes`: little-endian `f64` seconds, start and end.
+#[doc(hidden)]
+pub fn video_buffered(id: u32, track: u32, bytes: Vec<u8>) {
+    crate::video::web::buffered(id, track, &bytes);
     drain();
 }
 
