@@ -54,10 +54,12 @@ audio = [
 # its pure-Rust MPEG-1/2 decoder, and its VA-API bridge on Linux (H.264,
 # HEVC and AV1 on the GPU, libva loaded at run time). H.264 and HEVC decode
 # through VideoToolbox on macOS and iOS, Media Foundation on Windows and
-# MediaCodec on Android (no crate: each loaded at run time). Off by default;
-# the web plays video without it.
+# MediaCodec on Android (no crate: each loaded at run time). Its MPEG-TS
+# demuxer reads a fed stream's MPEG-TS segments, natively and on the web.
+# Off by default; the web plays video without it.
 video = [
     "dep:oxideav-mp4",
+    "dep:oxideav-mpegts",
     "dep:oxideav-mkv",
     "dep:oxideav-mpeg12video",
     "dep:oxideav-vaapi",
@@ -120,8 +122,13 @@ oxideav-opus = { version = "0.0.15", optional = true }
 # as MP4 and Matroska carry them since 0.2, and the ADTS container.
 oxideav-aac = { version = "0.2.0", optional = true }
 # The MP4 demuxer, for `.m4a` (the `audio` feature) and a video's file (the
-# `video` feature, with the Matroska one below).
+# `video` feature, with the Matroska one below); 0.1 reads a stream's movie
+# fragments as they are fed (`FragmentDemuxer`).
 oxideav-mp4 = { version = "0.1.0", optional = true }
+# The MPEG-TS demuxer, for a fed stream's MPEG-TS segments (the `video`
+# feature), which are remuxed into fragmented MP4: on every target, the web
+# included, whose Media Source Extensions don't take MPEG-TS.
+oxideav-mpegts = { version = "0.0.5", optional = true }
 # SRT and WebVTT parsing for `stipple::video::Subtitles` (the `subtitles`
 # feature): its parsers alone, not its text renderer (Stipple draws the
 # cues).

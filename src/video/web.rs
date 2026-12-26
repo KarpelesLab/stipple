@@ -15,7 +15,9 @@
 //! (`changeType` for another codec) and the media segments, each placed by
 //! its `timestampOffset`, and says what it holds, from which the app is
 //! asked for more. What plays is what `MediaSource.isTypeSupported` says,
-//! for the codecs named from the init segment.
+//! for the codecs named from the init segment. MPEG-TS segments, which no
+//! `SourceBuffer` takes, are remuxed into fragmented MP4 first (with the
+//! `video` feature, which brings the MPEG-TS demuxer).
 //!
 //! The page script (`web/stipple.js`) implements the imports; see the table
 //! in [`backend::web`](crate::platform::backend::web).
@@ -380,6 +382,9 @@ pub(super) struct WebFeed {
     options: StreamOptions,
     st: Mutex<WebFeedState>,
     asking: Asking,
+    /// The MPEG-TS segments fed, remuxed into fragmented MP4.
+    #[cfg(feature = "video")]
+    ts: super::stream::ts::TsFeed,
 }
 
 #[derive(Default)]
@@ -432,6 +437,8 @@ impl WebFeed {
 
 impl FeedBackend for WebFeed {
     fn init(&self, track: StreamTrack, bytes: Arc<[u8]>) -> Result<(), VideoError> {
+        #[cfg(feature = "video")]
+        self.ts.forget(track);
         if track == StreamTrack::Audio && !self.options.separate_audio {
             return Err(VideoError::Unsupported(
                 "this stream's sound is in its video segments \
@@ -495,6 +502,26 @@ impl FeedBackend for WebFeed {
         Ok(())
     }
 
+    #[cfg(feature = "video")]
+    fn ts_segment(
+        &self,
+        track: StreamTrack,
+        at: Duration,
+        bytes: Arc<[u8]>,
+    ) -> Result<(), VideoError> {
+        self.ts
+            .feed(self, track, at, bytes, self.options.separate_audio)
+    }
+
+    #[cfg(not(feature = "video"))]
+    fn ts_segment(&self, _: StreamTrack, _: Duration, _: Arc<[u8]>) -> Result<(), VideoError> {
+        Err(VideoError::Unsupported(
+            "MPEG-TS segments on the web need Stipple's `video` feature, \
+             which remuxes them into fragmented MP4"
+                .into(),
+        ))
+    }
+
     fn discontinuity(&self, track: StreamTrack, sequence: u64) {
         self.st.lock().unwrap_or_else(|e| e.into_inner()).epoch[track.index()] = sequence;
     }
@@ -554,6 +581,8 @@ pub(super) fn open_stream(
         options: *stream,
         st: Mutex::new(WebFeedState::default()),
         asking: Asking::default(),
+        #[cfg(feature = "video")]
+        ts: Default::default(),
     });
     FEEDS
         .lock()

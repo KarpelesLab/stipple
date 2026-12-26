@@ -13,6 +13,7 @@
 use super::fragment::{self, SegmentReader};
 use super::player::{Coded, Decoded, FrameDecoder, Frames, Next, can_decode, make_decoder};
 use super::sound;
+use super::stream::ts::TsFeed;
 use super::stream::{
     Asking, FeedBackend, JOIN, NeedFn, Span, StreamOptions, StreamTrack, Timeline, covered, dur,
     intersect, merge, ns, ranges, resume, wanted,
@@ -200,6 +201,8 @@ pub(super) struct Store {
     /// The output the sound plays through, once looked at; `None`: none
     /// (the null output), and the sound isn't waited for.
     output: OnceLock<Option<Audio>>,
+    /// The MPEG-TS segments fed, remuxed into fragmented MP4.
+    ts: TsFeed,
 }
 
 impl Store {
@@ -227,6 +230,7 @@ impl Store {
             asking: Asking::default(),
             given: audio,
             output: OnceLock::new(),
+            ts: TsFeed::default(),
         });
         if options.separate_audio {
             // The sound will come: the output opens now, as a file's does.
@@ -400,6 +404,7 @@ impl Store {
 
 impl FeedBackend for Store {
     fn init(&self, track: StreamTrack, bytes: Arc<[u8]>) -> Result<(), VideoError> {
+        self.ts.forget(track);
         let reader = fragment::open(bytes.clone())?;
         let streams = reader.streams().to_vec();
         let find = |kind: MediaType| streams.iter().find(|s| s.params.media_type == kind);
@@ -525,6 +530,16 @@ impl FeedBackend for Store {
         drop(st);
         self.wake();
         Ok(())
+    }
+
+    fn ts_segment(
+        &self,
+        track: StreamTrack,
+        at: Duration,
+        bytes: Arc<[u8]>,
+    ) -> Result<(), VideoError> {
+        self.ts
+            .feed(self, track, at, bytes, self.options.separate_audio)
     }
 
     fn discontinuity(&self, track: StreamTrack, sequence: u64) {

@@ -7,12 +7,19 @@
 //! Times here are nanoseconds on the stream's timeline (`i64`: a segment's
 //! own times may start before zero, as an MP4 edit list puts AAC's
 //! priming).
+//!
+//! MPEG-TS segments ([`TrackFeed::ts_segment`]) are remuxed into
+//! fragmented MP4 (`stream/ts.rs`, with the `video` feature) and fed as
+//! that.
 
 use super::VideoError;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(feature = "video")]
+pub(crate) mod ts;
 
 /// How [`Video::open_stream`](super::Video::open_stream) takes a stream.
 ///
@@ -120,6 +127,12 @@ pub(crate) trait FeedBackend: Send + Sync {
     fn init(&self, track: StreamTrack, bytes: Arc<[u8]>) -> Result<(), VideoError>;
     fn segment(&self, track: StreamTrack, at: Duration, bytes: Arc<[u8]>)
     -> Result<(), VideoError>;
+    fn ts_segment(
+        &self,
+        track: StreamTrack,
+        at: Duration,
+        bytes: Arc<[u8]>,
+    ) -> Result<(), VideoError>;
     fn discontinuity(&self, track: StreamTrack, sequence: u64);
     fn end(&self);
     fn on_need(&self, f: NeedFn);
@@ -127,8 +140,9 @@ pub(crate) trait FeedBackend: Send + Sync {
 
 /// The app's end of a stream it plays ([`Video::open_stream`](super::Video::open_stream)):
 /// it hands over each track's init segment and media segments as it
-/// fetches them, and hears where more is needed. Clones share it; it can be
-/// used from any thread.
+/// fetches them (or its MPEG-TS segments, which need no init segment:
+/// [`TrackFeed::ts_segment`]), and hears where more is needed. Clones share
+/// it; it can be used from any thread.
 ///
 /// ```no_run
 /// use std::time::Duration;
@@ -212,7 +226,7 @@ impl VideoFeed {
 }
 
 /// One track's end of a [`VideoFeed`]: its init segment, then its media
-/// segments.
+/// segments (or its MPEG-TS segments alone).
 #[derive(Clone)]
 pub struct TrackFeed {
     feed: Arc<dyn FeedBackend>,
@@ -257,6 +271,49 @@ impl TrackFeed {
     /// rendition, fed again ahead of playback) takes their place.
     pub fn segment(&self, at: Duration, bytes: impl Into<Arc<[u8]>>) -> Result<(), VideoError> {
         self.feed.segment(self.track, at, bytes.into())
+    }
+
+    /// A media segment of MPEG-TS (an HLS playlist's without
+    /// `EXT-X-MAP`: H.264 or HEVC, and AAC), starting at `at` on the
+    /// stream's timeline, placed as [`segment`](Self::segment) places
+    /// them. It needs no init segment: its codec settings are its own (its
+    /// parameter sets and ADTS headers; one without parameter sets, which
+    /// doesn't start a GOP, has the last segment's), and settings unlike
+    /// the last segment's switch rendition where it begins, as another
+    /// [`init`](Self::init) would. The video's segments carry their sound
+    /// (its AAC; other codecs are left out) unless
+    /// [`StreamOptions::separate_audio`] is on; then the sound's segments
+    /// may be MPEG-TS too, and the video's sound is left out of them.
+    ///
+    /// It's remuxed into fragmented MP4 in Rust, and played as that:
+    /// natively, and on the web, where Media Source Extensions don't take
+    /// MPEG-TS (there with the `video` feature, which brings the MPEG-TS
+    /// demuxer).
+    ///
+    /// [`VideoError::Unsupported`] for a codec this build or browser can't
+    /// play, or on the web without the `video` feature;
+    /// [`VideoError::Decode`] for what isn't an MPEG-TS segment, has no
+    /// picture (the video's) or sound (the sound's), or has no parameter
+    /// sets with none fed before.
+    ///
+    /// ```no_run
+    /// use std::time::Duration;
+    /// use stipple::video::{StreamOptions, Video, VideoOptions};
+    ///
+    /// # fn fetch(_: usize) -> (Duration, Vec<u8>) { unimplemented!() }
+    /// let (video, feed) = Video::open_stream(
+    ///     StreamOptions::new().duration(Duration::from_secs(60)),
+    ///     VideoOptions::new().autoplay(true),
+    /// )
+    /// .unwrap();
+    /// // A playlist without `EXT-X-MAP`: its first segment, and where it
+    /// // starts (the `EXTINF` durations before it).
+    /// let (at, bytes) = fetch(0);
+    /// feed.video().ts_segment(at, bytes).unwrap();
+    /// # drop(video);
+    /// ```
+    pub fn ts_segment(&self, at: Duration, bytes: impl Into<Arc<[u8]>>) -> Result<(), VideoError> {
+        self.feed.ts_segment(self.track, at, bytes.into())
     }
 
     /// The segments fed after this belong to discontinuity `sequence` (HLS:
