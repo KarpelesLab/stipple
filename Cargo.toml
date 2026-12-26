@@ -628,6 +628,11 @@ path = "examples/videoplayer/web.rs"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "videostream_web"
+path = "examples/videostream/web.rs"
+crate-type = ["cdylib"]
+
+[[example]]
 name = "viewportdemo_web"
 path = "examples/viewportdemo/web.rs"
 crate-type = ["cdylib"]

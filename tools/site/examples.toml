@@ -331,6 +331,12 @@ title = "Video"
 group = "Input"
 size = [560, 420]
 
+[web.videostream]
+description = "A streaming video player: a clip's renditions and its sound fed segment by segment as the video asks (Video::open_stream), a quality switch, a seek bar, how far is buffered. The browser takes the segments through Media Source Extensions (H.264 and AV1 renditions, AAC sound); natively oxideav demuxes and decodes them."
+title = "Video stream"
+group = "Input"
+size = [620, 460]
+
 [web.screendemo]
 description = "A phone's screen: drawn edge to edge with the safe area outlined, the orientation read and locked, and the screen kept awake."
 title = "Screen"
