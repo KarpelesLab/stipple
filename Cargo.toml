@@ -61,7 +61,13 @@ video = [
     "dep:oxideav-mkv",
     "dep:oxideav-mpeg12video",
     "dep:oxideav-vaapi",
+    "subtitles",
 ]
+# Reading subtitle files for `stipple::video` (`Subtitles::parse`: SRT and
+# WebVTT, with their tags and cue settings), and a video file's subtitle
+# tracks with `video`, which turns it on. A feature of its own for the web,
+# which plays video without `video`. Drawing the cues needs nothing.
+subtitles = ["dep:oxideav-subtitle"]
 # oxideav's pure-Rust decoders for one codec each, used where the platform's
 # decoder is missing or refuses the stream, and for everything with
 # `VideoOptions::hardware(false)`: on Linux without VA-API, AV1 on the
@@ -114,6 +120,10 @@ oxideav-aac = { version = "0.2.0", optional = true }
 # The MP4 demuxer, for `.m4a` (the `audio` feature) and a video's file (the
 # `video` feature, with the Matroska one below).
 oxideav-mp4 = { version = "0.0.12", optional = true }
+# SRT and WebVTT parsing for `stipple::video::Subtitles` (the `subtitles`
+# feature): its parsers alone, not its text renderer (Stipple draws the
+# cues).
+oxideav-subtitle = { version = "0.2.1", optional = true, default-features = false }
 
 # Run-time loading of the system libraries the backends use without linking
 # them (libasound, libvulkan, libxcb, Android's NDK libraries, MoltenVK...):

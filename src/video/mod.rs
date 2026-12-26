@@ -46,6 +46,13 @@
 //!   missing ([`VideoFeed::on_need`]), says [`VideoStatus::Buffering`] while
 //!   it waits, and [`Video::buffered`] how far what's fed goes. On the web
 //!   the segments go to the browser through Media Source Extensions.
+//! - [`Video::set_subtitles`] shows [`Subtitles`] over its views: an SRT
+//!   or WebVTT file read with [`Subtitles::parse`] (the `subtitles`
+//!   feature, which `video` turns on), or the app's own cues;
+//!   [`Video::subtitle_tracks`] lists the file's own text tracks and
+//!   [`Video::set_subtitle_track`] shows one. The view draws the cues active
+//!   at the frame showing ([`VideoView`] sets their [`SubtitleLook`]) and
+//!   gives them to screen readers.
 //!
 //! | | Containers | Decoded by | Frames |
 //! |---|---|---|---|
@@ -72,6 +79,7 @@
 mod mp4box;
 #[cfg_attr(not(any(feature = "video", target_arch = "wasm32")), allow(dead_code))]
 mod stream;
+mod subtitles;
 mod view;
 
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
@@ -115,7 +123,10 @@ mod stream_tests;
 mod tests;
 
 pub use stream::{StreamOptions, StreamTrack, TrackFeed, VideoFeed};
-pub use view::video_view;
+pub use subtitles::{
+    Cue, CueAlign, CueLine, CuePlacement, SubtitleError, SubtitleLook, SubtitleTrack, Subtitles,
+};
+pub use view::{VideoView, video_view};
 
 use crate::audio::Group;
 use crate::geometry::PhysicalSize;
@@ -331,6 +342,8 @@ pub(crate) struct State {
 pub(crate) struct Shared {
     pub(crate) state: Mutex<State>,
     pub(crate) changed: Condvar,
+    /// The subtitles shown, and the file's tracks.
+    pub(crate) subtitles: subtitles::Slot,
 }
 
 impl Shared {
@@ -358,6 +371,7 @@ impl Shared {
                 on_frame: None,
             }),
             changed: Condvar::new(),
+            subtitles: subtitles::Slot::default(),
         }
     }
 
@@ -686,6 +700,7 @@ impl Video {
         options: &VideoOptions,
         audio: Option<crate::audio::Audio>,
     ) -> Result<Backend, VideoError> {
+        shared.subtitles.remember(&source);
         #[cfg(target_arch = "wasm32")]
         {
             match source {
