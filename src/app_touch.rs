@@ -45,7 +45,7 @@ impl<S: 'static> Pane<S> {
         };
         let layer = press_layer(tree, self.overlay_active, p).0;
         let pointers = &self.handlers;
-        let scroll = crate::core::scroll_targets_at(tree, p);
+        let scroll = crate::core::scroll_targets_at(tree, p, &self.scroll_offsets);
         // A downward drag at the top of a vertical container inside an
         // element that pulls (a bottom sheet, a list pulled to refresh) is
         // that element's.

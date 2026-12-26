@@ -1004,7 +1004,7 @@ mod tests {
             Some((across, Part::Thumb))
         );
         // The wheel finds both ways under the pointer.
-        let t = crate::core::scroll_targets_at(&node, Point::new(50.0, 50.0));
+        let t = crate::core::scroll_targets_at(&node, Point::new(50.0, 50.0), &offsets);
         assert_eq!((t.vertical, t.horizontal), (Some(down), Some(across)));
         assert_eq!(
             crate::core::find_scroll(&node, across).map(|n| n.bounds),

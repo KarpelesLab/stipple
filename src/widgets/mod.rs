@@ -3000,17 +3000,17 @@ mod tests {
             pass: PasswordField,
         }
         let theme = Theme::light();
-        let leaf = |el: &Element| -> (String, Color, bool) {
-            let ElementKind::Stack { children, .. } = &el.kind else {
-                panic!("a field is a stack")
-            };
-            match &children[0].kind {
+        // A field's text: its frame's first child, or in a text area the
+        // first child of the lines it scrolls.
+        fn leaf(el: &Element) -> (String, Color, bool) {
+            match &el.kind {
                 ElementKind::Text {
                     text, color, style, ..
                 } => (text.clone(), *color, style.placeholder),
-                _ => panic!("its first child is its text"),
+                ElementKind::Stack { children, .. } => leaf(&children[0]),
+                _ => panic!("a field is a stack around its text"),
             }
-        };
+        }
         let fields = |s: &S| {
             let mut cx = Cx::<S>::new(&theme);
             let editor = text_field(&mut cx, &s.name, |s| &mut s.name).placeholder("Your name");

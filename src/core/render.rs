@@ -2049,8 +2049,10 @@ pub(crate) fn translate(node: &mut LayoutNode, by: Vec2) {
 /// Scroll the vertical scroll containers around focused node `focused`,
 /// innermost first, just far enough to show `field` (its box) or, when that
 /// doesn't fit, `caret`, with a small margin: what keeps a text field in view
-/// while it has focus. `offsets` takes the new offsets and the tree is moved
-/// to match (as [`apply_scroll`] does).
+/// while it has focus. A field that scrolls its own lines (a text area)
+/// scrolls them first, just far enough to show the caret, and stays where
+/// it is. `offsets` takes the new offsets and the tree is moved to match
+/// (as [`apply_scroll`] does).
 pub(crate) fn reveal(
     tree: &mut LayoutNode,
     focused: FocusId,
@@ -2071,49 +2073,86 @@ pub(crate) fn reveal(
         }
         false
     }
+    /// The vertical scroll container `node` is or holds, holding the
+    /// caret's text: a text area's lines.
+    fn own_lines(node: &mut LayoutNode) -> Option<&mut LayoutNode> {
+        if node.scroll.is_some() && !node.scroll_horizontal {
+            let holds_caret =
+                crate::core::runtime::first_text(node).is_some_and(|t| t.caret.is_some());
+            return holds_caret.then_some(node);
+        }
+        node.children.iter_mut().find_map(own_lines)
+    }
     let mut at = Vec::new();
     if !path(tree, focused, &mut at) {
         return;
     }
-    const MARGIN: f64 = 8.0;
     let (mut caret, mut field) = (caret, field);
+    {
+        let mut node = &mut *tree;
+        for &i in &at {
+            node = &mut node.children[i];
+        }
+        if let Some(lines) = own_lines(node) {
+            let by = reveal_in(lines, caret, offsets);
+            caret = caret.translate(by);
+        }
+    }
     for depth in (0..at.len()).rev() {
         let mut node = &mut *tree;
         for &i in &at[..depth] {
             node = &mut node.children[i];
         }
-        let Some(id) = node.scroll.filter(|_| !node.scroll_horizontal) else {
+        if node.scroll.is_none() || node.scroll_horizontal {
             continue;
-        };
-        let view = node.bounds;
+        }
         // The whole field when it fits, else its caret's line.
-        let want = if field.height() + 2.0 * MARGIN <= view.height() {
+        let want = if field.height() + 2.0 * REVEAL_MARGIN <= node.bounds.height() {
             field
         } else {
             caret
         };
-        let margin = MARGIN.min(((view.height() - want.height()) / 2.0).max(0.0));
-        let delta = if want.min_y() - margin < view.min_y() {
-            want.min_y() - margin - view.min_y()
-        } else if want.max_y() + margin > view.max_y() {
-            want.max_y() + margin - view.max_y()
-        } else {
-            continue;
-        };
-        let off = offsets.get(&id).copied().unwrap_or(0.0);
-        let new = (off + delta).clamp(0.0, scroll_range(node, off));
-        let moved = new - off;
-        if moved.abs() < f64::EPSILON {
-            continue;
-        }
-        offsets.insert(id, new);
-        let by = Vec2::new(0.0, -moved);
-        for child in &mut node.children {
-            translate(child, by);
-        }
+        let by = reveal_in(node, want, offsets);
         caret = caret.translate(by);
         field = field.translate(by);
     }
+}
+
+/// The room [`reveal`] leaves around what it shows.
+const REVEAL_MARGIN: f64 = 8.0;
+
+/// Scroll vertical scroll container `node` just far enough to show `want`
+/// with a small margin, moving its content to match and taking its new
+/// offset into `offsets`. Returns how far its content moved.
+fn reveal_in(
+    node: &mut LayoutNode,
+    want: Rect,
+    offsets: &mut std::collections::HashMap<ScrollId, f64>,
+) -> Vec2 {
+    let Some(id) = node.scroll else {
+        return Vec2::ZERO;
+    };
+    let view = node.bounds;
+    let margin = REVEAL_MARGIN.min(((view.height() - want.height()) / 2.0).max(0.0));
+    let delta = if want.min_y() - margin < view.min_y() {
+        want.min_y() - margin - view.min_y()
+    } else if want.max_y() + margin > view.max_y() {
+        want.max_y() + margin - view.max_y()
+    } else {
+        return Vec2::ZERO;
+    };
+    let off = offsets.get(&id).copied().unwrap_or(0.0);
+    let new = (off + delta).clamp(0.0, scroll_range(node, off));
+    let moved = new - off;
+    if moved.abs() < f64::EPSILON {
+        return Vec2::ZERO;
+    }
+    offsets.insert(id, new);
+    let by = Vec2::new(0.0, -moved);
+    for child in &mut node.children {
+        translate(child, by);
+    }
+    by
 }
 
 /// `rect` reflected left to right within `within`: the same size, as far from

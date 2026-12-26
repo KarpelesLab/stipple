@@ -2424,9 +2424,26 @@ impl ScrollTargets {
 
 /// The innermost vertical and horizontal scroll containers containing
 /// `point`, through transforms and clipping, in the top-most subtree that has
-/// any.
-pub(crate) fn scroll_targets_at(node: &LayoutNode, point: Point) -> ScrollTargets {
-    let mut found = ScrollTargets::default();
+/// any. A vertical container whose content fits it (scrolled by `offsets`)
+/// gives way to one around it whose content doesn't, as a browser's and
+/// AppKit's do: a short text area or list in a long form leaves the wheel
+/// and a finger to the form. With none that scrolls, the innermost.
+pub(crate) fn scroll_targets_at(
+    node: &LayoutNode,
+    point: Point,
+    offsets: &HashMap<ScrollId, f64>,
+) -> ScrollTargets {
+    targets_at(node, point, offsets).0
+}
+
+/// [`scroll_targets_at`], and whether the vertical container found has
+/// content to scroll.
+fn targets_at(
+    node: &LayoutNode,
+    point: Point,
+    offsets: &HashMap<ScrollId, f64>,
+) -> (ScrollTargets, bool) {
+    let mut found = (ScrollTargets::default(), false);
     let Some(point) = node.to_local(point) else {
         return found;
     };
@@ -2434,8 +2451,8 @@ pub(crate) fn scroll_targets_at(node: &LayoutNode, point: Point) -> ScrollTarget
         return found;
     }
     for child in node.children.iter().rev() {
-        let inner = scroll_targets_at(child, point);
-        if !inner.is_empty() {
+        let inner = targets_at(child, point, offsets);
+        if !inner.0.is_empty() {
             found = inner;
             break;
         }
@@ -2443,14 +2460,18 @@ pub(crate) fn scroll_targets_at(node: &LayoutNode, point: Point) -> ScrollTarget
     if let Some(id) = node.scroll
         && node.bounds.contains(point)
     {
-        let slot = if node.scroll_horizontal {
-            &mut found.horizontal
+        if node.scroll_horizontal {
+            found.0.horizontal.get_or_insert(id);
         } else {
-            &mut found.vertical
-        };
-        slot.get_or_insert(id);
+            let off = offsets.get(&id).copied().unwrap_or(0.0);
+            let scrolls = crate::core::scroll_range(node, off) > 0.5;
+            if found.0.vertical.is_none() || (scrolls && !found.1) {
+                found.0.vertical = Some(id);
+                found.1 = scrolls;
+            }
+        }
         if let Some(x) = node.scroll_x {
-            found.horizontal.get_or_insert(x);
+            found.0.horizontal.get_or_insert(x);
         }
     }
     found
@@ -2465,29 +2486,44 @@ pub(crate) fn find_scroll(node: &LayoutNode, id: ScrollId) -> Option<&LayoutNode
     node.children.iter().find_map(|c| find_scroll(c, id))
 }
 
-/// The vertical scroll container a page key scrolls while `focused` has
-/// focus, with how tall it shows: the one the focused element is or holds,
-/// the first in order (a log's lines, a list's or a table's rows), else the
-/// innermost one around it (a form's, around a field or a button). `None`
-/// when there is none, or `focused` isn't in `tree`.
-pub(crate) fn page_scroll_target(tree: &LayoutNode, focused: FocusId) -> Option<(ScrollId, f64)> {
+/// The vertical scroll container `node` is or holds, the first in order: a
+/// text area's lines, a log's, a list's or a table's rows.
+pub(crate) fn held_scroll(node: &LayoutNode) -> Option<&LayoutNode> {
+    if node.scroll.is_some() && !node.scroll_horizontal {
+        return Some(node);
+    }
+    node.children.iter().find_map(held_scroll)
+}
+
+/// The vertical scroll containers a page key (or a key scrolling to the
+/// text's start or end) scrolls while `focused` has focus, with how tall
+/// each shows, in the order they are tried: the one the focused element is
+/// or holds ([`held_scroll`]: a text area's lines, a log's, a list's rows),
+/// then those around it, innermost first (a form's, around a field or a
+/// button). The first that can move moves. Empty when there is none, or
+/// `focused` isn't in `tree`.
+pub(crate) fn page_scroll_targets(tree: &LayoutNode, focused: FocusId) -> Vec<(ScrollId, f64)> {
     fn vertical(n: &LayoutNode) -> Option<(ScrollId, f64)> {
         n.scroll
             .filter(|_| !n.scroll_horizontal)
             .map(|id| (id, n.bounds.height()))
     }
-    fn held(n: &LayoutNode) -> Option<(ScrollId, f64)> {
-        vertical(n).or_else(|| n.children.iter().find_map(held))
-    }
-    // `Some` when `focused` is in `n`'s subtree, with what it found.
-    fn walk(n: &LayoutNode, focused: FocusId) -> Option<Option<(ScrollId, f64)>> {
+    // Whether `focused` is in `n`'s subtree; what it found goes to `out`,
+    // inner containers before outer ones.
+    fn walk(n: &LayoutNode, focused: FocusId, out: &mut Vec<(ScrollId, f64)>) -> bool {
         if n.focus == Some(focused) {
-            return Some(held(n));
+            out.extend(held_scroll(n).and_then(vertical));
+            return true;
         }
-        let inner = n.children.iter().find_map(|c| walk(c, focused))?;
-        Some(inner.or_else(|| vertical(n)))
+        if n.children.iter().any(|c| walk(c, focused, out)) {
+            out.extend(vertical(n));
+            return true;
+        }
+        false
     }
-    walk(tree, focused).flatten()
+    let mut out = Vec::new();
+    walk(tree, focused, &mut out);
+    out
 }
 
 /// Find the node carrying focus `id`, if present.

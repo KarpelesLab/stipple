@@ -2680,8 +2680,9 @@ impl<S: 'static> Pane<S> {
     /// How many lines a page is in the focused element ([`KeyInput::PageDown`],
     /// [`KeyInput::PageUp`]):
     /// as many as it shows of its text, its height less the inset above its
-    /// text (taken again below) over a line's height, at least one; a
-    /// single-line field shows one. An element with no caret of Stipple's
+    /// text (taken again below) over a line's height, at least one (a text
+    /// area shows its lines in a scroll container of its own: its height);
+    /// a single-line field shows one. An element with no caret of Stipple's
     /// (an editor of its own) is taken to show its height in lines of the
     /// theme's text.
     fn page_lines(&self, theme: &Theme, font: Option<&Font>) -> usize {
@@ -2691,8 +2692,14 @@ impl<S: 'static> Pane<S> {
         let caret = crate::core::focused_caret(tree, Some(id), font);
         let (line, shown) = match (caret, crate::core::entry_leaf(tree, id)) {
             (Some((caret, field, _)), Some(leaf)) => {
-                let inset = (leaf.text_rect().min_y() - field.min_y()).max(0.0);
-                (caret.height(), field.height() - 2.0 * inset)
+                let own = crate::core::find_focus(tree, id).and_then(crate::core::held_scroll);
+                match own {
+                    Some(lines) => (caret.height(), lines.bounds.height()),
+                    None => {
+                        let inset = (leaf.text_rect().min_y() - field.min_y()).max(0.0);
+                        (caret.height(), field.height() - 2.0 * inset)
+                    }
+                }
             }
             _ => match crate::core::find_focus(tree, id) {
                 Some(node) => (
@@ -2804,9 +2811,10 @@ impl<S: 'static> Pane<S> {
     /// [`ScrollPageDown`](KeyInput::ScrollPageDown) do (an Apple host's
     /// PageUp and PageDown), and in any other every page key, which there
     /// moves nothing else. What scrolls is the vertical scroll container the
-    /// element is or holds, else the innermost one around it
-    /// ([`page_scroll_target`](crate::core::page_scroll_target)), by its
-    /// height less a little ([`page`](crate::core::scroll_bar::page)).
+    /// element is or holds (a text area's lines, a list's rows), else, when
+    /// that can't move that way (or there is none), the innermost one around
+    /// it that can ([`page_scroll_targets`](crate::core::page_scroll_targets)),
+    /// by its height less a little ([`page`](crate::core::scroll_bar::page)).
     /// Returns whether it moved.
     fn page_scroll(
         &mut self,
@@ -2834,16 +2842,16 @@ impl<S: 'static> Pane<S> {
             KeyInput::PageDown | KeyInput::SelectPageDown if !edits => true,
             _ => return false,
         };
-        let Some((id, viewport)) = self
+        let targets = self
             .tree
             .as_ref()
-            .and_then(|t| crate::core::page_scroll_target(t, focused))
-        else {
-            return false;
-        };
-        let page = crate::core::scroll_bar::page(viewport);
-        let by = if forward { page } else { -page };
-        self.scroll_container_by(state, theme, font, id, by).0
+            .map(|t| crate::core::page_scroll_targets(t, focused))
+            .unwrap_or_default();
+        targets.into_iter().any(|(id, viewport)| {
+            let page = crate::core::scroll_bar::page(viewport);
+            let by = if forward { page } else { -page };
+            self.scroll_container_by(state, theme, font, id, by).0
+        })
     }
 
     /// A press (a click, a tap) came: the focus, wherever it is now, shows
@@ -3311,7 +3319,9 @@ impl<S: 'static> Pane<S> {
     /// Scroll the container under the last pointer position by a wheel's
     /// `dx` / `dy` logical pixels (positive = reveal content further right /
     /// down): a vertical wheel scrolls the innermost vertical container under
-    /// the pointer (or a sideways one, when there is none), a mostly
+    /// the pointer whose content doesn't fit it (else the innermost; see
+    /// [`scroll_targets_at`](crate::core::scroll_targets_at)), or a sideways
+    /// one when there is none, a mostly
     /// horizontal one (or a vertical one with Shift held) the innermost
     /// sideways container. Returns whether anything scrolled (the offset is
     /// re-clamped to the content during the next build).
@@ -3327,7 +3337,7 @@ impl<S: 'static> Pane<S> {
         let Some(targets) = self
             .tree
             .as_ref()
-            .map(|t| crate::core::scroll_targets_at(t, self.last_pointer))
+            .map(|t| crate::core::scroll_targets_at(t, self.last_pointer, &self.scroll_offsets))
         else {
             return false;
         };

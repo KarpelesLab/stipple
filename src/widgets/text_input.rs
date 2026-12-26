@@ -408,6 +408,18 @@ fn field_frame(theme: &Theme, leaf: Element) -> Element {
         .padding(Insets::symmetric(theme.spacing.md, theme.spacing.sm))
 }
 
+/// The frame around a text area's lines (their scroll container), which
+/// fill it.
+fn area_frame(theme: &Theme, lines: Element) -> Element {
+    Element::stack(Axis::Vertical, vec![lines])
+        .align(Align::Start, Align::Stretch)
+        .clip()
+        .fill(theme.palette.surface)
+        .radius(theme.radius)
+        .border(theme.palette.border, 1.0)
+        .padding(Insets::symmetric(theme.spacing.md, theme.spacing.sm))
+}
+
 /// Wire a click to place the caret (and a drag or shift-click to select) in
 /// the field `field` returns.
 fn field_pointer<S>(
@@ -543,16 +555,22 @@ pub(crate) fn line_key(input: &mut TextInput, k: &KeyInput) -> FieldKey {
 /// A multi-line text area editing `input`, the [`TextInput`] that `field`
 /// returns: the same editing as [`text_field`], but top-aligned so wrapped
 /// and `\n`-separated lines stack from the top. Enter inserts a new line, and
-/// Up/Down move between lines. Default size 280×120 logical px; override with
-/// `.width(..)`/`.height(..)`.
+/// Up/Down move between lines. Text longer than the area scrolls inside it:
+/// the wheel, a finger, its scroll bar and the page keys scroll it, and the
+/// caret is kept in view whenever it moves. Default size 280×120 logical
+/// px; override with `.width(..)`/`.height(..)`.
 pub fn text_area<S: 'static>(
     cx: &mut Cx<S>,
     input: &TextInput,
     field: impl Fn(&mut S) -> &mut TextInput + Copy + 'static,
 ) -> Element {
     let theme = *cx.theme();
-    let el = field_frame(&theme, field_leaf(&input.buffer, &theme))
-        .align(Align::Start, Align::Start)
+    // Its own scroll container, inside the frame's padding: the text scrolls
+    // under the frame, which stays.
+    let lines = Element::stack(Axis::Vertical, vec![field_leaf(&input.buffer, &theme)])
+        .scrollable(cx.register_scroll())
+        .min_height(0.0);
+    let el = area_frame(&theme, lines)
         .default_width(280.0)
         .height(120.0)
         .native_text_frame(&theme)
@@ -1188,6 +1206,174 @@ mod tests {
             app.render_once();
             assert_eq!(offset(&app), 0.0);
         });
+    }
+
+    /// The focused text area's own lines: their scroll container's offset
+    /// and height.
+    fn own_lines<S: 'static>(app: &App<S>) -> (f64, f64) {
+        let pane = &app.panes[0];
+        let tree = pane.tree.as_ref().expect("built");
+        let lines = crate::core::find_focus(tree, pane.focused.expect("focused"))
+            .and_then(crate::core::held_scroll)
+            .expect("a text area scrolls its lines");
+        let id = lines.scroll.expect("a scroll container");
+        let offset = pane.scroll_offsets.get(&id).copied().unwrap_or(0.0);
+        (offset, lines.bounds.height())
+    }
+
+    /// The offset of the first scroll container in the window's tree: a
+    /// form around the text area.
+    fn form_offset<S: 'static>(app: &App<S>) -> f64 {
+        fn first(n: &LayoutNode) -> Option<crate::core::ScrollId> {
+            n.scroll.or_else(|| n.children.iter().find_map(first))
+        }
+        let pane = &app.panes[0];
+        let id = pane.tree.as_ref().and_then(first).expect("a form");
+        pane.scroll_offsets.get(&id).copied().unwrap_or(0.0)
+    }
+
+    /// 60 lines of three characters ("l07"), so line k starts at 4k.
+    fn sixty_lines() -> String {
+        let text: Vec<String> = (0..60).map(|i| format!("l{i:02}")).collect();
+        text.join("\n")
+    }
+
+    /// On an Apple host PageDown and PageUp in a text area of 60 lines
+    /// scroll its own lines a page (their height less a little) and leave
+    /// the caret, which no build then brings back into view; typing does.
+    /// Elsewhere they move the caret a page, and its line scrolls into
+    /// view inside the area.
+    #[test]
+    fn page_keys_scroll_a_text_areas_own_lines() {
+        use crate::platform::{KeyCode, Modifiers};
+        let none = Modifiers::NONE;
+        crate::platform::with_apple_keys(true, || {
+            let mut app = keys_app();
+            app.render_once();
+            app.focus_next();
+            app.focus_next();
+            app.state_mut().area.set_text(sixty_lines());
+            app.render_once();
+            assert!(own_lines(&app).0 > 0.0, "the caret, at the end, in view");
+            app.press_key_code(KeyCode::ArrowUp, Modifiers::META);
+            app.render_once();
+            let (top, viewport) = own_lines(&app);
+            assert_eq!(top, 0.0);
+            let page = crate::core::scroll_bar::page(viewport);
+            assert!(app.press_key_code(KeyCode::PageDown, none));
+            app.render_once();
+            assert_eq!(own_lines(&app).0, page);
+            assert!(app.press_key_code(KeyCode::PageDown, none));
+            app.render_once();
+            assert_eq!(own_lines(&app).0, 2.0 * page);
+            assert_eq!(app.state().area.buffer().caret(), 0, "the caret stays");
+            assert!(app.press_key_code(KeyCode::PageUp, none));
+            app.render_once();
+            assert_eq!(own_lines(&app).0, page, "a build doesn't bring it back");
+            app.type_text("x");
+            app.render_once();
+            assert_eq!(own_lines(&app).0, 0.0, "typing does");
+            // A page: as many lines as the area's lines show.
+            let line = viewport / app.panes[0].page_lines(&app.theme, None) as f64;
+            assert!(line > 5.0 && line < 40.0, "{line}");
+        });
+        crate::platform::with_apple_keys(false, || {
+            let mut app = keys_app();
+            app.render_once();
+            app.focus_next();
+            app.focus_next();
+            app.state_mut().area.set_text(sixty_lines());
+            app.render_once();
+            app.press_key_code(KeyCode::Home, Modifiers::CTRL);
+            app.render_once();
+            assert_eq!(own_lines(&app).0, 0.0);
+            let lines = app.panes[0].page_lines(&app.theme, None);
+            assert!(app.press_key_code(KeyCode::PageDown, none));
+            assert_eq!(app.state().area.buffer().caret(), 4 * lines);
+            app.render_once();
+            assert!(own_lines(&app).0 > 0.0, "the caret's line scrolled in");
+            let pane = &app.panes[0];
+            let tree = pane.tree.as_ref().unwrap();
+            let (caret, _, _) = crate::core::focused_caret(tree, pane.focused, None).unwrap();
+            let shown = crate::core::find_focus(tree, pane.focused.unwrap())
+                .and_then(crate::core::held_scroll)
+                .unwrap()
+                .bounds;
+            assert!(
+                caret.min_y() >= shown.min_y() - 0.5 && caret.max_y() <= shown.max_y() + 0.5,
+                "{caret:?} in {shown:?}"
+            );
+        });
+    }
+
+    /// A text area of 60 lines in a 200 px form above 600 px of more, on an
+    /// Apple host: PageDown scrolls the area's own lines page after page,
+    /// the form staying, and once they are at their end, the form (a page
+    /// of its 200 px less a little: 180). The wheel over the area scrolls
+    /// its lines; over a short one, whose lines fit, the form.
+    #[test]
+    fn a_text_areas_lines_scroll_before_the_form_around_it() {
+        use crate::platform::{KeyCode, Modifiers};
+        let none = Modifiers::NONE;
+        let app = || {
+            App::new(Keys::default(), |s: &Keys, cx: &mut Cx<Keys>| {
+                crate::widgets::scroll(cx).height(200.0).children(vec![
+                    text_area(cx, &s.area, |s| &mut s.area),
+                    crate::widgets::spacer().height(600.0),
+                ])
+            })
+            .no_font()
+            .logical_size(Size::new(300.0, 200.0))
+        };
+        crate::platform::with_apple_keys(true, || {
+            let mut app = app();
+            app.render_once();
+            assert!(app.focus_next());
+            app.state_mut().area.set_text(sixty_lines());
+            app.render_once();
+            app.press_key_code(KeyCode::ArrowUp, Modifiers::META);
+            app.render_once();
+            assert_eq!((own_lines(&app).0, form_offset(&app)), (0.0, 0.0));
+            let mut last = 0.0;
+            for _ in 0..40 {
+                assert!(app.press_key_code(KeyCode::PageDown, none));
+                app.render_once();
+                let own = own_lines(&app).0;
+                if own == last {
+                    break;
+                }
+                assert_eq!(form_offset(&app), 0.0, "the area's lines first");
+                last = own;
+            }
+            assert!(last > 0.0);
+            assert_eq!(form_offset(&app), 180.0, "then the form");
+            assert_eq!(app.state().area.buffer().caret(), 0);
+        });
+        // The wheel.
+        let mut app = app();
+        app.render_once();
+        assert!(app.focus_next());
+        app.state_mut().area.set_text(sixty_lines());
+        app.press_key(KeyInput::DocumentStart);
+        app.render_once();
+        let at = {
+            let pane = &app.panes[0];
+            let tree = pane.tree.as_ref().unwrap();
+            crate::core::find_focus(tree, pane.focused.unwrap())
+                .unwrap()
+                .bounds
+                .center()
+        };
+        app.hover_at(at);
+        assert!(app.scroll_by(30.0));
+        assert_eq!((own_lines(&app).0, form_offset(&app)), (30.0, 0.0));
+        app.state_mut().area.set_text("ab");
+        app.render_once();
+        app.render_once();
+        assert_eq!(own_lines(&app).0, 0.0, "short: nothing to scroll");
+        app.hover_at(at);
+        assert!(app.scroll_by(30.0));
+        assert_eq!(form_offset(&app), 30.0, "the form scrolls under it");
     }
 
     /// Option+Up and Option+Down on an Apple host, in a text area of three
