@@ -64,7 +64,7 @@ impl Keys {
         // itself, at the level Shift and the locks pick.
         let sym = keymap.and_then(|m| m.sym(key + 8, mods));
         let ks = sym.and_then(keysym_value);
-        let unshifted = keymap
+        let logical_ks = keymap
             .and_then(|m| m.logical_sym(key + 8, mods))
             .and_then(keysym_value);
         let state = if pressed {
@@ -78,7 +78,7 @@ impl Keys {
             Some(m) if !m.evdev_keycodes => PhysicalKey::UNIDENTIFIED,
             _ => PhysicalKey::from_evdev(key),
         };
-        let logical = match unshifted {
+        let logical = match logical_ks {
             Some(ks) => keysym_logical(ks),
             // No keymap: the layout-independent table's idea of the key.
             None => match no_keymap_event(key, true, mods) {
@@ -116,7 +116,7 @@ impl Keys {
                 _ => None,
             };
             raw.text = ks.map_or_else(|| no_keymap.clone(), keysym_text);
-            raw.text_ignoring_modifiers = unshifted.map_or(no_keymap, keysym_text);
+            raw.text_ignoring_modifiers = logical_ks.map_or(no_keymap, keysym_text);
         }
         let (used, flow) = crate::platform::key::deliver_raw(raw, &mut *handler);
         if used || flow == ControlFlow::Exit {
