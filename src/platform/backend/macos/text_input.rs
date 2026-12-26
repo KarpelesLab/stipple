@@ -36,7 +36,7 @@ const NOT_FOUND: u64 = i64::MAX as u64;
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
     fn objc_getProtocol(name: *const i8) -> *mut c_void;
-    fn class_addProtocol(cls: Class, protocol: *mut c_void) -> bool;
+    fn class_addProtocol(cls: Class, protocol: *mut c_void) -> i8;
 }
 
 /// The number of UTF-16 code units in `s`, as AppKit counts.

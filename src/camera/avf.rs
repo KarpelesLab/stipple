@@ -274,8 +274,8 @@ unsafe extern "C" {
     fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
     fn objc_registerClassPair(cls: Id);
     fn objc_getProtocol(name: *const c_char) -> *mut c_void;
-    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
-    fn class_addProtocol(cls: Id, protocol: *mut c_void) -> bool;
+    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
+    fn class_addProtocol(cls: Id, protocol: *mut c_void) -> i8;
     fn class_createInstance(cls: Id, extra: usize) -> Id;
     fn object_getIndexedIvars(obj: Id) -> *mut c_void;
 }

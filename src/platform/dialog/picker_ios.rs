@@ -44,8 +44,8 @@ unsafe extern "C" {
     fn objc_registerClassPair(cls: Id);
     fn objc_getClass(name: *const i8) -> Id;
     fn objc_getProtocol(name: *const i8) -> *mut c_void;
-    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const i8) -> bool;
-    fn class_addProtocol(cls: Id, protocol: *mut c_void) -> bool;
+    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const i8) -> i8;
+    fn class_addProtocol(cls: Id, protocol: *mut c_void) -> i8;
     fn object_getClassName(obj: Id) -> *const i8;
 }
 

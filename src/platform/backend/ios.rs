@@ -115,8 +115,8 @@ unsafe extern "C" {
     fn objc_msgSend();
     fn objc_allocateClassPair(superclass: Class, name: *const i8, extra: usize) -> Class;
     fn objc_registerClassPair(cls: Class);
-    fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const i8) -> bool;
-    fn class_addProtocol(cls: Class, protocol: *mut c_void) -> bool;
+    fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const i8) -> i8;
+    fn class_addProtocol(cls: Class, protocol: *mut c_void) -> i8;
     fn objc_getProtocol(name: *const i8) -> *mut c_void;
     fn objc_msgSendSuper();
 }

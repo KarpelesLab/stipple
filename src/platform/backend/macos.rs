@@ -109,7 +109,7 @@ unsafe extern "C" {
     fn objc_msgSend();
     fn objc_allocateClassPair(superclass: Class, name: *const i8, extra: usize) -> Class;
     fn objc_registerClassPair(cls: Class);
-    fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const i8) -> bool;
+    fn class_addMethod(cls: Class, name: Sel, imp: *const c_void, types: *const i8) -> i8;
 }
 
 #[link(name = "AppKit", kind = "framework")]

@@ -42,7 +42,7 @@ unsafe extern "C" {
     fn objc_allocateClassPair(superclass: Id, name: *const i8, extra: usize) -> Id;
     fn objc_registerClassPair(cls: Id);
     fn objc_getClass(name: *const i8) -> Id;
-    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const i8) -> bool;
+    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const i8) -> i8;
 }
 
 /// `NSRange`.

@@ -47,8 +47,7 @@ use crate::platform::{Autofill, ImeState, InputHints};
 
 #[link(name = "objc", kind = "dylib")]
 unsafe extern "C" {
-    fn class_addIvar(cls: Class, name: *const i8, size: usize, align: u8, types: *const i8)
-    -> bool;
+    fn class_addIvar(cls: Class, name: *const i8, size: usize, align: u8, types: *const i8) -> i8;
     fn class_getInstanceVariable(cls: Class, name: *const i8) -> *mut c_void;
     fn ivar_getOffset(ivar: *mut c_void) -> isize;
 }

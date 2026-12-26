@@ -26,7 +26,7 @@ use std::time::Duration;
 unsafe extern "C" {
     fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
     fn objc_registerClassPair(cls: Id);
-    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> bool;
+    fn class_addMethod(cls: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
