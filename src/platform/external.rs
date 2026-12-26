@@ -718,26 +718,29 @@ impl ExternalImage {
         }
     }
 
-    /// The YUV color space of an [`Nv12`](ExternalFormat::Nv12) image (what
-    /// its producer said: BT.601 or BT.709, full or limited range); full
-    /// range BT.601 if not given. The other formats ignore it.
+    /// The YUV color space of an [`Nv12`](ExternalFormat::Nv12) or
+    /// [`P010`](ExternalFormat::P010) image (what its producer said: BT.601,
+    /// BT.709 or BT.2020, full or limited range); full range BT.601 if not
+    /// given. The other formats ignore it.
     pub fn color_space(mut self, color: YuvColorSpace) -> Self {
         self.color.space = color;
         self
     }
 
-    /// How an [`Nv12`](ExternalFormat::Nv12) image's R′G′B′ encode light
-    /// (what its producer said; SDR if not given): a PQ or HLG one is tone
-    /// mapped to the SDR range as it's drawn, as a
-    /// [`YuvImage`](YuvImage::transfer) is. The other formats ignore it.
+    /// How an [`Nv12`](ExternalFormat::Nv12) or
+    /// [`P010`](ExternalFormat::P010) image's R′G′B′ encode light (what its
+    /// producer said; SDR if not given): a PQ or HLG one is tone mapped to
+    /// the SDR range as it's drawn, as a [`YuvImage`](YuvImage::transfer)
+    /// is. The other formats ignore it.
     pub fn transfer(mut self, transfer: YuvTransfer) -> Self {
         self.color.transfer = transfer;
         self
     }
 
-    /// The primaries an [`Nv12`](ExternalFormat::Nv12) image's R′G′B′ are
-    /// relative to (BT.709's if not given): BT.2020's are mapped to BT.709's
-    /// as it's drawn. The other formats ignore it.
+    /// The primaries an [`Nv12`](ExternalFormat::Nv12) or
+    /// [`P010`](ExternalFormat::P010) image's R′G′B′ are relative to
+    /// (BT.709's if not given): BT.2020's are mapped to BT.709's as it's
+    /// drawn. The other formats ignore it.
     pub fn primaries(mut self, primaries: YuvPrimaries) -> Self {
         self.color.primaries = primaries;
         self
@@ -876,15 +879,19 @@ impl ExternalImage {
     /// without a crop. Half a pixel inside the crop's edges, as any
     /// region's; where an edge is inside the buffer, a YUV buffer's a pixel
     /// in, so that the chroma it reads (one sample a 2×2 block, between its
-    /// samples) is the crop's too: NV12's planes are sampled at one point
-    /// by the shaders (the chroma sited between its luma pixels), and an
+    /// samples) is the crop's too: NV12's and P010's planes are sampled at
+    /// one point by the shaders (the chroma sited between its luma pixels),
+    /// and an
     /// Android buffer's [`Yuv420`](ExternalFormat::Yuv420) is converted by
     /// the driver (GLES's external texture, Vulkan's sampler YCbCr
     /// conversion at its suggested siting), which may site it with the even
     /// pixels instead: half a pixel more on the right and bottom.
     pub(crate) fn crop_clamp(&self) -> Option<[f32; 4]> {
         let crop = self.crop?;
-        let yuv = matches!(self.format, ExternalFormat::Nv12 | ExternalFormat::Yuv420);
+        let yuv = matches!(
+            self.format,
+            ExternalFormat::Nv12 | ExternalFormat::P010 | ExternalFormat::Yuv420
+        );
         let cosited = self.format == ExternalFormat::Yuv420;
         let axis = |lo: u32, len: u32, n: u32| {
             let hi = lo + len;
