@@ -10,6 +10,7 @@
 //!
 //! ```sh
 //! cargo run --example videostream --features video            # MPEG-2, silent PCM played
+//! cargo run --example videostream --features video -- --ts    # MPEG-TS segments
 //! cargo run --example videostream --features video -- --selftest
 //! ```
 //!
@@ -17,13 +18,19 @@
 //! which oxideav decodes in software everywhere) and the sound is PCM; in
 //! the browser (Media Source Extensions) they are the H.264 and AV1 clips
 //! and AAC sound, fed as the page asks, without a delay (no threads there).
+//! With `--ts` (natively) the renditions are MPEG-TS segments instead, as
+//! an HLS playlist without `EXT-X-MAP` has them (`TrackFeed::ts_segment`,
+//! no init segment): the same MPEG-2 clips with their AAC sound in them
+//! (heard with the `audio` feature).
 //!
 //! **Self-test** (`--selftest`): off screen and muted, the stream's first
 //! frame must show in the window (a picture: not black, several colors),
 //! then it plays across a discontinuity, switches to the small rendition
 //! (its frames 80×60), seeks to where nothing was fed (asked for, buffering,
 //! then on), and waits through a network stall (`Buffering`, then playing
-//! again). Prints `videostream: selftest ok (...)`.
+//! again). Natively the MPEG-TS stream then shows its first frame, plays
+//! across a discontinuity and switches to its small rendition. Prints
+//! `videostream: selftest ok (...)`.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,16 +69,44 @@ const RENDITIONS: [(&str, &[u8]); 2] = [
 #[cfg(target_arch = "wasm32")]
 const SOUND: &[u8] = include_bytes!("../../src/video/testdata/tones-aac-frag.mp4");
 
+/// The renditions as MPEG-TS segments (MPEG-2 with its AAC sound, cut by
+/// ffmpeg's HLS muxer), in [`RENDITIONS`]' order, starting at
+/// [`TS_STARTS`]. Natively only: the web's build has no `video` feature,
+/// which remuxes them.
+#[cfg(not(target_arch = "wasm32"))]
+const TS_RENDITIONS: [[&[u8]; 3]; 2] = [
+    [
+        include_bytes!("../../src/video/testdata/bars-mpeg2-0.ts"),
+        include_bytes!("../../src/video/testdata/bars-mpeg2-1.ts"),
+        include_bytes!("../../src/video/testdata/bars-mpeg2-2.ts"),
+    ],
+    [
+        include_bytes!("../../src/video/testdata/bars-mpeg2-small-0.ts"),
+        include_bytes!("../../src/video/testdata/bars-mpeg2-small-1.ts"),
+        include_bytes!("../../src/video/testdata/bars-mpeg2-small-2.ts"),
+    ],
+];
+#[cfg(target_arch = "wasm32")]
+const TS_RENDITIONS: [[&[u8]; 3]; 0] = [];
+/// Where each MPEG-TS segment starts in the clip (the playlist's `EXTINF`
+/// durations before it).
+const TS_STARTS: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
 /// The clip's length, and how many times the stream plays it.
 const CLIP: Duration = Duration::from_secs(1);
 const REPEATS: u32 = 30;
 
-// ---- The "server": a fragmented MP4 cut as a CDN would serve it ----------
+// ---- The "server": a fragmented MP4 cut as a CDN would serve it, or
+// MPEG-TS segments --------------------------------------------------------
 
-/// A rendition: its init segment, and its media segments with where each
-/// starts in the clip (what a playlist says).
+/// A rendition: its init segment (none for MPEG-TS), and its media
+/// segments with where each starts in the clip (what a playlist says).
 struct Clip {
-    init: Vec<u8>,
+    init: Option<Vec<u8>>,
     segments: Vec<(Duration, Vec<u8>)>,
 }
 
@@ -147,7 +182,22 @@ fn cut(file: &[u8]) -> Clip {
         segments.push((at, file[tops[i].0..tops[mdat].1].to_vec()));
         i = mdat + 1;
     }
-    Clip { init, segments }
+    Clip {
+        init: Some(init),
+        segments,
+    }
+}
+
+/// A rendition's MPEG-TS segments, as they are.
+fn ts_clip(segments: &[&[u8]; 3]) -> Clip {
+    Clip {
+        init: None,
+        segments: TS_STARTS
+            .iter()
+            .zip(segments)
+            .map(|(at, s)| (*at, s.to_vec()))
+            .collect(),
+    }
 }
 
 /// The stream as the app fetches it: which rendition, and what was fed.
@@ -185,10 +235,11 @@ impl Fetcher {
         };
         let slot = usize::from(track == StreamTrack::Audio);
         let t = self.feed.track(track);
-        {
+        // (MPEG-TS segments have none: each says its own settings.)
+        if let Some(init) = &clip.init {
             let mut fed = self.fed_init.lock().unwrap();
             if fed[slot] != Some(which) {
-                if let Err(e) = t.init(clip.init.clone()) {
+                if let Err(e) = t.init(init.clone()) {
                     eprintln!("videostream: the {track:?} init segment: {e}");
                     return;
                 }
@@ -204,7 +255,11 @@ impl Fetcher {
             .unwrap_or(0);
         let (at, bytes) = &clip.segments[i];
         t.discontinuity(u64::from(pass));
-        if let Err(e) = t.segment(base + *at, bytes.clone()) {
+        let fed = match clip.init {
+            Some(_) => t.segment(base + *at, bytes.clone()),
+            None => t.ts_segment(base + *at, bytes.clone()),
+        };
+        if let Err(e) = fed {
             eprintln!("videostream: a {track:?} segment: {e}");
         }
         if let Some(redraw) = &*self.redraw.lock().unwrap() {
@@ -223,15 +278,25 @@ struct Stream {
     stalled: Arc<AtomicBool>,
 }
 
-fn open(options: VideoOptions, ahead: Duration) -> Result<Stream, String> {
+/// Open the stream: of fragmented MP4 (the sound a rendition of its own),
+/// or of MPEG-TS segments (`ts`: the sound in them).
+fn open(options: VideoOptions, ahead: Duration, ts: bool) -> Result<Stream, String> {
+    if ts && TS_RENDITIONS.is_empty() {
+        return Err("this example plays MPEG-TS segments natively only".into());
+    }
     let stream = StreamOptions::new()
         .duration(CLIP * REPEATS)
-        .separate_audio(true)
+        .separate_audio(!ts)
         .ahead(ahead);
     let (video, feed) = Video::open_stream(stream, options).map_err(|e| e.to_string())?;
+    let renditions = if ts {
+        TS_RENDITIONS.iter().map(ts_clip).collect()
+    } else {
+        RENDITIONS.iter().map(|(_, c)| cut(c)).collect()
+    };
     let fetcher = Arc::new(Fetcher {
         feed: feed.clone(),
-        renditions: RENDITIONS.iter().map(|(_, c)| cut(c)).collect(),
+        renditions,
         sound: cut(SOUND),
         quality: Arc::new(AtomicUsize::new(0)),
         fed_init: Mutex::new([None, None]),
@@ -255,7 +320,9 @@ fn open(options: VideoOptions, ahead: Duration) -> Result<Stream, String> {
         });
         // The start is the app's to fetch; then the video asks.
         let _ = tx.send((StreamTrack::Video, Duration::ZERO));
-        let _ = tx.send((StreamTrack::Audio, Duration::ZERO));
+        if !ts {
+            let _ = tx.send((StreamTrack::Audio, Duration::ZERO));
+        }
         feed.on_need(move |track, from| {
             let _ = tx.send((track, from));
         });
@@ -264,7 +331,9 @@ fn open(options: VideoOptions, ahead: Duration) -> Result<Stream, String> {
     {
         // No threads in the page: fed as it's asked.
         fetcher.fetch(StreamTrack::Video, Duration::ZERO);
-        fetcher.fetch(StreamTrack::Audio, Duration::ZERO);
+        if !ts {
+            fetcher.fetch(StreamTrack::Audio, Duration::ZERO);
+        }
         let f = fetcher.clone();
         feed.on_need(move |track, from| f.fetch(track, from));
     }
@@ -378,8 +447,8 @@ fn view(state: &State, cx: &mut Cx<State>) -> Element {
     .grow(1.0)
 }
 
-fn app(options: VideoOptions) -> App<State> {
-    let (stream, error) = match open(options, Duration::from_secs(10)) {
+fn app(options: VideoOptions, ts: bool) -> App<State> {
+    let (stream, error) = match open(options, Duration::from_secs(10), ts) {
         Ok(s) => (Some(Arc::new(s)), None),
         Err(e) => (None, Some(e)),
     };
@@ -421,7 +490,7 @@ pub fn main() {
     let options = VideoOptions::new()
         .autoplay(true)
         .muted(cfg!(target_arch = "wasm32"));
-    app(options).run();
+    app(options, args.iter().any(|a| a == "--ts")).run();
 }
 
 // ---- Self-test ----------------------------------------------------------------
@@ -429,10 +498,21 @@ pub fn main() {
 /// What the self-test goes through: see the top of the file.
 fn selftest() -> Result<String, String> {
     stipple::anim::set_reduced_motion(Some(true));
+    let fragmented = selftest_fragmented()?;
+    if TS_RENDITIONS.is_empty() {
+        return Ok(fragmented);
+    }
+    let ts = selftest_ts()?;
+    Ok(format!("{fragmented}; {ts}"))
+}
+
+/// The stream of fragmented MP4: all of the self-test but MPEG-TS.
+fn selftest_fragmented() -> Result<String, String> {
     // 2 s ahead: a stall shows soon.
     let stream = Arc::new(open(
         VideoOptions::new().muted(true),
         Duration::from_secs(2),
+        false,
     )?);
     let video = stream.video.clone();
     let mut app = App::new(
@@ -509,6 +589,57 @@ fn selftest() -> Result<String, String> {
         video.decoder(),
         first.width,
         first.height
+    ))
+}
+
+/// The stream of MPEG-TS segments: its first frame, a discontinuity
+/// played across, the small rendition from the next segment fetched.
+fn selftest_ts() -> Result<String, String> {
+    let stream = Arc::new(open(
+        VideoOptions::new().muted(true),
+        Duration::from_secs(2),
+        true,
+    )?);
+    let video = stream.video.clone();
+    let mut app = App::new(
+        State {
+            stream: Some(stream.clone()),
+            error: None,
+            position: Duration::ZERO,
+        },
+        view,
+    )
+    .logical_size(Size::new(620.0, 460.0));
+    let failed = || match video.status() {
+        VideoStatus::Failed(e) => Err(format!("the MPEG-TS stream failed: {e}")),
+        _ => Ok(()),
+    };
+    wait("the MPEG-TS stream's first frame", || {
+        failed()?;
+        Ok(video.frame().is_some())
+    })?;
+    check_picture(&app.render_once()).map_err(|e| format!("MPEG-TS's first frame: {e}"))?;
+    video.play();
+    wait("1.5 s of MPEG-TS played", || {
+        failed()?;
+        Ok(video.position() >= Duration::from_millis(1500))
+    })?;
+    stream.fetcher.quality.store(1, Ordering::Relaxed);
+    wait("the small MPEG-TS rendition's frames", || {
+        failed()?;
+        Ok(video
+            .frame()
+            .is_some_and(|f| f.image.size() == PhysicalSize::new(80, 60)))
+    })?;
+    check_picture(&app.render_once()).map_err(|e| format!("MPEG-TS's small rendition: {e}"))?;
+    let sound = match video.sound() {
+        VideoSound::Plays { codec } => format!("{codec} sound, muted"),
+        VideoSound::Silent { reason } => format!("silent: {reason}"),
+        _ => "no sound".to_owned(),
+    };
+    Ok(format!(
+        "MPEG-TS: {} decodes it, then 80×60, {sound}",
+        video.decoder()
     ))
 }
 
