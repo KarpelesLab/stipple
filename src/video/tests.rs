@@ -695,6 +695,7 @@ fn clips_made_by_ffmpeg_decode() {
                 (num(2) as u32, num(3) as u32),
                 num(4) as usize,
                 num(5),
+                f.get(6).and_then(|v| v.parse().ok()),
             ),
             "audio" | "music" if !cfg!(feature = "audio") => {
                 Ok("skipped: the `audio` feature decodes AAC".into())
@@ -730,12 +731,16 @@ fn clips_made_by_ffmpeg_decode() {
 }
 
 /// A clip's picture in software: `frames` frames of `size`, `fps` apart,
-/// the first and the middle one as ffmpeg decodes them.
+/// the first and the middle one as ffmpeg decodes them. `span` is how far
+/// the last frame's time is from the first's in the file (ffprobe's), where
+/// the manifest gives it: an encoder may make one frame longer than the
+/// others (SVT-AV1's first, in fragmented MP4).
 fn clip_video(
     path: &std::path::Path,
     size: (u32, u32),
     frames: usize,
     fps: f64,
+    span: Option<f64>,
 ) -> Result<String, String> {
     let mut s = Stream::open(Source::File(path.into()), false).map_err(|e| e.to_string())?;
     if s.decoder_name() != "software" {
@@ -763,8 +768,8 @@ fn clip_video(
     if !times.windows(2).all(|w| w[0] < w[1]) {
         return Err(format!("times out of order: {times:?}"));
     }
+    let want_span = span.unwrap_or((frames - 1) as f64 / fps);
     let span = (times[frames - 1] - times[0]).as_secs_f64();
-    let want_span = (frames - 1) as f64 / fps;
     if (span - want_span).abs() > 0.5 / fps {
         return Err(format!("the frames span {span:.3} s, not {want_span:.3} s"));
     }

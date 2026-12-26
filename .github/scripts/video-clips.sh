@@ -4,8 +4,11 @@
 # manifest the ignored test `video::tests::clips_made_by_ffmpeg_decode`
 # reads (STIPPLE_VIDEO_CLIPS=DIR):
 #
-#   video FILE WIDTH HEIGHT FRAMES FPS   every frame decoded in software, its
-#                                        size and time; frames 0 and FRAMES/2
+#   video FILE WIDTH HEIGHT FRAMES FPS SPAN
+#                                        every frame decoded in software, its
+#                                        size and time (the last SPAN seconds
+#                                        after the first, as ffprobe reads the
+#                                        file's times); frames 0 and FRAMES/2
 #                                        against ffmpeg's (FILE.ref0.rgb,
 #                                        FILE.refmid.rgb: rgb24)
 #   audio FILE RATE CHANNELS SECONDS TOL its audio track as a video plays it
@@ -35,8 +38,12 @@ frag=(-movflags +frag_keyframe+empty_moov+default_base_moof)
 
 # FILE W H FRAMES FPS: the manifest line and ffmpeg's frames 0 and FRAMES/2.
 video() {
-  local f=$1 w=$2 h=$3 n=$4 fps=$5
-  echo "video $f $w $h $n $fps" >> clips.txt
+  local f=$1 w=$2 h=$3 n=$4 fps=$5 span
+  # The frames' own times, not N/FPS: an encoder may make one frame longer
+  # (SVT-AV1's first lasts 840 of 15360ths in fragmented MP4, not 512).
+  span=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$f" |
+    grep -v N/A | sort -g | awk 'NR == 1 { a = $1 } { b = $1 } END { if (NR) printf "%.4f", b - a }')
+  echo "video $f $w $h $n $fps $span" >> clips.txt
   local conv="scale=in_color_matrix=bt709:in_range=tv,format=rgb24"
   ff -i "$f" -vf "select=eq(n\,0),$conv" -frames:v 1 -f rawvideo "$f.ref0.rgb"
   ff -i "$f" -vf "select=eq(n\,$((n / 2))),$conv" -frames:v 1 -f rawvideo "$f.refmid.rgb"
