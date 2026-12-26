@@ -1,8 +1,11 @@
 //! Decoded 4:2:0 pictures in memory (a software decoder's planes, a
-//! platform decoder's NV12 read back or locked) as images: YUV pictures
-//! ([`YuvImage`]) the renderers convert as they draw them, the GPU ones in
-//! their shaders, the software one once per frame; with the stream's
-//! transfer and primaries, an HDR one tone mapped as it's drawn.
+//! platform decoder's NV12 read back or locked, its planar output) as
+//! images: YUV pictures ([`YuvImage`]) the renderers convert as they draw
+//! them, the GPU ones in their shaders, the software one once per frame;
+//! with the stream's transfer and primaries, an HDR one tone mapped as it's
+//! drawn. A picture lent by a decoder is copied once, into planes of its
+//! own: I420 where its chroma planes are planar, NV12 where they're
+//! interleaved.
 
 use crate::geometry::PhysicalSize;
 use crate::platform::external::YuvColor;
@@ -164,10 +167,7 @@ pub(super) fn from_planes(
 /// A `size` NV12 picture (its luma rows `ys` bytes apart in `y`, its
 /// interleaved chroma rows `uvs` apart in `uv`: a buffer lent until this
 /// returns) as an image of its planes, copied with their rows packed.
-#[cfg_attr(
-    not(any(target_os = "windows", target_os = "android", test)),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(super) fn image(
     size: PhysicalSize,
     (y, ys): (&[u8], usize),
@@ -206,6 +206,81 @@ pub(super) struct Chroma<'a> {
     pub(super) pixel_stride: usize,
 }
 
+/// A `size` 4:2:0 picture lent by a decoder (its luma rows `ys` bytes
+/// apart in `y`, its chroma planes `u` and `v`) as an image of its planes,
+/// copied once with their rows packed: I420 where each chroma plane's
+/// samples are side by side (a decoder's planar output, the emulator's
+/// buffers), NV12 where they're interleaved (Cb, Cr pairs copied row by
+/// row; NV21's, or any other spacing, gathered into such pairs). `None` if
+/// a plane is shorter than its strides say.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) fn from_420(
+    size: PhysicalSize,
+    (y, ys): (&[u8], usize),
+    u: Chroma<'_>,
+    v: Chroma<'_>,
+    color: impl Into<YuvColor>,
+) -> Option<Arc<ExternalImage>> {
+    let (w, h) = (size.width as usize, size.height as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let luma = packed(y, ys, w, h)?;
+    if u.pixel_stride == 1 && v.pixel_stride == 1 {
+        let (cb, cr) = (
+            packed(u.data, u.row_stride, cw, ch)?,
+            packed(v.data, v.row_stride, cw, ch)?,
+        );
+        let planes = vec![(luma, w), (cb, cw), (cr, cw)];
+        return from_planes(YuvFormat::I420, size, planes, color);
+    }
+    // Cb, Cr pairs (Cr a byte after Cb): each row's pairs as they are, the
+    // last Cr (past the end of the Cb plane's bytes) from its own.
+    let pairs = u.pixel_stride == 2
+        && v.pixel_stride == 2
+        && u.row_stride == v.row_stride
+        && std::ptr::eq(v.data.as_ptr(), u.data.as_ptr().wrapping_add(1));
+    let uv = match pairs.then(|| semi_planar(u, v, cw, ch)).flatten() {
+        Some(uv) => uv,
+        None => interleave(u, v, w, h)?,
+    };
+    from_planes(YuvFormat::Nv12, size, vec![(luma, w), (uv, cw * 2)], color)
+}
+
+/// The `w`×`h` bytes of a plane whose rows are `stride` apart in `data`
+/// (its last row may stop at its last byte), packed.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn packed(data: &[u8], stride: usize, w: usize, h: usize) -> Option<Vec<u8>> {
+    let need = (h - 1).checked_mul(stride)?.checked_add(w)?;
+    if stride < w || data.len() < need {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w * h);
+    for r in 0..h {
+        out.extend_from_slice(&data[r * stride..][..w]);
+    }
+    Some(out)
+}
+
+/// NV12's chroma plane (`cw` pairs a row, `ch` rows, packed) from the Cb
+/// plane `u` of interleaved pairs, whose Cr plane `v` starts a byte on.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn semi_planar(u: Chroma<'_>, v: Chroma<'_>, cw: usize, ch: usize) -> Option<Vec<u8>> {
+    let rs = u.row_stride;
+    // Its last pair's Cb: the rest are before it.
+    let last = (ch - 1).checked_mul(rs)?.checked_add(cw * 2 - 2)?;
+    if rs < cw * 2 || u.data.len() <= last || v.data.len() <= last {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cw * 2 * ch);
+    for r in 0..ch {
+        out.extend_from_slice(u.data.get(r * rs..r * rs + cw * 2 - 1)?);
+        out.push(*v.data.get(r * rs + (cw - 1) * 2)?);
+    }
+    Some(out)
+}
+
 /// The `u` and `v` planes of a `w`×`h` picture interleaved as NV12's
 /// chroma plane (`w` rounded up to even bytes a row); `None` if a plane is
 /// shorter than its strides say.
@@ -224,14 +299,21 @@ pub(super) fn interleave(u: Chroma<'_>, v: Chroma<'_>, w: usize, h: usize) -> Op
 }
 
 /// `COLOR_FormatYUV420Planar`, `...SemiPlanar` (the others are taken as
-/// semi-planar: flexible YUV in a buffer is NV12 on every decoder seen).
+/// semi-planar unless the output format's `image-data` says otherwise:
+/// flexible YUV in a buffer is NV12 on every decoder seen).
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(super) const COLOR_FORMAT_PLANAR: i32 = 19;
 
-/// NV12 planes: the luma and its stride, the chroma (borrowed, or gathered
-/// from planar) and its.
+/// Where one plane's samples are in a decoder's buffer: its first sample
+/// (bytes from the picture's start), the bytes between its rows and
+/// between its samples.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub(super) type Nv12Planes<'a> = (&'a [u8], usize, std::borrow::Cow<'a, [u8]>, usize);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PlaneInfo {
+    pub(super) offset: usize,
+    pub(super) row_stride: usize,
+    pub(super) pixel_stride: usize,
+}
 
 /// Where a decoder's own buffer puts a picture (`MediaCodec`'s `ByteBuffer`
 /// mode).
@@ -245,6 +327,9 @@ pub(super) struct Layout {
     pub(super) top: usize,
     pub(super) width: usize,
     pub(super) height: usize,
+    /// The Y, Cb and Cr planes as the output format's `image-data` lays
+    /// them out, where it does (else as the keys above say).
+    pub(super) image: Option<[PlaneInfo; 3]>,
 }
 
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
@@ -259,11 +344,13 @@ impl Layout {
             top: 0,
             width: w,
             height: h,
+            image: None,
         }
     }
 
-    /// The decoder's output format's: `get` reads its integer keys.
-    pub(super) fn read(&mut self, get: impl Fn(&CStr) -> Option<i32>) {
+    /// The decoder's output format's: `get` reads its integer keys,
+    /// `image_data` is its `image-data` buffer (empty if it has none).
+    pub(super) fn read(&mut self, get: impl Fn(&CStr) -> Option<i32>, image_data: &[u8]) {
         let pos = |k: &CStr| get(k).filter(|&v| v >= 0).map(|v| v as usize);
         let (w, h) = (pos(c"width"), pos(c"height"));
         if let (Some(w), Some(h)) = (w, h) {
@@ -294,33 +381,115 @@ impl Layout {
             self.width = r - l + 1;
             self.height = b - t + 1;
         }
+        self.image = media_image(image_data);
     }
 
-    /// The visible picture in `data` (one output buffer) as NV12 planes:
-    /// the luma and its stride, the chroma and its.
-    pub(super) fn nv12<'a>(&self, data: &'a [u8]) -> Option<Nv12Planes<'a>> {
-        let (w, h) = (self.width & !1, self.height & !1);
-        let luma_len = self.stride * self.slice_height;
-        let y = data.get(self.top * self.stride + self.left..)?;
-        let chroma = data.get(luma_len..)?;
-        let (ct, cl) = (self.top / 2, self.left / 2);
+    /// Each plane's place in a buffer: as `image-data` says, else at the
+    /// stride and slice height, planar or Cb, Cr pairs.
+    pub(super) fn planes(&self) -> [PlaneInfo; 3] {
+        if let Some(planes) = self.image {
+            return planes;
+        }
+        let luma = self.stride * self.slice_height;
+        let y = PlaneInfo {
+            offset: 0,
+            row_stride: self.stride,
+            pixel_stride: 1,
+        };
         if self.planar {
             let cs = self.stride.div_ceil(2);
             let plane = cs * self.slice_height.div_ceil(2);
-            let u = chroma.get(ct * cs + cl..)?;
-            let v = chroma.get(plane + ct * cs + cl..)?;
-            let plane = |data| Chroma {
-                data,
+            let chroma = |offset| PlaneInfo {
+                offset,
                 row_stride: cs,
                 pixel_stride: 1,
             };
-            let uv = interleave(plane(u), plane(v), w, h)?;
-            Some((y, self.stride, uv.into(), w.div_ceil(2) * 2))
+            [y, chroma(luma), chroma(luma + plane)]
         } else {
-            let uv = chroma.get(ct * self.stride + cl * 2..)?;
-            Some((y, self.stride, uv.into(), self.stride))
+            let chroma = |offset| PlaneInfo {
+                offset,
+                row_stride: self.stride,
+                pixel_stride: 2,
+            };
+            [y, chroma(luma), chroma(luma + 1)]
         }
     }
+
+    /// The visible picture's size (even: whole chroma samples).
+    pub(super) fn size(&self) -> PhysicalSize {
+        PhysicalSize::new((self.width & !1) as u32, (self.height & !1) as u32)
+    }
+
+    /// The visible picture in `data` (one output buffer) as an image, its
+    /// planes copied once ([`from_420`]: I420 from planar output, NV12 from
+    /// semi-planar).
+    pub(super) fn picture(
+        &self,
+        data: &[u8],
+        color: impl Into<YuvColor>,
+    ) -> Option<Arc<ExternalImage>> {
+        let [y, u, v] = self.planes();
+        let (l, t) = (self.left, self.top);
+        let at = |p: PlaneInfo, x: usize, row: usize| {
+            let start = row
+                .checked_mul(p.row_stride)?
+                .checked_add(x.checked_mul(p.pixel_stride)?)?
+                .checked_add(p.offset)?;
+            data.get(start..)
+        };
+        let chroma = |p: PlaneInfo| {
+            Some(Chroma {
+                data: at(p, l / 2, t / 2)?,
+                row_stride: p.row_stride,
+                pixel_stride: p.pixel_stride,
+            })
+        };
+        from_420(
+            self.size(),
+            (at(y, l, t)?, y.row_stride),
+            chroma(u)?,
+            chroma(v)?,
+            color,
+        )
+    }
+}
+
+/// The Y, Cb and Cr planes a `MediaImage2` (or the older `MediaImage`,
+/// four bytes shorter: no allocated bit depth) describes: how a decoder
+/// lays out flexible YUV in its buffers, given as its output format's
+/// `image-data`. Only 8-bit YUV with its luma a byte a sample and its
+/// chroma at half its resolution both ways; `None` for anything else.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+fn media_image(b: &[u8]) -> Option<[PlaneInfo; 3]> {
+    // mType, mNumPlanes, mWidth, mHeight, mBitDepth (and
+    // mBitDepthAllocated), then four planes of mOffset, mColInc, mRowInc,
+    // mHorizSubsampling and mVertSubsampling: 32-bit words.
+    const V2: usize = 104;
+    const V1: usize = 100;
+    let word = |i: usize| {
+        b.get(i * 4..i * 4 + 4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+    };
+    let header = match b.len() {
+        V2.. => 6,
+        V1.. => 5,
+        _ => return None,
+    };
+    const YUV: u32 = 1;
+    if word(0)? != YUV || word(1)? != 3 || word(4)? != 8 || (header == 6 && word(5)? != 8) {
+        return None;
+    }
+    let plane = |i: usize, sub: u32| {
+        let at = header + i * 5;
+        let (offset, col, row) = (word(at)?, word(at + 1)? as i32, word(at + 2)? as i32);
+        (col > 0 && row > 0 && word(at + 3)? == sub && word(at + 4)? == sub).then_some(PlaneInfo {
+            offset: offset as usize,
+            row_stride: row as usize,
+            pixel_stride: col as usize,
+        })
+    };
+    let y = plane(0, 1).filter(|y| y.pixel_stride == 1)?;
+    Some([y, plane(1, 2)?, plane(2, 2)?])
 }
 
 #[cfg(test)]
@@ -559,7 +728,7 @@ mod tests {
             (c"crop-right", 159),
             (c"crop-bottom", 119),
         ];
-        l.read(|k| keys.iter().find(|(n, _)| *n == k).map(|(_, v)| *v));
+        l.read(|k| keys.iter().find(|(n, _)| *n == k).map(|(_, v)| *v), &[]);
         assert_eq!(
             l,
             Layout {
@@ -570,23 +739,194 @@ mod tests {
                 top: 0,
                 width: 160,
                 height: 120,
+                image: None,
             }
+        );
+        let plane = |offset, row_stride, pixel_stride| PlaneInfo {
+            offset,
+            row_stride,
+            pixel_stride,
+        };
+        // The Cb plane after the luma's 128 rows of 176, the Cr one after
+        // its 64 rows of 88.
+        assert_eq!(
+            l.planes(),
+            [
+                plane(0, 176, 1),
+                plane(176 * 128, 88, 1),
+                plane(176 * 128 + 88 * 64, 88, 1)
+            ]
+        );
+        l.planar = false;
+        assert_eq!(
+            l.planes()[1..],
+            [plane(176 * 128, 176, 2), plane(176 * 128 + 1, 176, 2)]
         );
     }
 
+    /// The planes of `image` (a YUV picture in memory), packed.
+    fn planes_of(image: &ExternalImage) -> (YuvFormat, Vec<Vec<u8>>) {
+        let yuv = image.yuv_image().expect("a YUV picture");
+        let read = yuv.read();
+        let planes = (0..yuv.format().planes())
+            .map(|i| read.packed8(i).into_owned())
+            .collect();
+        (yuv.format(), planes)
+    }
+
+    /// A planar buffer's picture is I420, each plane copied once from the
+    /// buffer (its crop's rows, packed); a semi-planar one's is NV12, its
+    /// pairs' rows copied as they are.
     #[test]
-    fn planar_and_semi_planar_buffers_give_nv12() {
-        // 4×2, stride 4: luma 0..8, then the chroma.
-        let mut semi = Layout::new(4, 2);
-        let data: Vec<u8> = (0..8).chain([10, 20, 11, 21]).collect();
-        let (y, ys, uv, uvs) = semi.nv12(&data).unwrap();
+    fn planar_buffers_give_i420_and_semi_planar_ones_nv12() {
+        // 4×2 shown of a 6×4 buffer (stride 6, slice height 4), from (2, 2).
+        let mut l = Layout::new(6, 4);
+        l.planar = true;
+        (l.left, l.top, l.width, l.height) = (2, 2, 4, 2);
+        // Luma 0..24; Cb rows [100 101 102] [103 104 105]; Cr likewise 200..
+        let data: Vec<u8> = (0..24).chain(100..106).chain(200..206).collect();
+        let img = l.picture(&data, YuvColorSpace::Bt709Limited).unwrap();
+        assert_eq!(img.size(), PhysicalSize::new(4, 2));
+        let (format, planes) = planes_of(&img);
+        assert_eq!(format, YuvFormat::I420);
+        assert_eq!(planes[0], [14, 15, 16, 17, 20, 21, 22, 23]);
         assert_eq!(
-            (&y[..8], ys, &uv[..4], uvs),
-            (&data[..8], 4, &[10, 20, 11, 21][..], 4)
+            (&planes[1][..], &planes[2][..]),
+            (&[104, 105][..], &[204, 205][..])
         );
-        semi.planar = true;
-        let data: Vec<u8> = (0..8).chain([10, 11, 20, 21]).collect();
-        let (_, _, uv, uvs) = semi.nv12(&data).unwrap();
-        assert_eq!((&uv[..], uvs), (&[10, 20, 11, 21][..], 4));
+        // Semi-planar, the whole 4×2 buffer: Cb, Cr pairs after the luma.
+        let semi = Layout::new(4, 2);
+        let data: Vec<u8> = (0..8).chain([10, 20, 11, 21]).collect();
+        let (format, planes) =
+            planes_of(&semi.picture(&data, YuvColorSpace::Bt601Limited).unwrap());
+        assert_eq!(format, YuvFormat::Nv12);
+        assert_eq!((&planes[0][..], &planes[1][..]), (&data[..8], &data[8..]));
+        // A buffer too short for its layout: no picture.
+        assert!(
+            semi.picture(&data[..11], YuvColorSpace::Bt601Limited)
+                .is_none()
+        );
+    }
+
+    /// An image's planes as an Android image lends them: Cb and Cr
+    /// interleaved, each plane's bytes ending at its own last sample (the
+    /// last Cr past the Cb plane's end), or NV21's order, or planar.
+    #[test]
+    fn lent_planes_are_copied_once_into_nv12_or_i420() {
+        let size = PhysicalSize::new(4, 4);
+        let y: Vec<u8> = (0..16).collect();
+        // Rows of 6 bytes: Cb Cr Cb Cr, then 2 of padding.
+        let uv = [10, 20, 11, 21, 0, 0, 12, 22, 13, 23];
+        fn chroma(data: &[u8], row_stride: usize, pixel_stride: usize) -> Chroma<'_> {
+            Chroma {
+                data,
+                row_stride,
+                pixel_stride,
+            }
+        }
+        let (cb, cr) = (chroma(&uv[..9], 6, 2), chroma(&uv[1..], 6, 2));
+        let img = from_420(size, (&y, 4), cb, cr, YuvColorSpace::Bt601Full).unwrap();
+        let (format, planes) = planes_of(&img);
+        assert_eq!(format, YuvFormat::Nv12);
+        assert_eq!(planes[0], y);
+        assert_eq!(planes[1], [10, 20, 11, 21, 12, 22, 13, 23]);
+        // NV21: Cr first, gathered into Cb, Cr pairs.
+        let (cr, cb) = (chroma(&uv[..9], 6, 2), chroma(&uv[1..], 6, 2));
+        let (_, planes) =
+            planes_of(&from_420(size, (&y, 4), cb, cr, YuvColorSpace::Bt601Full).unwrap());
+        assert_eq!(planes[1], [20, 10, 21, 11, 22, 12, 23, 13]);
+        // Planar, rows 3 apart.
+        let (u, v) = ([1, 2, 0, 3, 4], [5, 6, 0, 7, 8]);
+        let img = from_420(
+            size,
+            (&y, 4),
+            chroma(&u, 3, 1),
+            chroma(&v, 3, 1),
+            YuvColorSpace::Bt601Full,
+        );
+        let (format, planes) = planes_of(&img.unwrap());
+        assert_eq!(format, YuvFormat::I420);
+        assert_eq!(
+            (&planes[1][..], &planes[2][..]),
+            (&[1, 2, 3, 4][..], &[5, 6, 7, 8][..])
+        );
+        // A luma plane a byte short.
+        assert!(
+            from_420(
+                size,
+                (&y[..15], 4),
+                chroma(&u, 3, 1),
+                chroma(&v, 3, 1),
+                YuvColorSpace::Bt601Full
+            )
+            .is_none()
+        );
+    }
+
+    /// A `MediaImage2` (as `image-data`) of `planes` (offset, column and
+    /// row increments) and `subsampling` each, 8-bit YUV.
+    fn media_image2(planes: [(u32, u32, u32); 3], subsampling: [u32; 3], depth: u32) -> Vec<u8> {
+        let mut words = vec![1, 3, 6, 4, depth, depth];
+        for ((offset, col, row), sub) in planes.into_iter().zip(subsampling) {
+            words.extend([offset, col, row, sub, sub]);
+        }
+        words.extend([0; 5]);
+        words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A flexible buffer's planes are where its output format's
+    /// `image-data` says: planar there, a picture in I420, whatever its
+    /// color format says.
+    #[test]
+    fn a_flexible_buffer_is_laid_out_as_its_image_data_says() {
+        let planar = media_image2([(0, 1, 8), (32, 1, 4), (40, 1, 4)], [1, 2, 2], 8);
+        assert_eq!(planar.len(), 104);
+        let mut l = Layout::new(6, 4);
+        let keys = [
+            (c"width", 6),
+            (c"height", 4),
+            (c"color-format", 0x7F42_0888),
+        ];
+        l.read(
+            |k| keys.iter().find(|(n, _)| *n == k).map(|(_, v)| *v),
+            &planar,
+        );
+        let plane = |offset, row_stride, pixel_stride| PlaneInfo {
+            offset,
+            row_stride,
+            pixel_stride,
+        };
+        assert_eq!(
+            l.planes(),
+            [plane(0, 8, 1), plane(32, 4, 1), plane(40, 4, 1)]
+        );
+        let data: Vec<u8> = (0..32).chain(100..108).chain(200..208).collect();
+        let (format, planes) = planes_of(&l.picture(&data, YuvColorSpace::Bt601Limited).unwrap());
+        assert_eq!(format, YuvFormat::I420);
+        assert_eq!(
+            planes[0],
+            [
+                0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 24, 25, 26, 27, 28,
+                29
+            ]
+        );
+        assert_eq!(planes[1], [100, 101, 102, 104, 105, 106]);
+        // The older MediaImage (no allocated depth word) says as much.
+        let mut v1 = planar.clone();
+        v1.drain(20..24);
+        assert_eq!(media_image(&v1[..100]), Some(l.planes()));
+        // 10-bit, chroma not subsampled, or nothing: the keys' layout.
+        for bad in [
+            media_image2([(0, 2, 16), (64, 2, 8), (80, 2, 8)], [1, 2, 2], 10),
+            media_image2([(0, 1, 8), (32, 1, 8), (64, 1, 8)], [1, 1, 1], 8),
+            Vec::new(),
+        ] {
+            l.read(
+                |k| keys.iter().find(|(n, _)| *n == k).map(|(_, v)| *v),
+                &bad,
+            );
+            assert_eq!(l.image, None);
+            assert_eq!(l.planes()[1], plane(24, 6, 2));
+        }
     }
 }

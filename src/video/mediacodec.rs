@@ -16,11 +16,17 @@
 //! external texture, Vulkan through a sampler YCbCr conversion, as the
 //! camera's are), each picture's `AHardwareBuffer` is the frame, the
 //! `AImage` kept out of the reader until the frame is dropped: nothing is
-//! copied. Otherwise (and for a picture whose visible part is smaller than
-//! its buffer) its planes are read and converted once. Where the reader
-//! can't be made or the decoder won't render into it, the decoder writes
-//! into its own buffers (`ByteBuffer` mode: planar or semi-planar 4:2:0, as
-//! its output format says), converted the same way.
+//! copied. A picture whose visible part is smaller than its buffer (a
+//! decoder that aligns its rows and lines: 1088 for 1080) is the buffer
+//! with that part as its crop (`AImage_getCropRect`,
+//! [`ExternalImage::with_crop`]), which the renderers sample within.
+//! Otherwise (and for an HDR picture, which the drivers' conversion would
+//! take as SDR) its planes are copied once into a YUV picture in memory,
+//! converted as it's drawn: I420 where they're planar, NV12 where Cb and Cr
+//! are interleaved. Where the reader can't be made or the decoder won't
+//! render into it, the decoder writes into its own buffers (`ByteBuffer`
+//! mode: planar or semi-planar 4:2:0, as its output format's keys or its
+//! `image-data` lay it out), copied the same way.
 //!
 //! A native executable (the tests, run over `adb`) has no binder threads
 //! for the decoder's service to call back on: they're started
@@ -34,6 +40,7 @@ use super::player::{Coded, Decoded, FrameDecoder};
 use super::records;
 use crate::geometry::PhysicalSize;
 use crate::platform::external::YuvColor;
+use crate::render::external::CropRect;
 use crate::render::{ExternalFormat, ExternalImage};
 use oxideav_core::CodecParameters;
 use std::collections::VecDeque;
@@ -56,7 +63,7 @@ struct BufferInfo {
 /// `AImageCropRect`.
 #[repr(C)]
 #[derive(Default, PartialEq, Eq, Debug)]
-struct CropRect {
+struct ImageCrop {
     left: i32,
     top: i32,
     right: i32,
@@ -116,6 +123,8 @@ dlsym::library! {
             fn set_buffer(a: P, b: *const c_char, c: *const c_void, d: usize);
             #[link_name = "AMediaFormat_getInt32"]
             fn get_i32(a: P, b: *const c_char, c: *mut i32) -> bool;
+            #[link_name = "AMediaFormat_getBuffer"]
+            fn get_buffer(a: P, b: *const c_char, c: *mut *mut c_void, d: *mut usize) -> bool;
         }
     }
 }
@@ -142,7 +151,7 @@ dlsym::library! {
             #[link_name = "AImage_getHeight"]
             fn height(a: P, b: *mut i32) -> i32;
             #[link_name = "AImage_getCropRect"]
-            fn crop(a: P, b: *mut CropRect) -> i32;
+            fn crop(a: P, b: *mut ImageCrop) -> i32;
             #[link_name = "AImage_getPlaneData"]
             fn plane_data(a: P, b: c_int, c: *mut *mut u8, d: *mut c_int) -> i32;
             #[link_name = "AImage_getPlaneRowStride"]
@@ -235,6 +244,23 @@ unsafe impl Send for CodecDecoder {}
 
 fn codec_err(what: &str, status: impl std::fmt::Display) -> VideoError {
     VideoError::Decode(format!("MediaCodec: {what} failed ({status})"))
+}
+
+/// The part of a `w`×`h` image that shows: its crop rectangle (`crop`, its
+/// right and bottom edges past its last column and row) inside the image,
+/// or all of it where it has none or an empty one.
+fn visible(crop: Option<ImageCrop>, w: u32, h: u32) -> CropRect {
+    let whole = CropRect::new(0, 0, w, h);
+    let Some(c) = crop else {
+        return whole;
+    };
+    let clamp = |v: i32, n: u32| v.clamp(0, n as i32) as u32;
+    let (l, t) = (clamp(c.left, w), clamp(c.top, h));
+    let (r, b) = (clamp(c.right, w), clamp(c.bottom, h));
+    if r <= l || b <= t {
+        return whole;
+    }
+    CropRect::new(l, t, r - l, b - t)
 }
 
 impl CodecDecoder {
@@ -399,7 +425,21 @@ impl CodecDecoder {
                                 let mut v = 0;
                                 lib.get_i32(format, k.as_ptr(), &mut v).then_some(v)
                             };
-                            self.layout.read(get);
+                            // How a flexible buffer is laid out (a
+                            // `MediaImage2`), the format's own bytes.
+                            let (mut data, mut len) = (std::ptr::null_mut(), 0usize);
+                            let image_data: &[u8] = if lib.get_buffer(
+                                format,
+                                c"image-data".as_ptr(),
+                                &mut data,
+                                &mut len,
+                            ) && !data.is_null()
+                            {
+                                std::slice::from_raw_parts(data as *const u8, len)
+                            } else {
+                                &[]
+                            };
+                            self.layout.read(get, image_data);
                             self.color = nv12::media_format_color(get, self.color);
                             lib.format_delete(format);
                         }
@@ -435,7 +475,8 @@ impl CodecDecoder {
         }
     }
 
-    /// A picture in the decoder's own buffer, converted.
+    /// A picture in the decoder's own buffer, its planes copied once (I420
+    /// from planar output, NV12 from semi-planar).
     unsafe fn read_buffer(&mut self, idx: usize, info: &BufferInfo, time: Duration) {
         let mut cap = 0usize;
         let base = unsafe { self.lib.output_buffer(self.codec, idx, &mut cap) };
@@ -444,11 +485,7 @@ impl CodecDecoder {
             return;
         }
         let data = unsafe { std::slice::from_raw_parts(base.add(off), len) };
-        let l = self.layout;
-        let size = PhysicalSize::new((l.width & !1) as u32, (l.height & !1) as u32);
-        if let Some((y, ys, uv, uvs)) = l.nv12(data)
-            && let Some(image) = nv12::image(size, (y, ys), (&uv, uvs), self.color)
-        {
+        if let Some(image) = self.layout.picture(data, self.color) {
             self.out.push(Decoded { time, image });
         }
     }
@@ -492,36 +529,24 @@ impl CodecDecoder {
     }
 
     /// A reader's image as a frame: its hardware buffer while the renderer
-    /// imports those (and the whole buffer is the picture), else its planes
-    /// converted. The image is deleted, or kept with the frame.
+    /// imports those (with the part of it that shows as its crop), else its
+    /// planes copied. The image is deleted, or kept with the frame.
     unsafe fn image_frame(&self, reader: &Arc<Reader>, image: P) -> Option<Arc<ExternalImage>> {
         let rl = reader.lib;
         unsafe {
             let (mut w, mut h) = (0, 0);
             rl.width(image, &mut w);
             rl.height(image, &mut h);
-            let mut crop = CropRect::default();
-            if rl.crop(image, &mut crop) != 0 || crop.right <= crop.left || crop.bottom <= crop.top
-            {
-                crop = CropRect {
-                    left: 0,
-                    top: 0,
-                    right: w,
-                    bottom: h,
-                };
-            }
-            let whole = crop
-                == CropRect {
-                    left: 0,
-                    top: 0,
-                    right: w,
-                    bottom: h,
-                };
+            let mut crop = ImageCrop::default();
+            let crop = visible(
+                (rl.crop(image, &mut crop) == 0).then_some(crop),
+                w.max(0) as u32,
+                h.max(0) as u32,
+            );
             // An HDR or wide-gamut picture is copied into a YUV picture,
             // which is tone mapped as it's drawn (sampled as an external
             // texture, the driver converts it as SDR).
-            if whole
-                && self.color.plain()
+            if self.color.plain()
                 && crate::platform::external::imported_natively(ExternalFormat::Yuv420)
             {
                 let mut buffer: P = std::ptr::null_mut();
@@ -530,27 +555,26 @@ impl CodecDecoder {
                     && let Ok(external) = ExternalImage::hardware_buffer(buffer)
                 {
                     let (keep, held) = (reader.clone(), image as usize);
-                    return Some(Arc::new(external.color_space(self.color.space).on_release(
-                        move || {
-                            keep.lib.image_delete(held as P);
-                            drop(keep);
-                        },
-                    )));
+                    return Some(Arc::new(
+                        external
+                            .with_crop(crop)
+                            .color_space(self.color.space)
+                            .on_release(move || {
+                                keep.lib.image_delete(held as P);
+                                drop(keep);
+                            }),
+                    ));
                 }
             }
-            let frame = self.convert(rl, image, &crop);
+            let frame = self.copy(rl, image, crop);
             rl.image_delete(image);
             frame
         }
     }
 
-    /// An image's planes, the `crop` of them, converted.
-    unsafe fn convert(
-        &self,
-        rl: &ReaderLib,
-        image: P,
-        crop: &CropRect,
-    ) -> Option<Arc<ExternalImage>> {
+    /// An image's planes, the `crop` of them, copied once (I420 where
+    /// they're planar, NV12 where Cb and Cr are interleaved).
+    unsafe fn copy(&self, rl: &ReaderLib, image: P, crop: CropRect) -> Option<Arc<ExternalImage>> {
         unsafe {
             let plane = |i: c_int| -> Option<(&[u8], usize, usize)> {
                 let (mut data, mut len, mut rs, mut ps) = (std::ptr::null_mut(), 0, 0, 0);
@@ -568,9 +592,7 @@ impl CodecDecoder {
                 ))
             };
             let ((y, ys, _), (u, us, up), (v, vs, vp)) = (plane(0)?, plane(1)?, plane(2)?);
-            let (l, t) = (crop.left.max(0) as usize, crop.top.max(0) as usize);
-            let w = (crop.right - crop.left).max(0) as usize & !1;
-            let h = (crop.bottom - crop.top).max(0) as usize & !1;
+            let (l, t) = (crop.x as usize, crop.y as usize);
             let u = Chroma {
                 data: u.get((t / 2) * us + (l / 2) * up..)?,
                 row_stride: us,
@@ -581,13 +603,8 @@ impl CodecDecoder {
                 row_stride: vs,
                 pixel_stride: vp,
             };
-            let uv = nv12::interleave(u, v, w, h)?;
-            nv12::image(
-                PhysicalSize::new(w as u32, h as u32),
-                (y.get(t * ys + l..)?, ys),
-                (&uv, w.div_ceil(2) * 2),
-                self.color,
-            )
+            let size = PhysicalSize::new(crop.width & !1, crop.height & !1);
+            nv12::from_420(size, (y.get(t * ys + l..)?, ys), u, v, self.color)
         }
     }
 
@@ -704,5 +721,43 @@ impl Drop for CodecDecoder {
             }
         }
         // The reader goes with the last frame holding one of its images.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An image's crop rectangle, as `AImage_getCropRect` gives it (right
+    /// and bottom past the last pixel), is the part of its buffer that
+    /// shows: kept inside the buffer, and all of it where there's none.
+    #[test]
+    fn the_crop_rectangle_is_the_part_that_shows() {
+        let crop = |left, top, right, bottom| {
+            Some(ImageCrop {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        };
+        // A 1080-line picture in a buffer of 1088.
+        assert_eq!(
+            visible(crop(0, 0, 1920, 1080), 1920, 1088),
+            CropRect::new(0, 0, 1920, 1080)
+        );
+        assert_eq!(
+            visible(crop(2, 4, 162, 124), 176, 128),
+            CropRect::new(2, 4, 160, 120)
+        );
+        assert_eq!(
+            visible(crop(-3, 0, 400, 130), 176, 128),
+            CropRect::new(0, 0, 176, 128)
+        );
+        assert_eq!(visible(None, 160, 120), CropRect::new(0, 0, 160, 120));
+        assert_eq!(
+            visible(crop(10, 10, 10, 20), 160, 120),
+            CropRect::new(0, 0, 160, 120)
+        );
     }
 }

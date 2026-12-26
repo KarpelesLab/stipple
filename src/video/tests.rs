@@ -583,7 +583,8 @@ fn media_foundation_hands_shared_textures_to_direct3d() {
 
 /// While the renderer imports Android's YUV hardware buffers, MediaCodec's
 /// pictures are the `AImageReader`'s `AHardwareBuffer`s, read on the CPU
-/// here (their planes locked) with the right colors.
+/// here (their planes locked) with the right colors; a buffer the decoder
+/// aligned past the picture's 120 lines shows only the picture (its crop).
 #[cfg(target_os = "android")]
 #[test]
 fn media_codec_hands_hardware_buffers_over() {
@@ -603,6 +604,7 @@ fn media_codec_hands_hardware_buffers_over() {
             break;
         };
         frames += 1;
+        assert_eq!(f.image.size(), PhysicalSize::new(160, 120), "{:?}", f.image);
         if format!("{:?}", f.image).contains("AHardwareBuffer") {
             buffers += 1;
             assert_eq!(f.image.format(), ExternalFormat::Yuv420);
