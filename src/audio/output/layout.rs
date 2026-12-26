@@ -113,6 +113,23 @@ pub(crate) fn core_audio(bytes: &[u8]) -> Option<Speakers> {
     output(labels.into_iter().map(core_audio_label).collect())
 }
 
+/// An iOS audio route's channels (`AVAudioSession`): the `count` it gives
+/// (`outputNumberOfChannels`), named in order by the labels of its
+/// outputs' channels (each port's `channels`, an
+/// `AVAudioSessionChannelDescription`'s `channelLabel`: Core Audio's).
+/// Channels it doesn't label stand nowhere known.
+#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+pub(crate) fn ios_route(count: isize, labels: &[u32]) -> Option<Speakers> {
+    let count = usize::try_from(count).ok()?;
+    if count <= 2 {
+        return None;
+    }
+    let at = (0..count)
+        .map(|i| labels.get(i).and_then(|&l| core_audio_label(l)))
+        .collect();
+    output(at)
+}
+
 /// A Windows mix format (`IAudioClient::GetMixFormat`'s `WAVEFORMATEX`),
 /// as its bytes: a `WAVEFORMATEXTENSIBLE`'s channel mask says where its
 /// channels stand.
@@ -300,6 +317,24 @@ mod tests {
         assert_eq!((c[1], c[5]), (Some(FrontCenter), Some(LowFrequency)));
         assert_eq!(core_audio(&tagged((101 << 16) | 2, 0)), None);
         assert_eq!(core_audio(&tagged((999 << 16) | 6, 0)), None);
+    }
+
+    #[test]
+    fn an_ios_route_says_where_its_channels_are() {
+        // HDMI to a 5.1 receiver, its labels in channel order.
+        assert_eq!(at(ios_route(6, &[1, 2, 3, 4, 5, 6])), FIVE_ONE);
+        // Eight channels asked for, six labelled: the six.
+        assert_eq!(at(ios_route(8, &[1, 2, 3, 4, 5, 6])), FIVE_ONE);
+        // More labels than channels (two ports): the first `count`.
+        let quad = at(ios_route(4, &[1, 2, 5, 6, 1, 2]));
+        assert_eq!(quad[2..], [Some(SideLeft), Some(SideRight)]);
+        // Stereo; channels no label names (discrete, unknown); nothing.
+        assert_eq!(ios_route(2, &[1, 2]), None);
+        let discrete = 1 << 16;
+        assert_eq!(ios_route(6, &[discrete; 6]), None);
+        assert_eq!(ios_route(6, &[u32::MAX; 6]), None);
+        assert_eq!(ios_route(6, &[]), None);
+        assert_eq!(ios_route(-1, &[1, 2, 3]), None);
     }
 
     /// A `WAVEFORMATEXTENSIBLE` of `channels`, its mask `mask`.

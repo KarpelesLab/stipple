@@ -9,8 +9,18 @@
 //! channels in order (it doesn't fold them down), so while the default
 //! output is a device without those speakers the mix is folded into the
 //! first two, a stereo device's left and right (a listener on the default
-//! output says when). On iOS it takes two (the session's route would have
-//! to be asked for more).
+//! output says when).
+//!
+//! On iOS the `AVAudioSession` is asked for as many output channels as its
+//! route takes, up to eight, where that's more than two (HDMI, AirPlay to
+//! a receiver: `maximumOutputNumberOfChannels`,
+//! `setPreferredOutputNumberOfChannels:error:`), and the unit takes those
+//! it then gives (`outputNumberOfChannels`) where the route's outputs
+//! label them (their channel descriptions' `channelLabel`), with a front
+//! left and right among them; two otherwise, the preference given back.
+//! While a later route hasn't those speakers (the receiver unplugged) the
+//! mix is folded into the first two, as on macOS; the route change
+//! notification says when.
 //!
 //! On iOS the app's `AVAudioSession` is given the category of the
 //! [session's kind](crate::audio::session::SessionKind) first (ambient for a
@@ -392,12 +402,11 @@ const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
 const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2;
 
 /// Whether the device the unit plays through lacks the mixer's speakers
-/// (so the mix is folded down), as the default output's listener last
-/// found.
+/// (so the mix is folded down), as the default output's listener (macOS)
+/// or the route change notification (iOS) last found.
 struct Watched {
     folding: AtomicBool,
-    /// The mixer's (read by the listener, on macOS).
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    /// The mixer's (read by the listener).
     speakers: Speakers,
 }
 
@@ -589,17 +598,24 @@ unsafe fn attach(unit: AudioUnit, callback: *mut Callback) -> bool {
     true
 }
 
-/// The speakers of the device `unit` plays through, if it has more than
-/// two and takes them all; stereo otherwise (and on iOS).
+/// The speakers of the device `unit` plays through (macOS) or of the
+/// session's route (iOS), if it has more than two and takes them all;
+/// stereo otherwise.
 fn speakers(unit: AudioUnit, rate: u32) -> Speakers {
     #[cfg(target_os = "macos")]
-    if let Some(s) = hal::speakers(unit)
+    let found = hal::speakers(unit);
+    #[cfg(target_os = "ios")]
+    let found = ios::speakers();
+    if let Some(s) = found
         // SAFETY: the unit isn't initialized yet.
         && unsafe { set_format(unit, rate, s.len() as u32) }
     {
         return s;
     }
-    let _ = (unit, rate);
+    #[cfg(target_os = "ios")]
+    if found.is_some() {
+        ios::prefer(2);
+    }
     Speakers::STEREO
 }
 
@@ -635,6 +651,10 @@ pub(super) fn open(make: Make<'_>, stereo: bool) -> Option<Box<dyn Device>> {
             drop(Box::from_raw(callback));
             return None;
         }
+    }
+    #[cfg(target_os = "ios")]
+    if speakers.len() > 2 {
+        ios::watch(&watched);
     }
     Some(Box::new(CoreAudio {
         unit,
@@ -704,8 +724,15 @@ impl Device for CoreAudio {
                 self.unit = std::ptr::null_mut();
             }
             #[cfg(target_os = "ios")]
-            if self.running {
-                ios::set_active(true);
+            {
+                if self.running {
+                    ios::set_active(true);
+                }
+                // The new session hasn't the old one's preference.
+                if self.channels > 2 {
+                    ios::prefer(self.channels as isize);
+                    ios::route_changed_to(ios::route());
+                }
             }
             // At the mixer's rate, whatever the hardware's is now: the
             // unit converts.
@@ -756,11 +783,16 @@ pub(super) fn configure_session(kind: crate::audio::session::SessionKind) {
 
 #[cfg(target_os = "ios")]
 mod ios {
-    //! The app's `AVAudioSession`: its category, and its notifications.
+    //! The app's `AVAudioSession`: its category, its route's channels, and
+    //! its notifications.
 
+    use super::{Speakers, Watched};
+    use crate::audio::downmix::MAX_CHANNELS;
+    use crate::audio::output::layout;
     use crate::audio::session::{self, SessionKind, Signal};
-    use crate::platform::native::objc::{Id, Sel, class, msg, sel};
+    use crate::platform::native::objc::{Id, Sel, class, msg, sel, with_pool};
     use std::ffi::c_void;
+    use std::sync::{Arc, Mutex, Weak};
 
     #[link(name = "AVFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -789,6 +821,8 @@ mod ios {
     const INTERRUPTION_BEGAN: usize = 1;
     /// `AVAudioSessionInterruptionOptionShouldResume`.
     const SHOULD_RESUME: usize = 1;
+    /// `AVAudioSessionRouteChangeReasonNewDeviceAvailable`.
+    const NEW_DEVICE_AVAILABLE: usize = 1;
     /// `AVAudioSessionRouteChangeReasonOldDeviceUnavailable`.
     const OLD_DEVICE_UNAVAILABLE: usize = 2;
 
@@ -827,6 +861,111 @@ mod ios {
         set_active(true);
         let rate: f64 = unsafe { msg!(s, "sampleRate", () -> f64) };
         Some(rate)
+    }
+
+    /// The route's speakers, where it takes more than two: the session
+    /// asked for as many output channels as it takes, up to eight, and
+    /// those it then gives, as the route labels them (see [`route`]).
+    pub(super) fn speakers() -> Option<Speakers> {
+        let s = session();
+        if s.is_null() {
+            return None;
+        }
+        let most: isize =
+            with_pool(|| unsafe { msg!(s, "maximumOutputNumberOfChannels", () -> isize) });
+        if most <= 2 {
+            return None;
+        }
+        prefer(most.min(MAX_CHANNELS as isize));
+        let found = route();
+        if found.is_none() {
+            prefer(2);
+        }
+        found
+    }
+
+    /// Ask the session for `channels` output channels (it gives what the
+    /// route takes).
+    pub(super) fn prefer(channels: isize) {
+        let s = session();
+        if s.is_null() {
+            return;
+        }
+        let mut err: Id = std::ptr::null_mut();
+        let e = &raw mut err;
+        with_pool(|| unsafe {
+            let _: bool = msg!(s, "setPreferredOutputNumberOfChannels:error:",
+                (channels: isize, e: *mut Id) -> bool);
+        });
+    }
+
+    /// The channels the session's route gives now (`outputNumberOfChannels`),
+    /// where its outputs' channel descriptions label more than two of them
+    /// with a front left and right among them.
+    pub(super) fn route() -> Option<Speakers> {
+        let s = session();
+        if s.is_null() {
+            return None;
+        }
+        with_pool(|| unsafe {
+            let count: isize = msg!(s, "outputNumberOfChannels", () -> isize);
+            if count <= 2 {
+                return None;
+            }
+            let mut labels = Vec::new();
+            let route: Id = msg!(s, "currentRoute", () -> Id);
+            let outputs: Id = if route.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg!(route, "outputs", () -> Id)
+            };
+            let ports: usize = if outputs.is_null() {
+                0
+            } else {
+                msg!(outputs, "count", () -> usize)
+            };
+            for i in 0..ports {
+                let port: Id = msg!(outputs, "objectAtIndex:", (i: usize) -> Id);
+                let channels: Id = if port.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    msg!(port, "channels", () -> Id)
+                };
+                if channels.is_null() {
+                    continue;
+                }
+                let n: usize = msg!(channels, "count", () -> usize);
+                for j in 0..n {
+                    let d: Id = msg!(channels, "objectAtIndex:", (j: usize) -> Id);
+                    if !d.is_null() {
+                        labels.push(msg!(d, "channelLabel", () -> u32));
+                    }
+                }
+            }
+            layout::ios_route(count, &labels)
+        })
+    }
+
+    /// The outputs whose mix is folded into the first two while the route
+    /// hasn't their speakers.
+    static WATCHED: Mutex<Vec<Weak<Watched>>> = Mutex::new(Vec::new());
+
+    /// Fold `watched`'s mix into the first two while the route hasn't its
+    /// speakers.
+    pub(super) fn watch(watched: &Arc<Watched>) {
+        let mut list = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|w| w.strong_count() > 0);
+        list.push(Arc::downgrade(watched));
+    }
+
+    /// The route is now `to`'s speakers (or none of more than two): each
+    /// output folds down unless it has its speakers.
+    pub(super) fn route_changed_to(to: Option<Speakers>) {
+        let list = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        for w in list.iter().filter_map(Weak::upgrade) {
+            w.folding
+                .store(to != Some(w.speakers), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The session's latency: what the hardware adds (`outputLatency`) and
@@ -894,10 +1033,36 @@ mod ios {
         }
     }
 
-    /// The route changed: only the old output going away (headphones
-    /// unplugged) matters here.
+    /// The route changed: a surround output folds down while it lacks the
+    /// mixer's speakers (asking for them again where a new device takes as
+    /// many), and the old output going away (headphones unplugged) is the
+    /// session's.
     extern "C" fn route_changed(_this: Id, _cmd: Sel, notification: Id) {
         let reason = info(notification, unsafe { AVAudioSessionRouteChangeReasonKey });
+        let wanted = {
+            let list = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            list.iter()
+                .filter_map(Weak::upgrade)
+                .map(|w| w.speakers.len())
+                .max()
+        };
+        if let Some(wanted) = wanted {
+            let mut now = route();
+            let s = session();
+            let (most, gives): (isize, isize) = with_pool(|| unsafe {
+                (
+                    msg!(s, "maximumOutputNumberOfChannels", () -> isize),
+                    msg!(s, "outputNumberOfChannels", () -> isize),
+                )
+            });
+            let wanted = wanted as isize;
+            // (Not on a change of configuration, which asking may cause.)
+            if reason == Some(NEW_DEVICE_AVAILABLE) && gives < wanted && most >= wanted {
+                prefer(wanted);
+                now = route();
+            }
+            route_changed_to(now);
+        }
         if reason == Some(OLD_DEVICE_UNAVAILABLE) {
             session::system(Signal::OutputRemoved);
         }
