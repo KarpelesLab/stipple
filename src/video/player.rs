@@ -147,20 +147,18 @@ pub(super) fn to_ticks(t: Duration, tb: TimeBase) -> i64 {
     (t.as_nanos() as i128 * den / (num * 1_000_000_000)).min(i64::MAX as i128) as i64
 }
 
-/// Whether the platform has a decoder Stipple drives for `codec`.
+/// Whether the platform has a decoder Stipple drives for `codec` (which
+/// may still not open: AV1 without the hardware or the system's
+/// extension, VP9 on an older system).
 fn platform_decodes(codec: &str) -> bool {
-    let linux = cfg!(target_os = "linux");
-    let others = cfg!(any(
+    let platform = cfg!(any(
+        target_os = "linux",
         target_os = "macos",
         target_os = "ios",
         target_os = "windows",
         target_os = "android"
     ));
-    match codec {
-        "h264" | "hevc" | "h265" => linux || others,
-        "av1" => linux,
-        _ => false,
-    }
+    platform && matches!(codec, "h264" | "hevc" | "h265" | "av1" | "vp9")
 }
 
 /// Whether `params`' codec has a decoder in this build and on this
@@ -253,22 +251,23 @@ fn platform_decoder(
                 .map(|d| Box::new(d) as Box<dyn FrameDecoder>),
         );
     }
+    let decodes = platform_decodes(codec);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    if matches!(codec, "h264" | "hevc" | "h265") {
+    if decodes {
         return Some(super::vt::VtDecoder::new(params, strict).map(|d| Box::new(d) as _));
     }
     #[cfg(target_os = "linux")]
-    if matches!(codec, "h264" | "hevc" | "h265" | "av1") {
+    if decodes {
         return Some(super::vaapi::VaDecoder::new(params, strict).map(|d| Box::new(d) as _));
     }
     #[cfg(target_os = "windows")]
-    if matches!(codec, "h264" | "hevc" | "h265") {
+    if decodes {
         return Some(
             super::mf::MfDecoder::new(params, frame_time, strict).map(|d| Box::new(d) as _),
         );
     }
     #[cfg(target_os = "android")]
-    if matches!(codec, "h264" | "hevc" | "h265") {
+    if decodes {
         return Some(super::mediacodec::CodecDecoder::new(params).map(|d| Box::new(d) as _));
     }
     None

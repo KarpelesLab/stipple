@@ -1,11 +1,21 @@
-//! H.264 and HEVC through VideoToolbox (macOS, iOS), the media engine's
-//! hardware decoder: a `VTDecompressionSession` asked for NV12 (`420v`)
+//! H.264, HEVC, AV1 and VP9 through VideoToolbox (macOS, iOS), the media
+//! engine's hardware decoder: a `VTDecompressionSession` asked for NV12 (`420v`)
 //! `CVPixelBuffer`s backed by an `IOSurface` and Metal-compatible, each
 //! decoded buffer handed over as an [`ExternalImage`] of its surface
 //! (retained until the image goes, so the session's pool doesn't reuse it
 //! while it's drawn). Metal binds the surface's planes as textures and
 //! converts them in its shader: no pixel is copied from the decoder to the
 //! screen. The software renderer locks the surface and converts it.
+//!
+//! H.264 and HEVC take their parameter sets from the `avcC`/`hvcC` record;
+//! AV1 and VP9 their `av1C`/`vpcC` record, as the format description's
+//! sample description atom (VP9's made from the track where Matroska has
+//! none). AV1 is tried where the machine decodes it in hardware
+//! (`VTIsHardwareDecodeSupported`: Apple's M3, A17 Pro and later), the
+//! others' AV1 left to the software decoder; VP9 after asking for the
+//! system's supplemental decoder
+//! (`VTRegisterSupplementalVideoDecoderIfAvailable`: macOS 11, iOS 26.2).
+//! Packets go in as the container has them (VP9's superframes whole).
 //!
 //! VideoToolbox, CoreMedia and CoreVideo are loaded when the first video
 //! opens (`dlopen`), as the camera loads AVFoundation. (`oxideav-videotoolbox`
@@ -16,12 +26,13 @@ use super::VideoError;
 use super::handover::REFUSED_RUN;
 use super::nal::{parse_avcc, parse_hvcc};
 use super::player::{Coded, Decoded, FrameDecoder};
+use super::records;
 use crate::platform::external::apple::{CFRelease, CFRetain};
 use crate::platform::native::objc::{load_framework, symbol};
 use crate::render::ExternalImage;
 use crate::render::external::YuvColorSpace;
 use oxideav_core::CodecParameters;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_char, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -80,6 +91,12 @@ unsafe extern "C" {
         value_callbacks: *const CFCallbacks,
     ) -> CfRef;
     fn CFNumberCreate(allocator: CfRef, the_type: isize, value: *const c_void) -> CfRef;
+    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *mut c_void;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        s: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
     fn CFEqual(a: CfRef, b: CfRef) -> u8;
     static kCFTypeDictionaryKeyCallBacks: CFCallbacks;
     static kCFTypeDictionaryValueCallBacks: CFCallbacks;
@@ -89,6 +106,11 @@ unsafe extern "C" {
 /// `kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`.
 const FORMAT_420V: i32 = i32::from_be_bytes(*b"420v");
 const CF_NUMBER_SINT32: isize = 3;
+/// `kCFStringEncodingUTF8`.
+const UTF8: u32 = 0x0800_0100;
+/// `kCMVideoCodecType_AV1`, `kCMVideoCodecType_VP9`.
+const CODEC_AV1: u32 = u32::from_be_bytes(*b"av01");
+const CODEC_VP9: u32 = u32::from_be_bytes(*b"vp09");
 /// `kVTDecodeFrame_EnableAsynchronousDecompression` is left off: each
 /// frame is decoded before `VTDecompressionSessionDecodeFrame` returns.
 const DECODE_FLAGS: u32 = 0;
@@ -99,6 +121,14 @@ struct Lib {
         unsafe extern "C" fn(Ref, usize, *const *const u8, *const usize, i32, *mut Ref) -> i32,
     create_hevc:
         unsafe extern "C" fn(Ref, usize, *const *const u8, *const usize, i32, Ref, *mut Ref) -> i32,
+    /// `CMVideoFormatDescriptionCreate`.
+    create_video: unsafe extern "C" fn(Ref, u32, i32, i32, Ref, *mut Ref) -> i32,
+    /// `VTIsHardwareDecodeSupported` (a `Boolean`), where the system has
+    /// it.
+    hardware_decodes: Option<unsafe extern "C" fn(u32) -> u8>,
+    /// `VTRegisterSupplementalVideoDecoderIfAvailable`, where the system
+    /// has it.
+    register_supplemental: Option<unsafe extern "C" fn(u32)>,
     session_create:
         unsafe extern "C" fn(Ref, Ref, Ref, Ref, *const CallbackRecord, *mut Ref) -> i32,
     decode: unsafe extern "C" fn(Ref, Ref, u32, Ref, *mut u32) -> i32,
@@ -126,6 +156,8 @@ struct Lib {
     metal_key: usize,
     matrix_key: usize,
     matrix_709: usize,
+    /// `kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms`.
+    atoms_key: usize,
 }
 
 // Each symbol's type is its field's.
@@ -148,6 +180,12 @@ fn lib() -> Option<&'static Lib> {
                 std::mem::transmute::<*mut c_void, _>(p)
             }};
         }
+        macro_rules! optional {
+            ($h:expr, $name:literal) => {{
+                let p = symbol($h, $name);
+                (!p.is_null()).then(|| std::mem::transmute::<*mut c_void, _>(p))
+            }};
+        }
         macro_rules! k {
             ($h:expr, $name:literal) => {{
                 let p = symbol($h, $name) as *const Ref;
@@ -160,6 +198,9 @@ fn lib() -> Option<&'static Lib> {
         Some(Lib {
             create_h264: f!(cm, c"CMVideoFormatDescriptionCreateFromH264ParameterSets"),
             create_hevc: f!(cm, c"CMVideoFormatDescriptionCreateFromHEVCParameterSets"),
+            create_video: f!(cm, c"CMVideoFormatDescriptionCreate"),
+            hardware_decodes: optional!(vt, c"VTIsHardwareDecodeSupported"),
+            register_supplemental: optional!(vt, c"VTRegisterSupplementalVideoDecoderIfAvailable"),
             session_create: f!(vt, c"VTDecompressionSessionCreate"),
             decode: f!(vt, c"VTDecompressionSessionDecodeFrame"),
             wait: f!(vt, c"VTDecompressionSessionWaitForAsynchronousFrames"),
@@ -175,17 +216,81 @@ fn lib() -> Option<&'static Lib> {
             metal_key: k!(cv, c"kCVPixelBufferMetalCompatibilityKey"),
             matrix_key: k!(cv, c"kCVImageBufferYCbCrMatrixKey"),
             matrix_709: k!(cv, c"kCVImageBufferYCbCrMatrix_ITU_R_709_2"),
+            atoms_key: k!(
+                cm,
+                c"kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms"
+            ),
         })
     })
     .as_ref()
 }
 
-/// Which codec, and its parameter sets from the container's
-/// configuration record.
+/// Which codec.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
     H264,
     Hevc,
+    Av1,
+    Vp9,
+}
+
+/// A format description for `codec` (`kCMVideoCodecType_*`) at `w`×`h`
+/// whose sample description has the atom `atom` (`av1C`, `vpcC`) holding
+/// `record`; the `OSStatus` where it couldn't be made.
+unsafe fn atom_format(
+    lib: &Lib,
+    codec: u32,
+    (w, h): (u32, u32),
+    atom: &CStr,
+    record: &[u8],
+) -> Result<Ref, i32> {
+    unsafe {
+        let null = std::ptr::null();
+        let key = CFStringCreateWithCString(null, atom.as_ptr(), UTF8);
+        let data = CFDataCreate(null, record.as_ptr(), record.len() as isize) as CfRef;
+        if key.is_null() || data.is_null() {
+            for o in [key, data] {
+                if !o.is_null() {
+                    CFRelease(o);
+                }
+            }
+            return Err(-1);
+        }
+        let atoms = CFDictionaryCreate(
+            null,
+            &key,
+            &data,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        CFRelease(key);
+        CFRelease(data);
+        let ext_key = lib.atoms_key as CfRef;
+        let extensions = CFDictionaryCreate(
+            null,
+            &ext_key,
+            &atoms,
+            1,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        CFRelease(atoms);
+        let mut format: Ref = std::ptr::null_mut();
+        let st = (lib.create_video)(
+            std::ptr::null_mut(),
+            codec,
+            w.min(i32::MAX as u32) as i32,
+            h.min(i32::MAX as u32) as i32,
+            extensions as Ref,
+            &mut format,
+        );
+        CFRelease(extensions);
+        if st != 0 || format.is_null() {
+            return Err(st);
+        }
+        Ok(format)
+    }
 }
 
 /// What the output callback fills.
@@ -214,6 +319,7 @@ pub(super) struct VtDecoder {
     strict: bool,
     /// Packets in a row that didn't decode.
     refused: u32,
+    codec: Codec,
 }
 
 // The session and format description are CF objects any thread may use;
@@ -227,51 +333,49 @@ impl VtDecoder {
         let lib = lib().ok_or_else(|| VideoError::Unsupported("no VideoToolbox".into()))?;
         let codec = match params.codec_id.as_str() {
             "h264" => Codec::H264,
+            "av1" => Codec::Av1,
+            "vp9" => Codec::Vp9,
             _ => Codec::Hevc,
         };
-        let (sets, len_size) = match codec {
-            Codec::H264 => parse_avcc(&params.extradata),
-            Codec::Hevc => parse_hvcc(&params.extradata),
-        }
-        .ok_or_else(|| {
-            VideoError::Unsupported(
-                "H.264/HEVC without its configuration record (an Annex B stream)".into(),
-            )
-        })?;
-        if sets.len() < 2 {
-            return Err(VideoError::Decode("no parameter sets".into()));
-        }
-        let ptrs: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
-        let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
-        let null = std::ptr::null_mut();
-        let mut format: Ref = null;
-        let st = unsafe {
-            match codec {
-                Codec::H264 => (lib.create_h264)(
-                    null,
-                    ptrs.len(),
-                    ptrs.as_ptr(),
-                    sizes.as_ptr(),
-                    len_size,
-                    &mut format,
-                ),
-                Codec::Hevc => (lib.create_hevc)(
-                    null,
-                    ptrs.len(),
-                    ptrs.as_ptr(),
-                    sizes.as_ptr(),
-                    len_size,
-                    null,
-                    &mut format,
-                ),
+        let format = match codec {
+            Codec::H264 | Codec::Hevc => unsafe { parameter_set_format(lib, codec, params)? },
+            Codec::Av1 => {
+                // (No software AV1 decoder in VideoToolbox: where the
+                // machine has no hardware one, there's none.)
+                let hardware = lib
+                    .hardware_decodes
+                    .is_some_and(|f| unsafe { f(CODEC_AV1) } != 0);
+                if !hardware {
+                    return Err(VideoError::Unsupported(
+                        "no AV1 decoder in this machine's media engine (Apple's M3, A17 Pro \
+                         and later have one)"
+                            .into(),
+                    ));
+                }
+                let record = records::av1c(&params.extradata).ok_or_else(|| {
+                    VideoError::Unsupported("AV1 without its configuration record (av1C)".into())
+                })?;
+                let size = sized(params)?;
+                unsafe { atom_format(lib, CODEC_AV1, size, c"av1C", record) }.map_err(|st| {
+                    VideoError::Decode(format!("CMVideoFormatDescriptionCreate: OSStatus {st}"))
+                })?
+            }
+            Codec::Vp9 => {
+                // The system's VP9 decoder isn't registered until asked
+                // for, once a process.
+                static ASKED: OnceLock<()> = OnceLock::new();
+                if let Some(register) = lib.register_supplemental {
+                    ASKED.get_or_init(|| unsafe { register(CODEC_VP9) });
+                }
+                let size = sized(params)?;
+                let record = records::vpcc(params);
+                unsafe { atom_format(lib, CODEC_VP9, size, c"vpcC", &record) }.map_err(|st| {
+                    VideoError::Decode(format!("CMVideoFormatDescriptionCreate: OSStatus {st}"))
+                })?
             }
         };
-        if st != 0 || format.is_null() {
-            return Err(VideoError::Decode(format!(
-                "CMVideoFormatDescriptionCreate: OSStatus {st}"
-            )));
-        }
         let output: Box<Mutex<Output>> = Box::default();
+        let null = std::ptr::null_mut();
         let session = unsafe {
             let attrs = destination_attributes(lib);
             let record = CallbackRecord {
@@ -298,6 +402,7 @@ impl VtDecoder {
             output,
             strict,
             refused: 0,
+            codec,
         })
     }
 
@@ -310,6 +415,67 @@ impl VtDecoder {
             }
         }
     }
+}
+
+/// The size a track says, which a format description of a record
+/// (rather than parameter sets) needs.
+fn sized(params: &CodecParameters) -> Result<(u32, u32), VideoError> {
+    match (params.width, params.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => Ok((w, h)),
+        _ => Err(VideoError::Decode("a video track without its size".into())),
+    }
+}
+
+/// An H.264 or HEVC format description from the parameter sets of the
+/// track's `avcC`/`hvcC` record.
+unsafe fn parameter_set_format(
+    lib: &Lib,
+    codec: Codec,
+    params: &CodecParameters,
+) -> Result<Ref, VideoError> {
+    let (sets, len_size) = match codec {
+        Codec::H264 => parse_avcc(&params.extradata),
+        _ => parse_hvcc(&params.extradata),
+    }
+    .ok_or_else(|| {
+        VideoError::Unsupported(
+            "H.264/HEVC without its configuration record (an Annex B stream)".into(),
+        )
+    })?;
+    if sets.len() < 2 {
+        return Err(VideoError::Decode("no parameter sets".into()));
+    }
+    let ptrs: Vec<*const u8> = sets.iter().map(|s| s.as_ptr()).collect();
+    let sizes: Vec<usize> = sets.iter().map(|s| s.len()).collect();
+    let null = std::ptr::null_mut();
+    let mut format: Ref = null;
+    let st = unsafe {
+        match codec {
+            Codec::H264 => (lib.create_h264)(
+                null,
+                ptrs.len(),
+                ptrs.as_ptr(),
+                sizes.as_ptr(),
+                len_size,
+                &mut format,
+            ),
+            _ => (lib.create_hevc)(
+                null,
+                ptrs.len(),
+                ptrs.as_ptr(),
+                sizes.as_ptr(),
+                len_size,
+                null,
+                &mut format,
+            ),
+        }
+    };
+    if st != 0 || format.is_null() {
+        return Err(VideoError::Decode(format!(
+            "CMVideoFormatDescriptionCreate: OSStatus {st}"
+        )));
+    }
+    Ok(format)
 }
 
 /// The session's output: NV12 in the video range, in an `IOSurface`
@@ -503,9 +669,13 @@ impl FrameDecoder for VtDecoder {
     }
 
     fn reorder_depth(&self) -> usize {
-        // Decoded in decode order: B-frames come before the reference
-        // shown before them.
-        4
+        match self.codec {
+            // Decoded in decode order: B-frames come before the reference
+            // shown before them.
+            Codec::H264 | Codec::Hevc => 4,
+            // A temporal unit (a superframe) shows its frame.
+            Codec::Av1 | Codec::Vp9 => 0,
+        }
     }
 
     fn name(&self) -> &'static str {

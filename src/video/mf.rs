@@ -1,15 +1,19 @@
-//! H.264 and HEVC through Media Foundation (Windows): the system's decoder
-//! as an `IMFTransform` (`CLSID_MSH264DecoderMFT`, and HEVC's where the HEVC
-//! Video Extensions are installed: `CLSID_MSH265DecoderMFT`, else the first
-//! synchronous decoder `MFTEnumEx` lists), driven by hand through its COM
-//! vtable. `mfplat.dll` and `d3d11.dll` are loaded when the first video
+//! H.264, HEVC, AV1 and VP9 through Media Foundation (Windows): the
+//! system's decoder as an `IMFTransform` (`CLSID_MSH264DecoderMFT`; HEVC's
+//! where the HEVC Video Extensions are installed, `CLSID_MSH265DecoderMFT`;
+//! VP9's, `CLSID_MSVPxDecoder`; else, and for AV1 with the AV1 Video
+//! Extension, the first synchronous decoder `MFTEnumEx` lists), driven by
+//! hand through its COM vtable. `mfplat.dll` and `d3d11.dll` are loaded when the first video
 //! opens; a Windows without Media Foundation (the N editions, Server without
 //! the feature) says `Unsupported`.
 //!
 //! The demuxer's length-prefixed access units go in as Annex B (start
 //! codes), the parameter sets of the `avcC`/`hvcC` record before the first
-//! one and again after a seek, each with its presentation time; pictures
-//! come out in presentation order with their times, as NV12.
+//! one and again after a seek, each with its presentation time; AV1's
+//! temporal units in the low-overhead format (each led by a temporal
+//! delimiter, the `av1C` record's sequence header before the first and
+//! after a seek); VP9's frames (superframes) as they are. Pictures come
+//! out in presentation order with their times, as NV12.
 //!
 //! Where a hardware Direct3D 11 device with video support comes up and the
 //! decoder is Direct3D 11 aware, it gets the device through an
@@ -32,6 +36,7 @@
 use super::handover::REFUSED_RUN;
 use super::nal::{annex_b, parse_avcc, parse_hvcc};
 use super::player::{Coded, Decoded, FrameDecoder};
+use super::records::{av1_config_obus, av1_unit};
 use super::{VideoError, nv12};
 use crate::geometry::PhysicalSize;
 use crate::render::external::YuvColorSpace;
@@ -70,6 +75,12 @@ const CLSID_MSH265_DECODER: Guid = Guid(
     0xD605,
     0x430C,
     [0xB4, 0xFC, 0x45, 0x27, 0x4F, 0xA6, 0xC5, 0x62],
+);
+const CLSID_MSVPX_DECODER: Guid = Guid(
+    0xE3AA_F548,
+    0xC9A4,
+    0x4C6E,
+    [0x23, 0x4D, 0x5A, 0xDA, 0x37, 0x4B, 0x00, 0x00],
 );
 const IID_IMF_TRANSFORM: Guid = Guid(
     0xBF94_C121,
@@ -110,6 +121,8 @@ const IID_ID3D10_MULTITHREAD: Guid = Guid(
 const MF_MEDIA_TYPE_VIDEO: Guid = fourcc(b"vids");
 const MF_VIDEO_FORMAT_H264: Guid = fourcc(b"H264");
 const MF_VIDEO_FORMAT_HEVC: Guid = fourcc(b"HEVC");
+const MF_VIDEO_FORMAT_AV1: Guid = fourcc(b"AV01");
+const MF_VIDEO_FORMAT_VP90: Guid = fourcc(b"VP90");
 const MF_VIDEO_FORMAT_NV12: Guid = fourcc(b"NV12");
 const MFT_CATEGORY_VIDEO_DECODER: Guid = Guid(
     0xD6C0_2D4B,
@@ -623,10 +636,15 @@ impl D3d {
 enum Codec {
     H264,
     Hevc,
+    Av1,
+    Vp9,
 }
 
 pub(super) struct MfDecoder {
     mft: Com,
+    codec: Codec,
+    /// H.264 and HEVC: the parameter sets and the units' length size. AV1:
+    /// its configuration OBUs (the sequence header).
     sets: Vec<Vec<u8>>,
     len_size: usize,
     /// The parameter sets go before the next packet (the first, a seek's).
@@ -691,27 +709,36 @@ impl MfDecoder {
             .ok_or_else(|| VideoError::Unsupported("no Media Foundation (mfplat.dll)".into()))?;
         let codec = match params.codec_id.as_str() {
             "h264" => Codec::H264,
+            "av1" => Codec::Av1,
+            "vp9" => Codec::Vp9,
             _ => Codec::Hevc,
         };
         let (sets, len_size) = match codec {
-            Codec::H264 => parse_avcc(&params.extradata),
-            Codec::Hevc => parse_hvcc(&params.extradata),
-        }
-        .ok_or_else(|| {
-            VideoError::Unsupported(
-                "H.264/HEVC without its configuration record (an Annex B stream)".into(),
-            )
-        })?;
-        let (clsid, subtype, name) = match codec {
-            Codec::H264 => (CLSID_MSH264_DECODER, MF_VIDEO_FORMAT_H264, "H.264"),
-            Codec::Hevc => (CLSID_MSH265_DECODER, MF_VIDEO_FORMAT_HEVC, "HEVC"),
+            Codec::H264 | Codec::Hevc => match codec {
+                Codec::H264 => parse_avcc(&params.extradata),
+                _ => parse_hvcc(&params.extradata),
+            }
+            .ok_or_else(|| {
+                VideoError::Unsupported(
+                    "H.264/HEVC without its configuration record (an Annex B stream)".into(),
+                )
+            })?,
+            Codec::Av1 => (vec![av1_config_obus(&params.extradata).to_vec()], 0),
+            Codec::Vp9 => (Vec::new(), 0),
         };
-        let mft = unsafe { instantiate(lib, &clsid, &subtype) }.ok_or_else(|| {
+        let (clsid, subtype, name) = match codec {
+            Codec::H264 => (Some(CLSID_MSH264_DECODER), MF_VIDEO_FORMAT_H264, "H.264"),
+            Codec::Hevc => (Some(CLSID_MSH265_DECODER), MF_VIDEO_FORMAT_HEVC, "HEVC"),
+            Codec::Av1 => (None, MF_VIDEO_FORMAT_AV1, "AV1"),
+            Codec::Vp9 => (Some(CLSID_MSVPX_DECODER), MF_VIDEO_FORMAT_VP90, "VP9"),
+        };
+        let mft = unsafe { instantiate(lib, clsid.as_ref(), &subtype) }.ok_or_else(|| {
             VideoError::Unsupported(format!("no Media Foundation {name} decoder here"))
         })?;
         let container = PhysicalSize::new(params.width.unwrap_or(0), params.height.unwrap_or(0));
         let mut me = Self {
             mft,
+            codec,
             sets,
             len_size: len_size as usize,
             need_sets: true,
@@ -1182,18 +1209,19 @@ impl MfDecoder {
     }
 }
 
-/// The decoder for `subtype`: the Microsoft one by its CLSID, else the
-/// first synchronous one Media Foundation lists.
-unsafe fn instantiate(lib: &Lib, clsid: &Guid, subtype: &Guid) -> Option<Com> {
+/// The decoder for `subtype`: the Microsoft one by its CLSID (where it has
+/// one), else the first synchronous one Media Foundation lists.
+unsafe fn instantiate(lib: &Lib, clsid: Option<&Guid>, subtype: &Guid) -> Option<Com> {
     unsafe {
         let mut p: P = std::ptr::null_mut();
-        if CoCreateInstance(
-            clsid,
-            std::ptr::null_mut(),
-            CLSCTX_INPROC_SERVER,
-            &IID_IMF_TRANSFORM,
-            &mut p,
-        ) >= 0
+        if let Some(clsid) = clsid
+            && CoCreateInstance(
+                clsid,
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IMF_TRANSFORM,
+                &mut p,
+            ) >= 0
             && !p.is_null()
         {
             return Some(Com(p));
@@ -1256,8 +1284,15 @@ impl FrameDecoder for MfDecoder {
     fn send(&mut self, packet: Coded<'_>) -> Result<(), VideoError> {
         enter_mta();
         let lib = lib().ok_or_else(|| VideoError::Decode("Media Foundation went".into()))?;
+        if packet.data.is_empty() {
+            return Ok(());
+        }
         let sets: &[Vec<u8>] = if self.need_sets { &self.sets } else { &[] };
-        let data = annex_b(packet.data, self.len_size, sets);
+        let data = match self.codec {
+            Codec::H264 | Codec::Hevc => annex_b(packet.data, self.len_size, sets),
+            Codec::Av1 => av1_unit(packet.data, sets.first().map_or(&[], Vec::as_slice)),
+            Codec::Vp9 => packet.data.to_vec(),
+        };
         if data.is_empty() {
             return Ok(());
         }
@@ -1366,6 +1401,9 @@ mod tests {
             )
         );
         assert_eq!(MF_MEDIA_TYPE_VIDEO.0, 0x7364_6976);
+        // MFVideoFormat_AV1, MFVideoFormat_VP90.
+        assert_eq!(MF_VIDEO_FORMAT_AV1.0, 0x3130_5641);
+        assert_eq!(MF_VIDEO_FORMAT_VP90.0, 0x3039_5056);
         assert_eq!(hns(Duration::from_millis(100)), 1_000_000);
     }
 }

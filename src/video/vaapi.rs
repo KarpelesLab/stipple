@@ -1,7 +1,11 @@
-//! H.264, HEVC (Main, Main 10) and AV1 (profile 0, 8 and 10 bits) through
-//! VA-API (Linux), the GPU's hardware decoder, by `oxideav-vaapi` (libva
-//! loaded at run time; its front ends fill the picture, matrix and slice
-//! parameters from `oxideav-bitstream`'s parsers).
+//! H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits) and VP9
+//! (profiles 0 and 2: 4:2:0, 8 and 10 bits) through VA-API (Linux), the
+//! GPU's hardware decoder, by `oxideav-vaapi` (libva loaded at run time;
+//! its front ends fill the picture, matrix and slice parameters from
+//! `oxideav-bitstream`'s parsers). A VP9 frame at a size of its own
+//! (reference scaling) is a picture the bridge doesn't decode: the stream
+//! goes on in software from its last key frame, where the `vp9` feature
+//! brings that decoder.
 //!
 //! Each picture is read back from its surface once (`vaGetImage`, NV12 or
 //! P010) and handed over as those planes, converted as they're drawn (by
@@ -14,6 +18,7 @@
 
 use super::nal::{parse_avcc, parse_hvcc, split_units};
 use super::player::{Coded, Decoded, FrameDecoder};
+use super::records::{Vp9Layout, av1_config_obus, vp9_layout};
 use super::{VideoError, nv12};
 use crate::geometry::PhysicalSize;
 use oxideav_core::CodecParameters;
@@ -22,6 +27,7 @@ use oxideav_vaapi::av1::Av1Decoder;
 use oxideav_vaapi::h264::H264Decoder;
 use oxideav_vaapi::hevc::HevcDecoder;
 use oxideav_vaapi::session::{DecodeError, Planes};
+use oxideav_vaapi::vp9::Vp9Decoder;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
@@ -32,6 +38,9 @@ enum Front {
     H264(Option<Box<H264Decoder>>),
     Hevc(Option<Box<HevcDecoder>>),
     Av1(Option<Box<Av1Decoder>>),
+    /// With the size and layout the track says, which the session is made
+    /// for before the first key frame.
+    Vp9(Option<Box<Vp9Decoder>>, (u32, u32), Vp9Layout),
 }
 
 /// A picture the front end returned: where to read it, and what it is.
@@ -50,6 +59,7 @@ enum Pic {
     H264(oxideav_vaapi::h264::H264Picture),
     Hevc(oxideav_vaapi::hevc::HevcPicture),
     Av1(oxideav_vaapi::av1::Av1Picture),
+    Vp9(oxideav_vaapi::vp9::Vp9Picture),
 }
 
 pub(super) struct VaDecoder {
@@ -115,15 +125,6 @@ fn refused(e: DecodeError) -> VideoError {
     }
 }
 
-/// An AV1 configuration's OBUs: an `av1C` record's (after its 4 bytes;
-/// MP4 and Matroska carry one), or the bytes as they are.
-fn av1_config_obus(extradata: &[u8]) -> &[u8] {
-    match extradata {
-        [0x81, _, _, _, rest @ ..] => rest,
-        other => other,
-    }
-}
-
 /// A picture the bridge can't decode (a feature of the stream it doesn't
 /// do): skipped, or where a software decoder takes over (`strict`), the
 /// decoder refusing the stream.
@@ -160,6 +161,11 @@ impl VaDecoder {
             "av1" => {
                 let obus = av1_config_obus(&params.extradata).to_vec();
                 (Front::Av1(None), vec![obus], 0)
+            }
+            "vp9" => {
+                let size = (params.width.unwrap_or(0), params.height.unwrap_or(0));
+                let layout = vp9_layout(params.pixel_format);
+                (Front::Vp9(None, size, layout), Vec::new(), 0)
             }
             other => return Err(VideoError::Unsupported(format!("VA-API: {other}"))),
         };
@@ -205,6 +211,14 @@ impl VaDecoder {
                     })?;
                 d.prepare(seq).map_err(refused)
             }
+            Front::Vp9(d, (w, h), layout) => {
+                let d = d.insert(Box::new(Vp9Decoder::new(display)));
+                // (A key frame of another size or layout makes its own
+                // session.)
+                let r = Vp9Decoder::requirements(layout.profile, layout.bit_depth, *w, *h)
+                    .map_err(refused)?;
+                d.prepare(r).map_err(refused)
+            }
         }
     }
 
@@ -217,6 +231,7 @@ impl VaDecoder {
             Front::H264(d) => *d = None,
             Front::Hevc(d) => *d = None,
             Front::Av1(d) => *d = None,
+            Front::Vp9(d, ..) => *d = None,
         }
         self.open()
     }
@@ -244,6 +259,7 @@ impl VaDecoder {
                 (Front::H264(Some(d)), Pic::H264(p)) => d.read(p, &mut planes),
                 (Front::Hevc(Some(d)), Pic::Hevc(p)) => d.read(p, &mut planes),
                 (Front::Av1(Some(d)), Pic::Av1(p)) => d.read(p, &mut planes),
+                (Front::Vp9(Some(d), ..), Pic::Vp9(p)) => d.read(p, &mut planes),
                 _ => return Err(closed()),
             };
             read.map_err(va_err)?;
@@ -296,6 +312,15 @@ fn av1_picture(p: oxideav_vaapi::av1::Av1Picture) -> Picture {
     }
 }
 
+fn vp9_picture(p: oxideav_vaapi::vp9::Vp9Picture) -> Picture {
+    Picture {
+        crop: (0, 0, p.width, p.height),
+        deep: p.bit_depth > 8,
+        shown: true,
+        of: Pic::Vp9(p),
+    }
+}
+
 impl FrameDecoder for VaDecoder {
     fn send(&mut self, packet: Coded<'_>) -> Result<(), VideoError> {
         let pts = packet.pts.unwrap_or(self.last + Duration::from_millis(33));
@@ -330,6 +355,13 @@ impl FrameDecoder for VaDecoder {
                 Err(DecodeError::Unsupported(m)) => skipped(strict, m),
                 Err(e) => Err(va_err(e)),
             },
+            Front::Vp9(d, ..) => match d.as_mut().ok_or_else(closed)?.decode(packet.data) {
+                // One frame (or superframe) a packet, showing at most one.
+                Ok(Some(p)) => self.take(vec![vp9_picture(p)], Some(pts)),
+                Ok(None) => Ok(()),
+                Err(DecodeError::Unsupported(m)) => skipped(strict, m),
+                Err(e) => Err(va_err(e)),
+            },
         }
     }
 
@@ -348,7 +380,7 @@ impl FrameDecoder for VaDecoder {
                 let time = self.current.take().unwrap_or(self.last);
                 self.take(hevc_pictures(pictures), Some(time))
             }
-            Front::Av1(_) => Ok(()),
+            Front::Av1(_) | Front::Vp9(..) => Ok(()),
         }
     }
 
@@ -372,6 +404,7 @@ impl FrameDecoder for VaDecoder {
                 d.decode([HEVC_EOS.as_slice()]).map(drop)
             }),
             Front::Av1(d) => d.as_ref().map(|_| Ok(())),
+            Front::Vp9(d, ..) => d.as_ref().map(|_| Ok(())),
         };
         match finished {
             Some(Ok(())) => Ok(()),
@@ -384,23 +417,11 @@ impl FrameDecoder for VaDecoder {
             // Decoded in decode order: B-frames come before the reference
             // shown before them.
             Front::H264(_) | Front::Hevc(_) => 4,
-            Front::Av1(_) => 0,
+            Front::Av1(_) | Front::Vp9(..) => 0,
         }
     }
 
     fn name(&self) -> &'static str {
         "VA-API"
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn an_av1_configuration_gives_its_obus() {
-        // av1C: marker and version, profile and level, flags, no delay;
-        // then a sequence header OBU.
-        let av1c = [0x81, 0x00, 0x0c, 0x00, 0x0a, 0x0b, 0x00];
-        assert_eq!(super::av1_config_obus(&av1c), &[0x0a, 0x0b, 0x00]);
-        assert_eq!(super::av1_config_obus(&[0x0a, 0x0b]), &[0x0a, 0x0b]);
     }
 }

@@ -352,8 +352,10 @@ fn av1_in_fragmented_mp4_decodes_in_software() {
 #[test]
 fn av1_falls_back_to_software_where_the_platform_has_no_decoder() {
     let video = Video::open(AV1, VideoOptions::new()).unwrap();
-    // (Only VA-API decodes AV1 in hardware here, where the GPU has it.)
-    if video.decoder() != "VA-API" {
+    // (The platform's decodes AV1 where the hardware has it, or the
+    // system's extension: VA-API, VideoToolbox, Media Foundation,
+    // MediaCodec.)
+    if Some(video.decoder()) != platform_decoder() {
         assert_eq!(video.decoder(), "software");
     }
 }

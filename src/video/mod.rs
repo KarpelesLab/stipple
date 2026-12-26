@@ -114,6 +114,8 @@ mod nv12;
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod player;
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+mod records;
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod soft;
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod sound;

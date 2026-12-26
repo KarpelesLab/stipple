@@ -144,9 +144,9 @@ oxideav-subtitle = { version = "0.2.1", optional = true, default-features = fals
 dlsym = "0.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# VA-API decode (the `video` feature): its H.264, HEVC and AV1 front ends and
-# the run-time libva loader, not its codec-registry glue.
-oxideav-vaapi = { version = "0.0.6", optional = true, default-features = false, features = ["h264", "hevc", "av1", "system-loader"] }
+# VA-API decode (the `video` feature): its H.264, HEVC, AV1 and VP9 front
+# ends and the run-time libva loader, not its codec-registry glue.
+oxideav-vaapi = { version = "0.0.6", optional = true, default-features = false, features = ["h264", "hevc", "av1", "vp9", "system-loader"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # LZFSE, for the `emjc` bitmaps iOS's Apple Color Emoji keeps its emoji in

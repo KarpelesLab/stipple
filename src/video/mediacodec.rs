@@ -1,12 +1,14 @@
-//! H.264 and HEVC through `MediaCodec` (Android), the NDK's
+//! H.264, HEVC, AV1 and VP9 through `MediaCodec` (Android), the NDK's
 //! `AMediaCodec` in `libmediandk.so` (loaded when the first video opens):
 //! the device's decoder, in hardware where it has one, else the system's
 //! software one (the emulator's).
 //!
 //! The demuxer's length-prefixed access units go in as Annex B (start
 //! codes), the `avcC`/`hvcC` record's parameter sets as the format's
-//! `csd-0`/`csd-1` (and in-band again after a seek), each with its
-//! presentation time; pictures come out in presentation order.
+//! `csd-0`/`csd-1` (and in-band again after a seek); AV1's temporal units
+//! as they are, its `av1C` record as `csd-0`; VP9's frames (superframes)
+//! as they are. Each goes in with its presentation time; pictures come out
+//! in presentation order.
 //!
 //! The decoder renders into an `AImageReader` of `YUV_420_888` images made
 //! for the GPU to sample and the CPU to read (`AImageReader_newWithUsage`,
@@ -29,6 +31,7 @@ use super::VideoError;
 use super::nal::{annex_b, parse_avcc, parse_hvcc};
 use super::nv12::{self, Chroma, Layout};
 use super::player::{Coded, Decoded, FrameDecoder};
+use super::records;
 use crate::geometry::PhysicalSize;
 use crate::render::external::YuvColorSpace;
 use crate::render::{ExternalFormat, ExternalImage};
@@ -209,8 +212,12 @@ pub(super) struct CodecDecoder {
     lib: &'static Lib,
     codec: P,
     reader: Option<Arc<Reader>>,
+    /// H.264 and HEVC: the parameter sets and the units' length size
+    /// (none for AV1 and VP9, whose packets go in as they are).
     sets: Vec<Vec<u8>>,
     len_size: usize,
+    /// The format's codec-specific data.
+    csd: Vec<Vec<u8>>,
     /// The parameter sets go in-band before the next packet (a seek's).
     need_sets: bool,
     layout: Layout,
@@ -233,29 +240,54 @@ impl CodecDecoder {
     pub(super) fn new(params: &CodecParameters) -> Result<Self, VideoError> {
         let lib =
             lib().ok_or_else(|| VideoError::Unsupported("no MediaCodec (libmediandk)".into()))?;
-        let hevc = params.codec_id.as_str() != "h264";
-        let (sets, len_size) = if hevc {
-            parse_hvcc(&params.extradata)
-        } else {
-            parse_avcc(&params.extradata)
-        }
-        .ok_or_else(|| {
-            VideoError::Unsupported(
-                "H.264/HEVC without its configuration record (an Annex B stream)".into(),
-            )
-        })?;
+        let codec = params.codec_id.as_str();
+        let (mime, sets, len_size, csd): (&CStr, _, _, _) = match codec {
+            "h264" | "hevc" | "h265" => {
+                let hevc = codec != "h264";
+                let (sets, len_size) = if hevc {
+                    parse_hvcc(&params.extradata)
+                } else {
+                    parse_avcc(&params.extradata)
+                }
+                .ok_or_else(|| {
+                    VideoError::Unsupported(
+                        "H.264/HEVC without its configuration record (an Annex B stream)".into(),
+                    )
+                })?;
+                // H.264: the SPS, then the PPS; HEVC: all of them in one.
+                let csd: Vec<Vec<u8>> = if hevc {
+                    vec![annex_b(&[], 4, &sets)]
+                } else {
+                    sets.iter()
+                        .map(|s| annex_b(&[], 4, std::slice::from_ref(s)))
+                        .collect()
+                };
+                let mime = if hevc { c"video/hevc" } else { c"video/avc" };
+                (mime, sets, len_size as usize, csd)
+            }
+            "av1" => {
+                // The av1C record, where the container has one (optional:
+                // the sequence header comes in-band too).
+                let csd = records::av1c(&params.extradata)
+                    .map(|r| vec![r.to_vec()])
+                    .unwrap_or_default();
+                (c"video/av01", Vec::new(), 0, csd)
+            }
+            "vp9" => (c"video/x-vnd.on2.vp9", Vec::new(), 0, Vec::new()),
+            other => return Err(VideoError::Unsupported(format!("MediaCodec: {other}"))),
+        };
         let (w, h) = (params.width.unwrap_or(0), params.height.unwrap_or(0));
         if w == 0 || h == 0 {
             return Err(VideoError::Decode("a video track without its size".into()));
         }
         binder_threads();
-        let mime: &CStr = if hevc { c"video/hevc" } else { c"video/avc" };
         let mut me = Self {
             lib,
             codec: std::ptr::null_mut(),
             reader: None,
             sets,
-            len_size: len_size as usize,
+            len_size,
+            csd,
             need_sets: false,
             layout: Layout::new(w as usize, h as usize),
             color: nv12::default_color(h),
@@ -267,12 +299,12 @@ impl CodecDecoder {
         unsafe {
             if surface
                 && let Some(reader) = me.new_reader(w as i32, h as i32)
-                && me.open(mime, hevc, w, h, Some(&reader)).is_ok()
+                && me.open(mime, w, h, Some(&reader)).is_ok()
             {
                 me.reader = Some(reader);
                 return Ok(me);
             }
-            me.open(mime, hevc, w, h, None)?;
+            me.open(mime, w, h, None)?;
         }
         Ok(me)
     }
@@ -298,7 +330,6 @@ impl CodecDecoder {
     unsafe fn open(
         &mut self,
         mime: &CStr,
-        hevc: bool,
         w: u32,
         h: u32,
         reader: Option<&Reader>,
@@ -316,16 +347,7 @@ impl CodecDecoder {
             lib.set_string(format, c"mime".as_ptr(), mime.as_ptr());
             lib.set_i32(format, c"width".as_ptr(), w as i32);
             lib.set_i32(format, c"height".as_ptr(), h as i32);
-            // H.264: the SPS, then the PPS; HEVC: all of them in one.
-            let csd: Vec<Vec<u8>> = if hevc {
-                vec![annex_b(&[], 4, &self.sets)]
-            } else {
-                self.sets
-                    .iter()
-                    .map(|s| annex_b(&[], 4, std::slice::from_ref(s)))
-                    .collect()
-            };
-            for (key, data) in [c"csd-0", c"csd-1"].iter().zip(&csd) {
+            for (key, data) in [c"csd-0", c"csd-1"].iter().zip(&self.csd) {
                 lib.set_buffer(format, key.as_ptr(), data.as_ptr().cast(), data.len());
             }
             let mut window: P = std::ptr::null_mut();
@@ -602,8 +624,12 @@ impl CodecDecoder {
 
 impl FrameDecoder for CodecDecoder {
     fn send(&mut self, packet: Coded<'_>) -> Result<(), VideoError> {
-        let sets: &[Vec<u8>] = if self.need_sets { &self.sets } else { &[] };
-        let data = annex_b(packet.data, self.len_size, sets);
+        let data = if self.len_size > 0 {
+            let sets: &[Vec<u8>] = if self.need_sets { &self.sets } else { &[] };
+            annex_b(packet.data, self.len_size, sets)
+        } else {
+            packet.data.to_vec()
+        };
         if data.is_empty() {
             return Ok(());
         }
