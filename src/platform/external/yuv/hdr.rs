@@ -392,17 +392,24 @@ mod tests {
         }
     }
 
-    /// Whole pictures' colors: grays keep their place (PQ's 100 cd/m² is
-    /// half of SDR white; HLG's 75% is SDR white, tone mapped), the peak is
-    /// white, a wide-gamut SDR picture's BT.709 colors come back as they
-    /// were and BT.2020's pure green is clipped to BT.709's.
+    /// Whole pictures' colors: grays keep their place (PQ's 50 cd/m², under
+    /// the knee, is a quarter of SDR white as it was; its 100 cd/m², just
+    /// over the 88 cd/m² knee, a little under half of it; HLG's 75% is SDR
+    /// white, tone mapped), the peak is white, a wide-gamut SDR picture's
+    /// BT.709 colors come back as they were and BT.2020's pure green is
+    /// clipped to BT.709's.
     #[test]
     fn colors_map_as_the_steps_say() {
         use YuvPrimaries::*;
         use YuvTransfer::*;
         let gray = |e: f32, t, p| map([e; 3], t, p);
+        let g50 = gray(0.440_282, Pq, Bt2020);
+        assert!(near(g50[0], srgb_encode(50.0 / 203.0), 1e-3), "{g50:?}");
         let g100 = gray(0.508_078, Pq, Bt2020);
-        assert!(near(g100[0], srgb_encode(100.0 / 203.0), 1e-3), "{g100:?}");
+        // (99.4 cd/m²: 0.7284 encoded, where 100 would be 0.7305.)
+        let compressed = srgb_encode(eetf(100.0 / 203.0));
+        assert!(near(g100[0], compressed, 1e-3), "{g100:?}");
+        assert!(near(compressed, 0.7284, 5e-4), "{compressed}");
         // A gray stays gray (to an f32's rounding through the matrix).
         assert!(near(g100[0], g100[1], 1e-6) && near(g100[1], g100[2], 1e-6));
         let white = |rgb: [f32; 3]| rgb.iter().all(|&c| near(c, 1.0, 1e-3));

@@ -854,9 +854,10 @@ mod tests {
     /// A 10-bit HDR10 clip (HEVC Main 10, PQ, BT.2020, tagged in its VUI
     /// and its `colr`) decoded here: every frame an I010 picture in
     /// BT.2020's limited range, PQ and BT.2020's primaries, which the
-    /// software renderer draws tone mapped: 100 cd/m² as the sRGB of its
-    /// light over SDR white (203 cd/m²), 203 cd/m² through the tone curve
-    /// (78% of white), 1000 cd/m² white.
+    /// software renderer draws tone mapped: 100 cd/m², just over the tone
+    /// curve's knee, about as the sRGB of its light over SDR white (203
+    /// cd/m²), 203 cd/m² through the curve (78% of white), 1000 cd/m²
+    /// white.
     ///
     /// Made with ffmpeg 9 and x265 from `gray.yuv`, three 64×48 frames of
     /// 10-bit limited-range grays 509, 573 and 723 (PQ's 100, 203 and 1000

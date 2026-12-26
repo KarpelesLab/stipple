@@ -1075,7 +1075,8 @@ mod tests {
 
     /// A PQ picture drawn by the software renderer: its grays where the
     /// steps put them (sRGB of their light over 203 cd/m², SDR white,
-    /// below the tone curve's knee; tone mapped above it), its peak white.
+    /// below the tone curve's knee, about 88 cd/m²; tone mapped above it,
+    /// 100 cd/m² by less than a step), its peak white.
     #[test]
     fn a_pq_picture_is_tone_mapped_to_srgb() {
         use crate::geometry::{Rect, ScaleFactor, Size};
@@ -1103,11 +1104,12 @@ mod tests {
             };
             (c * 255.0).round() as u8
         };
-        // Below the knee light is as it was: nits over 203.
+        // Below the knee light is as it was: nits over 203 (100 cd/m², just
+        // over it, comes to 99.4: the same 8-bit value).
         let want = [
             srgb(0.1 / 203.0),
             srgb(10.0 / 203.0),
-            srgb(100.0 / 203.0),
+            srgb(99.36 / 203.0),
             // SDR white, through BT.2390's spline: 78% of white.
             srgb(0.7835),
             255,
