@@ -97,6 +97,7 @@ use std::sync::Arc;
 mod refresh;
 #[cfg(test)]
 mod refresh_tests;
+mod remote_image;
 mod swipe;
 #[cfg(test)]
 mod swipe_tests;
@@ -114,6 +115,10 @@ mod virtual_list;
 mod virtual_list_tests;
 
 pub use refresh::{PullToRefresh, REFRESH_THRESHOLD, RefreshState, pull_to_refresh};
+pub(crate) use remote_image::build_done as remote_images_built;
+pub use remote_image::{
+    ImageLoader, ImageRequest, ImageState, LoaderStats, Placeholder, RemoteImage, remote_image,
+};
 pub use swipe::{SWIPE_ACTION_WIDTH, SwipeAction, SwipeActions, SwipeRow, SwipeState, swipe_row};
 pub use table::{Column, SortOrder, TableSpec, TableState, table};
 pub use text_view::{

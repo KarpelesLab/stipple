@@ -94,7 +94,9 @@ oxideav-svg = "0.2.0"
 # rustc 1.95 (the MSRV-aware resolver would pick these anyway).
 oxideav-image = "0.0.7"
 oxideav-png = "0.1.14"
-oxideav-mjpeg = "0.1.16"
+# 0.1.17 decodes at a half, a quarter or an eighth of the size (DCT scaling),
+# which `remote_image` decodes thumbnails with.
+oxideav-mjpeg = "0.1.17"
 oxideav-gif = "0.0.16"
 oxideav-webp = "0.3.2"
 oxideav-bmp = "0.1.9"

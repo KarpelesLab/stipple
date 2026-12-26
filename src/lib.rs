@@ -1645,6 +1645,8 @@ impl<S: 'static> Pane<S> {
         cx.set_window(self.id, info, self.window_focused);
         cx.set_pointer_locked(self.pointer.locked);
         let mut element = (self.view)(state, &mut cx);
+        // Remote images this build didn't show stop waiting to load.
+        crate::widgets::remote_images_built(self.id, cx.build_id());
         let fits = cx.take_scroll_fits();
         let width_fits = cx.take_scroll_width_fits();
         let follows_window = cx.window_size_read();
@@ -5696,6 +5698,7 @@ pub mod prelude {
         TreeState, VirtualList, table, tree, virtual_list,
     };
     pub use crate::widgets::{ComboBox, combo_box};
+    pub use crate::widgets::{ImageLoader, image, remote_image, svg};
     pub use crate::widgets::{
         NavBadge, NavIcon, NavItem, NavLook, NavigationBar, navigation_bar, navigation_rail,
         page_stack, safe_area,
@@ -5708,7 +5711,6 @@ pub mod prelude {
         RefreshState, SwipeAction, SwipeActions, SwipeState, pull_to_refresh, swipe_row,
     };
     pub use crate::widgets::{ScrollAlign, TextView, TextViewOptions, text_view};
-    pub use crate::widgets::{image, svg};
     pub use crate::{App, CloseResponse};
     pub use std::time::Duration;
 }

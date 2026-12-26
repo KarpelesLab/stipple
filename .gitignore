@@ -14,6 +14,7 @@ Cargo.lock
 *.log
 !examples/imagedemo/assets/*.png
 !examples/androiddemo/assets/**/*.png
+!src/widgets/remote_image/testdata/*.png
 
 # Python bytecode (tools/site)
 __pycache__/

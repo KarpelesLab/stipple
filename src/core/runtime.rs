@@ -632,6 +632,8 @@ pub struct Cx<'a, S> {
     defaults: Vec<DefaultAction<S>>,
     /// What runs after each of this build's handlers (see [`Cx::watch`]).
     watchers: Vec<TapFn<S>>,
+    /// This build's number (see [`build_id`](Self::build_id)).
+    build: u64,
 }
 
 /// Per-build animation bookkeeping for a [`Cx`].
@@ -698,6 +700,10 @@ impl<'a, S> Cx<'a, S> {
             focus_requests: Vec::new(),
             defaults: Vec::new(),
             watchers: Vec::new(),
+            build: {
+                static BUILDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
     }
 
@@ -880,6 +886,22 @@ impl<'a, S> Cx<'a, S> {
     /// Whether this build called [`request_frame`](Self::request_frame).
     pub(crate) fn frame_requested(&self) -> bool {
         self.frame.requested
+    }
+
+    /// A number no other build has had (of any window), rising from one
+    /// build to the next: what state kept across builds (an
+    /// [`ImageLoader`](crate::widgets::ImageLoader)'s queue) tells builds
+    /// apart by, the frame time being the same for a frame built twice and
+    /// zero where nothing animates.
+    pub(crate) fn build_id(&self) -> u64 {
+        self.build
+    }
+
+    /// The window's scale factor as last known, without the view being built
+    /// again when it changes (as reading [`window_info`](Self::window_info)
+    /// would): a hint for how many pixels a picture needs.
+    pub(crate) fn scale_hint(&self) -> f64 {
+        self.window_info.scale.get()
     }
 
     /// A handle to the running app, to change its state from a timer or another
