@@ -7,6 +7,148 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.13...stipple-v0.0.14) - 2026-12-26
+
+### Added
+
+- *(web)* a page that asked for HDR output draws into an extended-range WebGPU canvas, a PQ or HLG picture's highlights at the screen's headroom
+- *(vulkan)* an Android window that asked for HDR output presents to a half-float extended sRGB swapchain, a PQ or HLG picture's highlights at the display's headroom
+- *(gles)* an Android window that asked for HDR output draws into a half-float scRGB surface, a PQ or HLG picture's highlights at the display's headroom
+- *(android)* a window that asked for HDR output reads its display's headroom and sets its color mode to HDR
+- *(d3d,windows)* a window that asked for HDR output shows its frames in scRGB on an output in HDR mode, a PQ or HLG picture's highlights at the display's headroom
+- *(app)* a window's headroom is taken in 64ths, so the display's small moves don't each redraw it
+- *(macos,ios)* a window that asked for HDR output reads its screen's EDR headroom and redraws when it may change
+- *(metal)* a window that asked for HDR output draws into an EDR layer, a PQ or HLG picture's highlights at the display's headroom
+- *(app)* a window can ask for HDR output, and its frames carry the display's headroom to the GPU
+- *(gpu)* every renderer's YUV shader tone maps to the target's headroom, 1 for an SDR target
+- *(render)* the tone curve can aim at a target's headroom, and a headroom of 1 is SDR exactly
+- *(render)* GLES and Vulkan on Android import a 10-bit decoder's P010 hardware buffers
+- *(video)* MediaCodec decodes a stream of more than 8 bits at 10, its pictures P010
+- *(video)* Media Foundation gives a stream of more than 8 bits as P010, kept at 10 bits
+- *(d3d11)* a shared P010 texture is sampled through 16-bit plane views at its 10 bits
+- *(render)* a P010 image can be a DXGI shared texture or an AHardwareBuffer
+- *(wayland)* a shortcut on a letter that isn't Latin in the group goes by the key's Latin letter
+- *(wayland)* keys type in the group the compositor reports, at the level the keymap's own types select
+- *(video)* a stream's light levels say its pictures' peak, read from its SEI, its metadata OBUs and its container
+- *(video)* HDR frames converted on the player's thread are tone mapped as the 4:2:0 ones are
+- *(video)* VideoToolbox gives a stream of more than 8 bits at 10, drawn from its 10-bit samples
+- *(render)* a PQ picture's peak luminance moves its tone curve in every renderer, and a 10-bit IOSurface is drawn at 10 bits
+- *(audio)* iOS plays surround on a route of more than two channels, asking the session for them
+- *(video)* a stream's sound keeps its channels where they stand, on the device's own or folded down unscaled
+- *(audio)* AC-3 and E-AC-3 play, a file's track, an MPEG-TS stream's and their elementary streams, each channel where it stands
+- *(video)* MediaCodec's padded pictures are their hardware buffers with a crop, and planar output is copied once into I420
+- *(render)* an external image can show a crop of its buffer, and every renderer samples only inside it
+- *(text_area)* a page key moving a text area's caret scrolls its lines along, the caret keeping its place on screen
+- *(combo_box)* PageUp and PageDown page an open combo box's suggestions, not the form behind it
+- *(wayland)* AltGr and Level 5 pick their levels of the compositor's keymap, as on X11
+- *(video)* a seek keeps its voice, the track going on from the new time in it
+- *(audio)* surround plays on the device's own channels, each output asks for them, and folds down unscaled where it hasn't them
+- *(audio)* what would go past full scale is turned down by a limiter, not clipped
+- *(video)* decoded frames carry the stream's transfer and primaries, so HDR streams are tone mapped
+- *(web)* 10-bit YUV planes go up as half floats, and PQ, HLG and BT.2020 pictures are tone mapped in the shaders
+- *(d3d11)* 10-bit YUV planes go up as half floats, and PQ, HLG and BT.2020 pictures are tone mapped in the shader
+- *(gles)* 10-bit YUV planes go up as half floats on GLES 3, and PQ, HLG and BT.2020 pictures are tone mapped in the shader
+- *(vulkan)* 10-bit YUV planes go up as half floats, and PQ, HLG and BT.2020 pictures are tone mapped in the shader
+- *(metal)* 10-bit YUV planes go up as half floats, and PQ, HLG and BT.2020 pictures are tone mapped in the shader
+- *(render)* a YUV picture says its transfer and primaries, and the software renderer tone maps HDR and converts 10 bits in full
+- *(examples)* videostream plays MPEG-TS segments with --ts, and its self-test checks them
+- *(video)* MPEG-TS segments carry MP3, AC-3, E-AC-3 and MPEG-2, and packed audio is taken
+- *(keys)* on Apple hosts Home and End scroll text to its ends and leave the caret, as AppKit's text views do
+- *(text_area)* a text area scrolls its own lines, and the page keys scroll them before the form around it
+- *(select)* PageUp and PageDown page an open select's list, not the form behind it
+- *(keys)* the keypad's keys without Num Lock are the navigation keys they are marked with
+- *(video)* a looping video's sound goes on into its next pass in the same voice
+- *(audio)* more than two channels fold down to stereo, by the layout the decoder states
+- *(video)* VP9 in software with the vp9 feature
+- *(video)* AV1 and VP9 through the platforms' decoders
+- *(video)* platform decoders say they refuse a stream when software can take it
+- *(video)* a platform decoder that refuses the stream partway hands it to software
+- *(video)* a stream's tracks take MPEG-TS segments, remuxed into fragmented MP4
+- *(video)* a fed stream's segments are read by oxideav-mp4's FragmentDemuxer
+- *(keys)* PageUp and PageDown page text and scroll lists on every host
+- *(video)* decoded frames in memory reach the renderer as YUV, converted on the GPU
+- *(render)* an external image can be a YUV picture in memory, and a scene draws it as one
+
+### Fixed
+
+- *(menus)* a fullscreen window's drawn menu bar is put away, and comes back over the view while it's in use
+- *(video)* a sound started again while its voice plays stops that voice
+- *(audio)* a video's sound its head start decoded whole keeps its thread, so a seek in it is made
+- *(android,gles)* the HDR/SDR ratio listener is taken off a display only once it was on one, and a linear scRGB pass that doesn't build leaves frames SDR
+- *(video)* a P010 buffer's stride in samples is told by the buffer's width, and a decoder not opened again says so
+- *(render)* the crop's clamp is allowed unused where no GPU renderer is built
+- *(render)* an external image's crop is set with `crop`, read with `crop_rect`, and its rectangle may grow fields
+- *(render)* a cropped P010 image reads only its crop's chroma, and the color builders say they're P010's too
+- *(keys)* PageUp and PageDown scroll a focused text_view off an Apple host, and Ctrl+Home and Ctrl+End go to its ends
+- *(audio)* the limiter's gain gets all the way back to unity after an over
+- *(audio)* a device that says it has a stereo pair is stereo, not a layout of its own
+- *(video)* the remux's test-only helpers are left out where stream_tests.rs is
+- *(video)* an ADTS frame shorter than its block positions is left out, not read past its end
+- *(macos,ios)* the runtime's class_add functions are declared to return BOOL's byte
+- *(audio)* the fold's order and channel count are allowed unused where nothing decodes
+- *(video)* VideoToolbox's unsupported-data status refuses the stream, and says how
+- *(video)* the handover goes back a group where the platform's decoder may hold its end
+- *(video)* a segment counts as cut short when samples its runs list are missing
+- *(macos,ios)* a BOOL that comes back from Objective-C is read as a byte
+
+### Other
+
+- *(menus)* the fullscreen bar is checked at the window's top by its own bounds, not its first title's
+- *(video)* the Annex B test's SPS ends in a byte a unit can end in
+- *(audio)* the limiter has its own heading, which the channels section links to
+- *(video)* the refusing stand-in refuses an end past its frames, and the soft path's expectations are BT.2390's
+- *(audio)* a fed stream's writer that doesn't come within 10 s isn't waited for again until it has
+- *(hdr)* a 1000 cd/m² gray from a 4000 cd/m² peak is held to what BT.2390 gives
+- *(gpu)* Metal's HDR output section points to Direct3D 11's beside Android's and the web's
+- *(video,gpu)* HDR output on Android and the web, how each presents it, and what Wayland would need
+- *(hdr)* the curves rise to within f32's rounding at their flat tops, as at their peaks
+- *(d3d)* the output description's field offsets are checked where they hold, on 64-bit hosts
+- *(video,gpu,windows)* HDR output on Windows, its scRGB swap chain and the headroom it reads
+- *(video)* HDR output on Apple's EDR, how it's drawn, and what other platforms would need
+- *(video)* the Media Foundation note's lines are wrapped
+- *(video,gpu)* Media Foundation and MediaCodec give a 10-bit stream as P010
+- *(video)* an HDR10 clip says its transfer, primaries and peak through whichever decoder takes it
+- *(hdr)* the curve from a 10000 cd/m² peak rises to within f32's rounding
+- *(keyboard)* Wayland types in the compositor's group, by the keymap's own types
+- *(gpu)* the cropped NV12 surface's CoreFoundation declaration agrees with the others, so iOS builds the tests
+- *(images)* a YuvImage's peak luminance is where its tone curve starts
+- *(video,gpu)* a stream's peak luminance and where it's read, VideoToolbox's 10-bit surfaces, and HDR frames converted on the player's thread
+- *(text_area)* the tests of a text area's own scrolling lay its lines out in a font, so they overflow it
+- AC-3's and E-AC-3's decoding tests run on trial, with AAC's
+- *(audio,video)* AC-3 and E-AC-3 decode natively, a stream's sound keeps its channels, and iOS asks its route for them
+- external images' crops, and MediaCodec's padded pictures and planar output
+- *(gpu)* cropped external images are drawn against the software renderer on every backend
+- *(hdr)* PQ's 100 cd/m² is over the tone curve's knee, and is held to the curve
+- *(yuv)* a PQ gray's channels are equal to an f32's rounding, not bit for bit
+- *(audio)* a four-channel WAV folds down to stereo unscaled, as the fold now is
+- *(wayland)* the raw key's level without AltGr is named for what it is, the logical key's
+- *(keys)* Wayland's AltGr and Level 5 levels, a text area paging with its caret, and an open combo box's page keys
+- *(audio,video)* the output's channels, the fold-down's level and the limiter, and a seek keeping its voice
+- *(video)* the playback-rate test renders the slow part a little at a time, so its frames aren't dropped as late
+- 10-bit YUV pictures go up at full precision, and HDR is tone mapped
+- *(gpu)* HDR and wide-gamut YUV pictures, and true 10-bit codes, are in the GPU corpus
+- *(video)* MPEG-TS's other codecs, packed audio and MPEG-2 in MP4 are described
+- *(video)* MPEG-TS's other codecs, packed audio and MPEG-2 in MP4 remux and play
+- *(macos)* the key checks reach a field's end with Cmd+Right, End only scrolling on a Mac
+- *(keys)* Home and End on Apple hosts, a text area's own scrolling, an open select's paging and the keypad without Num Lock
+- *(web)* the browser checks drive the physical PageUp and PageDown, in a text area and a table
+- *(web)* the backend's imports table is one table, its notes after it
+- the Linux rustdoc check builds with the vp9 feature too
+- the API docs build without a warning on Linux and the web
+- *(platform)* hidden modules' notes may link the private items they describe
+- *(ios)* simulate's doc links accessibility_elements through its module
+- *(android)* the backend's module doc names its private parts without linking them
+- *(audio,video)* surround folds down to stereo, and a loop keeps its voice
+- *(video)* the handover, AV1 and VP9 on the platforms, and software VP9
+- *(video)* the subtitles notes name oxideav-mp4 0.1, the release Stipple now uses
+- *(video)* captions in an MPEG-TS segment's SEI aren't shown, not left out
+- *(video)* an MPEG-TS segment is remuxed without the feed's lock held
+- *(video)* streams read with FragmentDemuxer, and MPEG-TS segments
+- *(video)* MPEG-TS segments remux to the MP4 file's samples and play
+- *(keys)* the page keys are listed with the other editing keys
+- *(platform)* two links to Linux-only items are plain names, so other targets' docs resolve
+- *(video)* frames decoded into memory are documented as YUV pictures the renderer converts
+
 ## [0.0.13](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.12...stipple-v0.0.13) - 2026-12-26
 
 ### Added
