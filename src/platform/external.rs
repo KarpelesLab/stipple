@@ -108,10 +108,17 @@ pub enum ExternalFormat {
     /// [`Nv12`](Self::Nv12) at 10 bits: two planes of 16-bit samples, each
     /// holding its 10 bits in its high bits (DRM `P010`,
     /// `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` and `FullRange`,
-    /// `x420` and `xf20`: VideoToolbox's output for a 10-bit stream). Only
-    /// an `IOSurface`'s for now (`ExternalImage::io_surface`): Metal
-    /// binds its planes as 16-bit textures and converts them in its shader
-    /// at full precision, the CPU locks it and converts it so.
+    /// `x420` and `xf20`: VideoToolbox's output for a 10-bit stream; DXGI
+    /// `P010`, Media Foundation's; `AHARDWAREBUFFER_FORMAT_YCbCr_P010`,
+    /// `MediaCodec`'s). An `IOSurface`'s (`ExternalImage::io_surface`):
+    /// Metal binds its planes as 16-bit textures and converts them in its
+    /// shader at full precision, the CPU locks it and converts it so. A
+    /// DXGI shared texture's (`ExternalImage::dxgi_shared_handle`):
+    /// Direct3D 11 views its planes as `R16_UNORM` and `R16G16_UNORM` and
+    /// converts them so. An `AHardwareBuffer`'s
+    /// (`ExternalImage::hardware_buffer`): sampled through the driver's
+    /// conversion, as [`Yuv420`](Self::Yuv420) is, and locked and converted
+    /// at 10 bits on the CPU. Not a `dma-buf`'s.
     P010,
 }
 
@@ -202,6 +209,19 @@ impl ExternalFormat {
             (ExternalFormat::P010, _) => (size.width.div_ceil(2), size.height.div_ceil(2), 4),
             (ExternalFormat::Yuv420, _) => (size.width, size.height, 1),
             _ => (size.width, size.height, 4),
+        }
+    }
+
+    /// What a YUV shader's matrix weights are scaled by for the samples
+    /// this format's plane textures read: 1 for NV12's bytes; for P010's
+    /// 16-bit samples read as normalized (a 10-bit code times 64, over
+    /// 65535) [`UNORM_HIGH_TEN_SCALE`].
+    #[allow(dead_code)] // for the GPU executors built in
+    pub(crate) fn sample_scale(self) -> f32 {
+        if self == ExternalFormat::P010 {
+            UNORM_HIGH_TEN_SCALE
+        } else {
+            1.0
         }
     }
 
@@ -638,9 +658,11 @@ impl ExternalImage {
     }
 
     /// A DXGI shared handle to a texture of `size` pixels in `format`
-    /// (`Rgba8`, `Bgra8` and their X forms, or `Nv12`: a `DXGI_FORMAT_NV12`
+    /// (`Rgba8`, `Bgra8` and their X forms; `Nv12`: a `DXGI_FORMAT_NV12`
     /// texture, as a video decoder gives, its planes sampled through an `R8`
-    /// and an `R8G8` view and converted in the shader): an NT handle (`nt`, from
+    /// and an `R8G8` view and converted in the shader; `P010`: a
+    /// `DXGI_FORMAT_P010` one, a 10-bit stream's, through an `R16` and an
+    /// `R16G16` view, converted at 10 bits): an NT handle (`nt`, from
     /// `IDXGIResource1::CreateSharedHandle`; the image owns it and closes
     /// it) or a legacy one (`IDXGIResource::GetSharedHandle`; not owned).
     ///
@@ -661,7 +683,7 @@ impl ExternalImage {
         if handle.is_null() || size.width == 0 || size.height == 0 {
             return Err(ExternalError::Invalid("a null shared handle".into()));
         }
-        if matches!(format, ExternalFormat::Yuv420 | ExternalFormat::P010) {
+        if format == ExternalFormat::Yuv420 {
             return Err(ExternalError::UnsupportedFormat(format.drm_fourcc()));
         }
         let planes = (0..format.planes())
@@ -684,8 +706,11 @@ impl ExternalImage {
 
     /// The `AHardwareBuffer*` `buffer` (acquired here, released when the
     /// image is dropped). Its format must be `R8G8B8A8_UNORM`,
-    /// `R8G8B8X8_UNORM` or `Y8Cb8Cr8_420` (a camera's YUV frames:
-    /// [`ExternalFormat::Yuv420`], sampled through an external texture).
+    /// `R8G8B8X8_UNORM`, `Y8Cb8Cr8_420` (a camera's YUV frames:
+    /// [`ExternalFormat::Yuv420`], sampled through an external texture) or
+    /// `YCbCr_P010` (a 10-bit decoder's: [`ExternalFormat::P010`], sampled
+    /// so too). Its one [`PlaneLayout`] is its first plane's; a YUV
+    /// buffer's others are where its driver puts them.
     ///
     /// # Safety
     ///
@@ -705,6 +730,7 @@ impl ExternalImage {
                 ahb::FORMAT_R8G8B8A8 => ExternalFormat::Rgba8,
                 ahb::FORMAT_R8G8B8X8 => ExternalFormat::Rgbx8,
                 ahb::FORMAT_Y8CB8CR8_420 => ExternalFormat::Yuv420,
+                ahb::FORMAT_YCBCR_P010 => ExternalFormat::P010,
                 other => return Err(ExternalError::UnsupportedFormat(other)),
             };
             if d.width == 0 || d.height == 0 {
@@ -887,8 +913,8 @@ impl ExternalImage {
     /// in, so that the chroma it reads (one sample a 2×2 block, between its
     /// samples) is the crop's too: NV12's and P010's planes are sampled at
     /// one point by the shaders (the chroma sited between its luma pixels),
-    /// and an
-    /// Android buffer's [`Yuv420`](ExternalFormat::Yuv420) is converted by
+    /// and an Android buffer's ([`Yuv420`](ExternalFormat::Yuv420), and a
+    /// [`P010`](ExternalFormat::P010) `AHardwareBuffer`) is converted by
     /// the driver (GLES's external texture, Vulkan's sampler YCbCr
     /// conversion at its suggested siting), which may site it with the even
     /// pixels instead: half a pixel more on the right and bottom.
@@ -899,7 +925,7 @@ impl ExternalImage {
             self.format,
             ExternalFormat::Nv12 | ExternalFormat::P010 | ExternalFormat::Yuv420
         );
-        let cosited = self.format == ExternalFormat::Yuv420;
+        let cosited = self.driver_converted();
         let axis = |lo: u32, len: u32, n: u32| {
             let hi = lo + len;
             let (mut a, mut b) = (lo as f32 + 0.5, hi as f32 - 0.5);
@@ -924,6 +950,21 @@ impl ExternalImage {
         let (u0, u1) = axis(crop.x, crop.width, self.size.width);
         let (v0, v1) = axis(crop.y, crop.height, self.size.height);
         Some([u0, v0, u1, v1])
+    }
+
+    /// Whether a GPU renderer samples it through the driver's own YUV
+    /// conversion (an external texture, a sampler YCbCr conversion): a
+    /// [`Yuv420`](ExternalFormat::Yuv420) image, and a
+    /// [`P010`](ExternalFormat::P010) `AHardwareBuffer`. The driver
+    /// converts it as SDR: its transfer and primaries aren't applied.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn driver_converted(&self) -> bool {
+        match self.format {
+            ExternalFormat::Yuv420 => true,
+            #[cfg(target_os = "android")]
+            ExternalFormat::P010 => matches!(self.handle, Handle::HardwareBuffer(_)),
+            _ => false,
+        }
     }
 
     /// How its pixels are laid out.
@@ -1040,7 +1081,9 @@ impl ExternalImage {
             #[cfg(target_os = "windows")]
             Handle::Dxgi { .. } => None,
             #[cfg(target_os = "android")]
-            Handle::HardwareBuffer(b) => unsafe { ahb::read(*b, self.format, self.size) },
+            Handle::HardwareBuffer(b) => unsafe {
+                ahb::read(*b, self.format, self.size, self.color)
+            },
             #[cfg(target_arch = "wasm32")]
             Handle::Web { id, .. } => web::read(*id, self.size),
         }
@@ -1656,7 +1699,11 @@ pub(crate) mod ahb {
     /// `AHARDWAREBUFFER_FORMAT_Y8Cb8Cr8_420`: what an `AImageReader` of
     /// `YUV_420_888` images holds.
     pub const FORMAT_Y8CB8CR8_420: u32 = 0x23;
+    /// `AHARDWAREBUFFER_FORMAT_YCbCr_P010` (Android 12): what an
+    /// `AImageReader` of `YCBCR_P010` images holds, a 10-bit decoder's.
+    pub const FORMAT_YCBCR_P010: u32 = 0x36;
     const USAGE_CPU_READ_OFTEN: u64 = 3;
+    const USAGE_GPU_SAMPLED_IMAGE: u64 = 1 << 8;
 
     /// `AHardwareBuffer_Plane`.
     #[repr(C)]
@@ -1716,8 +1763,35 @@ pub(crate) mod ahb {
                     rect: *const c_void,
                     out: *mut Planes,
                 ) -> c_int;
+                /// Android 10.
+                #[optional]
+                #[link_name = "AHardwareBuffer_isSupported"]
+                fn is_supported(desc: *const Desc) -> c_int;
             }
         }
+    }
+
+    /// Whether the system makes P010 buffers the GPU samples and the CPU
+    /// reads (`AHardwareBuffer_isSupported`, Android 10; the format is
+    /// Android 12's): what a 10-bit decoder renders into for the GPU
+    /// renderer to import.
+    pub(crate) fn p010_sampled() -> bool {
+        static SAMPLED: OnceLock<bool> = OnceLock::new();
+        *SAMPLED.get_or_init(|| {
+            let Some(lib) = lib() else {
+                return false;
+            };
+            let desc = Desc {
+                width: 64,
+                height: 64,
+                layers: 1,
+                format: FORMAT_YCBCR_P010,
+                usage: USAGE_CPU_READ_OFTEN | USAGE_GPU_SAMPLED_IMAGE,
+                ..Desc::default()
+            };
+            // SAFETY: a description on the stack; the call only reads it.
+            unsafe { lib.is_supported(&desc) }.is_some_and(|r| r == 1)
+        })
     }
 
     /// libnativewindow's `AHardwareBuffer_*`, where the system has them.
@@ -1730,15 +1804,19 @@ pub(crate) mod ahb {
         .as_ref()
     }
 
-    /// Lock the buffer for reading and convert it.
+    /// Lock the buffer for reading and convert it (a P010 one in `color`).
     pub(super) unsafe fn read(
         b: *mut c_void,
         format: ExternalFormat,
         size: PhysicalSize,
+        color: YuvColor,
     ) -> Option<Pixmap> {
         let lib = lib()?;
         if format == ExternalFormat::Yuv420 {
             return unsafe { read_yuv(lib, b, size) };
+        }
+        if format == ExternalFormat::P010 {
+            return unsafe { read_p010(lib, b, size, color) };
         }
         unsafe {
             let mut d = Desc::default();
@@ -1797,6 +1875,55 @@ pub(crate) mod ahb {
                 });
             lib.unlock(b, std::ptr::null_mut());
             out
+        }
+    }
+
+    /// Lock a P010 buffer's planes for reading and convert them at their
+    /// 10 bits in `color`: its luma two bytes a sample, its Cb and Cr
+    /// interleaved four bytes a pair (Cr two bytes after Cb), as P010 is
+    /// laid out; `None` for any other layout.
+    unsafe fn read_p010(
+        lib: &Lib,
+        b: *mut c_void,
+        size: PhysicalSize,
+        color: YuvColor,
+    ) -> Option<Pixmap> {
+        unsafe {
+            let mut p = Planes {
+                count: 0,
+                planes: [Plane {
+                    data: std::ptr::null_mut(),
+                    pixel_stride: 0,
+                    row_stride: 0,
+                }; 4],
+            };
+            if lib.lock_planes(b, USAGE_CPU_READ_OFTEN, -1, std::ptr::null(), &mut p)? != 0 {
+                return None;
+            }
+            let [y, cb, cr, _] = p.planes;
+            let (w, h) = (size.width as usize, size.height as usize);
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let laid_out = p.count >= 3
+                && !y.data.is_null()
+                && !cb.data.is_null()
+                && y.pixel_stride == 2
+                && cb.pixel_stride == 4
+                && cr.data == cb.data.cast::<u8>().wrapping_add(2).cast()
+                && cr.row_stride == cb.row_stride;
+            let out = laid_out.then(|| {
+                let (ys, cs) = (y.row_stride as usize, cb.row_stride as usize);
+                let luma = std::slice::from_raw_parts(y.data as *const u8, (h - 1) * ys + w * 2);
+                let chroma =
+                    std::slice::from_raw_parts(cb.data as *const u8, (ch - 1) * cs + cw * 4);
+                to_rgba(
+                    ExternalFormat::P010,
+                    size,
+                    &[(luma, ys), (chroma, cs)],
+                    color,
+                )
+            });
+            lib.unlock(b, std::ptr::null_mut());
+            out.flatten()
         }
     }
 }
