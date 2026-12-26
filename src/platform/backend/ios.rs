@@ -846,8 +846,8 @@ fn set_text_input(active: bool) {
 /// through its `UITextInput` methods, and VoiceOver's activation through its
 /// accessibility elements. The actions run on the main queue after the current
 /// event, so they can be called from an app's callbacks; they run in the order
-/// they're called. The readers (`*_status`, [`accessibility_elements`]) run at
-/// once.
+/// they're called. The readers (`*_status`,
+/// [`accessibility_elements`](simulate::accessibility_elements)) run at once.
 pub mod simulate {
     use super::*;
 
