@@ -16,6 +16,9 @@
 //! toggles the cursor row. Moving the cursor scrolls it into view through
 //! [`Cx::scroll_requests`].
 //!
+//! Each row is a list item to assistive technologies: one named by its text,
+//! or holding the controls it has as its children (see [`virtual_list`]).
+//!
 //! [`table`](crate::widgets::table) and [`tree`](crate::widgets::tree) are
 //! built on the same engine.
 
@@ -690,7 +693,9 @@ impl<'a, S> VirtualList<'a, S> {
     /// Build the rows plain: no frame, border, row padding or selection
     /// tint, and no clicks or keys selecting rows; each row is what the
     /// builder returns, as wide as the list (a phone's full-width tiles,
-    /// whose own taps do what they do).
+    /// whose own taps do what they do). Each row is still a list item to
+    /// assistive technologies, holding the controls the row has (see
+    /// [`virtual_list`]).
     pub fn plain(mut self, plain: bool) -> Self {
         self.plain = plain;
         self
@@ -798,6 +803,14 @@ pub(crate) fn framed(theme: &Theme, el: Element) -> Element {
 /// The row builder gets the [`Cx`] (rows can hold their own controls) and a
 /// [`RowInfo`]; the list adds the selection tint, the click handling and the
 /// row's height. The list takes keyboard focus as a whole.
+///
+/// To assistive technologies the list is a [`Role::List`] and each row a
+/// [`Role::ListItem`] saying its place among all the rows (and, unless
+/// plain, whether it's selected). A row of text reads as one item named by
+/// its text; a row holding controls of its own (a button, a check box, a
+/// field) has its content as its item's children, the controls reachable
+/// by screen readers and by [`App::find`](crate::App::find) and
+/// [`App::click`](crate::App::click).
 ///
 /// Unless [`height`](VirtualList::height) fixes it, the list fills its parent
 /// as [`scroll`](crate::widgets::scroll) does (built for the height the last

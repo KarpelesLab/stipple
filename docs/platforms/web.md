@@ -335,7 +335,7 @@ a node that went is removed.
 | Stipple role | ARIA |
 |---|---|
 | button, text field, combo box, spin button, checkbox, switch | `button`, `textbox`, `combobox`, `spinbutton`, `checkbox`, `switch` |
-| list, list item | `listbox`, `option` |
+| list, list item | `listbox`, `option`; a list whose items hold controls of their own, `list` and `listitem` (an `option`'s children are presentational) |
 | table, row, cell, column header | `grid`, `row`, `gridcell`, `columnheader` |
 | tree, tree item | `tree`, `treeitem` |
 | menu bar, menu, menu item | `menubar`, `menu`, `menuitem` |
@@ -345,8 +345,10 @@ a node that went is removed.
 
 A leaf's name is its content (a button's label, a field's text); a
 container's is its `aria-label`. `selected`, `expanded` and `checked` become
-`aria-selected`, `aria-expanded` and `aria-checked` (`Element::checked` marks
-a checkbox or switch; the built-in ones do).
+`aria-selected` (not on a `listitem`, which has none in ARIA),
+`aria-expanded` and `aria-checked` (`Element::checked` marks a checkbox or
+switch; the built-in ones do). See
+[items holding controls](../accessibility.md#items-holding-controls).
 
 - **Activation.** A screen reader activates an element by clicking it; the
   overlay turns a click on an element into a press and release at the middle

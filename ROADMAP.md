@@ -2426,9 +2426,11 @@ Most input only works on X11 today.
   *`ListState::scroll_to_row` from any handler, `stick_to_end`, filling the
   parent (built for the height the last frame gave it, rebuilt when the
   layout gives another), `plain` rows, `on_end_reached` paging and keyed
-  scroll ids (#84, #98). `text_view` shows a `TextView` of lines on the
-  same engine: selection across lines, copy, append with a cap, find with
-  `SpanStyle::background` highlights (#90), regex find
+  scroll ids (#84, #98); the controls in a row (or a table cell) are its
+  item's children to assistive technologies (#121). `text_view` shows a
+  `TextView` of lines on the same engine: selection across lines, copy,
+  append with a cap, find with `SpanStyle::background` highlights (#90),
+  regex find
   (`FindOptions::regex`: a hand-written Pike VM, linear in the text, with
   `\b` / `\B` word edges, invalid patterns a `RegexError`; `logview` has a
   Regex toggle), and long lines scrolling sideways (a vertical

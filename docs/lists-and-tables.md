@@ -85,7 +85,8 @@ VirtualList::fixed(s.items.len(), 72.0)
   again, and the end hook can run again.
 - **`plain(true)`** builds the rows as they are: no frame, border, row
   padding or selection tint, no click or key selecting rows. Full-width
-  tiles whose own taps do what they do.
+  tiles whose own taps do what they do; a row's buttons are in the
+  accessibility tree, under its list item (see [Accessibility](#accessibility)).
 - **`on_end_reached`** runs its hook after the frame, as an
   `AppHandle::update` (so it takes a `Send + Sync` closure).
 - **`scroll_key(key)`** keeps the list's scroll position under a key instead
@@ -328,8 +329,16 @@ table a `Table` of `Row`s holding `ColumnHeader`s and `Cell`s, and the tree a
 `Tree` of `TreeItem`s. Items report whether they are selected, and tree items
 whether they are expanded. Your own widgets can declare semantics with
 `Element::role`, `.selected(bool)` and `.expanded(bool)`. UI Automation and
-NSAccessibility get the matching control types. Selected and expanded states
-don't reach the platform bridges yet.
+NSAccessibility get the matching control types.
+
+A row of text (a list item, a table cell) reads as one item named by its
+text. A row holding controls of its own (the buttons of a plain list's tile,
+a delete button beside a selectable row's text, a check box in a cell) has
+its content as its item's children instead, where screen readers and
+`App::find` / `App::click` reach them, and keeps its place in the list and
+its selection; its text being among them, it has no name of its own (but an
+`a11y_label` on an item you build). See
+[items holding controls](accessibility.md#items-holding-controls).
 
 Each list, table or tree takes keyboard focus as one control and draws one
 focus ring. Tab moves past it, not through its rows.

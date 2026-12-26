@@ -215,6 +215,55 @@ through it too, and VoiceOver's cursor landing on an element
 `UIScrollView` does for its subviews; its three-finger swipe still scrolls a
 page (`accessibilityScroll:`).
 
+## Items holding controls
+
+A list item (`Role::ListItem`) or a table cell (`Role::Cell`) reads as one
+node while its content is text: it absorbs it, and is named by its label
+(`Element::a11y_label`), else by its own text (the first text outside the
+controls in it). A `virtual_list` row of text and a `table` cell of text
+read so.
+
+Once its content holds something more (a button, a field, a check box, a
+slider, a progress bar, a list of its own) the item exposes that content as
+its children instead, as a `Row` does its cells: the controls and the text
+beside them, through the plain groups that lay them out. It keeps its own
+place, its position in its set (which `virtual_list` declares) and its
+selection, and is named by its label only, its text being among its
+children. So a plain `virtual_list` whose rows hold buttons (a row of cards,
+a tile with a Share button) has each row's buttons in the tree, where screen
+readers, `App::find` and `App::click` reach them:
+
+```rust
+let spec = VirtualList::fixed(3, 48.0).plain(true);
+virtual_list(cx, &s.list, |s| &mut s.list, spec, |cx, row| {
+    let i = row.index;
+    Element::stack(Axis::Horizontal, vec![
+        button(cx, format!("Open {i}")).on_tap(cx, |s: &mut S| s.taps += 1),
+        button(cx, format!("Share {i}")).on_tap(cx, |s: &mut S| s.taps += 1),
+    ])
+});
+// List → ListItem (1 of 3) → Button "Open 0", Button "Share 0"; …
+assert!(app.click(Role::Button, "Open 1"));
+```
+
+A tree item isn't one of these: its disclosure toggle is part of it (the
+item expands and collapses itself), and it absorbs its content as before.
+
+| Platform | An item holding controls |
+| --- | --- |
+| Windows (UIA) | a `ListItem` (SelectionItem, `PositionInSet` / `SizeOfSet`) whose children are its content; a cell holding controls is a `Custom` element (a cell of text stays `Text`), with GridItem and TableItem |
+| macOS | an `AXRow` (a list item) or `AXCell` whose children are its content |
+| Linux (AT-SPI) | a `list item` or `table cell` whose children are its content |
+| Android | a virtual view (its `CollectionItemInfo` kept) whose children are its content's virtual views |
+| iOS | no element of its own, as a container: its text and its controls are the elements (one spanning them would cover them from a finger exploring the row); a table's cell lookup answers with the first element in the cell |
+| Web | a list any of whose items holds controls is an ARIA `list` of `listitem`s rather than a `listbox` of `option`s, whose children ARIA makes presentational (the row's buttons would be lost); a `listitem` has no `aria-selected` in ARIA, so a selectable list's rows holding controls don't say they are selected there |
+
+`src/widgets/virtual_list_tests.rs` finds and clicks a plain row's button
+(its item "2 of 3" as the bridges count it), keeps a plain row of text one named
+item, and a selectable row's selection beside its button; `core::a11y`'s
+unit tests cover items and cells, and the ARIA and iOS mappings have unit
+tests of their own.
+
 ## Relations
 
 The tree says how nodes relate (`AccessNode`, and `platform::access::relations`
@@ -1146,6 +1195,8 @@ tree item its `aria-level`, and an item its `aria-posinset` and
 screen reader: ARIA has no way to), a table's `aria-rowcount` and
 `aria-colcount`, a row's and a cell's `aria-rowindex` and `aria-colindex`,
 and a captioned control's `aria-labelledby` (its caption's overlay element).
+A list whose items hold controls of their own is a `list` of `listitem`s
+(see [items holding controls](#items-holding-controls)).
 Not yet tried with a screen reader. See [the web page](platforms/web.md#accessibility).
 
 ## Linux
