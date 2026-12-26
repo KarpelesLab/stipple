@@ -520,6 +520,9 @@ impl Drop for Inner {
             st.wakes.clear();
             st.on_frame = None;
         });
+        // The file kept for its subtitle tracks goes too: whoever still
+        // holds the shared state (a view's paint) doesn't hold the file.
+        self.shared.subtitles.close();
         #[cfg(target_arch = "wasm32")]
         if let Backend::Web(id) = self.backend {
             web::close(id);

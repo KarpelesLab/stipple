@@ -505,6 +505,16 @@ impl Slot {
     pub(crate) fn remember(&self, source: &Source) {
         self.lock().source = Some(source.clone());
     }
+
+    /// The video is closing: let go of its file, and stop reading a track
+    /// of it.
+    pub(crate) fn close(&self) {
+        let mut slot = self.lock();
+        if let Some((_, stop)) = slot.selected.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        slot.source = None;
+    }
 }
 
 impl SlotState {
