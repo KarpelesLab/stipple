@@ -48,6 +48,10 @@ pub(crate) struct KeyConfig {
     pub focus_group: Option<FocusGroup>,
     /// Take focus when first laid out (see [`Element::autofocus`]).
     pub autofocus: bool,
+    /// PageUp and PageDown page through something the element shows (an
+    /// open select's list), so the App scrolls nothing for them (see
+    /// [`Element::keeps_page_keys`]).
+    pub keeps_page_keys: bool,
 }
 
 /// How the arrow keys move focus among the controls a tap activates inside
@@ -158,6 +162,17 @@ impl Element {
     /// only. The element itself doesn't take focus.
     pub fn focus_group(mut self, group: FocusGroup) -> Self {
         self.keyboard_mut().focus_group = Some(group);
+        self
+    }
+
+    /// Keep PageUp and PageDown (and an Apple host's scroll-only page keys)
+    /// for this element's key handler: it pages through something of its
+    /// own (an open select's list), so the App doesn't scroll a page around
+    /// it as it does for an element that edits no text.
+    pub(crate) fn keeps_page_keys(mut self, keeps: bool) -> Self {
+        if keeps {
+            self.keyboard_mut().keeps_page_keys = true;
+        }
         self
     }
 

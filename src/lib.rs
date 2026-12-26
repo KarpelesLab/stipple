@@ -2816,6 +2816,16 @@ impl<S: 'static> Pane<S> {
         focused: FocusId,
         input: &KeyInput,
     ) -> bool {
+        // An element paging through its own (an open select's list) takes
+        // the keys alone.
+        if self
+            .tree
+            .as_ref()
+            .and_then(|t| crate::core::keys::focused_config(t, Some(focused)))
+            .is_some_and(|k| k.keeps_page_keys)
+        {
+            return false;
+        }
         let edits = self.focus_edits();
         let forward = match input {
             KeyInput::ScrollPageUp => false,

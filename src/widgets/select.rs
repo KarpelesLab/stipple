@@ -10,7 +10,7 @@ use crate::platform::native::NativeControl;
 
 use super::motion::{self, Memo, Shown};
 use super::native_size;
-use super::popup_list::{ListScroll, PopupList, popup_list};
+use super::popup_list::{ListScroll, MAX_VISIBLE, PopupList, popup_list};
 use super::text_input::{FieldHooks, FieldKey, TextInput, keyed_text_field, line_key};
 
 /// The state of a [`select`]: which option is chosen, whether the list is open,
@@ -161,8 +161,10 @@ impl Select {
     /// the first and last option; typing a letter chooses the next option
     /// starting with it (in a [searchable](Self::searchable) select, it
     /// opens the list searching for it). Open: Up and Down (and Home and
-    /// End) move the highlight, Enter or Space chooses it, Escape closes the
-    /// list, and a letter highlights the next option starting with it; in a
+    /// End) move the highlight, PageUp and PageDown move it a page (as many
+    /// options as the list shows, less one, so one stays in view), to the
+    /// first or the last, Enter or Space chooses it, Escape closes the list,
+    /// and a letter highlights the next option starting with it; in a
     /// searchable select, typing edits the search instead (Space too).
     pub fn handle_key<T: AsRef<str>>(&mut self, key: &KeyInput, options: &[T]) -> bool {
         let n = options.len();
@@ -183,6 +185,15 @@ impl Select {
                 }
                 KeyInput::Up => {
                     let next = at.map_or(0, |k| k.saturating_sub(1));
+                    self.highlighted = step(Some(next)).unwrap_or(self.highlighted);
+                }
+                KeyInput::PageDown | KeyInput::SelectPageDown | KeyInput::ScrollPageDown => {
+                    let last = shown.len().saturating_sub(1);
+                    let next = at.map_or(0, |k| (k + PAGE).min(last));
+                    self.highlighted = step(Some(next)).unwrap_or(self.highlighted);
+                }
+                KeyInput::PageUp | KeyInput::SelectPageUp | KeyInput::ScrollPageUp => {
+                    let next = at.map_or(0, |k| k.saturating_sub(PAGE));
                     self.highlighted = step(Some(next)).unwrap_or(self.highlighted);
                 }
                 KeyInput::Home if !self.searchable => self.highlighted = 0,
@@ -227,6 +238,25 @@ impl Select {
         }
         self.selected != before
     }
+}
+
+/// How many options PageUp and PageDown move the highlight in an open list:
+/// as many as it shows, less one, so the one highlighted before stays in
+/// view.
+const PAGE: usize = MAX_VISIBLE - 1;
+
+/// Whether `key` is one of the page keys an open list moves its highlight
+/// by.
+fn is_page_key(key: &KeyInput) -> bool {
+    matches!(
+        key,
+        KeyInput::PageUp
+            | KeyInput::PageDown
+            | KeyInput::SelectPageUp
+            | KeyInput::SelectPageDown
+            | KeyInput::ScrollPageUp
+            | KeyInput::ScrollPageDown
+    )
 }
 
 /// The first option after `from` (wrapping) whose label starts with `typed`,
@@ -328,6 +358,13 @@ pub fn select<S: 'static, T: AsRef<str>>(
                         if sel.handle_key(k, &labels) {
                             hooks.changed(s);
                         }
+                        scroll.reveal(field(s).highlighted_row(&labels));
+                        return FieldKey::Kept;
+                    }
+                    // A page of the list, not the field's start or end.
+                    k if is_page_key(k) => {
+                        sel.handle_key(k, &labels);
+                        scroll.reveal(sel.highlighted_row(&labels));
                         return FieldKey::Kept;
                     }
                     k => k,
@@ -420,7 +457,8 @@ pub fn select<S: 'static, T: AsRef<str>>(
     el.focus = Some(keys);
     cx.set_field_hooks(keys, hooks);
     if open {
-        el = el.controls(scroll.list_id());
+        // The page keys page through the list, not the form behind it.
+        el = el.controls(scroll.list_id()).keeps_page_keys(true);
     }
     // Known again when its search field gives the focus back.
     el.key(("stipple-select", tap)).role(Role::ComboBox)
@@ -438,6 +476,8 @@ fn search_field<S: 'static>(
     keyed_text_field(cx, &state.query, move |s| &mut field(s).query, hooks, keys)
         .input_kind(crate::platform::InputKind::Search)
         .autocorrect(false)
+        // The page keys page through the list below.
+        .keeps_page_keys(true)
         // Typing goes on there (and an on-screen keyboard shows); when the list
         // closes, focus goes back to the select.
         .autofocus()
@@ -759,5 +799,110 @@ mod tests {
         app.press_key(KeyInput::Enter);
         assert_eq!(app.state().fruit.selected(), Some(12));
         assert!(!app.state().fruit.is_open());
+    }
+
+    /// PageDown and PageUp in an open list move the highlight a page (as
+    /// many options as it shows, less one), to the last and the first; an
+    /// Apple host's scroll-only page keys and Shift with them too. Closed,
+    /// they choose nothing.
+    #[test]
+    fn page_keys_move_the_highlight_a_page() {
+        let mut s = Select::new(Some(0));
+        s.open();
+        s.handle_key(&KeyInput::PageDown, &MANY);
+        assert_eq!(s.highlighted(), PAGE);
+        s.handle_key(&KeyInput::ScrollPageDown, &MANY);
+        assert_eq!(s.highlighted(), 2 * PAGE);
+        s.handle_key(&KeyInput::SelectPageUp, &MANY);
+        assert_eq!(s.highlighted(), PAGE);
+        for _ in 0..10 {
+            s.handle_key(&KeyInput::PageDown, &MANY);
+        }
+        assert_eq!(s.highlighted(), MANY.len() - 1, "the last");
+        s.handle_key(&KeyInput::ScrollPageUp, &MANY);
+        assert_eq!(s.highlighted(), MANY.len() - 1 - PAGE);
+        for _ in 0..10 {
+            s.handle_key(&KeyInput::PageUp, &MANY);
+        }
+        assert_eq!(s.highlighted(), 0, "the first");
+        // A short list: a page reaches its end.
+        s.handle_key(&KeyInput::PageDown, &OPTIONS);
+        assert_eq!(s.highlighted(), OPTIONS.len() - 1);
+        assert!(s.is_open() && s.selected() == Some(0), "nothing chosen");
+        s.close();
+        assert!(!s.handle_key(&KeyInput::PageDown, &MANY));
+        assert!(!s.is_open());
+    }
+
+    /// A select in a 200 px form above 600 px of more: with its list open,
+    /// the physical PageDown and PageUp move the list's highlight a page,
+    /// on any host, and the form stays where it is; in a searchable
+    /// select, from its search field too. Closed, they scroll the form a
+    /// page (its 200 px less a little: 180).
+    #[test]
+    fn page_keys_in_an_open_list_page_it_not_the_form() {
+        use crate::platform::{KeyCode, Modifiers};
+        let none = Modifiers::NONE;
+        let form = |fruit: Select| {
+            App::new(
+                Picked {
+                    fruit,
+                    changes: Vec::new(),
+                },
+                |s: &Picked, cx: &mut Cx<Picked>| {
+                    super::super::scroll(cx).height(200.0).children(vec![
+                        select(cx, &MANY, &s.fruit, |s| &mut s.fruit),
+                        super::super::spacer().height(600.0),
+                    ])
+                },
+            )
+            .no_font()
+            .logical_size(Size::new(300.0, 200.0))
+        };
+        // The form's offset: the first scroll container in the tree (the
+        // list's comes after it, in its overlay).
+        let offset = |app: &App<Picked>| {
+            fn first(n: &crate::core::LayoutNode) -> Option<crate::core::ScrollId> {
+                n.scroll.or_else(|| n.children.iter().find_map(first))
+            }
+            let pane = &app.panes[0];
+            let id = pane.tree.as_ref().and_then(first).expect("the form");
+            pane.scroll_offsets.get(&id).copied().unwrap_or(0.0)
+        };
+        for apple in [false, true] {
+            crate::platform::with_apple_keys(apple, || {
+                for searchable in [false, true] {
+                    let mut app = form(Select::new(Some(0)).searchable(searchable));
+                    app.render_once();
+                    assert!(app.focus_next());
+                    app.press_key(KeyInput::Down);
+                    app.render_once();
+                    app.render_once();
+                    assert!(app.state().fruit.is_open());
+                    assert!(app.press_key_code(KeyCode::PageDown, none));
+                    app.render_once();
+                    assert_eq!(app.state().fruit.highlighted(), PAGE, "Apple {apple}");
+                    assert!(app.press_key_code(KeyCode::PageDown, none));
+                    app.render_once();
+                    assert_eq!(app.state().fruit.highlighted(), 2 * PAGE);
+                    assert!(app.press_key_code(KeyCode::PageUp, none));
+                    app.render_once();
+                    assert_eq!(app.state().fruit.highlighted(), PAGE);
+                    assert_eq!(offset(&app), 0.0, "the form stays");
+                    // The highlight is in view.
+                    let list = app.find(Role::List, "").expect("the list");
+                    let row = app.find(Role::ListItem, MANY[PAGE]).expect("in view");
+                    assert!(row.bounds.min_y() >= list.bounds.min_y() - 0.5);
+                    assert!(row.bounds.max_y() <= list.bounds.max_y() + 0.5);
+                    // Enter chooses it; closed, the keys scroll the form.
+                    app.press_key(KeyInput::Enter);
+                    assert_eq!(app.state().fruit.selected(), Some(PAGE));
+                    app.render_once();
+                    assert!(app.press_key_code(KeyCode::PageDown, none));
+                    assert_eq!(offset(&app), 180.0, "Apple {apple}");
+                    assert_eq!(app.state().fruit.selected(), Some(PAGE));
+                }
+            });
+        }
     }
 }
