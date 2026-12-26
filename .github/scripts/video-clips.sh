@@ -94,19 +94,29 @@ echo "music aac-lc.m4a 48000 1 2.0 0.05" >> clips.txt
 # configuration signals them, and from ADTS into MP4 (the configuration
 # made from ADTS's header says AAC-LC at the core's rate: SBR and PS found
 # in the stream). Twice the core's rate; v2 stereo from a mono core.
+#
+# A libfdk-aac built without SBR and PS (as the patent-free fdk-aac-free
+# is) turns those profiles down ("ERROR: unsupported profile"): each that
+# won't encode is left out with a warning.
 if command -v fdkaac >/dev/null; then
   ff "${sine[@]}" -ac 2 -c:a pcm_s16le sine.wav
-  fdkaac -S -p 5 -b 48000 -G 1 -o he-aac.m4a sine.wav
-  fdkaac -S -p 29 -b 32000 -G 1 -o he-aac-v2.m4a sine.wav
-  fdkaac -S -p 29 -b 32000 -f 2 -o he-aac-v2.aac sine.wav
-  echo "music he-aac.m4a 48000 2 2.0 0.1" >> clips.txt
-  echo "music he-aac-v2.m4a 48000 2 2.0 0.1" >> clips.txt
-  echo "music he-aac-v2.aac 48000 2 2.0 0.25" >> clips.txt
-  echo "audio he-aac.m4a 48000 2 2.0 0.1" >> clips.txt
-  ff -i he-aac-v2.aac -c copy -bsf:a aac_adtstoasc he-aac-v2-implicit.mp4
-  echo "audio he-aac-v2-implicit.mp4 48000 2 2.0 0.25" >> clips.txt
-  ff -i he-aac-v2-implicit.mp4 -c copy "${frag[@]}" he-aac-v2-implicit-frag.mp4
-  echo "audio he-aac-v2-implicit-frag.mp4 48000 2 2.0 0.25" >> clips.txt
+  if fdkaac -S -p 5 -b 48000 -G 1 -o he-aac.m4a sine.wav; then
+    echo "music he-aac.m4a 48000 2 2.0 0.1" >> clips.txt
+    echo "audio he-aac.m4a 48000 2 2.0 0.1" >> clips.txt
+  else
+    echo "::warning title=video clips::this fdkaac makes no HE-AAC (no SBR in its libfdk-aac)"
+  fi
+  if fdkaac -S -p 29 -b 32000 -G 1 -o he-aac-v2.m4a sine.wav &&
+    fdkaac -S -p 29 -b 32000 -f 2 -o he-aac-v2.aac sine.wav; then
+    echo "music he-aac-v2.m4a 48000 2 2.0 0.1" >> clips.txt
+    echo "music he-aac-v2.aac 48000 2 2.0 0.25" >> clips.txt
+    ff -i he-aac-v2.aac -c copy -bsf:a aac_adtstoasc he-aac-v2-implicit.mp4
+    echo "audio he-aac-v2-implicit.mp4 48000 2 2.0 0.25" >> clips.txt
+    ff -i he-aac-v2-implicit.mp4 -c copy "${frag[@]}" he-aac-v2-implicit-frag.mp4
+    echo "audio he-aac-v2-implicit-frag.mp4 48000 2 2.0 0.25" >> clips.txt
+  else
+    echo "::warning title=video clips::this fdkaac makes no HE-AAC v2 (no PS in its libfdk-aac)"
+  fi
 else
   echo "::warning title=video clips::no fdkaac: no HE-AAC clips"
 fi

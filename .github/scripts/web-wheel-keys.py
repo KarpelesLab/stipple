@@ -220,6 +220,7 @@ NAMED = {
     "ArrowDown": ("ArrowDown", 40),
     "Home": ("Home", 36),
     "End": ("End", 35),
+    "Escape": ("Escape", 27),
 }
 # The editing commands that go with a key, as puppeteer sends them: a Mac's
 # browser leaves Cmd+C / V to its menu, which a headless one hasn't, so its

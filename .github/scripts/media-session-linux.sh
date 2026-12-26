@@ -105,7 +105,8 @@ check "Seek reaches the app as SeekForward(5s)" heard "command SeekForward(5s)"
 track=$(get "$player" Metadata | grep -oE "/org/stipple/MediaSession/Track[0-9]+" | head -1)
 call SetPosition "objectpath '$track'" "int64 30000000" > /dev/null
 check "SetPosition reaches the app as SeekTo(30s)" heard "command SeekTo(30s)"
-position() { get "$player" Position | grep -oE "int64 [0-9]+" | grep -oE "[0-9]+"; }
+# (The number after `int64`, not the 64 of its name.)
+position() { get "$player" Position | sed -nE 's/.*int64 ([0-9]+).*/\1/p' | head -1; }
 check "the position follows" until_true '[ "$(position)" -ge 30000000 ]'
 
 echo "playerctl -l: $(playerctl -l 2>&1 | tr '\n' ' ')"
