@@ -227,6 +227,10 @@ pub(crate) struct FedConsumer {
     /// The stream broke (it ran dry): the next frame fades in.
     broke: bool,
     progress: Progress,
+    /// In the crate's tests: a wait for the writer timed out, and it
+    /// hasn't caught up since.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    stalled: bool,
 }
 
 impl FedConsumer {
@@ -246,6 +250,8 @@ impl FedConsumer {
             rise_left: 0,
             broke: false,
             progress: Progress::default(),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            stalled: false,
         }
     }
 
@@ -268,15 +274,20 @@ impl FedConsumer {
         // says it's writing (a video stream's sound thread) instead of
         // racing it, however loaded the runner. An app's writer never says
         // so: its underruns are what they are.
+        // One that doesn't come within 10 s isn't waited for again until
+        // it has (the test fails on what it heard, not 10 s a frame later).
         #[cfg(all(test, not(target_arch = "wasm32")))]
         {
-            let waited = std::time::Instant::now();
-            while self.ring.len_frames() == 0
-                && !self.ring.is_ended()
-                && self.ring.is_producing()
-                && waited.elapsed() < std::time::Duration::from_secs(10)
-            {
-                std::thread::sleep(std::time::Duration::from_micros(200));
+            let ring = &self.ring;
+            let behind = || ring.len_frames() == 0 && !ring.is_ended() && ring.is_producing();
+            if !behind() {
+                self.stalled = false;
+            } else if !self.stalled {
+                let waited = std::time::Instant::now();
+                while behind() && waited.elapsed() < std::time::Duration::from_secs(10) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                self.stalled = behind();
             }
         }
         let mut jumped = false;
