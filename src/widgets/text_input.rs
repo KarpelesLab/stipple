@@ -1244,6 +1244,19 @@ mod tests {
         caret.min_y() >= shown.min_y() - 0.5 && caret.max_y() <= shown.max_y() + 0.5
     }
 
+    /// How far below the top of the focused text area's own lines its caret
+    /// shows.
+    fn caret_in_lines<S: 'static>(app: &App<S>) -> f64 {
+        let pane = &app.panes[0];
+        let tree = pane.tree.as_ref().expect("built");
+        let (caret, _, _) = crate::core::focused_caret(tree, pane.focused, None).expect("a caret");
+        let shown = crate::core::find_focus(tree, pane.focused.expect("focused"))
+            .and_then(crate::core::held_scroll)
+            .expect("its lines")
+            .bounds;
+        caret.min_y() - shown.min_y()
+    }
+
     /// 60 lines of three characters ("l07"), so line k starts at 4k.
     fn sixty_lines() -> String {
         let text: Vec<String> = (0..60).map(|i| format!("l{i:02}")).collect();
@@ -1306,6 +1319,75 @@ mod tests {
             assert!(own_lines(&app).0 > 0.0, "the caret's line scrolled in");
             assert!(caret_shown(&app));
         });
+    }
+
+    /// A page key that moves a text area's caret (PageDown and PageUp off
+    /// an Apple host, Option with them on one, Shift selecting) scrolls its
+    /// lines by as much, so the caret keeps its place on screen, as
+    /// Windows' edit control, GTK's text view, a browser's textarea and
+    /// AppKit's `pageDown:` do. At the text's end the lines go no further,
+    /// and the caret goes on to the end, in view.
+    #[test]
+    fn a_page_key_scrolls_a_text_areas_lines_with_its_caret() {
+        use crate::platform::{KeyCode, Modifiers};
+        for apple in [false, true] {
+            // The key that moves the caret a page on the host.
+            let moves = if apple {
+                Modifiers::ALT
+            } else {
+                Modifiers::NONE
+            };
+            crate::platform::with_apple_keys(apple, || {
+                let mut app = keys_app();
+                app.render_once();
+                app.focus_next();
+                app.focus_next();
+                app.state_mut().area.set_text(sixty_lines());
+                app.render_once();
+                app.press_key(KeyInput::DocumentStart);
+                app.press_key(KeyInput::Down);
+                app.press_key(KeyInput::Down);
+                app.render_once();
+                assert_eq!(own_lines(&app).0, 0.0);
+                let place = caret_in_lines(&app);
+                assert!(place > 0.0, "two lines down: {place}");
+                let kept = |app: &App<Keys>| (caret_in_lines(app) - place).abs() < 0.5;
+                let lines = app.panes[0].page_lines(&app.theme, None);
+                assert!(app.press_key_code(KeyCode::PageDown, moves));
+                app.render_once();
+                assert_eq!(app.state().area.buffer().caret(), 4 * (2 + lines));
+                let page = own_lines(&app).0;
+                assert!(page > 0.0, "Apple {apple}");
+                assert!(kept(&app), "{} for {place}", caret_in_lines(&app));
+                assert!(app.press_key_code(KeyCode::PageDown, moves));
+                app.render_once();
+                assert_eq!(app.state().area.buffer().caret(), 4 * (2 + 2 * lines));
+                assert!((own_lines(&app).0 - 2.0 * page).abs() < 0.5);
+                assert!(kept(&app));
+                assert!(app.press_key_code(KeyCode::PageUp, moves));
+                app.render_once();
+                assert_eq!(app.state().area.buffer().caret(), 4 * (2 + lines));
+                assert!((own_lines(&app).0 - page).abs() < 0.5);
+                assert!(kept(&app));
+                // Shift selects a page, the lines scrolling the same.
+                assert!(app.press_key_code(KeyCode::PageDown, moves | Modifiers::SHIFT));
+                app.render_once();
+                assert_eq!(app.state().area.buffer().caret(), 4 * (2 + 2 * lines));
+                assert!(app.state().area.buffer().selection().is_some());
+                assert!((own_lines(&app).0 - 2.0 * page).abs() < 0.5);
+                assert!(kept(&app));
+                // To the end: the lines stop at theirs, the caret goes on.
+                for _ in 0..20 {
+                    app.press_key_code(KeyCode::PageDown, moves | Modifiers::SHIFT);
+                    app.render_once();
+                }
+                assert_eq!(app.state().area.buffer().caret(), sixty_lines().len());
+                let (end, viewport) = own_lines(&app);
+                assert!(end > 2.0 * page);
+                assert!(caret_shown(&app));
+                assert!(caret_in_lines(&app) <= viewport);
+            });
+        }
     }
 
     /// A text area of 60 lines in a 200 px form above 600 px of more, on an

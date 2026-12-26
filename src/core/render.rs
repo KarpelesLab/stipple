@@ -2051,13 +2051,17 @@ pub(crate) fn translate(node: &mut LayoutNode, by: Vec2) {
 /// doesn't fit, `caret`, with a small margin: what keeps a text field in view
 /// while it has focus. A field that scrolls its own lines (a text area)
 /// scrolls them first, just far enough to show the caret, and stays where
-/// it is. `offsets` takes the new offsets and the tree is moved to match
-/// (as [`apply_scroll`] does).
+/// it is; with an `anchor` (a page key moved the caret: how far below the
+/// top of the lines it was before), they scroll to put the caret that far
+/// below their top again, as far as their text lets them, as native text
+/// areas scroll a page along with the caret. `offsets` takes the new
+/// offsets and the tree is moved to match (as [`apply_scroll`] does).
 pub(crate) fn reveal(
     tree: &mut LayoutNode,
     focused: FocusId,
     caret: Rect,
     field: Rect,
+    anchor: Option<f64>,
     offsets: &mut std::collections::HashMap<ScrollId, f64>,
 ) {
     fn path(node: &LayoutNode, focused: FocusId, at: &mut Vec<usize>) -> bool {
@@ -2094,7 +2098,10 @@ pub(crate) fn reveal(
             node = &mut node.children[i];
         }
         if let Some(lines) = own_lines(node) {
-            let by = reveal_in(lines, caret, offsets);
+            let by = match anchor {
+                Some(at) => anchor_in(lines, caret, at, offsets),
+                None => reveal_in(lines, caret, offsets),
+            };
             caret = caret.translate(by);
         }
     }
@@ -2141,6 +2148,34 @@ fn reveal_in(
     } else {
         return Vec2::ZERO;
     };
+    scroll_in(node, id, delta, offsets)
+}
+
+/// Scroll vertical scroll container `node` to put `caret` `at` below its
+/// top, as far as its content lets it, moving its content to match and
+/// taking its new offset into `offsets`. Returns how far its content moved.
+fn anchor_in(
+    node: &mut LayoutNode,
+    caret: Rect,
+    at: f64,
+    offsets: &mut std::collections::HashMap<ScrollId, f64>,
+) -> Vec2 {
+    let Some(id) = node.scroll else {
+        return Vec2::ZERO;
+    };
+    let delta = caret.min_y() - (node.bounds.min_y() + at);
+    scroll_in(node, id, delta, offsets)
+}
+
+/// Scroll vertical scroll container `node` (its scroll `id`) by `delta`,
+/// clamped to its content, moving its content to match and taking its new
+/// offset into `offsets`. Returns how far its content moved.
+fn scroll_in(
+    node: &mut LayoutNode,
+    id: ScrollId,
+    delta: f64,
+    offsets: &mut std::collections::HashMap<ScrollId, f64>,
+) -> Vec2 {
     let off = offsets.get(&id).copied().unwrap_or(0.0);
     let new = (off + delta).clamp(0.0, scroll_range(node, off));
     let moved = new - off;

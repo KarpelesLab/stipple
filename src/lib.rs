@@ -576,6 +576,10 @@ struct Pane<S> {
     // view: it is scrolled again only when one of them changes, so the user
     // can scroll it away.
     revealed: Option<(FocusId, usize, u64)>,
+    // A page key that moved the focused text area's caret: the area, and
+    // how far below the top of its own lines the caret was, where the next
+    // frame puts it again (see `reveal_caret`).
+    page_anchor: Option<(FocusId, f64)>,
     // Whether secure keyboard entry was last turned on for a focused password
     // field.
     secure_sent: Option<crate::platform::PasswordFocus>,
@@ -716,6 +720,7 @@ impl<S: 'static> Pane<S> {
             hints_sent: None,
             fonts_seen: 0,
             revealed: None,
+            page_anchor: None,
             secure_sent: None,
             primary: false,
             alert_return: None,
@@ -2796,6 +2801,11 @@ impl<S: 'static> Pane<S> {
             | KeyInput::SelectPageUp => self.page_lines(theme, font),
             _ => 0,
         };
+        // A text area's lines scroll along with a page key's caret, which
+        // keeps its place on screen.
+        if lines > 0 {
+            self.page_anchor = self.caret_anchor(font).map(|at| (id, at));
+        }
         let ran = crate::core::keys::with_page_lines(lines, || {
             self.handlers.dispatch_key(id, &input, state)
         });
@@ -2803,6 +2813,21 @@ impl<S: 'static> Pane<S> {
             self.dirty = true;
         }
         ran || paged
+    }
+
+    /// Where the focused text area's caret is on screen, as how far below
+    /// the top of the area's own lines (kept within them, so a caret
+    /// scrolled out of sight comes back at their edge): what a page key
+    /// moving it keeps. `None` when the focused element has no caret of
+    /// Stipple's or no lines of its own that scroll.
+    fn caret_anchor(&self, font: Option<&Font>) -> Option<f64> {
+        let tree = self.tree.as_ref()?;
+        let (caret, _, _) = crate::core::focused_caret(tree, self.focused, font)?;
+        let lines =
+            crate::core::find_focus(tree, self.focused?).and_then(crate::core::held_scroll)?;
+        let view = lines.bounds;
+        let room = (view.height() - caret.height()).max(0.0);
+        Some((caret.min_y() - view.min_y()).clamp(0.0, room))
     }
 
     /// Scroll a page for page key `input` while `focused` has focus, if the
@@ -3032,8 +3057,12 @@ impl<S: 'static> Pane<S> {
     /// Keep the focused text field's caret in view: scroll each scroll
     /// container around it, innermost first, just far enough. Only when the
     /// field, its caret or the keyboard changed since it last did, so a
-    /// field the user scrolled away stays there until they type.
+    /// field the user scrolled away stays there until they type. After a
+    /// page key moved a text area's caret, its lines scroll to keep the
+    /// caret where it was on screen instead ([`Self::caret_anchor`]).
     fn reveal_caret(&mut self, tree: &mut LayoutNode, font: Option<&Font>) {
+        // A page key's anchor holds for the frame after it only.
+        let anchor = self.page_anchor.take();
         let Some((caret, field, at)) = crate::core::focused_caret(tree, self.focused, font) else {
             self.revealed = None;
             return;
@@ -3047,7 +3076,9 @@ impl<S: 'static> Pane<S> {
             return;
         }
         self.revealed = Some(key);
-        crate::core::reveal(tree, key.0, caret, field, &mut self.scroll_offsets);
+        let anchor = anchor.filter(|(id, _)| *id == key.0).map(|(_, at)| at);
+        let offsets = &mut self.scroll_offsets;
+        crate::core::reveal(tree, key.0, caret, field, anchor, offsets);
     }
 
     fn sync_ime(&mut self, window: &dyn crate::platform::Window, font: Option<&Font>) {
