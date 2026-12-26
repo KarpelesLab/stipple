@@ -201,8 +201,10 @@ let heard = clock.played().saturating_sub(audio.output_latency());
   and a decoder that waits for room decodes as the sound plays rather
   than ahead of it. `buffered()` is what's written and not yet taken. A
   mono stream pans as a mono sound does (−3 dB each side in the centre);
-  of more than two channels the first two play. Samples that aren't
-  numbers play as silence.
+  more than two channels are folded down to stereo as a decoded file's
+  are ([Formats](#formats)), taken in WAVE's order (L R C LFE Ls Rs Lb Rb;
+  3.0, quad, 5.0 and 6.1 for those counts). Samples that aren't numbers
+  play as silence.
 - **The end.** `end()`, or dropping the writer, lets what's written play
   out; then the voice ends. A voice that's stopped (`Voice::stop`,
   `stop_all`) closes its writer: `is_closed()` turns true and `write`
@@ -254,14 +256,34 @@ codecs too). It's off by
 default since they add compile time; the output, the mixer, the synthesizer
 and plain WAV need nothing (with the feature, a WAV file the built-in reader
 turns down goes to oxideav-basic's). Compressed WAV encodings (ADPCM, µ-law)
-aren't decoded. The format is recognized from the bytes, not a file name. Of more than two channels the first two (front left and right)
-are kept. The rate and the channels are the decoder's, from its first frame:
+aren't decoded. The format is recognized from the bytes, not a file name. The rate and the channels are the decoder's, from its first frame:
 HE-AAC comes out at twice the rate of its core, which is what an
 implicitly signalled file's header says, and HE-AAC v2 in stereo from a
 mono core (a stream whose channels change partway is decoded in stereo).
 An M4A's edit list cuts the AAC encoder's priming from the start
 (ADTS has none to say how much). Decoding a format the build can't is an
 `AudioError::Unsupported`, damaged data an `AudioError::Decode`.
+
+**More than two channels** are folded down to stereo (mono and stereo
+play as they are). Each channel goes to the left, the right or both by
+where its speaker stands, as ITU-R BS.775 folds 5.1 down: the front left
+and right as they are, the centre at −3 dB into both, each surround (side
+or back) at −3 dB into its side, the LFE dropped; a single back centre at
+−6 dB into both, the inner fronts and the wides as they are into their
+side, the height channels as the surrounds. The gains are then scaled so
+a side whose channels are all at full scale stays within it, so a 5.1
+frame's left is 0.414 L + 0.293 C + 0.293 Ls, and front-only content
+plays about 7.7 dB quieter than it would on its own. Where the channels
+stand is the decoder's word where it gives one (AAC's layout, from its
+configuration or its program config element), a WAVE file's channel mask
+(`WAVE_FORMAT_EXTENSIBLE`), else the order the codec puts them in:
+Vorbis's for Vorbis and Opus (L C R, then the surrounds, the LFE last),
+WAVE's for the rest (L R C LFE Ls Rs Lb Rb; 3.0, quad, 5.0 and 6.1 for
+three, four, five and seven channels). Of more than eight channels in no
+layout anyone states, the first two play as the left and the right. The
+mixer and every output are stereo: a device with more speakers gets the
+stereo mix (and whatever upmix its system does), not the channels as
+they were; playing them to surround speakers is not done yet.
 
 Decode speed matters for streamed music in debug builds: Vorbis, MP3 and
 FLAC decode many times faster than real time; Opus only a few times faster
@@ -508,7 +530,11 @@ thread as the browser asks for audio.
 `Audio::offline(rate)` and `render` give a mixer with no device, rendered
 on demand: the mixer's tests use it to check mixing, the pan law, group
 volumes, looping, fades, rate conversion, streaming with loop points and
-voices ending, exactly. Streams the app writes are tested the same way:
+voices ending, exactly; surround folds down with BS.775's gains (5.1, 7.1,
+3.0, quad, a stated 4.0, Vorbis's order, a WAVE file's channel mask, a
+full-scale frame staying at full scale), through a WAVE file, a stream
+the app writes and ffmpeg's 4.0 AAC (whose stated layout isn't WAVE's
+quad). Streams the app writes are tested the same way:
 exact playback, back-pressure, the end, starting held, the clock across
 rates and pauses, flushes while playing, while held and before the first
 frame, and no step at a flush or where it ran dry larger than a 440 Hz

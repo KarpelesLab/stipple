@@ -112,7 +112,13 @@ a video with a track this build decodes opens `Audio::shared()` and plays.
 The compressed codecs are the `audio` feature's oxideav decoders
 (`oxideav-aac` 0.2 takes the bare access units MP4 and Matroska carry, its
 configuration from the track's `AudioSpecificConfig`); PCM is read here.
-Mono and stereo play as they are; of more channels, the first two. The
+Mono and stereo play as they are; more channels are folded down to
+stereo, 5.1 and 7.1 as ITU-R BS.775 has it (the centre and the surrounds
+at −3 dB into their side, the LFE dropped, scaled so it doesn't clip), by
+the layout the decoder states (AAC's), else the codec's order: Vorbis's
+for Vorbis and Opus, WAVE's for PCM, FLAC and the rest (see
+[audio.md](audio.md#formats)). The mix is stereo on every output, a
+device with more speakers included. The
 rate and the channels are the decoder's, from the first frame it decodes
 when the track opens, not the container's: HE-AAC comes out at twice its
 core's rate, and HE-AAC v2 in stereo from a mono core, which is all an
@@ -146,8 +152,22 @@ emulator; none has been checked by ear). So:
   **seek** stops it and starts another at the frame the seek shows (the
   packet before it decoded, the samples before the frame's time dropped),
   when playing resumes if it was paused. At **the end** what's left of
-  the sound plays out; a **loop** shows the last frame for its time, then
-  starts picture and sound again from the top.
+  the sound plays out.
+- A **loop** keeps its voice. While the video loops, the track is decoded
+  pass after pass into the one voice, each pass the video's duration long
+  (`Video::duration()`: the track cut there, or padded with silence to it)
+  and the next from the top, so the start follows the end without a gap,
+  and a playback rate's time-stretch runs on across the join. The last
+  frame shows for its time and the picture goes back to the first as the
+  join is heard, then follows the next pass's sound, with no wait for a
+  new voice to be heard. A picture a little shorter than the duration
+  (an encoder's padding in the track, Matroska's AAC priming) waits on its
+  first frame for the join; one a little longer catches up. Turned off
+  while the voice's decoder is already in the next pass (it decodes up to
+  about 0.7 s ahead at 48 kHz), the voice starts again where it is, to end
+  with the track; turned on, the voice playing goes on into a next pass
+  if its decoder hasn't reached the track's end, else the loop starts a
+  new one, as a seek does.
 - Whatever stops the sound stops the picture: its group or the whole mixer
   paused (`Audio::pause_group`, `pause_all`), the output stopped while the
   app is in the background or [interrupted](audio.md#the-audio-session) (a
@@ -779,12 +799,13 @@ Not yet:
   loopback), on any platform, and Core Audio's and WASAPI's have never
   run at all (AAudio's only on the emulator). What a Bluetooth device
   adds is in it only as far as the system counts it.
-- **A loop without a gap in the sound.** A loop (and a seek) stops the
-  voice and starts another, and the picture waits for the new one to be
-  heard: the first frame of each loop stays up for the output's latency
-  longer (about 0.17 s on the Android emulator, whose output is that far
-  behind; a few tens of milliseconds through ALSA).
-- **More than two channels.** Of more, the first two play.
+- **A seek without a wait.** A seek stops the voice and starts another,
+  and the picture waits for the new one to be heard: the frame a seek
+  shows stays up for the output's latency longer (about 0.17 s on the
+  Android emulator, whose output is that far behind; a few tens of
+  milliseconds through ALSA). A loop keeps its voice (above).
+- **Surround output.** The mix is stereo: more than two channels are
+  folded down to two, even for a device with more speakers.
 - **The stretch, heard.** The playback rate's time-stretch is tested on
   sines (length, pitch, joins); nobody has listened to speech or music
   through it, nor compared it with a browser's.
@@ -1035,6 +1056,20 @@ against how much sound was rendered.
   holds, then carries on from where it was), a seek while playing and
   while paused (the sound from there), the end (the last frame, the track
   run out), playing again from the end, and a loop.
+- A loop keeps its voice: rendered across the join in one go, the end's
+  tone, then the start's, without a silent millisecond, at rate 1 and at
+  2 (the time heard moving on twice as fast across it); the voice's
+  position runs on, the time heard runs on past the end until the picture
+  loops, which it does as the join is heard, its next frames following the
+  next pass's sound, one voice all along. Looping turned off while the
+  decoder is in the next pass starts the voice again from where it is, to
+  end with the track. `sound::Passes` maps a loop of the picture onto the
+  sound's passes: the pass heard last, the next one when the picture is a
+  little shorter, one not started yet waited for, the last heard when the
+  picture is far longer.
+- `surround-pcm.mkv` and `surround-flac.mkv` (5.1 alone in Matroska, a
+  440 Hz sine at a different level in each channel) play folded down to
+  stereo with BS.775's gains, the LFE dropped.
 - Muted, the mix is silent and the picture follows all the same; unmuted
   and at half volume the tone's level is the track's and half of it.
 - With its mixer group paused, the picture waits and carries on with it.
@@ -1243,7 +1278,8 @@ playing (the log goes from second 2 to 0.5 and on). By the app's log the
 frame of each second came 0.99 to 1.02 s after the last while playing,
 the output having asked for 1.00 to 1.02 s of sound meanwhile; after a
 start, a seek or a loop the next second's frame came about 0.17 s later
-than that, the new voice not heard yet (see "Not yet"). `videoplayer
+than that, the new voice not heard yet (see "Not yet"; a loop has kept
+its voice since, which hasn't been run there). `videoplayer
 --selftest` run from `adb shell` passed there too: the MPEG-2 clip in
 software and the H.264 one through `MediaCodec`. Nothing was heard (no
 host audio), and nothing ran on a phone. The GLES build left playing for

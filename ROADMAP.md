@@ -1485,7 +1485,10 @@ CPU elsewhere, and the CPU is always the fallback.
   `stipple::audio` (PCM in Matroska and MP4; with the `audio` feature AAC
   (#118: AAC-LC, HE-AAC, HE-AAC v2, at the decoder's rate and channels,
   its priming cut; also `play_music`'s M4A and ADTS), Opus, MP3 and FLAC
-  in both and Vorbis in Matroska), the picture following what the output has played of it,
+  in both and Vorbis in Matroska; more than two channels folded down to
+  stereo), the picture following what the output has played of it, and a
+  loop going on in the same voice without a gap (the track decoded pass
+  after pass, each the video's duration long),
   less the latency the output says (run on Linux: against an offline
   mixer in the tests, and muted through ALSA, whose latency is
   `snd_pcm_delay`'s; the web's in headless Chrome; on the API 34 Android
@@ -3869,7 +3872,10 @@ game needs on top:
   (a worker thread decodes into a lock-free ring, loop points), `Group`s with
   volumes and pauses, `pause_all`. Commands reach the audio thread through a
   `try_lock`ed queue; gains ramp per 256 frames. WAV built in; Ogg Vorbis,
-  MP3, FLAC and Opus behind the `audio` feature. `Audio::offline` renders
+  MP3, FLAC and Opus behind the `audio` feature. More than two channels
+  fold down to stereo as ITU-R BS.775 has it, by the layout the decoder
+  states, a WAVE file's channel mask or the codec's order (the outputs
+  stay stereo). `Audio::offline` renders
   without a device; unit-tested exactly. A tempo (`PlayParams::tempo`,
   `Voice::set_tempo`, 0.25 to 4) plays any voice faster or slower at its
   pitch: a WSOLA time-stretch in the voice, a stream's clock counting the
