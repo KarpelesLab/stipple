@@ -635,6 +635,26 @@ fn what_isnt_a_stream_is_refused() {
     ));
 }
 
+/// A media segment cut short (a fetch that failed midway) is refused, and
+/// read whole when it comes again.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn a_segment_cut_short_is_refused() {
+    let c = cut(MPEG2);
+    let (video, feed) =
+        Video::open_stream(StreamOptions::new().duration(ms(1000)), VideoOptions::new()).unwrap();
+    feed.video().init(c.init.clone()).unwrap();
+    let (at, bytes) = &c.segments[0];
+    assert!(matches!(
+        feed.video()
+            .segment(*at, bytes[..bytes.len() - 10].to_vec()),
+        Err(VideoError::Decode(_))
+    ));
+    assert!(video.buffered_ranges().is_empty());
+    feed.video().segment(*at, bytes.clone()).unwrap();
+    assert_eq!(video.buffered_ranges(), [ms(100)..ms(500)]);
+}
+
 /// A stream on an offline mixer, with what the test rendered of it (as
 /// `sound_tests.rs`'s rig).
 struct Rig {

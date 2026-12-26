@@ -85,7 +85,6 @@ impl SegmentReader for Fragments {
         let mut bytes = segment.to_vec();
         mp4box::rebase(&mut bytes, 0);
         let mut d = self.demuxer.lock().unwrap_or_else(|e| e.into_inner());
-        let cut = d.truncations();
         d.push_segment_at(0, &bytes).map_err(decode_err)?;
         // All of it is there: what's cut short is dropped, not waited for.
         d.end();
@@ -102,7 +101,8 @@ impl SegmentReader for Fragments {
                 }
             }
         }
-        if d.truncations() != cut {
+        // (Bytes after the last sample that make no box don't matter.)
+        if out.len() < declared(segment) {
             return Err(VideoError::Decode("a media segment cut short".into()));
         }
         Ok(out)
@@ -114,4 +114,21 @@ impl SegmentReader for Fragments {
             .unwrap_or_else(|e| e.into_inner())
             .discontinuity();
     }
+}
+
+/// The samples a media segment's track runs (`trun`) list.
+fn declared(segment: &[u8]) -> usize {
+    let mut n = 0usize;
+    for moof in mp4box::boxes(segment).filter(|b| &b.kind == b"moof") {
+        for traf in mp4box::boxes(moof.body).filter(|b| &b.kind == b"traf") {
+            for trun in mp4box::boxes(traf.body).filter(|b| &b.kind == b"trun") {
+                // Its version and flags, then the count.
+                if let Some(c) = trun.body.get(4..8) {
+                    let count = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+                    n = n.saturating_add(count as usize);
+                }
+            }
+        }
+    }
+    n
 }
