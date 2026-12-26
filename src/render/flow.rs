@@ -915,6 +915,11 @@ fn profile(image: &ImageSource, size: Size, threshold: f32, margin: f64) -> Opti
     let ptr = match image {
         ImageSource::Bitmap(pm) => Arc::as_ptr(pm) as usize,
         ImageSource::Svg(svg) => Arc::as_ptr(svg) as usize,
+        // A video frame: its picture now, not kept (it changes in place).
+        ImageSource::Yuv { image, .. } => {
+            let pm = image.to_pixmap();
+            return Some(Arc::new(Profile::build(&pm, size, threshold, margin)));
+        }
     };
     let key = (
         ptr,
@@ -933,6 +938,7 @@ fn profile(image: &ImageSource, size: Size, threshold: f32, margin: f64) -> Opti
     }
     let (pm, pin) = match image {
         ImageSource::Bitmap(pm) => (pm.clone(), Pin::Bitmap(Arc::downgrade(pm))),
+        ImageSource::Yuv { .. } => return None,
         ImageSource::Svg(svg) => {
             let px = PhysicalSize::new(
                 size.width.ceil().max(1.0) as u32,

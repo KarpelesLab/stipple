@@ -16,7 +16,10 @@
 // canvas the page registered, e.g. the camera's video) sampled straight from
 // the source each frame: WebGPU imports a video or VideoFrame as a
 // texture_external (importExternalTexture) and copies the others on the GPU
-// (copyExternalImageToTexture); WebGL2 hands them to texImage2D. Everything is
+// (copyExternalImageToTexture); WebGL2 hands them to texImage2D. A YUV
+// picture an app decodes itself (stipple's YuvImage) is a texture per plane
+// (r8unorm / R8, rg8unorm / RG8 for NV12's chroma), converted to RGB in the
+// shader by its color space's matrix. Everything is
 // blended in premultiplied alpha on the encoded sRGB values, as the software
 // renderer blends. No read-back: the canvas shows what was drawn.
 //
@@ -46,7 +49,8 @@
 
 const OP_PATH = 2, OP_CLIP_RECT = 4, OP_CLIP_POLY = 5,
   OP_POP_CLIP = 6, OP_LAYER = 7, OP_POP_LAYER = 8, OP_QUADS = 9,
-  OP_RESAMPLED = 10, OP_QUADS_EXTERNAL = 11, OP_BLEND = 12, OP_CLIP_ROUND = 13;
+  OP_RESAMPLED = 10, OP_QUADS_EXTERNAL = 11, OP_BLEND = 12, OP_CLIP_ROUND = 13,
+  OP_QUADS_YUV = 14;
 
 // The rounded clips in force in a target (src/gpu/ops.rs's RoundSet): two,
 // each two vec4s, [cx, cy, ux, uy] and [hx, hy, radius, on] in device
@@ -59,11 +63,14 @@ const NO_ROUNDS = new Float32Array(16);
 // P_QUAD draws a batch of boxes and textured quads, P_QUADBOX one of boxes
 // only (no texture); both read the quad vertices (QUAD_FLOATS each, the
 // format of src/gpu/batch.rs), the others the 4-float ones. P_QUAD_EXT is
-// P_QUAD sampling an external source (WebGPU: a texture_external).
+// P_QUAD sampling an external source (WebGPU: a texture_external);
+// P_QUAD_YUV P_QUAD sampling a YUV picture's planes (its draw's three
+// textures: luma, chroma, and Cr where it's a plane of its own).
 const P_QUAD = 0, P_QUADBOX = 1, P_RESOLVE = 2, P_CLIP_INC = 3, P_CLIP_DEC = 4,
-  P_WIND_NZ = 5, P_WIND_EO = 6, P_COVER_NZ = 7, P_COVER_EO = 8, P_QUAD_EXT = 9;
-const TEXTURED = [true, false, true, false, false, false, false, false, false, true];
-const QUAD = [true, true, false, false, false, false, false, false, false, true];
+  P_WIND_NZ = 5, P_WIND_EO = 6, P_COVER_NZ = 7, P_COVER_EO = 8, P_QUAD_EXT = 9,
+  P_QUAD_YUV = 10;
+const TEXTURED = [true, false, true, false, false, false, false, false, false, true, true];
+const QUAD = [true, true, false, false, false, false, false, false, false, true, true];
 const QUAD_FLOATS = 20;
 const NO_EDGE = 1e4;
 
@@ -74,7 +81,7 @@ const NO_EDGE = 1e4;
 // variant per mode: `pipes[p + BLEND_PIPE * mode]` on WebGPU (source-over's
 // made at start, the others when first drawn with), a blendFunc on WebGL2.
 const BLEND_MODES = 4, BLEND_PIPE = 16;
-const BLENDED = [true, true, true, false, false, false, false, false, false, true];
+const BLENDED = [true, true, true, false, false, false, false, false, false, true, true];
 const GPU_BLEND = [
   { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
     alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } },
@@ -104,14 +111,15 @@ const TEX_EXTERNAL = -2000000;
 const extTex = (id) => TEX_EXTERNAL - id;
 const extOf = (tex) => (tex <= TEX_EXTERNAL ? TEX_EXTERNAL - tex : 0);
 
-// Recorded commands, CMD words each.
+// Recorded commands, CMD words each (a draw's last two: a YUV picture's
+// chroma textures).
 const C_OPEN = 1, C_DRAW = 2;
 // How a C_OPEN starts its target: keeping it, cleared, or keeping its colors
 // with the stencil cleared (a partial frame's first pass).
 const KEEP = 0, CLEAR = 1, CLEAR_STENCIL = 2;
 // The op buffer's header flags.
 const FLAG_PARTIAL = 1;
-const CMD = 12;
+const CMD = 14;
 
 // A uniform slot: xf rect color uv clamp p0 p1 p2, one vec4 each, then the
 // rounded clips in force, four vec4s (192 bytes), at a stride of 256 bytes
@@ -299,10 +307,11 @@ function record(u, rec, max, stride) {
     rec.cmd(C_OPEN, target, clear === true ? CLEAR : clear === false ? KEEP : clear, vw, vh);
     on = target;
   };
-  // The last word: bit 0 nearest, the rest the blend mode.
-  const draw = (pipe, slot, tex, first, count, s, ref, nearest = 0, blend = 0) =>
+  // Word 11: bit 0 nearest, the rest the blend mode; 12 and 13: a YUV
+  // picture's chroma textures (`tex` its luma).
+  const draw = (pipe, slot, tex, first, count, s, ref, nearest = 0, blend = 0, tex2 = 0, tex3 = 0) =>
     rec.cmd(C_DRAW, pipe, slot, tex, first, count, s[0], s[1], s[2] - s[0], s[3] - s[1], ref,
-      (nearest ? 1 : 0) | (blend << 1));
+      (nearest ? 1 : 0) | (blend << 1), tex2, tex3);
   // Get ready to draw into `level`; false when its scissor is empty.
   const bind = (level) => {
     if (empty(level.scissor)) return false;
@@ -357,6 +366,21 @@ function record(u, rec, max, stride) {
           level.rounds);
         draw(P_QUAD_EXT, slot, extTex(id), rec.copyQuads(f, at, n), n, level.scissor,
           level.depth, nearest, level.blend);
+        break;
+      }
+      case OP_QUADS_YUV: {
+        // The planes' textures, nearest, the matrix's rows, the vertices.
+        const y = u[p], cb = u[p + 1], cr = u[p + 2], nearest = u[p + 3];
+        const m = p + 4;
+        const n = u[p + 16];
+        const at = p + 17;
+        p = at + n * QUAD_FLOATS;
+        if (n === 0 || !bind(level)) break;
+        // uv, clampr, p0: the matrix's rows; p1.w: nearest.
+        const slot = rec.clip(rec.slot(xfFrame, null, null, f.slice(m, m + 4), f.slice(m + 4, m + 8),
+          f.slice(m + 8, m + 12), [0, 0, 0, nearest]), level.rounds);
+        draw(P_QUAD_YUV, slot, y, rec.copyQuads(f, at, n), n, level.scissor, level.depth, nearest,
+          level.blend, cb, cr);
         break;
       }
       case OP_PATH: {
@@ -608,6 +632,28 @@ fn clipcov(p: vec2f) -> f32 {
   return c * min(cov, clipped);
 }
 
+// Boxes and a YUV picture's quads: luma from t (.r), chroma from tcb (.rg:
+// Cb, Cr) or, where Cb and Cr are planes of their own (mode 3), Cb from
+// tcb and Cr from tcr, turned into RGB by the matrix rows in uv, clampr and
+// p0 (taking [y, cb, cr, 1] to r, g and b). Only the YUV pipeline's layout
+// binds tcb and tcr. p1.w: nearest.
+@group(0) @binding(4) var tcb: texture_2d<f32>;
+@group(0) @binding(5) var tcr: texture_2d<f32>;
+@fragment fn quad_yuv_fs(i: QOut) -> @location(0) vec4f {
+  let uv = clamp(i.p, i.a2.xy, i.a2.zw);
+  let n = u.p1.w > 0.5;
+  let y = select(textureSample(t, lin, uv).r, textureSample(t, near, uv).r, n);
+  let c = select(textureSample(tcb, lin, uv).rg, textureSample(tcb, near, uv).rg, n);
+  let v = select(textureSample(tcr, lin, uv).r, textureSample(tcr, near, uv).r, n);
+  let clipped = clipcov(i.pos.xy);
+  if (i.mode < 0.5) { return quad_box(i, clipped); }
+  let yuv = vec4f(y, c.x, select(c.y, v, i.mode > 2.5), 1.0);
+  let rgb = clamp(vec3f(dot(u.uv, yuv), dot(u.clampr, yuv), dot(u.p0, yuv)), vec3f(0.0), vec3f(1.0));
+  let col = vec4f(rgb, 1.0) * i.a3;
+  let cov = clamp(min(i.a1.x, i.a1.z) + 0.5, 0.0, 1.0) * clamp(min(i.a1.y, i.a1.w) + 0.5, 0.0, 1.0);
+  return col * min(cov, clipped);
+}
+
 // A flat color: the stencil and cover passes, and stencil clips.
 @fragment fn flat_fs() -> @location(0) vec4f { return u.color; }
 
@@ -675,9 +721,17 @@ async function createWebGpu(claim, log, fallback) {
     { binding: 1, visibility: GPUShaderStage.FRAGMENT, externalTexture: {} },
     { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
     { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } }] });
+  // A YUV picture's: its luma at 1, its chroma at 4 and 5.
+  const layoutY = device.createBindGroupLayout({ entries: [U,
+    { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+    { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+    { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
+    { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+    { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } }] });
   const plU = device.createPipelineLayout({ bindGroupLayouts: [layoutU] });
   const plT = device.createPipelineLayout({ bindGroupLayouts: [layoutT] });
   const plE = device.createPipelineLayout({ bindGroupLayouts: [layoutE] });
+  const plY = device.createPipelineLayout({ bindGroupLayouts: [layoutY] });
   const moduleExt = device.createShaderModule({ code: WGSL_EXT });
   const face = (compare, passOp) => ({ compare, passOp, failOp: "keep", depthFailOp: "keep" });
   const plain = { entryPoint: "vs", buffers: [{ arrayStride: 16, attributes: [
@@ -706,9 +760,10 @@ async function createWebGpu(claim, log, fallback) {
     [P_QUADBOX]: (blend) => pipeline("quadbox_fs", plU, format, { blend, front: test, vertex: quads }),
     [P_RESOLVE]: (blend) => pipeline("resolve_fs", plT, format, { blend, front: test }),
     [P_QUAD_EXT]: (blend) => pipeline("quad_ext_fs", plE, format, { blend, front: test, vertex: quads, mod: moduleExt }),
+    [P_QUAD_YUV]: (blend) => pipeline("quad_yuv_fs", plY, format, { blend, front: test, vertex: quads }),
   };
   pipes.variant = (p, mode) => blended[p](GPU_BLEND[mode]);
-  for (const p of [P_QUAD, P_QUADBOX, P_RESOLVE, P_QUAD_EXT]) pipes[p] = pipes.variant(p, 0);
+  for (const p of [P_QUAD, P_QUADBOX, P_RESOLVE, P_QUAD_EXT, P_QUAD_YUV]) pipes[p] = pipes.variant(p, 0);
   pipes[P_CLIP_INC] = pipeline("flat_fs", plU, format, { write: false, front: face("equal", "increment-clamp"), writeMask: 0xff });
   pipes[P_CLIP_DEC] = pipeline("flat_fs", plU, format, { write: false, front: face("equal", "decrement-clamp"), writeMask: 0xff });
   pipes[P_WIND_NZ] = pipeline("flat_fs", plU, "r8unorm", { write: false,
@@ -746,7 +801,7 @@ async function createWebGpu(claim, log, fallback) {
     device.destroy();
     return null;
   }
-  return new WebGpuRenderer(canvas, device, ctx, format, pipes, layoutU, layoutT, layoutE, log);
+  return new WebGpuRenderer(canvas, device, ctx, format, pipes, { layoutU, layoutT, layoutE, layoutY }, log);
 }
 
 // Whether `src` is a source WebGPU imports as a texture_external: a video
@@ -769,7 +824,7 @@ const sourceSize = (src) => {
 };
 
 class WebGpuRenderer {
-  constructor(canvas, device, ctx, format, pipes, layoutU, layoutT, layoutE, log) {
+  constructor(canvas, device, ctx, format, pipes, { layoutU, layoutT, layoutE, layoutY }, log) {
     this.api = "webgpu";
     this.canvas = canvas;
     this.device = device;
@@ -779,11 +834,12 @@ class WebGpuRenderer {
     this.layoutU = layoutU;
     this.layoutT = layoutT;
     this.layoutE = layoutE;
+    this.layoutY = layoutY;
     this.source = () => null; // set by gpuHost
     this.copies = new Map(); // external source id -> { tex, view, w, h, bg, gen } (copied ones)
     this.max = device.limits.maxTextureDimension2D;
     this.stride = Math.max(256, device.limits.minUniformBufferOffsetAlignment) / 4;
-    this.textures = new Map(); // id -> { tex, view, bg, gen }
+    this.textures = new Map(); // id -> { tex, view, bg, gen } (a YUV plane's: and w, h, ch)
     this.layers = []; // { tex, view, stencil, bg, gen }
     this.scratch = null;
     this.frameStencil = null;
@@ -829,6 +885,33 @@ class WebGpuRenderer {
     if (!t) return false;
     this.device.queue.writeTexture({ texture: t.tex, origin: [x, y] }, data, { bytesPerRow: w * 4 }, [w, h]);
     return true;
+  }
+
+  // A YUV plane: texture `id` a w x h one of `ch` 8-bit channels holding
+  // `data` (rows packed), written into in place when it's one already.
+  plane(id, data, w, h, ch) {
+    if (w > this.max || h > this.max) return false;
+    let t = this.textures.get(id);
+    if (!t || t.w !== w || t.h !== h || t.ch !== ch) {
+      const tex = this.device.createTexture({ size: [w, h], format: ch === 2 ? "rg8unorm" : "r8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      this.free(id);
+      t = { tex, view: tex.createView(), bg: null, gen: -1, w, h, ch };
+      this.textures.set(id, t);
+    }
+    this.device.queue.writeTexture({ texture: t.tex }, data, { bytesPerRow: w * ch }, [w, h]);
+    return true;
+  }
+
+  // The bind group of a YUV picture's planes (luma `y`, chroma `cb`, `cr`).
+  yuvGroup(y, cb, cr) {
+    return this.device.createBindGroup({ layout: this.layoutY, entries: [
+      { binding: 0, resource: { buffer: this.ubuf, size: SLOT_BYTES } },
+      { binding: 1, resource: y.view },
+      { binding: 2, resource: this.lin },
+      { binding: 3, resource: this.near },
+      { binding: 4, resource: cb.view },
+      { binding: 5, resource: cr.view }] });
   }
 
   // The page let go of external source `id`.
@@ -1010,6 +1093,10 @@ class WebGpuRenderer {
         const e = exts?.get(extOf(tex));
         if (e) { group = e.group; p = e.pipe; }
         else p = P_QUADBOX; // nothing to draw from yet: its boxes still draw
+      } else if (p === P_QUAD_YUV) {
+        const y = this.textures.get(tex), cb = this.textures.get(c[o + 12]), cr = this.textures.get(c[o + 13]);
+        if (y && cb && cr) group = this.yuvGroup(y, cb, cr);
+        else p = P_QUADBOX;
       } else if (TEXTURED[p]) {
         const t = tex === TEX_SCRATCH ? this.scratch : tex < 0 ? this.layers[-tex - 1] : this.textures.get(tex);
         if (t) group = this.bindGroup(t);
@@ -1165,6 +1252,24 @@ void main() {
 }`,
   quadbox: `
 void main() { o = v_mode < 0.5 ? quadBox(clipcov()) : vec4(0.0); }`,
+  // A YUV picture's planes: luma from u_tex (.r), chroma from u_tex2 (.rg:
+  // Cb, Cr) or, where Cb and Cr are planes of their own (mode 3), Cr from
+  // u_tex3; turned into RGB by the matrix rows in uv, clampr and p0.
+  quad_yuv: `
+uniform sampler2D u_tex2;
+uniform sampler2D u_tex3;
+void main() {
+  float clipped = clipcov();
+  if (v_mode < 0.5) { o = quadBox(clipped); return; }
+  vec2 st = clamp(v_p, v_a2.xy, v_a2.zw);
+  vec2 c = texture(u_tex2, st).rg;
+  float c3 = texture(u_tex3, st).r;
+  float cr = v_mode > 2.5 ? c3 : c.y;
+  vec4 yuv = vec4(texture(u_tex, st).r, c.x, cr, 1.0);
+  vec4 col = vec4(clamp(vec3(dot(uv, yuv), dot(clampr, yuv), dot(p0, yuv)), 0.0, 1.0), 1.0) * v_a3;
+  float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0) * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);
+  o = col * min(cov, clipped);
+}`,
 };
 
 // The fragment shaders: the WGSL ones above, in GLSL ES 3.0.
@@ -1243,8 +1348,10 @@ function createWebGl2(canvas, log) {
       if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
       gl.uniformBlockBinding(p, gl.getUniformBlockIndex(p, "U"), 0);
       gl.useProgram(p);
-      const tex = gl.getUniformLocation(p, "u_tex");
-      if (tex) gl.uniform1i(tex, 0);
+      ["u_tex", "u_tex2", "u_tex3"].forEach((name, unit) => {
+        const loc = gl.getUniformLocation(p, name);
+        if (loc) gl.uniform1i(loc, unit);
+      });
       programs[name] = { p, flip: gl.getUniformLocation(p, "u_flip"), flipped: 0 };
     }
   } catch (err) {
@@ -1264,6 +1371,7 @@ class WebGl2Renderer {
     const align = gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT);
     this.stride = Math.max(256, align) / 4;
     this.textures = new Map(); // id -> WebGLTexture
+    this.planes = new Map(); // a YUV plane's id -> [w, h, channels]
     this.source = () => null; // set by gpuHost
     this.extTextures = new Map(); // external source id -> WebGLTexture
     this.layers = []; // { fbo, tex, rb, w, h }
@@ -1361,6 +1469,28 @@ class WebGl2Renderer {
     return true;
   }
 
+  // A YUV plane: texture `id` a w x h one of `ch` 8-bit channels holding
+  // `data` (rows packed), written into in place when it's one already.
+  plane(id, data, w, h, ch) {
+    if (w > this.max || h > this.max || this.lost) return false;
+    const gl = this.gl;
+    const have = this.planes.get(id);
+    let tex = this.textures.get(id);
+    if (!tex || !have || have[0] !== w || have[1] !== h || have[2] !== ch) {
+      this.free(id);
+      tex = this.newTexture(ch === 2 ? gl.RG8 : gl.R8, w, h);
+      this.textures.set(id, tex);
+      this.planes.set(id, [w, h, ch]);
+    }
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, ch === 2 ? gl.RG : gl.RED, gl.UNSIGNED_BYTE, data);
+    return true;
+  }
+
   // The page let go of external source `id`.
   freeExternal(id) {
     const t = this.extTextures.get(id);
@@ -1403,6 +1533,7 @@ class WebGl2Renderer {
     if (id === 0) {
       for (const t of this.textures.values()) del(t);
       this.textures.clear();
+      this.planes.clear();
       return;
     }
     const t = this.textures.get(id);
@@ -1410,6 +1541,7 @@ class WebGl2Renderer {
       del(t);
       this.textures.delete(id);
     }
+    this.planes.delete(id);
   }
 
   target(w, h, format) {
@@ -1438,7 +1570,7 @@ class WebGl2Renderer {
   state(p, ref, blend) {
     const gl = this.gl;
     switch (p) {
-      case P_QUAD: case P_QUADBOX: case P_RESOLVE: case P_QUAD_EXT:
+      case P_QUAD: case P_QUADBOX: case P_RESOLVE: case P_QUAD_EXT: case P_QUAD_YUV:
         gl.enable(gl.BLEND);
         if (blend !== this.blend) {
           glBlend(gl, blend);
@@ -1524,7 +1656,7 @@ class WebGl2Renderer {
     gl.disable(gl.DEPTH_TEST);
     gl.activeTexture(gl.TEXTURE0);
     const exts = rec.externals.size ? this.externals(rec) : null;
-    const names = ["quad", "quadbox", "resolve", "flat", "flat", "flat", "flat", "flat", "flat", "quad"];
+    const names = ["quad", "quadbox", "resolve", "flat", "flat", "flat", "flat", "flat", "flat", "quad", "quad_yuv"];
     let flip = 1, th = H, prog = null;
     const c = rec.cmds;
     const bg = rec.bg;
@@ -1553,7 +1685,22 @@ class WebGl2Renderer {
       }
       let p = c[o + 1];
       const slot = c[o + 2], tex = c[o + 3];
-      if (TEXTURED[p]) {
+      if (p === P_QUAD_YUV) {
+        const y = this.textures.get(tex), cb = this.textures.get(c[o + 12]), cr = this.textures.get(c[o + 13]);
+        if (y && cb && cr) {
+          const smp = c[o + 11] & 1 ? this.near : this.lin;
+          [cb, cr].forEach((t, i) => {
+            gl.activeTexture(gl.TEXTURE1 + i);
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.bindSampler(1 + i, smp);
+          });
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, y);
+          gl.bindSampler(0, smp);
+        } else {
+          p = P_QUADBOX; // its boxes still draw
+        }
+      } else if (TEXTURED[p]) {
         const t = p === P_QUAD_EXT ? exts?.get(extOf(tex))
           : tex === TEX_SCRATCH ? this.scratch?.tex : tex < 0 ? this.layers[-tex - 1]?.tex : this.textures.get(tex);
         if (t) {
@@ -1584,7 +1731,7 @@ class WebGl2Renderer {
       gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, this.ubo, slot * rec.stride * 4, SLOT_BYTES);
       gl.drawArrays(gl.TRIANGLES, c[o + 4], c[o + 5]);
     }
-    gl.bindSampler(0, null);
+    for (const unit of [0, 1, 2]) gl.bindSampler(unit, null);
     gl.bindVertexArray(null);
     return 0;
   }
@@ -1707,6 +1854,11 @@ export function gpuHost({ memory, claim, current, redraw, log = console.log, onF
       if (!gpu) return 0;
       onUpload?.();
       return gpu.textureSub(id, new Uint8Array(memory().buffer, ptr, w * h * 4), x, y, w, h) ? 1 : 0;
+    },
+    gpu_plane(id, ptr, w, h, ch) {
+      if (!gpu) return 0;
+      onUpload?.();
+      return gpu.plane(id, new Uint8Array(memory().buffer, ptr, w * h * ch), w, h, ch) ? 1 : 0;
     },
     gpu_free(id) {
       gpu?.free(id);

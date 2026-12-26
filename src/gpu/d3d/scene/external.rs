@@ -24,7 +24,6 @@ const IID_ID3D11_DEVICE1: Guid = Guid {
     data3: 0x43d6,
     data4: [0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86],
 };
-const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 #[cfg(test)]
 const DXGI_FORMAT_NV12: u32 = 103;
 const D3D11_SRV_DIMENSION_TEXTURE2D: u32 = 4;

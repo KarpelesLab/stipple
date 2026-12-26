@@ -18,7 +18,7 @@ use crate::geometry::{PhysicalSize, Rect, Vec2};
 use crate::render::canvas::{Canvas, CanvasPaint};
 use crate::render::glyphs::GlyphDraw;
 use crate::render::scene::Scene;
-use crate::render::sprite::{ExternalDraw, SpriteDraw};
+use crate::render::sprite::{ExternalDraw, SpriteDraw, YuvDraw};
 use crate::render::{BlendMode, Filter, ImageOptions, Pixmap, SoftwareRenderer};
 use oxideav_core::{
     Group, ImageRef, Node, Path, PathCommand, Rect as OxRect, Transform2D, VideoFrame, VideoPlane,
@@ -28,11 +28,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 thread_local! {
-    /// External images and blend scopes this thread drew on the CPU so far,
-    /// for the GPU's canvas cache: a canvas that draws one is drawn on the
-    /// GPU instead (an external image is better imported than read back; a
-    /// blend scope blends with what is under the canvas, which a texture of
-    /// the canvas alone doesn't hold).
+    /// External images, YUV pictures and blend scopes this thread drew on
+    /// the CPU so far, for the GPU's canvas cache: a canvas that draws one
+    /// is drawn on the GPU instead (an external image is better imported
+    /// than read back, a YUV picture converted in a shader than on the CPU;
+    /// a blend scope blends with what is under the canvas, which a texture
+    /// of the canvas alone doesn't hold).
     static EXTERNALS_DRAWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -68,6 +69,8 @@ pub(crate) enum Deferred {
     /// A region of an image in another API's memory
     /// ([`Scene::draw_external_region`]).
     External(ExternalDraw),
+    /// A region of a YUV picture in memory ([`Scene::draw_yuv_image_region`]).
+    Yuv(YuvDraw),
     /// A glyph run, shaped and placed ([`Scene::fill_glyph_run`]).
     Glyphs(Rc<GlyphDraw>),
     /// A blend scope ([`Scene::push_blend`]): `nodes` (in the coordinates
@@ -150,6 +153,7 @@ impl std::fmt::Debug for Deferred {
             Deferred::Sprite(s) => f.debug_tuple("Sprite").field(&s.src).finish(),
             Deferred::Offscreen(o) => f.debug_tuple("Offscreen").field(&o.pixels).finish(),
             Deferred::External(e) => f.debug_tuple("External").field(&e.src).finish(),
+            Deferred::Yuv(y) => f.debug_tuple("Yuv").field(&y.src).finish(),
             Deferred::Glyphs(g) => f.debug_tuple("Glyphs").field(&g.glyphs().len()).finish(),
             Deferred::Blend { mode, nodes } => f
                 .debug_tuple("Blend")
@@ -592,6 +596,12 @@ impl Lower<'_> {
             Deferred::External(e) => {
                 EXTERNALS_DRAWN.with(|n| n.set(n.get() + 1));
                 Some(self.sprite(&e.sprite()?, img, &local))
+            }
+            // Drawn as the picture converted on the CPU (a GPU renderer's
+            // canvas is better drawn on the GPU, which converts it there).
+            Deferred::Yuv(y) => {
+                EXTERNALS_DRAWN.with(|n| n.set(n.get() + 1));
+                Some(self.sprite(&y.sprite()?, img, &local))
             }
             Deferred::Glyphs(g) => Some(match self.sprites {
                 Some(sink) => {

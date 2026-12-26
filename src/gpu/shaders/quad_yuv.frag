@@ -1,10 +1,13 @@
 #version 450
 
-// Batched boxes and textured quads sampling two-plane YUV (NV12, an
-// external image: `quad_yuv_fs` in `metal_scene/external.rs`): `quad.frag`
-// with the texel read from a luma (`.r`) and a chroma (`.rg`: Cb, Cr)
-// texture and turned into RGB by the matrix in the push constants (rows
-// taking `[y, cb, cr, 1]` to r, g and b: `YuvColorSpace::rows`).
+// Batched boxes and textured quads sampling YUV (NV12, an external image or
+// a YuvImage; I420, a YuvImage: `quad_yuv_fs` in `metal_scene/external.rs`):
+// `quad.frag` with the texel read from a luma (`.r`) and a chroma (`.rg`:
+// Cb, Cr) texture, or for a quad of mode 3 (`MODE_TEX_PLANAR` in
+// `src/gpu/batch.rs`: Cb and Cr in planes of their own) Cb from the chroma
+// texture and Cr from `chroma2`, and turned into RGB by the matrix in the
+// push constants (rows taking `[y, cb, cr, 1]` to r, g and b:
+// `YuvColorSpace::rows`).
 layout(location = 0) in vec2 v_p;
 layout(location = 1) in vec4 v_a1;
 layout(location = 2) in vec4 v_a2;
@@ -13,6 +16,7 @@ layout(location = 4) in float v_mode;
 layout(location = 0) out vec4 outColor;
 layout(set = 0, binding = 0) uniform sampler2D luma;
 layout(set = 0, binding = 1) uniform sampler2D chroma;
+layout(set = 0, binding = 2) uniform sampler2D chroma2;
 // The push-constant offsets match `YUV_MATRIX` and `CLIPS` in
 // `src/gpu/vk/record.rs`.
 layout(push_constant) uniform Push {
@@ -94,7 +98,9 @@ void main() {
         return;
     }
     vec2 uv = clamp(v_p, v_a2.xy, v_a2.zw);
-    vec4 yuv = vec4(texture(luma, uv).r, texture(chroma, uv).rg, 1.0);
+    vec2 c = texture(chroma, uv).rg;
+    float c2 = texture(chroma2, uv).r;
+    vec4 yuv = vec4(texture(luma, uv).r, c.x, v_mode > 2.5 ? c2 : c.y, 1.0);
     vec3 rgb = clamp(vec3(dot(pc.m0, yuv), dot(pc.m1, yuv), dot(pc.m2, yuv)), 0.0, 1.0);
     vec4 t = vec4(rgb, 1.0) * v_a3;
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)

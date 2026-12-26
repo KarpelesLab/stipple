@@ -53,6 +53,7 @@ pub(crate) mod sprite;
 pub(crate) mod surface;
 mod text;
 pub(crate) mod words;
+mod yuv;
 
 pub use bidi::TextDirection;
 pub use blend::BlendMode;
@@ -93,6 +94,7 @@ pub(crate) fn text_styling(font: &Font, size: f64) -> text::Styling {
     text::Styling::plain(font, size)
 }
 pub use text::{Ellipsis, Font, FontError, TextLayout, TextOutline, TextPaint, TextShadow};
+pub use yuv::{YuvFormat, YuvImage, YuvPlaneMut};
 
 /// Low-level conversions to `oxideav-core` coordinate types. Exposed for
 /// crates that build scene-graph nodes directly (e.g. the future text-run

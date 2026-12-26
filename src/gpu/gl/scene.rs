@@ -40,7 +40,8 @@ use crate::gpu::ops::{
 };
 use crate::gpu::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::platform::GpuLayer;
-use crate::render::BlendMode;
+use crate::render::external::YuvColorSpace;
+use crate::render::{BlendMode, YuvImage};
 use oxideav_core::Transform2D;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -81,6 +82,8 @@ const GL_MAX_RENDERBUFFER_SIZE: GLenum = 0x84E8;
 const GL_TRIANGLE_FAN: GLenum = 0x0006;
 const GL_STREAM_DRAW: GLenum = 0x88E0;
 const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
+const GL_LUMINANCE: GLenum = 0x1909;
+const GL_LUMINANCE_ALPHA: GLenum = 0x190A;
 const GL_PACK_ALIGNMENT: GLenum = 0x0D05;
 const GL_CULL_FACE: GLenum = 0x0B44;
 const EGL_NO_CONTEXT: EGLContext = core::ptr::null_mut();
@@ -432,6 +435,30 @@ struct Texture {
     bytes: usize,
 }
 
+/// A YUV picture's textures, one a plane (`LUMINANCE`, or
+/// `LUMINANCE_ALPHA` for NV12's chroma: GLES2 has neither red nor
+/// red-green textures), each holding its plane as of `versions`.
+struct YuvTex {
+    image: Weak<YuvImage>,
+    tex: Vec<GLuint>,
+    versions: Vec<u64>,
+    used: u64,
+    bytes: usize,
+}
+
+/// The textures a batch of YUV quads samples, and how.
+#[derive(Clone, Copy)]
+struct YuvPlanes {
+    y: GLuint,
+    /// The chroma (Cb and Cr), or Cb.
+    uv: GLuint,
+    /// Cr, where it's a plane of its own (else `uv` again).
+    v: GLuint,
+    /// The chroma is in `.ra` (`LUMINANCE_ALPHA`), else in `.rg`.
+    la: bool,
+    color: YuvColorSpace,
+}
+
 /// An atlas page's texture, holding `version` of it.
 struct AtlasTex {
     tex: GLuint,
@@ -550,6 +577,8 @@ struct State {
     layers: Vec<Target>,
     scratch: Option<Target>,
     textures: HashMap<usize, Texture>,
+    /// YUV pictures' planes, by the picture's identity.
+    yuvs: HashMap<usize, YuvTex>,
     /// The atlas pages' textures, by page id.
     atlas: HashMap<u64, AtlasTex>,
     frame: u64,
@@ -715,7 +744,9 @@ impl State {
                 QUAD_VS,
                 QUAD_ATTRIBS,
                 &format!("{CLIP_FS}{QUAD_BOX}{}", external::QUAD_YUV_MAIN),
-                &["u_tex", "u_tex2", "u_m0", "u_m1", "u_m2", "u_clip"],
+                &[
+                    "u_tex", "u_tex2", "u_tex3", "u_la", "u_m0", "u_m1", "u_m2", "u_clip",
+                ],
             )?;
             // Android's YUV buffers, and dma-bufs a driver samples no other
             // way, are sampled through it.
@@ -777,6 +808,7 @@ impl State {
                 layers: Vec::new(),
                 scratch: None,
                 textures: HashMap::new(),
+                yuvs: HashMap::new(),
                 atlas: HashMap::new(),
                 frame: 0,
                 uploads: 0,
@@ -922,6 +954,106 @@ impl State {
         }
     }
 
+    /// The textures of `image`'s planes, each brought up to its plane's
+    /// version (`glTexSubImage2D` into the texture it has, rows packed:
+    /// GLES2 has no `GL_UNPACK_ROW_LENGTH`); `None` past the size limit.
+    unsafe fn yuv_textures(&mut self, image: &Arc<YuvImage>) -> Option<YuvPlanes> {
+        unsafe {
+            let key = Arc::as_ptr(image) as usize;
+            if self
+                .yuvs
+                .get(&key)
+                .is_some_and(|t| !t.image.upgrade().is_some_and(|i| Arc::ptr_eq(&i, image)))
+            {
+                // The address was reused by another picture.
+                let t = self.yuvs.remove(&key).unwrap();
+                glDeleteTextures(t.tex.len() as GLsizei, t.tex.as_ptr());
+            }
+            let planes = image.textures();
+            let max = self.max_size as u32;
+            if planes
+                .iter()
+                .any(|&(w, h, _)| w == 0 || h == 0 || w > max || h > max)
+            {
+                return None;
+            }
+            let format = |channels: u32| {
+                if channels == 2 {
+                    GL_LUMINANCE_ALPHA
+                } else {
+                    GL_LUMINANCE
+                }
+            };
+            if !self.yuvs.contains_key(&key) {
+                let mut tex = vec![0; planes.len()];
+                glGenTextures(tex.len() as GLsizei, tex.as_mut_ptr());
+                for (&t, &(w, h, channels)) in tex.iter().zip(&planes) {
+                    glBindTexture(GL_TEXTURE_2D, t);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                    glTexImage2D(
+                        GL_TEXTURE_2D,
+                        0,
+                        format(channels) as GLint,
+                        w as GLsizei,
+                        h as GLsizei,
+                        0,
+                        format(channels),
+                        GL_UNSIGNED_BYTE,
+                        std::ptr::null(),
+                    );
+                }
+                let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+                self.yuvs.insert(
+                    key,
+                    YuvTex {
+                        image: Arc::downgrade(image),
+                        versions: vec![u64::MAX; tex.len()],
+                        tex,
+                        used: self.frame,
+                        bytes,
+                    },
+                );
+            }
+            let t = self.yuvs.get_mut(&key).unwrap();
+            t.used = self.frame;
+            let read = image.read();
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            for (i, &(w, h, channels)) in planes.iter().enumerate() {
+                let v = read.version(i);
+                if t.versions[i] == v {
+                    continue;
+                }
+                let rows = read.packed8(i);
+                glBindTexture(GL_TEXTURE_2D, t.tex[i]);
+                glTexSubImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    w as GLsizei,
+                    h as GLsizei,
+                    format(channels),
+                    GL_UNSIGNED_BYTE,
+                    rows.as_ptr() as *const c_void,
+                );
+                t.versions[i] = v;
+                self.uploads += 1;
+            }
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+            let uv = t.tex[1];
+            Some(YuvPlanes {
+                y: t.tex[0],
+                uv,
+                v: t.tex.get(2).copied().unwrap_or(uv),
+                la: true,
+                color: image.yuv_color_space(),
+            })
+        }
+    }
+
     /// Update the textures `plan` changed in places (canvases kept as
     /// textures): `glTexSubImage2D` of each rectangle, its rows packed
     /// (GLES2 has no `GL_UNPACK_ROW_LENGTH`).
@@ -959,6 +1091,14 @@ impl State {
                 t.image.strong_count() > 0 && frame.saturating_sub(t.used) < TEXTURE_KEEP_FRAMES;
             if !keep {
                 unsafe { glDeleteTextures(1, &t.tex) };
+            }
+            keep
+        });
+        self.yuvs.retain(|_, t| {
+            let keep =
+                t.image.strong_count() > 0 && frame.saturating_sub(t.used) < TEXTURE_KEEP_FRAMES;
+            if !keep {
+                unsafe { glDeleteTextures(t.tex.len() as GLsizei, t.tex.as_ptr()) };
             }
             keep
         });
@@ -1068,16 +1208,13 @@ impl State {
         }
     }
 
-    /// [`draw_quads`](Self::draw_quads) sampling NV12: luma from `y`,
-    /// chroma from `uv`, converted in the shader.
-    #[allow(clippy::too_many_arguments)]
+    /// [`draw_quads`](Self::draw_quads) sampling YUV `planes`, converted
+    /// in the shader.
     unsafe fn draw_quads_yuv(
         &mut self,
         level: &Level,
         verts: &[f32],
-        y: GLuint,
-        uv: GLuint,
-        color: crate::render::external::YuvColorSpace,
+        planes: YuvPlanes,
         nearest: bool,
     ) {
         unsafe {
@@ -1090,13 +1227,21 @@ impl State {
             Self::use_program(p, t.w, t.h);
             Self::use_clips(p, level);
             let filter = if nearest { GL_NEAREST } else { GL_LINEAR };
-            for (unit, tex, name) in [(1, uv, "u_tex2"), (0, y, "u_tex")] {
+            let YuvPlanes {
+                y,
+                uv,
+                v,
+                la,
+                color,
+            } = planes;
+            for (unit, tex, name) in [(2, v, "u_tex3"), (1, uv, "u_tex2"), (0, y, "u_tex")] {
                 glActiveTexture(GL_TEXTURE0 + unit);
                 glBindTexture(GL_TEXTURE_2D, tex);
                 glUniform1i(p.loc(name), unit as GLint);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
             }
+            glUniform1f(p.loc("u_la"), if la { 1.0 } else { 0.0 });
             let m = color.rows();
             for (i, name) in ["u_m0", "u_m1", "u_m2"].into_iter().enumerate() {
                 let r = &m[i * 4..i * 4 + 4];
@@ -1524,6 +1669,15 @@ impl State {
                         let tex = match &q.texture {
                             None => None,
                             Some(TexRef::Image(image)) => self.image_texture(image),
+                            Some(TexRef::Yuv(image)) => match self.yuv_textures(image) {
+                                Some(planes) => {
+                                    chroma = Some(planes);
+                                    Some(planes.y)
+                                }
+                                // Past the size limit: the picture converted
+                                // on the CPU, if it fits.
+                                None => self.image_texture(&image.to_pixmap()),
+                            },
                             Some(TexRef::Atlas(i)) => plan
                                 .atlas
                                 .get(*i)
@@ -1533,7 +1687,13 @@ impl State {
                                 match self.externals.get(self.dpy, image, self.frame) {
                                     Some(Planes::One(t)) => Some(t),
                                     Some(Planes::Yuv(y, uv, color)) => {
-                                        chroma = Some((uv, color));
+                                        chroma = Some(YuvPlanes {
+                                            y,
+                                            uv,
+                                            v: uv,
+                                            la: false,
+                                            color,
+                                        });
                                         Some(y)
                                     }
                                     Some(Planes::External(t)) => {
@@ -1550,8 +1710,8 @@ impl State {
                             &plan.quads[q.first as usize * n..(q.first + q.count) as usize * n];
                         let level = levels.pop().unwrap();
                         match (tex, chroma) {
-                            (Some(y), Some((uv, color))) => {
-                                self.draw_quads_yuv(&level, verts, y, uv, color, q.nearest)
+                            (Some(_), Some(planes)) => {
+                                self.draw_quads_yuv(&level, verts, planes, q.nearest)
                             }
                             (Some(t), None) if oes => {
                                 self.draw_quads_ext(&level, verts, t, q.nearest)
@@ -1962,6 +2122,7 @@ impl Executor for GlExecutor {
         STATE.with(|cell| {
             cell.borrow().as_ref().map_or(0, |s| {
                 s.textures.values().map(|t| t.bytes).sum::<usize>()
+                    + s.yuvs.values().map(|t| t.bytes).sum::<usize>()
                     + s.atlas
                         .values()
                         .map(|a| a.side as usize * a.side as usize * 4)

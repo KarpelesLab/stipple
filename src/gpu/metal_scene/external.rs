@@ -13,7 +13,7 @@ use crate::render::external::YuvColorSpace;
 use crate::render::{ExternalFormat, ExternalImage};
 use std::collections::VecDeque;
 
-const PIXEL_RG8: u64 = 30;
+pub(super) const PIXEL_RG8: u64 = 30;
 /// Frames whose images are held (Metal keeps up to three in flight).
 const HELD_FRAMES: usize = 3;
 
@@ -152,11 +152,14 @@ pub(super) fn yuv_uniforms(nearest: bool, color: YuvColorSpace) -> [f32; 16] {
 
 /// NV12 from a luma (`.r`) and a chroma (`.rg`: Cb, Cr) texture, turned
 /// into RGB by the image's color space's matrix as the CPU converts it
-/// (`gl::external::QUAD_YUV_MAIN` in MSL).
+/// (`gl::external::QUAD_YUV_MAIN` in MSL); for a quad of mode 3
+/// (`MODE_TEX_PLANAR`: I420, Cb and Cr in planes of their own) Cb from the
+/// chroma texture and Cr from the third.
 pub(super) const MSL_YUV: &str = r#"
 struct YuvU { float4 flags; float4 m0; float4 m1; float4 m2; };
 fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(0)]],
                             texture2d<float> tc [[texture(1)]],
+                            texture2d<float> tv [[texture(2)]],
                             constant YuvU& u [[buffer(0)]],
                             constant Clips& k [[buffer(1)]]) {
     float clipped = clipcov(k, in.pos.xy);
@@ -167,7 +170,8 @@ fragment float4 quad_yuv_fs(QOut in [[stage_in]], texture2d<float> ty [[texture(
     bool n = u.flags.x > 0.5;
     float y = n ? ty.sample(near, uv).r : ty.sample(lin, uv).r;
     float2 c = n ? tc.sample(near, uv).rg : tc.sample(lin, uv).rg;
-    float4 yuv = float4(y, c, 1.0);
+    float v = n ? tv.sample(near, uv).r : tv.sample(lin, uv).r;
+    float4 yuv = float4(y, c.x, in.mode > 2.5 ? v : c.y, 1.0);
     float4 col = float4(clamp(float3(dot(u.m0, yuv), dot(u.m1, yuv), dot(u.m2, yuv)),
                               0.0, 1.0), 1.0);
     col *= in.a3;

@@ -123,7 +123,7 @@ mod tests {
     }
 
     #[test]
-    fn the_yuv_shader_reads_two_planes_and_the_matrix() {
+    fn the_yuv_shader_reads_three_planes_and_the_matrix() {
         let r = reflect(QUAD_YUV_FRAG);
         assert_eq!(
             r.push,
@@ -131,7 +131,9 @@ mod tests {
         );
         let mut b = r.bindings;
         b.sort();
-        assert_eq!(b, vec![(0, 0), (0, 1)]);
+        // The luma, the chroma (or Cb), and Cr where it's a plane of its
+        // own: the set layout's three bindings.
+        assert_eq!(b, vec![(0, 0), (0, 1), (0, 2)]);
     }
 
     #[test]

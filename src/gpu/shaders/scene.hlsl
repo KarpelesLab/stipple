@@ -21,8 +21,9 @@ cbuffer Constants : register(b0) {
 };
 
 Texture2D tex0 : register(t0);
-// NV12's chroma (`quad_yuv_ps`), tex0 its luma.
+// NV12's chroma (`quad_yuv_ps`), tex0 its luma; or I420's Cb, tex2 its Cr.
 Texture2D tex1 : register(t1);
+Texture2D tex2 : register(t2);
 SamplerState smp_bilinear : register(s0);
 SamplerState smp_nearest : register(s1);
 
@@ -163,9 +164,11 @@ float4 quad_ps(QOut i) : SV_Target {
     return c * min(cov, clipped);
 }
 
-// `quad_ps` sampling NV12 (an external image): luma from tex0 (.r), chroma
-// from tex1 (.rg: Cb, Cr), turned into RGB by the matrix rows u2..u4 (taking
-// [y, cb, cr, 1] to r, g and b). u1.x = nearest.
+// `quad_ps` sampling YUV (NV12: an external image or a YuvImage; I420: a
+// YuvImage): luma from tex0 (.r), chroma from tex1 (.rg: Cb, Cr) or, for a
+// quad of mode 3 (MODE_TEX_PLANAR in src/gpu/batch.rs: Cb and Cr in planes
+// of their own), Cb from tex1 and Cr from tex2, turned into RGB by the
+// matrix rows u2..u4 (taking [y, cb, cr, 1] to r, g and b). u1.x = nearest.
 float4 quad_yuv_ps(QOut i) : SV_Target {
     float clipped = rclip_cov(i.pos.xy);
     if (i.mode < 0.5) {
@@ -173,12 +176,18 @@ float4 quad_yuv_ps(QOut i) : SV_Target {
     }
     float2 uv = clamp(i.p, i.a2.xy, i.a2.zw);
     float4 yuv;
+    float v;
     if (u1.x > 0.5) {
         yuv = float4(tex0.SampleLevel(smp_nearest, uv, 0.0).r,
                      tex1.SampleLevel(smp_nearest, uv, 0.0).rg, 1.0);
+        v = tex2.SampleLevel(smp_nearest, uv, 0.0).r;
     } else {
         yuv = float4(tex0.SampleLevel(smp_bilinear, uv, 0.0).r,
                      tex1.SampleLevel(smp_bilinear, uv, 0.0).rg, 1.0);
+        v = tex2.SampleLevel(smp_bilinear, uv, 0.0).r;
+    }
+    if (i.mode > 2.5) {
+        yuv.z = v;
     }
     float4 c = float4(saturate(float3(dot(u2, yuv), dot(u3, yuv), dot(u4, yuv))), 1.0);
     c *= i.a3;

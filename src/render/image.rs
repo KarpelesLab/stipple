@@ -11,7 +11,7 @@
 //! them per an [`ImageFit`].
 
 use crate::geometry::{PhysicalSize, Rect, Size};
-use crate::render::{Pixmap, Scene};
+use crate::render::{Pixmap, Scene, YuvImage};
 use oxideav_core::{PixelFormat, RuntimeContext, VectorFrame, VideoFrame, VideoPlane, ViewBox};
 use oxideav_raster::{AspectRatioAlign, MeetOrSlice, PreserveAspectRatio, Renderer};
 use std::fmt;
@@ -279,16 +279,27 @@ impl Svg {
     }
 }
 
-/// What an image element shows: a decoded bitmap or an SVG document.
+/// What an image element shows: a decoded bitmap, an SVG document, or a
+/// YUV picture an app's own video decoder writes.
 ///
 /// Equality is identity (the same [`Arc`]), not pixels: keep the `Arc` in your
 /// state (or a `static`) and hand out clones, so an unchanged view compares
-/// equal and a swapped image damages its area.
+/// equal and a swapped image damages its area. A YUV picture is written in
+/// place, so its source also holds the [`version`](YuvImage::version) it had
+/// when the source was made: a view built after a new frame was written
+/// compares unequal and repaints it.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum ImageSource {
     Bitmap(Arc<Pixmap>),
     Svg(Arc<Svg>),
+    /// A [`YuvImage`] as of its `version` (`ImageSource::from(&image)`
+    /// takes the one it has).
+    #[non_exhaustive]
+    Yuv {
+        image: Arc<YuvImage>,
+        version: u64,
+    },
 }
 
 impl PartialEq for ImageSource {
@@ -296,6 +307,16 @@ impl PartialEq for ImageSource {
         match (self, other) {
             (ImageSource::Bitmap(a), ImageSource::Bitmap(b)) => Arc::ptr_eq(a, b),
             (ImageSource::Svg(a), ImageSource::Svg(b)) => Arc::ptr_eq(a, b),
+            (
+                ImageSource::Yuv {
+                    image: a,
+                    version: v,
+                },
+                ImageSource::Yuv {
+                    image: b,
+                    version: w,
+                },
+            ) => Arc::ptr_eq(a, b) && v == w,
             _ => false,
         }
     }
@@ -311,6 +332,10 @@ impl ImageSource {
                 Size::new(s.width as f64, s.height as f64)
             }
             ImageSource::Svg(svg) => svg.size(),
+            ImageSource::Yuv { image, .. } => {
+                let s = image.size();
+                Size::new(s.width as f64, s.height as f64)
+            }
         }
     }
 }
@@ -343,6 +368,19 @@ impl From<Arc<Pixmap>> for ImageSource {
 impl From<&Arc<Pixmap>> for ImageSource {
     fn from(pm: &Arc<Pixmap>) -> Self {
         ImageSource::Bitmap(pm.clone())
+    }
+}
+
+impl From<Arc<YuvImage>> for ImageSource {
+    fn from(image: Arc<YuvImage>) -> Self {
+        let version = image.version();
+        ImageSource::Yuv { image, version }
+    }
+}
+
+impl From<&Arc<YuvImage>> for ImageSource {
+    fn from(image: &Arc<YuvImage>) -> Self {
+        ImageSource::from(image.clone())
     }
 }
 
@@ -414,6 +452,16 @@ impl Scene {
                     self.pop_clip();
                 } else {
                     self.draw_image(rect, pm.clone());
+                }
+            }
+            ImageSource::Yuv { image, .. } => {
+                let rect = fit.place(source.size(), bounds);
+                if fit == ImageFit::Cover && !rounded {
+                    self.push_clip(bounds);
+                    self.draw_yuv_image(rect, image);
+                    self.pop_clip();
+                } else {
+                    self.draw_yuv_image(rect, image);
                 }
             }
             ImageSource::Svg(svg) => {
@@ -559,6 +607,31 @@ mod tests {
         let b = Arc::new(Pixmap::new(PhysicalSize::new(1, 1)));
         assert_eq!(ImageSource::from(&a), ImageSource::from(&a));
         assert_ne!(ImageSource::from(&a), ImageSource::from(&b));
+    }
+
+    #[test]
+    fn a_yuv_source_is_its_image_at_a_version() {
+        use crate::render::YuvFormat;
+        let image = Arc::new(YuvImage::new(YuvFormat::I420, PhysicalSize::new(4, 2)));
+        let before = ImageSource::from(&image);
+        assert_eq!(before, ImageSource::from(&image));
+        assert_eq!(before.size(), Size::new(4.0, 2.0));
+        image.write_plane(0, &[255; 8], 4).unwrap();
+        let after = ImageSource::from(&image);
+        assert_ne!(before, after, "a new frame repaints");
+        let other = Arc::new(YuvImage::new(YuvFormat::I420, PhysicalSize::new(4, 2)));
+        assert_ne!(ImageSource::from(&other), before);
+        // Drawn through an element's path, covered and rounded.
+        let mut scene = Scene::new(Size::new(8.0, 8.0));
+        let bounds = Rect::from_xywh(0.0, 0.0, 8.0, 8.0);
+        scene.draw_image_source_rounded(bounds, &after, ImageFit::Cover, 4.0);
+        let out = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+        assert_eq!(out.pixel(4, 4), Some([255, 255, 255, 255]));
+        assert_eq!(
+            out.pixel(0, 0),
+            Some([0, 0, 0, 0]),
+            "outside the rounded corner"
+        );
     }
 
     #[test]

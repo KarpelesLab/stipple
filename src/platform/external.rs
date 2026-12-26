@@ -868,6 +868,7 @@ pub(crate) mod egl {
     pub const SAMPLE_RANGE_HINT: i32 = 0x327C;
     pub const ITU_REC601: i32 = 0x327F;
     pub const ITU_REC709: i32 = 0x3280;
+    pub const ITU_REC2020: i32 = 0x3281;
     pub const YUV_FULL_RANGE: i32 = 0x3282;
     pub const YUV_NARROW_RANGE: i32 = 0x3283;
     pub const CHROMA_HORIZONTAL_SITING_HINT: i32 = 0x327D;
@@ -926,6 +927,8 @@ pub(crate) fn egl_dma_buf_image_attribs(
             Bt601Limited => (egl::ITU_REC601, egl::YUV_NARROW_RANGE),
             Bt709Full => (egl::ITU_REC709, egl::YUV_FULL_RANGE),
             Bt709Limited => (egl::ITU_REC709, egl::YUV_NARROW_RANGE),
+            Bt2020Full => (egl::ITU_REC2020, egl::YUV_FULL_RANGE),
+            Bt2020Limited => (egl::ITU_REC2020, egl::YUV_NARROW_RANGE),
         };
         // Chroma between its luma samples, as the plane textures sample it.
         a.extend([

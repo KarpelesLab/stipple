@@ -34,6 +34,8 @@ mod external;
 mod ahb;
 // Swapchains of transparent windows.
 mod alpha;
+// YUV pictures in memory, a sampled image per plane.
+mod yuv;
 
 use super::alloc::Ranges;
 use super::record::{self, Cmd, Draw, Pipe, Recording, Target, Texture};
@@ -251,6 +253,8 @@ pub(crate) struct VkExecutor {
     layers: Vec<Surface2>,
     scratch: Option<Surface2>,
     textures: HashMap<usize, Tex>,
+    /// YUV pictures' planes, by the picture's identity (`yuv`).
+    yuvs: HashMap<usize, yuv::YuvTex>,
     /// External images imported (`external`).
     externals: external::Imports,
     /// The atlas pages' textures, by page id.
@@ -258,6 +262,9 @@ pub(crate) struct VkExecutor {
     blocks: Vec<Block>,
     vertices: Option<HostBuffer>,
     staging: Option<HostBuffer>,
+    /// The YUV pictures' planes' staging (`yuv`), apart from `staging`,
+    /// which the frame's other uploads size as they need.
+    yuv_staging: Option<HostBuffer>,
     readback: Option<HostBuffer>,
     swaps: HashMap<usize, Swap>,
     /// Transparent windows whose surface can't keep the frames' alpha:
@@ -635,11 +642,13 @@ impl VkExecutor {
                 layers: Vec::new(),
                 scratch: None,
                 textures: HashMap::new(),
+                yuvs: HashMap::new(),
                 externals,
                 blocks: Vec::new(),
                 atlas: HashMap::new(),
                 vertices: None,
                 staging: None,
+                yuv_staging: None,
                 readback: None,
                 swaps: HashMap::new(),
                 no_alpha: Default::default(),
@@ -669,9 +678,9 @@ impl VkExecutor {
             self.color_pass = self.render_pass(FORMAT_R8G8B8A8_UNORM)?;
             self.scratch_pass = self.render_pass(FORMAT_R8_UNORM)?;
 
-            // The texture, and a second one only NV12's chroma fills
-            // (`quad_yuv.frag`; the other shaders don't read it).
-            let bindings = [0, 1].map(|binding| VkDescriptorSetLayoutBinding {
+            // The texture, and a second and a third one only YUV's chroma
+            // fills (`quad_yuv.frag`; the other shaders don't read them).
+            let bindings = [0, 1, 2].map(|binding| VkDescriptorSetLayoutBinding {
                 binding,
                 descriptorType: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
                 descriptorCount: 1,
@@ -1638,7 +1647,8 @@ impl VkExecutor {
             self.draws = 0;
             let externals = self.import_externals(&mut rec);
             let images = self.upload(&rec, &plan.atlas, &plan.updates)?;
-            let sets = self.descriptor_sets(&rec, &images, &externals, &plan.atlas)?;
+            let yuvs = self.upload_yuvs(&rec)?;
+            let sets = self.descriptor_sets(&rec, &images, (&externals, &yuvs), &plan.atlas)?;
             // The paths' vertices, then the quads' (at `quads`).
             // The quads are the plan's, copied from it once, then the
             // recording's own (layers composited).
@@ -1919,7 +1929,7 @@ impl VkExecutor {
         &mut self,
         rec: &Recording,
         images: &[VkImageView],
-        externals: &[external::ExtView],
+        (externals, yuvs): (&[external::ExtView], &[yuv::YuvView]),
         pages: &[AtlasPage],
     ) -> Result<HashMap<Texture, external::Set>, GpuError> {
         unsafe {
@@ -1939,6 +1949,10 @@ impl VkExecutor {
                 .filter(|t| {
                     !matches!(*t, Texture::External { index, .. }
                         if matches!(externals.get(index), None | Some(external::ExtView::Nothing)))
+                })
+                .filter(|t| {
+                    !matches!(*t, Texture::Yuv { index, .. }
+                        if matches!(yuvs.get(index), None | Some(yuv::YuvView::Nothing)))
                 })
                 .filter(|t| {
                     // A hardware buffer through a YCbCr conversion has its
@@ -1978,10 +1992,10 @@ impl VkExecutor {
                     self.descriptor_capacity = 0;
                 }
                 let cap = need.next_power_of_two().max(64);
-                // Two bindings a set (the second NV12's chroma).
+                // Three bindings a set (the second and third YUV's chroma).
                 let size = VkDescriptorPoolSize {
                     ty: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
-                    descriptorCount: cap * 2,
+                    descriptorCount: cap * 3,
                 };
                 let pi = VkDescriptorPoolCreateInfo {
                     sType: ST_DESCRIPTOR_POOL_CREATE_INFO,
@@ -2020,8 +2034,8 @@ impl VkExecutor {
                 (self.vk.vkAllocateDescriptorSets)(self.device, &ai, handles.as_mut_ptr()),
                 "vkAllocateDescriptorSets",
             )?;
-            // Each texture's view and sampler, and NV12's chroma view and
-            // color space.
+            // Each texture's view and sampler, and YUV's chroma views (Cb
+            // and Cr, or Cb; Cr, or the chroma again) and color space.
             let mut yuv = Vec::with_capacity(textures.len());
             let infos: Vec<VkDescriptorImageInfo> = textures
                 .iter()
@@ -2040,13 +2054,23 @@ impl VkExecutor {
                             match externals[index] {
                                 external::ExtView::Imported(view) => view,
                                 external::ExtView::Yuv(luma, chroma, color) => {
-                                    *yuv.last_mut().unwrap() = Some((chroma, color));
+                                    *yuv.last_mut().unwrap() = Some((chroma, chroma, color));
                                     luma
                                 }
                                 external::ExtView::Image(i) => images[i],
                                 external::ExtView::Nothing | external::ExtView::Ycbcr { .. } => {
                                     unreachable!("filtered out")
                                 }
+                            },
+                            if nearest { self.nearest } else { self.linear },
+                        ),
+                        Texture::Yuv { index, nearest } => (
+                            match yuvs[index] {
+                                yuv::YuvView::Planes([luma, chroma, cr], color) => {
+                                    *yuv.last_mut().unwrap() = Some((chroma, cr, color));
+                                    luma
+                                }
+                                yuv::YuvView::Nothing => unreachable!("filtered out"),
                             },
                             if nearest { self.nearest } else { self.linear },
                         ),
@@ -2063,13 +2087,15 @@ impl VkExecutor {
                     }
                 })
                 .collect();
-            let chroma: Vec<Option<VkDescriptorImageInfo>> = yuv
+            let chroma: Vec<Option<[VkDescriptorImageInfo; 2]>> = yuv
                 .iter()
                 .zip(&infos)
                 .map(|(y, info)| {
-                    y.map(|(view, _)| VkDescriptorImageInfo {
-                        imageView: view,
-                        ..*info
+                    y.map(|(uv, v, _)| {
+                        [uv, v].map(|view| VkDescriptorImageInfo {
+                            imageView: view,
+                            ..*info
+                        })
                     })
                 })
                 .collect();
@@ -2088,8 +2114,9 @@ impl VkExecutor {
             let mut writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(handles.len());
             for ((&set, info), c) in handles.iter().zip(&infos).zip(&chroma) {
                 writes.push(write(set, 0, info));
-                if let Some(c) = c {
-                    writes.push(write(set, 1, c));
+                if let Some([uv, v]) = c {
+                    writes.push(write(set, 1, uv));
+                    writes.push(write(set, 2, v));
                 }
             }
             (self.vk.vkUpdateDescriptorSets)(
@@ -2104,7 +2131,7 @@ impl VkExecutor {
                     t,
                     external::Set {
                         set,
-                        yuv: y.map(|(_, color)| color),
+                        yuv: y.map(|(_, _, color)| color),
                         own: None,
                     },
                 );
@@ -2389,6 +2416,7 @@ impl VkExecutor {
                 let t = self.textures.remove(&k).unwrap();
                 self.free_image(t.img);
             }
+            self.sweep_yuvs();
             // Give back empty blocks, past the first.
             while self.blocks.len() > 1 && self.blocks.last().unwrap().ranges.is_empty() {
                 let b = self.blocks.pop().unwrap();
@@ -3209,6 +3237,7 @@ impl Executor for VkExecutor {
 
     fn texture_bytes(&self) -> usize {
         self.textures.values().map(|t| t.bytes).sum::<usize>()
+            + self.yuvs.values().map(|t| t.bytes).sum::<usize>()
             + self
                 .atlas
                 .values()
@@ -3240,6 +3269,7 @@ impl Drop for VkExecutor {
             for (_, t) in std::mem::take(&mut self.textures) {
                 self.free_image(t.img);
             }
+            self.free_yuvs();
             for (_, t) in std::mem::take(&mut self.atlas) {
                 self.free_image(t.img);
             }
@@ -3256,6 +3286,7 @@ impl Drop for VkExecutor {
             for b in [
                 self.vertices.take(),
                 self.staging.take(),
+                self.yuv_staging.take(),
                 self.readback.take(),
             ]
             .into_iter()

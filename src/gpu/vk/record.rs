@@ -112,6 +112,8 @@ pub(crate) enum Texture {
     Scratch,
     /// [`Recording::externals`]`[index]`, imported by the executor.
     External { index: usize, nearest: bool },
+    /// [`Recording::yuvs`]`[index]`'s planes, uploaded by the executor.
+    Yuv { index: usize, nearest: bool },
 }
 
 /// Push constants: `xf` (device pixels to clip space) for the vertex shader
@@ -188,6 +190,8 @@ pub(crate) struct Recording {
     pub images: Vec<Arc<Pixmap>>,
     /// The external images the frame draws, each once.
     pub externals: Vec<Arc<crate::render::ExternalImage>>,
+    /// The YUV pictures the frame draws, each once.
+    pub yuvs: Vec<Arc<crate::render::YuvImage>>,
     /// Layers in use at once, at most.
     pub layers: usize,
     /// The scratch size the paths need; more than the scratch given means
@@ -581,6 +585,19 @@ impl Recorder {
                                     }
                                 };
                             Some(Texture::External {
+                                index,
+                                nearest: q.nearest,
+                            })
+                        }
+                        Some(TexRef::Yuv(y)) => {
+                            let index = match self.out.yuvs.iter().position(|x| Arc::ptr_eq(x, y)) {
+                                Some(i) => i,
+                                None => {
+                                    self.out.yuvs.push(y.clone());
+                                    self.out.yuvs.len() - 1
+                                }
+                            };
+                            Some(Texture::Yuv {
                                 index,
                                 nearest: q.nearest,
                             })
@@ -1136,6 +1153,55 @@ mod tests {
         );
         assert_eq!(v[16], batch::MODE_TEX);
         assert_ne!(v[4], batch::NO_EDGE, "antialiased edges");
+    }
+
+    #[test]
+    fn yuv_pictures_are_listed_once_and_drawn_as_quads() {
+        use crate::render::{YuvFormat, YuvImage};
+        let a = Arc::new(YuvImage::new(YuvFormat::I420, PhysicalSize::new(7, 5)));
+        let b = Arc::new(YuvImage::new(YuvFormat::Nv12, PhysicalSize::new(8, 4)));
+        let yuv = |img: &Arc<YuvImage>, nearest: bool| Op::Image {
+            image: crate::gpu::ops::Source::Yuv(img.clone()),
+            transform: Transform2D::identity(),
+            rect: [0.0, 0.0, 16.0, 16.0],
+            opacity: 1.0,
+            uv: FULL_UV,
+            tint: NO_TINT,
+            nearest,
+        };
+        let plan = plan(vec![yuv(&a, false), yuv(&b, true), a_box(), yuv(&a, false)]);
+        let r = record(&plan, (0, 0), 4096);
+        assert_eq!(r.yuvs.len(), 2);
+        assert!(Arc::ptr_eq(&r.yuvs[0], &a) && Arc::ptr_eq(&r.yuvs[1], &b));
+        assert!(r.images.is_empty(), "no pixels to upload");
+        let d = draws(&r);
+        // The box joins `b`'s batch.
+        assert_eq!(d.len(), 3);
+        assert!(d.iter().all(|d| d.pipe == Pipe::Quads));
+        let t: Vec<_> = d.iter().map(|d| d.texture).collect();
+        assert_eq!(
+            t,
+            vec![
+                Some(Texture::Yuv {
+                    index: 0,
+                    nearest: false
+                }),
+                Some(Texture::Yuv {
+                    index: 1,
+                    nearest: true
+                }),
+                Some(Texture::Yuv {
+                    index: 0,
+                    nearest: false
+                }),
+            ]
+        );
+        // I420's quads say their Cr is a texture of its own; NV12's don't.
+        assert_eq!(
+            quad_vertices(&plan, &r, d[0].first)[16],
+            batch::MODE_TEX_PLANAR
+        );
+        assert_eq!(quad_vertices(&plan, &r, d[1].first)[16], batch::MODE_TEX);
     }
 
     #[test]

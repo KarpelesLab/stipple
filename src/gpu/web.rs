@@ -10,7 +10,9 @@
 //! drawn (keyed by its `Arc<Pixmap>`'s identity, as the other executors key
 //! theirs) and freed once it is dropped or hasn't been drawn for a while.
 //! Each glyph atlas page is a texture too, updated with only what changed
-//! in it (`gpu_texture_sub`).
+//! in it (`gpu_texture_sub`). A YUV picture ([`YuvImage`]) is a texture
+//! per plane (`gpu_plane`: `r8unorm` / `R8`, `rg8unorm` / `RG8` for NV12's
+//! chroma), each uploaded again in place when its version moves.
 //!
 //! The buffer is a run of 32-bit words (`f32` bits where a value is a float):
 //!
@@ -27,7 +29,14 @@
 //! 11 external quads   source nearest n verts[n*20]
 //! 12 blend mode
 //! 13 clip   set[16]                     (rounded clips in force, see below)
+//! 14 yuv quads  y cb cr nearest m[12] n verts[n*20]
 //! ```
+//!
+//! YUV quads (14) sample a picture's planes, the textures `y`, `cb` and
+//! `cr` (NV12's `cr` is its `cb`, Cb and Cr in its two channels, and a
+//! quad's mode says which: `batch::MODE_TEX_PLANAR` for three planes),
+//! turned into RGB by the matrix `m`, three rows taking `[y, cb, cr, 1]`
+//! to r, g and b (`YuvColorSpace::rows`).
 //!
 //! A resampled layer (`Scene::draw_offscreen`, a game's low-resolution
 //! frame) draws what follows, up to its pop, in its own pixels (`w`×`h` at
@@ -65,7 +74,7 @@ use super::ops::{Clip, Op, Plan};
 use super::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::geometry::ScaleFactor;
 use crate::platform::GpuLayer;
-use crate::render::Pixmap;
+use crate::render::{Pixmap, YuvImage};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -83,6 +92,10 @@ mod js {
         /// Replace the `w`×`h` pixels at `(x, y)` of texture `id` with the
         /// straight-alpha RGBA at `ptr`; 0 if it can't.
         pub fn gpu_texture_sub(id: u32, ptr: *const u8, x: u32, y: u32, w: u32, h: u32) -> u32;
+        /// Make texture `id` a `w`×`h` one of `channels` 8-bit channels
+        /// (1: R8, 2: RG8) holding the packed rows at `ptr`, or put them in
+        /// it if it is one of that size and kind already; 0 if it can't.
+        pub fn gpu_plane(id: u32, ptr: *const u8, w: u32, h: u32, channels: u32) -> u32;
         /// Free texture `id` (0: all of them).
         pub fn gpu_free(id: u32);
         /// Draw a frame: 0 shown, 1 the device was lost, 2 not now (the page
@@ -104,6 +117,9 @@ mod js {
         1
     }
     pub unsafe fn gpu_texture_sub(_: u32, _: *const u8, _: u32, _: u32, _: u32, _: u32) -> u32 {
+        1
+    }
+    pub unsafe fn gpu_plane(_: u32, _: *const u8, _: u32, _: u32, _: u32) -> u32 {
         1
     }
     pub unsafe fn gpu_free(_: u32) {}
@@ -132,6 +148,9 @@ const OP_QUADS_EXTERNAL: u32 = 11;
 const OP_BLEND: u32 = 12;
 /// Followed by the rounded clips in force (`ops::RoundSet`), 16 floats.
 const OP_CLIP_ROUND: u32 = 13;
+/// A batch of a YUV picture's quads: its planes' textures, nearest, its
+/// matrix's rows (12 floats), then the vertices.
+const OP_QUADS_YUV: u32 = 14;
 
 /// Header flag: a partial frame, drawn over the last one.
 const FLAG_PARTIAL: u32 = 1;
@@ -139,6 +158,16 @@ const FLAG_PARTIAL: u32 = 1;
 struct Texture {
     image: Weak<Pixmap>,
     id: u32,
+    used: u64,
+    bytes: usize,
+}
+
+/// A YUV picture's textures in the page, one a plane, each holding the
+/// plane as of `versions`.
+struct YuvTex {
+    image: Weak<YuvImage>,
+    ids: Vec<u32>,
+    versions: Vec<u64>,
     used: u64,
     bytes: usize,
 }
@@ -157,6 +186,8 @@ pub(crate) struct WebExecutor {
     textures: HashMap<usize, Texture>,
     /// The atlas pages' textures, by page id.
     atlas: HashMap<u64, AtlasTex>,
+    /// YUV pictures' planes, by the picture's identity.
+    yuvs: HashMap<usize, YuvTex>,
     next_id: u32,
     count: u64,
     uploads: usize,
@@ -195,6 +226,7 @@ impl WebExecutor {
             api,
             textures: HashMap::new(),
             atlas: HashMap::new(),
+            yuvs: HashMap::new(),
             next_id: 1,
             count: 0,
             uploads: 0,
@@ -236,6 +268,59 @@ impl WebExecutor {
             },
         );
         Some(id)
+    }
+
+    /// The page's ids of `image`'s planes' textures, uploading each plane
+    /// it doesn't hold as of the plane's version (in place, the texture
+    /// kept); `None` if the page can't take them.
+    fn yuv(&mut self, image: &Arc<YuvImage>) -> Option<Vec<u32>> {
+        let key = Arc::as_ptr(image) as usize;
+        if self
+            .yuvs
+            .get(&key)
+            .is_some_and(|t| !t.image.upgrade().is_some_and(|i| Arc::ptr_eq(&i, image)))
+        {
+            // The address was reused by another picture.
+            for id in self.yuvs.remove(&key).unwrap().ids {
+                unsafe { js::gpu_free(id) };
+            }
+        }
+        let planes = image.textures();
+        if planes.iter().any(|&(w, h, _)| w == 0 || h == 0) {
+            return None;
+        }
+        if !self.yuvs.contains_key(&key) {
+            let ids = planes.iter().map(|_| self.new_id()).collect();
+            let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+            self.yuvs.insert(
+                key,
+                YuvTex {
+                    image: Arc::downgrade(image),
+                    ids,
+                    versions: vec![u64::MAX; planes.len()],
+                    used: self.count,
+                    bytes,
+                },
+            );
+        }
+        let t = self.yuvs.get_mut(&key).unwrap();
+        t.used = self.count;
+        let read = image.read();
+        for (i, &(w, h, channels)) in planes.iter().enumerate() {
+            let v = read.version(i);
+            if t.versions[i] == v {
+                continue;
+            }
+            let rows = read.packed8(i);
+            if unsafe { js::gpu_plane(t.ids[i], rows.as_ptr(), w, h, channels) } == 0 {
+                // Uploaded again whole the next time.
+                t.versions[i] = u64::MAX;
+                return None;
+            }
+            t.versions[i] = v;
+            self.uploads += 1;
+        }
+        Some(t.ids.clone())
     }
 
     fn new_id(&mut self) -> u32 {
@@ -311,6 +396,16 @@ impl WebExecutor {
             }
             keep
         });
+        self.yuvs.retain(|_, t| {
+            let keep =
+                t.image.strong_count() > 0 && count.saturating_sub(t.used) < TEXTURE_KEEP_FRAMES;
+            if !keep {
+                for &id in &t.ids {
+                    unsafe { js::gpu_free(id) };
+                }
+            }
+            keep
+        });
         self.count += 1;
     }
 
@@ -354,6 +449,17 @@ impl WebExecutor {
                         push_f(&mut buf, verts);
                         continue;
                     }
+                    if let Some(TexRef::Yuv(y)) = &q.texture
+                        && let Some(ids) = self.yuv(y)
+                    {
+                        buf.push(OP_QUADS_YUV);
+                        buf.extend([ids[0], ids[1], *ids.get(2).unwrap_or(&ids[1])]);
+                        buf.push(u32::from(q.nearest));
+                        push_f(&mut buf, &y.yuv_color_space().rows());
+                        buf.push(q.count);
+                        push_f(&mut buf, verts);
+                        continue;
+                    }
                     let id = match &q.texture {
                         None => 0,
                         Some(TexRef::Image(image)) => self.texture(image).unwrap_or(0),
@@ -367,6 +473,9 @@ impl WebExecutor {
                         Some(TexRef::External(e)) => {
                             e.pixmap().and_then(|p| self.texture(&p)).unwrap_or(0)
                         }
+                        // Planes the page couldn't take: the picture
+                        // converted on the CPU.
+                        Some(TexRef::Yuv(y)) => self.texture(&y.to_pixmap()).unwrap_or(0),
                     };
                     buf.push(OP_QUADS);
                     buf.push(id);
@@ -513,6 +622,7 @@ impl Executor for WebExecutor {
 
     fn texture_bytes(&self) -> usize {
         self.textures.values().map(|t| t.bytes).sum::<usize>()
+            + self.yuvs.values().map(|t| t.bytes).sum::<usize>()
             + self
                 .atlas
                 .values()
@@ -551,6 +661,7 @@ mod tests {
             api: Api::WebGpu,
             textures: HashMap::new(),
             atlas: HashMap::new(),
+            yuvs: HashMap::new(),
             next_id: 1,
             count: 0,
             uploads: 0,
@@ -578,6 +689,7 @@ mod tests {
                 OP_RESAMPLED => (7, 0),
                 OP_CLIP_ROUND => (16, 0),
                 OP_QUADS | OP_QUADS_EXTERNAL => (2, QUAD_FLOATS),
+                OP_QUADS_YUV => (16, QUAD_FLOATS),
                 _ => panic!("unknown op {op} at {}", p - 1),
             };
             p += fixed;
@@ -657,6 +769,53 @@ mod tests {
             ex.textures.is_empty(),
             "the image is gone: so is its texture"
         );
+    }
+
+    /// A YUV picture is a texture per plane, its planes' ids and its
+    /// matrix in the op; a plane is uploaded again (in place) only when its
+    /// version moved, and the textures go with the picture.
+    #[test]
+    fn a_yuv_picture_uploads_only_the_planes_that_changed() {
+        use crate::render::external::YuvColorSpace;
+        use crate::render::{YuvFormat, YuvImage};
+        let mut ex = executor();
+        let mut rasters = super::super::ops::RasterCache::default();
+        let bg = crate::render::Color::rgb(1, 2, 3);
+        let size = crate::geometry::PhysicalSize::new(64, 48);
+        for (format, planes) in [(YuvFormat::I420, 3), (YuvFormat::Nv12, 2)] {
+            let image = Arc::new(
+                YuvImage::new(format, crate::geometry::PhysicalSize::new(9, 7))
+                    .color_space(YuvColorSpace::Bt709Limited),
+            );
+            let mut scene = crate::render::Scene::new(crate::geometry::Size::new(64.0, 48.0));
+            let dst = crate::geometry::Rect::from_xywh(4.0, 4.0, 36.0, 28.0);
+            scene.draw_yuv_image(dst, &image);
+            let plan = super::super::ops::plan(&scene, bg, size, &mut rasters);
+            ex.encode(&plan);
+            assert_eq!(walk(&ex.buf), [OP_QUADS_YUV]);
+            assert_eq!(ex.uploads(), planes, "{format:?}: every plane at first");
+            let ids = ex.buf[8..11].to_vec();
+            assert!(ids.iter().all(|&id| id > 0));
+            assert_eq!(ids[1] == ids[2], planes == 2, "NV12's Cr is in its chroma");
+            let m: Vec<f32> = ex.buf[12..24].iter().map(|&w| f32::from_bits(w)).collect();
+            assert_eq!(m, YuvColorSpace::Bt709Limited.rows());
+            ex.sweep();
+            ex.encode(&plan);
+            assert_eq!(ex.uploads(), 0, "unchanged: nothing uploaded");
+            image.write_plane(0, &[200; 9 * 7], 9).unwrap();
+            ex.encode(&plan);
+            assert_eq!(ex.uploads(), 1, "the luma alone");
+            assert_eq!(ex.buf[8..11], ids, "the same textures, updated");
+            ex.sweep();
+            drop(plan);
+            drop(scene);
+            drop(image);
+            ex.sweep();
+            assert!(
+                ex.yuvs.is_empty(),
+                "the picture is gone: so are its textures"
+            );
+        }
     }
 
     /// A frame drawn at a resolution of its own (a game's) is a resampled

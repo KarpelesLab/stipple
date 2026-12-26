@@ -28,7 +28,10 @@
 //! edge) and its edge distances are in device pixels, both linear over the
 //! quad, so interpolating them is exact; an edge that isn't antialiased is
 //! [`NO_EDGE`] away. `mode` is [`MODE_BOX`], [`MODE_TEX`] (straight-alpha
-//! texels) or [`MODE_TEX_PREMUL`] (premultiplied texels: a layer).
+//! texels) or [`MODE_TEX_PREMUL`] (premultiplied texels: a layer); a YUV
+//! picture's quads are [`MODE_TEX`] when its chroma is one texture (Cb and
+//! Cr in its two channels: NV12) and [`MODE_TEX_PLANAR`] when it is two
+//! (I420), which the YUV shaders read from their third texture.
 //!
 //! The quad fragment shader, in every executor:
 //!
@@ -45,7 +48,7 @@
 
 use super::atlas::AtlasPage;
 use super::ops::{Op, Premul, Resample, Sample, Source};
-use crate::render::{ExternalImage, Pixmap};
+use crate::render::{ExternalImage, Pixmap, YuvImage};
 use oxideav_core::{Point, Transform2D};
 use std::sync::Arc;
 
@@ -59,6 +62,12 @@ pub(crate) const MODE_BOX: f32 = 0.0;
 pub(crate) const MODE_TEX: f32 = 1.0;
 /// Premultiplied texels (a layer composited).
 pub(crate) const MODE_TEX_PREMUL: f32 = 2.0;
+/// A YUV picture whose Cb and Cr are textures of their own (I420): the YUV
+/// shaders take Cr from their third texture (else from the chroma
+/// texture's second channel). The other shaders draw it as opaque texels.
+pub(crate) const MODE_TEX_PLANAR: f32 = 3.0;
+/// Where a quad vertex's mode is.
+const MODE_AT: usize = 16;
 /// An edge distance that keeps full coverage (an edge not antialiased).
 pub(crate) const NO_EDGE: f32 = 1.0e4;
 
@@ -72,6 +81,9 @@ pub(crate) enum TexRef {
     /// An external image's texture (or textures, for YUV), imported by the
     /// executor, kept by its identity.
     External(Arc<ExternalImage>),
+    /// A YUV picture's textures, one a plane, uploaded by the executor
+    /// (again for each plane whose version moved), kept by its identity.
+    Yuv(Arc<YuvImage>),
 }
 
 impl TexRef {
@@ -80,6 +92,7 @@ impl TexRef {
             (TexRef::Image(a), TexRef::Image(b)) => Arc::ptr_eq(a, b),
             (TexRef::Atlas(a), TexRef::Atlas(b)) => a == b,
             (TexRef::External(a), TexRef::External(b)) => Arc::ptr_eq(a, b),
+            (TexRef::Yuv(a), TexRef::Yuv(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -154,7 +167,16 @@ pub(crate) fn batch_into(
                 tint,
                 nearest,
             } => {
+                let mut planar = false;
                 let (texture, sample) = match image {
+                    Source::Yuv(image) => {
+                        let size = image.size();
+                        planar = image.planar();
+                        (
+                            TexRef::Yuv(image.clone()),
+                            Sample::region(*uv, size.width, size.height, *tint),
+                        )
+                    }
                     Source::Image(image) => {
                         let size = image.size();
                         (
@@ -185,6 +207,11 @@ pub(crate) fn batch_into(
                     }
                 };
                 tex_quad(verts, transform, *rect, *opacity, false, true, &sample);
+                if planar {
+                    for v in verts[before..].as_chunks_mut::<QUAD_FLOATS>().0 {
+                        v[MODE_AT] = MODE_TEX_PLANAR;
+                    }
+                }
                 (Some(texture), *nearest)
             }
             _ => {
@@ -545,6 +572,41 @@ mod tests {
         assert_eq!(&v(0)[8..12], &sample.clamp);
         assert_eq!(&v(0)[12..16], &[0.5; 4], "the tint times the opacity");
         assert_eq!(v(0)[16], MODE_TEX);
+    }
+
+    #[test]
+    fn yuv_pictures_batch_by_identity_and_say_where_their_chroma_is() {
+        use crate::render::{YuvFormat, YuvImage};
+        let i420 = Arc::new(YuvImage::new(YuvFormat::I420, PhysicalSize::new(5, 3)));
+        let nv12 = Arc::new(YuvImage::new(YuvFormat::Nv12, PhysicalSize::new(5, 3)));
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.draw_yuv_image(Rect::from_xywh(0.0, 0.0, 10.0, 6.0), &i420);
+        s.fill_rect(Rect::from_xywh(0.0, 0.0, 4.0, 4.0), Color::WHITE);
+        s.draw_yuv_image(Rect::from_xywh(20.0, 0.0, 10.0, 6.0), &i420);
+        s.draw_yuv_image(Rect::from_xywh(40.0, 0.0, 10.0, 6.0), &nv12);
+        let plan = ops::plan(
+            &s,
+            Color::BLACK,
+            PhysicalSize::new(100, 100),
+            &mut RasterCache::default(),
+        );
+        let q = quads(&plan.cmds);
+        assert_eq!(q.len(), 2, "{:?}", plan.cmds);
+        assert!(matches!(&q[0].texture, Some(TexRef::Yuv(i)) if Arc::ptr_eq(i, &i420)));
+        assert_eq!(q[0].count as usize, 3 * QUAD_VERTICES);
+        assert!(matches!(&q[1].texture, Some(TexRef::Yuv(i)) if Arc::ptr_eq(i, &nv12)));
+        let mode = |vertex: u32| plan.quads[vertex as usize * QUAD_FLOATS + MODE_AT];
+        // I420's quads read Cr from a texture of its own, NV12's from the
+        // chroma's second channel; the box between stays a box.
+        assert_eq!(mode(q[0].first), MODE_TEX_PLANAR);
+        assert_eq!(mode(q[0].first + QUAD_VERTICES as u32), MODE_BOX);
+        assert_eq!(mode(q[0].first + 2 * QUAD_VERTICES as u32), MODE_TEX_PLANAR);
+        assert_eq!(mode(q[1].first), MODE_TEX);
+        // Sampled half a texel inside the picture (5×3 texels).
+        let clamp = &plan.quads[q[1].first as usize * QUAD_FLOATS + 8..][..4];
+        for (got, want) in clamp.iter().zip([0.1, 1.0 / 6.0, 0.9, 5.0 / 6.0]) {
+            assert!((got - want).abs() < 1e-6, "{clamp:?}");
+        }
     }
 
     /// The widget gallery's frame: how many draws batching saves.

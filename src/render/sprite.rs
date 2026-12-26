@@ -183,7 +183,22 @@ impl ExternalDraw {
         opts: &ImageOptions,
     ) -> Option<Self> {
         let size = image.size();
-        let (w, h) = (size.width as f64, size.height as f64);
+        let (src, tint, opacity) = Self::region(size.width, size.height, src, opts)?;
+        Some(Self {
+            image,
+            src,
+            flip_x: opts.flip_x,
+            flip_y: opts.flip_y,
+            tint,
+            opacity,
+            filter: opts.filter,
+        })
+    }
+
+    /// `src` rounded to whole pixels and clipped to a `w`×`h` picture
+    /// (`None` if nothing is left), and `opts`' tint and opacity.
+    fn region(w: u32, h: u32, src: Rect, opts: &ImageOptions) -> Option<([u32; 4], [u8; 4], f32)> {
+        let (w, h) = (w as f64, h as f64);
         let x0 = src.min_x().round().clamp(0.0, w) as u32;
         let y0 = src.min_y().round().clamp(0.0, h) as u32;
         let x1 = src.max_x().round().clamp(0.0, w) as u32;
@@ -197,15 +212,7 @@ impl ExternalDraw {
             1.0
         };
         let t = opts.tint;
-        Some(Self {
-            image,
-            src: [x0, y0, x1, y1],
-            flip_x: opts.flip_x,
-            flip_y: opts.flip_y,
-            tint: [t.r, t.g, t.b, t.a],
-            opacity,
-            filter: opts.filter,
-        })
+        Some(([x0, y0, x1, y1], [t.r, t.g, t.b, t.a], opacity))
     }
 
     /// The same region of the image's pixels read on the CPU (see
@@ -213,6 +220,64 @@ impl ExternalDraw {
     /// they can be.
     pub fn sprite(&self) -> Option<SpriteDraw> {
         let image = self.image.pixmap()?;
+        let size = image.size();
+        if self.src[2] > size.width || self.src[3] > size.height {
+            return None;
+        }
+        Some(SpriteDraw {
+            image,
+            src: self.src,
+            flip_x: self.flip_x,
+            flip_y: self.flip_y,
+            tint: self.tint,
+            opacity: self.opacity,
+            filter: self.filter,
+        })
+    }
+}
+
+/// A region of a [`YuvImage`](crate::render::YuvImage) to draw
+/// ([`Scene::draw_yuv_image_region`](crate::render::Scene::draw_yuv_image_region)):
+/// what a GPU renderer uploads as planes and converts in its shader, and
+/// what the software renderer draws as the picture converted to RGBA.
+#[derive(Clone, Debug)]
+pub(crate) struct YuvDraw {
+    pub image: Arc<crate::render::YuvImage>,
+    /// As [`SpriteDraw::src`].
+    pub src: [u32; 4],
+    pub flip_x: bool,
+    pub flip_y: bool,
+    pub tint: [u8; 4],
+    pub opacity: f32,
+    pub filter: Filter,
+}
+
+impl YuvDraw {
+    /// `src` (pixels, rounded to whole ones and clipped to the picture) of
+    /// `image`, drawn with `opts`; `None` if nothing of it is left.
+    pub fn new(
+        image: Arc<crate::render::YuvImage>,
+        src: Rect,
+        opts: &ImageOptions,
+    ) -> Option<Self> {
+        let size = image.size();
+        let e = ExternalDraw::region(size.width, size.height, src, opts)?;
+        Some(Self {
+            image,
+            src: e.0,
+            flip_x: opts.flip_x,
+            flip_y: opts.flip_y,
+            tint: e.1,
+            opacity: e.2,
+            filter: opts.filter,
+        })
+    }
+
+    /// The same region of the picture converted to RGBA on the CPU (once
+    /// per version, see
+    /// [`YuvImage::to_pixmap`](crate::render::YuvImage::to_pixmap)).
+    pub fn sprite(&self) -> Option<SpriteDraw> {
+        let image = self.image.to_pixmap();
         let size = image.size();
         if self.src[2] > size.width || self.src[3] > size.height {
             return None;

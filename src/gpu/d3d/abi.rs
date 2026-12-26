@@ -37,6 +37,7 @@ pub(crate) const DXGI_FORMAT_UNKNOWN: u32 = 0;
 pub(crate) const DXGI_FORMAT_R32G32B32A32_FLOAT: u32 = 2;
 pub(crate) const DXGI_FORMAT_R8G8B8A8_UNORM: u32 = 28;
 pub(crate) const DXGI_FORMAT_D24_UNORM_S8_UINT: u32 = 45;
+pub(crate) const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 pub(crate) const DXGI_FORMAT_R8_UNORM: u32 = 61;
 pub(crate) const DXGI_FORMAT_B8G8R8A8_UNORM: u32 = 87;
 

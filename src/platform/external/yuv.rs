@@ -1,12 +1,15 @@
-//! How a YUV image's values map to RGB: the matrix (BT.601 or BT.709) and
-//! the range (full, or the video "limited" range), as one 3×4 matrix every
-//! converter uses, the shaders and the CPU alike.
+//! How a YUV image's values map to RGB: the matrix (BT.601, BT.709 or
+//! BT.2020) and the range (full, or the video "limited" range), as one 3×4
+//! matrix every converter uses, the shaders and the CPU alike.
 
 /// The color space of a YUV [`ExternalImage`](super::ExternalImage)
-/// ([`Nv12`](super::ExternalFormat::Nv12)): which matrix turns its Y, Cb, Cr
+/// ([`Nv12`](super::ExternalFormat::Nv12)) or
+/// [`YuvImage`](crate::render::YuvImage): which matrix turns its Y, Cb, Cr
 /// into R, G, B, and whether they use the full 0–255 range or the video
 /// range (luma 16–235, chroma 16–240). Cameras deliver full range BT.601
-/// (the default); video decoders mostly limited range BT.709.
+/// (the default); video decoders mostly limited range BT.709, and BT.2020
+/// for wide-gamut (HDR) streams. Only the matrix and the range are applied:
+/// BT.2020's primaries and transfer are not mapped to the display's.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum YuvColorSpace {
@@ -20,6 +23,11 @@ pub enum YuvColorSpace {
     Bt709Full,
     /// BT.709, limited (video) range: HD video.
     Bt709Limited,
+    /// BT.2020 (non-constant luminance), full range.
+    Bt2020Full,
+    /// BT.2020 (non-constant luminance), limited (video) range: UHD and
+    /// 10-bit streams.
+    Bt2020Limited,
 }
 
 impl YuvColorSpace {
@@ -31,6 +39,8 @@ impl YuvColorSpace {
             YuvColorSpace::Bt601Limited => (0.299, 0.114, true),
             YuvColorSpace::Bt709Full => (0.2126, 0.0722, false),
             YuvColorSpace::Bt709Limited => (0.2126, 0.0722, true),
+            YuvColorSpace::Bt2020Full => (0.2627, 0.0593, false),
+            YuvColorSpace::Bt2020Limited => (0.2627, 0.0593, true),
         };
         let kg = 1.0 - kr - kb;
         // Chroma's coefficients, for values centered on zero.
@@ -55,6 +65,15 @@ impl YuvColorSpace {
             ]
         };
         [row(0.0, r_cr), row(g_cb, g_cr), row(b_cb, 0.0)]
+    }
+
+    /// Whether its values use the full range (else the video range).
+    #[allow(dead_code)] // for the GLES executor and the tests
+    pub(crate) fn full_range(self) -> bool {
+        matches!(
+            self,
+            YuvColorSpace::Bt601Full | YuvColorSpace::Bt709Full | YuvColorSpace::Bt2020Full
+        )
     }
 
     /// One pixel's 8-bit Y, Cb, Cr as RGB.
@@ -109,6 +128,11 @@ mod tests {
         // BT.709's pure red (limited): Y 63, Cb 102, Cr 240.
         let [r, g, b] = YuvColorSpace::Bt709Limited.to_rgb(63, 102, 240);
         assert!(r >= 253 && g <= 2 && b <= 2, "{r} {g} {b}");
+        // BT.2020's (limited): Y 74, Cb 97, Cr 240.
+        let [r, g, b] = YuvColorSpace::Bt2020Limited.to_rgb(74, 97, 240);
+        assert!(r >= 253 && g <= 2 && b <= 2, "{r} {g} {b}");
+        assert!(YuvColorSpace::Bt2020Full.full_range());
+        assert!(!YuvColorSpace::Bt2020Limited.full_range());
         // The rows are the matrix's.
         assert_eq!(
             YuvColorSpace::Bt709Full.rows()[4..8],

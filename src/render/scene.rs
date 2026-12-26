@@ -10,7 +10,7 @@ use crate::geometry::{Affine, Point, Rect, Size};
 use crate::render::canvas::CanvasPaint;
 use crate::render::convert::to_transform2d;
 use crate::render::lower::{Deferred, Lower, Offscreen, placeholder};
-use crate::render::sprite::{ExternalDraw, SpriteDraw};
+use crate::render::sprite::{ExternalDraw, SpriteDraw, YuvDraw};
 use crate::render::{BlendMode, Color, ImageOptions, Pixmap};
 use oxideav_core::{
     Group, Node, Paint, Path, PathCommand, PathNode, Point as OxPoint, Rgba, Stroke, Transform2D,
@@ -326,6 +326,60 @@ impl Scene {
         };
         let index = self.deferred.len();
         self.deferred.push(Deferred::External(draw));
+        let mut node = placeholder(index, dst);
+        if let Node::Image(img) = &mut node {
+            img.transform = to_transform2d(options.transform(dst));
+        }
+        self.emit_uncommanded(node);
+    }
+
+    /// Draw all of the YUV picture `image` into `dst` (see
+    /// [`YuvImage`](crate::render::YuvImage)): a GPU renderer uploads its
+    /// planes (those that changed since it last drew it) and converts them
+    /// in its shader; the software renderer draws it converted to RGBA,
+    /// once per version.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use stipple::geometry::{PhysicalSize, Rect, ScaleFactor, Size};
+    /// use stipple::render::external::YuvColorSpace;
+    /// use stipple::render::{Scene, SoftwareRenderer, YuvFormat, YuvImage};
+    ///
+    /// // A 2×2 NV12 frame of BT.709 (limited range) red.
+    /// let red = YuvImage::new(YuvFormat::Nv12, PhysicalSize::new(2, 2))
+    ///     .color_space(YuvColorSpace::Bt709Limited);
+    /// red.write(&[(&[63; 4], 2), (&[102, 240], 2)]).unwrap();
+    /// let mut scene = Scene::new(Size::new(8.0, 8.0));
+    /// scene.draw_yuv_image(Rect::from_xywh(0.0, 0.0, 8.0, 8.0), &Arc::new(red));
+    /// let out = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+    /// let [r, g, b, a] = out.pixel(4, 4).unwrap();
+    /// assert!(r > 250 && g < 4 && b < 4 && a == 255);
+    /// ```
+    pub fn draw_yuv_image(&mut self, dst: Rect, image: &Arc<crate::render::YuvImage>) {
+        let size = image.size();
+        let src = Rect::from_xywh(0.0, 0.0, size.width as f64, size.height as f64);
+        self.draw_yuv_image_region(src, dst, image, &ImageOptions::new());
+    }
+
+    /// Draw the part `src` (pixels) of the YUV picture `image` into `dst`
+    /// with `options`, as [`draw_image_region`](Self::draw_image_region)
+    /// draws a bitmap's: rotated, mirrored, tinted, faded, sampled smoothly
+    /// or as hard pixels.
+    pub fn draw_yuv_image_region(
+        &mut self,
+        src: Rect,
+        dst: Rect,
+        image: &Arc<crate::render::YuvImage>,
+        options: &ImageOptions,
+    ) {
+        if dst.width() <= 0.0 || dst.height() <= 0.0 || options.opacity <= 0.0 {
+            return;
+        }
+        let Some(draw) = YuvDraw::new(image.clone(), src, options) else {
+            return;
+        };
+        let index = self.deferred.len();
+        self.deferred.push(Deferred::Yuv(draw));
         let mut node = placeholder(index, dst);
         if let Node::Image(img) = &mut node {
             img.transform = to_transform2d(options.transform(dst));

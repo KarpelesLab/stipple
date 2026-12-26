@@ -18,6 +18,10 @@
 //!   images, SVG rasters) becomes an [`Op::Image`] that keeps the scene's
 //!   `Arc<Pixmap>`, so a backend can cache its texture by the image's
 //!   identity: an image that doesn't change is uploaded once.
+//! - **YUV pictures** ([`Scene::draw_yuv_image`]: an app's own decoded
+//!   video) are an [`Op::Image`] of [`Source::Yuv`]: a backend keeps a
+//!   texture per plane by the picture's identity, uploads only the planes
+//!   whose version moved, and converts them in its YUV shader.
 //! - **Glyphs.** Glyph groups (cache-keyed groups) are rasterized once per
 //!   glyph, size, color and sub-pixel position on the CPU, kept in a
 //!   [`RasterCache`] across frames, packed into its glyph atlas
@@ -61,7 +65,8 @@ use crate::render::lower::{self, Bounds, Deferred, Offscreen};
 use crate::render::scene::rect_path;
 use crate::render::sprite::ExternalDraw;
 use crate::render::sprite::SpriteDraw;
-use crate::render::{BlendMode, CanvasPaint, Color, ExternalImage, Pixmap, Scene};
+use crate::render::sprite::YuvDraw;
+use crate::render::{BlendMode, CanvasPaint, Color, ExternalImage, Pixmap, Scene, YuvImage};
 use oxideav_core::{
     FillRule, Group, LineJoin, Node, Paint, Path, PathNode, Rgba, Stroke, Transform2D,
 };
@@ -220,6 +225,10 @@ pub(crate) enum Source {
     /// An image in another API's memory, imported (or, where it can't be,
     /// read on the CPU), kept by its identity.
     External(Arc<ExternalImage>),
+    /// A YUV picture in memory: its planes uploaded as textures (each again
+    /// when its version moves), kept by its identity, converted in the
+    /// shader.
+    Yuv(Arc<YuvImage>),
 }
 
 /// All of a bitmap.
@@ -950,6 +959,7 @@ impl Walker<'_> {
                         }),
                         Some(Deferred::Sprite(sprite)) => self.sprite(sprite, img, &local),
                         Some(Deferred::External(e)) => self.external(e, img, &local),
+                        Some(Deferred::Yuv(y)) => self.yuv(y, img, &local),
                         Some(Deferred::Canvas {
                             bounds,
                             paint,
@@ -1583,6 +1593,33 @@ impl Walker<'_> {
             uv: [u0, v0, u1, v1],
             tint: premul(Rgba::new(t[0], t[1], t[2], t[3])),
             nearest: e.filter == Filter::Nearest,
+        });
+    }
+
+    /// A region of a YUV picture: its planes' textures, sampled over the
+    /// region as a sprite's.
+    fn yuv(&mut self, d: &YuvDraw, img: &oxideav_core::ImageRef, local: &Transform2D) {
+        let size = d.image.size();
+        let (w, h) = (size.width as f32, size.height as f32);
+        let [x0, y0, x1, y1] = d.src.map(|v| v as f32);
+        let (mut u0, mut u1) = (x0 / w, x1 / w);
+        let (mut v0, mut v1) = (y0 / h, y1 / h);
+        if d.flip_x {
+            std::mem::swap(&mut u0, &mut u1);
+        }
+        if d.flip_y {
+            std::mem::swap(&mut v0, &mut v1);
+        }
+        let t = d.tint;
+        let r = img.bounds;
+        self.ops.push(Op::Image {
+            image: Source::Yuv(d.image.clone()),
+            transform: *local,
+            rect: [r.x, r.y, r.x + r.width, r.y + r.height],
+            opacity: d.opacity,
+            uv: [u0, v0, u1, v1],
+            tint: premul(Rgba::new(t[0], t[1], t[2], t[3])),
+            nearest: d.filter == Filter::Nearest,
         });
     }
 
@@ -2344,6 +2381,44 @@ mod tests {
     }
 
     #[test]
+    fn a_yuv_picture_is_an_image_of_its_own_kept_by_identity() {
+        use crate::render::{ImageOptions, YuvFormat};
+        let image = Arc::new(YuvImage::new(YuvFormat::I420, PhysicalSize::new(8, 4)));
+        let mut s = Scene::new(Size::new(100.0, 100.0));
+        s.draw_yuv_image(Rect::from_xywh(10.0, 10.0, 16.0, 8.0), &image);
+        // A mirrored region of it, sampled as hard pixels.
+        let opts = ImageOptions::new().flip_x(true).nearest();
+        let src = Rect::from_xywh(4.0, 0.0, 4.0, 4.0);
+        s.draw_yuv_image_region(src, Rect::from_xywh(40.0, 10.0, 8.0, 8.0), &image, &opts);
+        // Off the target: dropped.
+        s.draw_yuv_image(Rect::from_xywh(200.0, 10.0, 16.0, 8.0), &image);
+        let ops = lower(&s, &mut RasterCache::default());
+        let [
+            Op::Image {
+                image: a,
+                rect,
+                uv,
+                nearest: false,
+                ..
+            },
+            Op::Image {
+                image: b,
+                uv: region,
+                nearest: true,
+                ..
+            },
+        ] = &ops[..]
+        else {
+            panic!("{ops:?}");
+        };
+        assert!(matches!(a, Source::Yuv(d) if Arc::ptr_eq(d, &image)));
+        assert!(matches!(b, Source::Yuv(d) if Arc::ptr_eq(d, &image)));
+        assert_eq!(*rect, [10.0, 10.0, 26.0, 18.0]);
+        assert_eq!(*uv, FULL_UV);
+        assert_eq!(*region, [1.0, 0.0, 0.5, 1.0], "the right half, mirrored");
+    }
+
+    #[test]
     fn a_region_samples_its_part_of_the_image() {
         use crate::render::ImageOptions;
         let image = Arc::new(Pixmap::new(PhysicalSize::new(8, 4)));
@@ -2455,7 +2530,7 @@ mod tests {
             .collect();
         let region = |s: &Source| match s {
             Source::Atlas { region, .. } => *region,
-            Source::Image(_) | Source::External(_) => panic!("not in the atlas"),
+            Source::Image(_) | Source::External(_) | Source::Yuv(_) => panic!("not in the atlas"),
         };
         // The shadow, the outline and the fill are each a raster of the
         // glyph (three different ones here; a shadow in the outline's color

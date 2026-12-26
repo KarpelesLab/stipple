@@ -39,7 +39,8 @@ use super::ops::{
 use super::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::geometry::{PhysicalSize, ScaleFactor};
 use crate::platform::GpuLayer;
-use crate::render::{BlendMode, Pixmap};
+use crate::render::external::YuvColorSpace;
+use crate::render::{BlendMode, Pixmap, YuvImage};
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::{Arc, Weak};
@@ -390,6 +391,21 @@ struct Texture {
     bytes: usize,
 }
 
+/// A YUV picture's textures, one a plane (`R8Unorm`, `RG8Unorm` for
+/// NV12's chroma), each holding its plane as of `versions`.
+struct YuvTex {
+    image: Weak<YuvImage>,
+    tex: Vec<Id>,
+    versions: Vec<u64>,
+    used: u64,
+    bytes: usize,
+}
+
+/// The chroma textures a batch of YUV quads samples beside its luma: Cb
+/// and Cr (or Cb), Cr where it's a plane of its own (else the chroma
+/// again), and the color space they're converted in.
+type Chroma = (Id, Id, YuvColorSpace);
+
 /// An atlas page's texture, holding `version` of it.
 struct AtlasTex {
     tex: Id,
@@ -537,6 +553,8 @@ pub(crate) struct MetalExecutor {
     layers: Vec<Target>,
     scratch: Option<Target>,
     textures: HashMap<usize, Texture>,
+    /// YUV pictures' planes, by the picture's identity.
+    yuvs: HashMap<usize, YuvTex>,
     /// The atlas pages' textures, by page id.
     atlas: HashMap<u64, AtlasTex>,
     /// The quad vertices of the frame being encoded (layer composites).
@@ -557,6 +575,11 @@ impl Drop for MetalExecutor {
         unsafe {
             for t in self.textures.values() {
                 release(t.tex);
+            }
+            for t in self.yuvs.values() {
+                for &tex in &t.tex {
+                    release(tex);
+                }
             }
             for t in self.atlas.values() {
                 release(t.tex);
@@ -652,6 +675,7 @@ impl MetalExecutor {
                 layers: Vec::new(),
                 scratch: None,
                 textures: HashMap::new(),
+                yuvs: HashMap::new(),
                 atlas: HashMap::new(),
                 scratch_quads: Vec::new(),
                 last: std::ptr::null_mut(),
@@ -847,6 +871,135 @@ impl MetalExecutor {
         }
     }
 
+    /// Bring the planes of the YUV pictures `plan` draws up to date: the
+    /// textures made the first time a picture is drawn, then each plane
+    /// whose version moved copied in by a blit at the start of `f`'s
+    /// command buffer (ordered after the frames still drawing from it),
+    /// from a buffer filled with the picture locked.
+    unsafe fn sync_yuvs(&mut self, f: &mut Frame, plan: &Plan) {
+        unsafe {
+            let mut seen: Vec<&Arc<YuvImage>> = Vec::new();
+            let mut blit: Id = std::ptr::null_mut();
+            for cmd in &plan.cmds {
+                let Cmd::Quads(batch::Quads {
+                    texture: Some(TexRef::Yuv(image)),
+                    ..
+                }) = cmd
+                else {
+                    continue;
+                };
+                if seen.iter().any(|s| Arc::ptr_eq(s, image)) {
+                    continue;
+                }
+                seen.push(image);
+                let key = Arc::as_ptr(image) as usize;
+                if self
+                    .yuvs
+                    .get(&key)
+                    .is_some_and(|t| !t.image.upgrade().is_some_and(|i| Arc::ptr_eq(&i, image)))
+                {
+                    // The address was reused by another picture.
+                    for tex in self.yuvs.remove(&key).unwrap().tex {
+                        release(tex);
+                    }
+                }
+                let planes = image.textures();
+                let max = MAX_SIZE as u32;
+                if planes
+                    .iter()
+                    .any(|&(w, h, _)| w == 0 || h == 0 || w > max || h > max)
+                {
+                    continue;
+                }
+                if !self.yuvs.contains_key(&key) {
+                    let mut tex = Vec::with_capacity(planes.len());
+                    for &(w, h, channels) in &planes {
+                        let format = if channels == 2 {
+                            external::PIXEL_RG8
+                        } else {
+                            PIXEL_R8
+                        };
+                        let desc = send!(Id; class(c"MTLTextureDescriptor"),
+                            c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+                            format; u64, w as u64; u64, h as u64; u64, false; bool);
+                        send!((); desc, c"setUsage:", USAGE_SHADER_READ; u64);
+                        send!((); desc, c"setStorageMode:", STORAGE_PRIVATE; u64);
+                        let t = send!(Id; self.device, c"newTextureWithDescriptor:", desc; Id);
+                        if t.is_null() {
+                            break;
+                        }
+                        tex.push(t);
+                    }
+                    if tex.len() < planes.len() {
+                        for t in tex {
+                            release(t);
+                        }
+                        continue;
+                    }
+                    let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+                    self.yuvs.insert(
+                        key,
+                        YuvTex {
+                            image: Arc::downgrade(image),
+                            versions: vec![u64::MAX; tex.len()],
+                            tex,
+                            used: self.count,
+                            bytes,
+                        },
+                    );
+                }
+                let t = self.yuvs.get_mut(&key).unwrap();
+                t.used = self.count;
+                let read = image.read();
+                for (i, &(w, h, channels)) in planes.iter().enumerate() {
+                    let v = read.version(i);
+                    if t.versions[i] == v {
+                        continue;
+                    }
+                    let row = (w * channels) as usize;
+                    let len = row * h as usize;
+                    let buf = send!(Id; self.device, c"newBufferWithLength:options:",
+                        len; usize, 0u64; u64);
+                    if buf.is_null() {
+                        continue;
+                    }
+                    let ptr = send!(*mut c_void; buf, c"contents") as *mut u8;
+                    read.copy8(i, std::slice::from_raw_parts_mut(ptr, len), row);
+                    if blit.is_null() {
+                        f.end();
+                        blit = send!(Id; f.cmd, c"blitCommandEncoder");
+                    }
+                    let size = Size3 {
+                        w: w as usize,
+                        h: h as usize,
+                        d: 1,
+                    };
+                    let origin = Size3 { w: 0, h: 0, d: 0 };
+                    send!((); blit,
+                        c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                        buf; Id, 0usize; usize, row; usize, len; usize, size; Size3,
+                        t.tex[i]; Id, 0usize; usize, 0usize; usize, origin; Size3);
+                    // The command buffer keeps it until it has run.
+                    release(buf);
+                    t.versions[i] = v;
+                    self.uploads += 1;
+                }
+            }
+            if !blit.is_null() {
+                send!((); blit, c"endEncoding");
+            }
+        }
+    }
+
+    /// The textures of `image`'s planes (synced by `sync_yuvs`): the luma,
+    /// and the chroma ones; `None` if it has none.
+    fn yuv_textures(&self, image: &Arc<YuvImage>) -> Option<(Id, Chroma)> {
+        let t = self.yuvs.get(&(Arc::as_ptr(image) as usize))?;
+        let (y, uv) = (*t.tex.first()?, *t.tex.get(1)?);
+        let v = t.tex.get(2).copied().unwrap_or(uv);
+        Some((y, (uv, v, image.yuv_color_space())))
+    }
+
     /// Free textures whose image is gone or hasn't been drawn lately.
     fn sweep_textures(&mut self) {
         let count = self.count;
@@ -855,6 +1008,16 @@ impl MetalExecutor {
                 t.image.strong_count() > 0 && count.saturating_sub(t.used) < TEXTURE_KEEP_FRAMES;
             if !keep {
                 unsafe { release(t.tex) };
+            }
+            keep
+        });
+        self.yuvs.retain(|_, t| {
+            let keep =
+                t.image.strong_count() > 0 && count.saturating_sub(t.used) < TEXTURE_KEEP_FRAMES;
+            if !keep {
+                for &tex in &t.tex {
+                    unsafe { release(tex) };
+                }
             }
             keep
         });
@@ -1096,7 +1259,7 @@ impl MetalExecutor {
 
     /// Draw `count` quad vertices from `first` of `quads` (see
     /// `super::batch`) in one call: sampling `tex` (nearest-neighbor or
-    /// bilinear), or boxes only without one; with `chroma`, `tex` is NV12's
+    /// bilinear), or boxes only without one; with `chroma`, `tex` is YUV's
     /// luma and `chroma` its chroma, converted in that color space.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_quads(
@@ -1107,7 +1270,7 @@ impl MetalExecutor {
         first: u32,
         count: u32,
         tex: Option<Id>,
-        chroma: Option<(Id, crate::render::external::YuvColorSpace)>,
+        chroma: Option<Chroma>,
         nearest: bool,
     ) -> Result<(), GpuError> {
         unsafe {
@@ -1126,8 +1289,9 @@ impl MetalExecutor {
             Self::clips(f, level);
             if let Some(tex) = tex {
                 send!((); f.enc, c"setFragmentTexture:atIndex:", tex; Id, 0usize; usize);
-                if let Some((uv, color)) = chroma {
+                if let Some((uv, v, color)) = chroma {
                     send!((); f.enc, c"setFragmentTexture:atIndex:", uv; Id, 1usize; usize);
+                    send!((); f.enc, c"setFragmentTexture:atIndex:", v; Id, 2usize; usize);
                     Self::uniforms(f, &external::yuv_uniforms(nearest, color));
                 } else {
                     let flag: f32 = if nearest { 1.0 } else { 0.0 };
@@ -1333,6 +1497,9 @@ impl MetalExecutor {
                 .begin(self.count, !self.quads_yuv[0].is_null());
             self.sync_atlas(f, &plan.atlas)?;
             self.update_textures(f, plan);
+            if !self.quads_yuv[0].is_null() {
+                self.sync_yuvs(f, plan);
+            }
             let mut levels = vec![Level {
                 layer: None,
                 opacity: 1.0,
@@ -1365,11 +1532,20 @@ impl MetalExecutor {
                                 .get(*i)
                                 .and_then(|p| self.atlas.get(&p.id))
                                 .map(|t| t.tex),
+                            Some(TexRef::Yuv(image)) => match self.yuv_textures(image) {
+                                Some((y, c)) => {
+                                    chroma = Some(c);
+                                    Some(y)
+                                }
+                                // No YUV shader, or past the size limit:
+                                // the picture converted on the CPU.
+                                None => self.texture(&image.to_pixmap()),
+                            },
                             Some(TexRef::External(image)) => {
                                 let yuv = !self.quads_yuv[0].is_null();
                                 match self.externals.get(self.device, image, self.count, yuv) {
                                     Some((t, uv)) => {
-                                        chroma = uv;
+                                        chroma = uv.map(|(uv, color)| (uv, uv, color));
                                         Some(t)
                                     }
                                     // Its pixels, read on the CPU.
@@ -1748,6 +1924,7 @@ impl Executor for MetalExecutor {
 
     fn texture_bytes(&self) -> usize {
         self.textures.values().map(|t| t.bytes).sum::<usize>()
+            + self.yuvs.values().map(|t| t.bytes).sum::<usize>()
             + self
                 .atlas
                 .values()

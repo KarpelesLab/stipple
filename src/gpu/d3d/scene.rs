@@ -43,7 +43,8 @@ use crate::gpu::ops::{
 const _: () = assert!(ROUND_CLIPS == 2, "scene.hlsl tests two rounded clips");
 use crate::gpu::renderer::{Api, DamageLog, Executor, GpuError};
 use crate::platform::GpuLayer;
-use crate::render::{BlendMode, Pixmap};
+use crate::render::external::YuvColorSpace;
+use crate::render::{BlendMode, Pixmap, YuvImage};
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -177,6 +178,22 @@ struct Texture {
     used: u64,
     bytes: usize,
 }
+
+/// A YUV picture's textures and their views, one a plane (`R8_UNORM`,
+/// `R8G8_UNORM` for NV12's chroma), each holding its plane as of
+/// `versions`.
+struct YuvTex {
+    image: Weak<YuvImage>,
+    planes: Vec<(Com, Com)>,
+    versions: Vec<u64>,
+    used: u64,
+    bytes: usize,
+}
+
+/// The chroma views a batch of YUV quads samples beside its luma: Cb and
+/// Cr (or Cb), Cr where it's a plane of its own (else the chroma again),
+/// and the color space they're converted in.
+type Chroma = (*mut c_void, *mut c_void, YuvColorSpace);
 
 /// An atlas page's texture, holding `version` of it.
 struct AtlasTex {
@@ -318,6 +335,8 @@ pub(crate) struct D3dExecutor {
     /// Swap chains, by window handle.
     chains: HashMap<usize, Chain>,
     textures: HashMap<usize, Texture>,
+    /// YUV pictures' planes, by the picture's identity.
+    yuvs: HashMap<usize, YuvTex>,
     /// External images opened as textures (`external`).
     externals: external::Imports,
     /// The atlas pages' textures, by page id.
@@ -462,6 +481,7 @@ impl D3dExecutor {
                 scratch: None,
                 chains: HashMap::new(),
                 textures: HashMap::new(),
+                yuvs: HashMap::new(),
                 externals: external::Imports::default(),
                 atlas: HashMap::new(),
                 scratch_quads: Vec::new(),
@@ -764,10 +784,97 @@ impl D3dExecutor {
         }
     }
 
+    /// The views of `image`'s planes, each brought up to its plane's
+    /// version (`UpdateSubresource` into the texture it has, the picture
+    /// locked); `None` past the size limit.
+    unsafe fn yuv_textures(&mut self, image: &Arc<YuvImage>) -> Option<(*mut c_void, Chroma)> {
+        unsafe {
+            let key = Arc::as_ptr(image) as usize;
+            if self
+                .yuvs
+                .get(&key)
+                .is_some_and(|t| !t.image.upgrade().is_some_and(|i| Arc::ptr_eq(&i, image)))
+            {
+                // The address was reused by another picture.
+                self.yuvs.remove(&key);
+            }
+            let planes = image.textures();
+            let max = self.max as u32;
+            if planes
+                .iter()
+                .any(|&(w, h, _)| w == 0 || h == 0 || w > max || h > max)
+            {
+                return None;
+            }
+            if !self.yuvs.contains_key(&key) {
+                let mut made = Vec::with_capacity(planes.len());
+                for &(w, h, channels) in &planes {
+                    let format = if channels == 2 {
+                        DXGI_FORMAT_R8G8_UNORM
+                    } else {
+                        DXGI_FORMAT_R8_UNORM
+                    };
+                    let desc = Texture2dDesc::new(
+                        w,
+                        h,
+                        format,
+                        D3D11_USAGE_DEFAULT,
+                        D3D11_BIND_SHADER_RESOURCE,
+                        0,
+                    );
+                    let mut tex = std::ptr::null_mut();
+                    let hr = com!(self.device.ptr(), VT_DEVICE_CREATE_TEXTURE2D,
+                        (*const Texture2dDesc, *const SubresourceData, *mut *mut c_void) -> Hresult,
+                        &desc, std::ptr::null(), &mut tex);
+                    if hr < 0 || tex.is_null() {
+                        return None;
+                    }
+                    let tex = Com(tex);
+                    let srv = view(self.device.ptr(), VT_DEVICE_CREATE_SRV, tex.ptr()).ok()?;
+                    made.push((tex, srv));
+                }
+                let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+                self.yuvs.insert(
+                    key,
+                    YuvTex {
+                        image: Arc::downgrade(image),
+                        versions: vec![u64::MAX; made.len()],
+                        planes: made,
+                        used: self.count,
+                        bytes,
+                    },
+                );
+            }
+            let ctx = self.ctx.ptr();
+            let t = self.yuvs.get_mut(&key).unwrap();
+            t.used = self.count;
+            let read = image.read();
+            for (i, &(w, _, channels)) in planes.iter().enumerate() {
+                let v = read.version(i);
+                if t.versions[i] == v {
+                    continue;
+                }
+                let rows = read.packed8(i);
+                com!(ctx, VT_CTX_UPDATE_SUBRESOURCE,
+                    (*mut c_void, u32, *const D3d11Box, *const c_void, u32, u32) -> (),
+                    t.planes[i].0.ptr(), 0, std::ptr::null(), rows.as_ptr() as *const c_void,
+                    w * channels, 0);
+                t.versions[i] = v;
+                self.uploads += 1;
+            }
+            let srv = |i: usize| t.planes.get(i).map(|p| p.1.ptr());
+            let (y, uv) = (srv(0)?, srv(1)?);
+            Some((y, (uv, srv(2).unwrap_or(uv), image.yuv_color_space())))
+        }
+    }
+
     /// Free textures whose image is gone or hasn't been drawn lately.
     fn sweep_textures(&mut self) {
         let count = self.count;
         self.textures.retain(|_, t| {
+            t.image.strong_count() > 0 && count.saturating_sub(t.used) < TEXTURE_KEEP_FRAMES
+        });
+        self.yuvs.retain(|_, t| {
             t.image.strong_count() > 0 && count.saturating_sub(t.used) < TEXTURE_KEEP_FRAMES
         });
     }
@@ -1084,15 +1191,15 @@ impl D3dExecutor {
         unsafe { self.draw_quads_with(f, level, verts, srv, None, nearest) }
     }
 
-    /// [`draw_quads`](Self::draw_quads), with `chroma` NV12's chroma view
-    /// (`srv` its luma) and the color space it's converted in.
+    /// [`draw_quads`](Self::draw_quads), with `chroma` YUV's chroma views
+    /// (`srv` its luma) and the color space they're converted in.
     unsafe fn draw_quads_with(
         &mut self,
         f: &mut Frame,
         level: &Level,
         verts: &[f32],
         srv: Option<*mut c_void>,
-        chroma: Option<(*mut c_void, crate::render::external::YuvColorSpace)>,
+        chroma: Option<Chroma>,
         nearest: bool,
     ) -> Result<(), GpuError> {
         unsafe {
@@ -1110,18 +1217,19 @@ impl D3dExecutor {
             }
             self.use_quads(true);
             let xf = device_to_clip(f.w, f.h);
-            let Some((uv, color)) = chroma else {
+            let Some((uv, v, color)) = chroma else {
                 let u = quad_constants(xf, nearest);
                 return self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
             };
             let ctx = self.ctx.ptr();
+            let both = [uv, v];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
-                (u32, u32, *const *mut c_void) -> (), 1, 1, &uv);
+                (u32, u32, *const *mut c_void) -> (), 1, 2, both.as_ptr());
             let u = quad_yuv_constants(xf, nearest, color.rows());
             let drawn = self.draw_vertices(verts, QUAD_STRIDE, &u, &level.rounds);
-            let none: *mut c_void = std::ptr::null_mut();
+            let none: [*mut c_void; 2] = [std::ptr::null_mut(); 2];
             com!(ctx, VT_CTX_PS_SET_SHADER_RESOURCES,
-                (u32, u32, *const *mut c_void) -> (), 1, 1, &none);
+                (u32, u32, *const *mut c_void) -> (), 1, 2, none.as_ptr());
             drawn
         }
     }
@@ -1358,11 +1466,20 @@ impl D3dExecutor {
                                 .get(*i)
                                 .and_then(|p| self.atlas.get(&p.id))
                                 .map(|t| t.srv.ptr()),
+                            Some(TexRef::Yuv(image)) => match self.yuv_textures(image) {
+                                Some((y, c)) => {
+                                    chroma = Some(c);
+                                    Some(y)
+                                }
+                                // Past the size limit: the picture converted
+                                // on the CPU, if it fits.
+                                None => self.texture(&image.to_pixmap()),
+                            },
                             Some(TexRef::External(image)) => {
                                 let dev = self.device.ptr();
                                 match self.externals.get(dev, image, self.count) {
                                     Some(v) => {
-                                        chroma = v.chroma;
+                                        chroma = v.chroma.map(|(uv, color)| (uv, uv, color));
                                         Some(v.srv)
                                     }
                                     // Its pixels, if it has some for the CPU.
@@ -2031,6 +2148,7 @@ impl Executor for D3dExecutor {
 
     fn texture_bytes(&self) -> usize {
         self.textures.values().map(|t| t.bytes).sum::<usize>()
+            + self.yuvs.values().map(|t| t.bytes).sum::<usize>()
             + self
                 .atlas
                 .values()

@@ -282,13 +282,7 @@ impl Imports {
         // The driver converts a whole NV12 image with the color space it's
         // told but, on NVIDIA's, always as limited range: a full-range frame
         // is converted on the CPU instead.
-        if whole
-            && matches!(
-                image.yuv_color_space(),
-                YuvColorSpace::Bt601Full | YuvColorSpace::Bt709Full
-            )
-            && image.format() == ExternalFormat::Nv12
-        {
+        if whole && image.yuv_color_space().full_range() && image.format() == ExternalFormat::Nv12 {
             return import;
         }
         let kind = if image.format() == ExternalFormat::Yuv420 || whole {
@@ -477,9 +471,14 @@ unsafe fn free(dpy: EGLDisplay, destroy: Option<DestroyImage>, i: &mut Import) {
 /// The YUV program's body: NV12 from a luma (`.r`) and a chroma (`.rg`:
 /// Cb, Cr) texture, turned into RGB by the image's color space's matrix
 /// (`u_m0`..`u_m2`: rows taking `[y, cb, cr, 1]` to r, g and b), as the CPU
-/// converts it.
+/// converts it. A YUV picture uploaded from memory is in `LUMINANCE` and
+/// `LUMINANCE_ALPHA` textures (GLES2 has no red or red-green ones), its
+/// chroma in `.ra` (`u_la`); a quad of mode 3 (`MODE_TEX_PLANAR`: Cb and Cr
+/// in planes of their own) takes its Cr from `u_tex3`.
 pub(super) const QUAD_YUV_MAIN: &str = "uniform sampler2D u_tex;\n\
 uniform sampler2D u_tex2;\n\
+uniform sampler2D u_tex3;\n\
+uniform float u_la;\n\
 uniform vec4 u_m0;\n\
 uniform vec4 u_m1;\n\
 uniform vec4 u_m2;\n\
@@ -489,7 +488,10 @@ void main() {\n\
     gl_FragColor = quadBox(clipped);\n\
   } else {\n\
     vec2 uv = clamp(v_p, v_a2.xy, v_a2.zw);\n\
-    vec4 yuv = vec4(texture2D(u_tex, uv).r, texture2D(u_tex2, uv).rg, 1.0);\n\
+    vec4 t2 = texture2D(u_tex2, uv);\n\
+    vec2 c = u_la > 0.5 ? t2.ra : t2.rg;\n\
+    float c3 = texture2D(u_tex3, uv).r;\n\
+    vec4 yuv = vec4(texture2D(u_tex, uv).r, c.x, v_mode > 2.5 ? c3 : c.y, 1.0);\n\
     vec4 t = vec4(clamp(vec3(dot(u_m0, yuv), dot(u_m1, yuv), dot(u_m2, yuv)), 0.0, 1.0), 1.0);\n\
     t *= v_a3;\n\
     float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0)\n\
