@@ -169,6 +169,8 @@ pub(super) fn listen(
     done: impl FnOnce(&Jni, Outcome) + Send + 'static,
 ) -> Option<()> {
     let s = shared(jni, activity)?;
+    let pkg = tasks.package();
+    let sig = CString::new(format!("(L{pkg}/OnCompleteListener;)L{pkg}/Task;")).ok()?;
     let iface = load_with(
         jni,
         s.loader as JObject,
@@ -195,8 +197,6 @@ pub(super) fn listen(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((global, Box::new(done)));
-    let pkg = tasks.package();
-    let sig = CString::new(format!("(L{pkg}/OnCompleteListener;)L{pkg}/Task;")).ok()?;
     if jni
         .call_object(task, c"addOnCompleteListener", &sig, &[JValue { l: proxy }])
         .is_none()
