@@ -1549,8 +1549,8 @@ CPU elsewhere, and the CPU is always the fallback.
   an `Alert` node (a live region) in the accessibility tree, the paint
   asking for one rebuild when they change. A file's own text tracks
   (MP4 `tx3g` and `wvtt`, Matroska `S_TEXT/UTF8`, `WEBVTT`, `ASS`, `SSA`)
-  are listed by `Video::subtitle_tracks` (oxideav-mp4 and oxideav-mkv
-  0.0.12 surface them) and read on a thread by `set_subtitle_track`. On
+  are listed by `Video::subtitle_tracks` (oxideav-mp4 0.1 and
+  oxideav-mkv 0.0.12 surface them) and read on a thread by `set_subtitle_track`. On
   the web the same overlay (the `<video>` is hidden; a `<track>` would show
   nowhere). Tests of the parsing, the active cues, the tracks' samples and
   a software-rendered `video_view` (its pixels and its alert): written,

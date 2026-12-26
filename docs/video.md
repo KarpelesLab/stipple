@@ -611,7 +611,7 @@ of subtitles set otherwise; `subtitle_track()` is the one shown.
 | Matroska | `S_TEXT/WEBVTT`: `"webvtt"` | a WebVTT cue's text (its settings, in block additions, aren't read) |
 | Matroska | `S_TEXT/ASS`, `S_TEXT/SSA`: `"ass"`, `"ssa"` | the event's text alone, `\N` a line break, `\an` a position; no styles |
 
-oxideav-mp4 0.0.12 and oxideav-mkv 0.0.12 list these tracks (their
+oxideav-mp4 0.1 and oxideav-mkv 0.0.12 list these tracks (their
 language from MP4's `mdhd` and Matroska's `Language` or
 `LanguageBCP47`, Matroska's track name) and their samples; bitmap tracks
 (PGS, VobSub, DVB) aren't listed. The first `subtitle_tracks()` call
