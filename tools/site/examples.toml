@@ -484,3 +484,11 @@ needs = "A terminal: it prints a table and writes JSON. In the browser it runs f
 [native.extensiondemo]
 description = "An iOS app with a notification service extension written in Rust (its principal class made at run time), sharing files through an app group's container."
 needs = "iOS: cargo-stipple packages the extension into the app's PlugIns/ (examples/extensiondemo/package.toml)."
+
+[native.gameservices]
+description = "Game Center or Play Games: sign in, the player's name and id, an achievement and a score sent, and the store's review prompt asked for (docs/game-services.md)."
+needs = "iOS or macOS (Game Center, with the entitlement cargo-stipple's ios.game-center adds), or Android with Play Games bundled (android.play-games). Elsewhere it says the services aren't there."
+
+[native.imagefeed]
+description = "A feed of cards whose thumbnails arrive later from a pretend server: placeholders, pictures fading in, a failure retried, and a fling that drops the loads it scrolls past (docs/images.md#pictures-that-arrive-later)."
+needs = "A desktop, Android or iOS: its pretend server runs on threads, which a web build doesn't have."
