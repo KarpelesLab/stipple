@@ -11,8 +11,10 @@
 //! presentation (window create + paint + close), and `wl_seat` input —
 //! **keyboard** (decodes the compositor's `wl_keyboard.keymap`, received as an
 //! fd via `recvmsg`/`SCM_RIGHTS`, by parsing the XKB_V1 text to map keycodes to
-//! keysyms at each level and to find the Alt/Super, Num Lock and level-shift
-//! modifier bits for `wl_keyboard.modifiers`; no libxkbcommon; falls back to a layout-independent evdev table if none) and **pointer**
+//! keysyms in each group (layout) and level, to read the key types' level maps,
+//! and to find the real modifier bits the virtual ones (Alt, Super, Num Lock,
+//! the level shifts) stand for in `wl_keyboard.modifiers`, whose group picks
+//! the layout; no libxkbcommon; falls back to a layout-independent evdev table if none) and **pointer**
 //! (motion, buttons and `axis` scrolling via `wl_pointer`, coordinates from
 //! `wl_fixed`). The clipboard goes through `wl_data_device` (`wayland/clipboard.rs`).
 //! GPU renderers hand their frames over as `dma-buf`s through
@@ -69,7 +71,7 @@ mod toplevel;
 mod visibility;
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -462,26 +464,32 @@ pub(super) const XKB_MOD2: u32 = 1 << 4;
 /// AltGr's usual binding (`ISO_Level3_Shift`): Mod5.
 const XKB_MOD5: u32 = 1 << 7;
 
-/// A key's symbols in the keymap's first group, by level, and its type.
-#[derive(Clone, Debug)]
-struct XkbKey {
-    /// The keysym names at levels 1, 2, 3… (`None` for `NoSymbol`); level 1
-    /// is always there.
+/// The most groups and levels of a key that are kept, more than any layout
+/// has: a keymap naming a larger one (`symbols[Group99]`) doesn't make the
+/// parser allocate for it.
+const XKB_MAX_GROUPS: usize = 32;
+const XKB_MAX_LEVELS: usize = 8;
+
+/// A key's symbols in one group (layout), by level, and the group's type.
+#[derive(Clone, Debug, Default)]
+struct XkbGroup {
+    /// The keysym names at levels 1, 2, 3… (`None` for `NoSymbol`); empty
+    /// for a group the key leaves out.
     levels: Vec<Option<String>>,
-    /// The type the keymap names for the key (`FOUR_LEVEL_SEMIALPHABETIC`),
+    /// The type the keymap names for the group (`FOUR_LEVEL_SEMIALPHABETIC`),
     /// if it does; else xkb's automatic one goes by the symbols.
     kind: Option<String>,
 }
 
-impl XkbKey {
-    /// The keysym name at level `level` (0 for level 1), if the key has one
-    /// there.
+impl XkbGroup {
+    /// The keysym name at level `level` (0 for level 1), if the group has
+    /// one there.
     fn at(&self, level: usize) -> Option<&str> {
         self.levels.get(level).and_then(Option::as_deref)
     }
 
-    /// Whether the key's levels are the keypad's: a navigation keysym and a
-    /// digit (`KP_Home`, `KP_7`), Num Lock choosing between them, as xkb's
+    /// Whether the group's levels are the keypad's: a navigation keysym and
+    /// a digit (`KP_Home`, `KP_7`), Num Lock choosing between them, as xkb's
     /// `KEYPAD` types do.
     fn keypad(&self) -> bool {
         match &self.kind {
@@ -493,24 +501,122 @@ impl XkbKey {
     }
 
     /// Whether Caps Lock inverts Shift at levels 1 and 2 (`low`) or at the
-    /// levels above them: by the key's type, as xkb's `ALPHABETIC` types
+    /// levels above them: by the group's type, as xkb's `ALPHABETIC` types
     /// (at every level) and `SEMIALPHABETIC` ones (at levels 1 and 2 only)
-    /// have it, or, for a key the keymap gives no type, by the one xkb
+    /// have it, or, for a group the keymap gives no type, by the one xkb
     /// gives it: a lowercase letter and a capital at levels 1 and 2 are
-    /// `ALPHABETIC`, and on a key of four levels, another pair at 3 and 4
+    /// `ALPHABETIC`, and on a group of four levels, another pair at 3 and 4
     /// makes it `FOUR_LEVEL_ALPHABETIC`, else `FOUR_LEVEL_SEMIALPHABETIC`.
     fn caps(&self, low: bool) -> bool {
         match &self.kind {
             Some(kind) if kind.contains("SEMIALPHABETIC") => low,
             Some(kind) => kind.contains("ALPHABETIC"),
-            None => {
-                let cased = |l: usize| {
-                    self.at(l).is_some_and(|s| letter_case(s) == Some(false))
-                        && self.at(l + 1).is_some_and(|s| letter_case(s) == Some(true))
-                };
-                cased(0) && (low || (self.levels.len() <= 4 && cased(2)))
-            }
+            None => self.cased(0) && (low || (self.levels.len() <= 4 && self.cased(2))),
         }
+    }
+
+    /// Whether levels `level` and the one after it are a lowercase letter
+    /// and its capital.
+    fn cased(&self, level: usize) -> bool {
+        self.at(level)
+            .is_some_and(|s| letter_case(s) == Some(false))
+            && self
+                .at(level + 1)
+                .is_some_and(|s| letter_case(s) == Some(true))
+    }
+
+    /// The name of the group's type: the one the keymap names, else the one
+    /// xkb gives a group by its symbols: `ONE_LEVEL`, `TWO_LEVEL`,
+    /// `ALPHABETIC` for a lowercase letter and its capital, `KEYPAD` for
+    /// the keypad's two levels, and for three or four levels `FOUR_LEVEL`,
+    /// `FOUR_LEVEL_ALPHABETIC` or `FOUR_LEVEL_SEMIALPHABETIC` (two letter
+    /// pairs, or only the first) or `FOUR_LEVEL_KEYPAD`. `None` for a group
+    /// of more levels that names none, which xkb gives no automatic type.
+    fn type_name(&self) -> Option<&str> {
+        if let Some(kind) = self.kind.as_deref() {
+            return Some(kind);
+        }
+        let keypad = [0, 1]
+            .iter()
+            .any(|&l| self.at(l).is_some_and(|s| s.starts_with("KP_")));
+        Some(match self.levels.len() {
+            0 | 1 => "ONE_LEVEL",
+            2 if self.cased(0) => "ALPHABETIC",
+            2 if keypad => "KEYPAD",
+            2 => "TWO_LEVEL",
+            3 | 4 if self.cased(0) && self.cased(2) => "FOUR_LEVEL_ALPHABETIC",
+            3 | 4 if self.cased(0) => "FOUR_LEVEL_SEMIALPHABETIC",
+            3 | 4 if keypad => "FOUR_LEVEL_KEYPAD",
+            3 | 4 => "FOUR_LEVEL",
+            _ => return None,
+        })
+    }
+}
+
+/// Where the keyboard's group goes on a key that doesn't have it, as the
+/// key says: around the key's groups (xkb's default, `groupsWrap`), to the
+/// last of them (`groupsClamp`), or to a given one (`groupsRedirect=
+/// Group1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GroupRange {
+    #[default]
+    Wrap,
+    Clamp,
+    /// The group, from 0.
+    Redirect(usize),
+}
+
+/// A key's symbols and types in each of its groups.
+#[derive(Clone, Debug, Default)]
+struct XkbKey {
+    /// Groups 1, 2…
+    groups: Vec<XkbGroup>,
+    range: GroupRange,
+}
+
+impl XkbKey {
+    /// The key's group when the keyboard's effective group is `group` (from
+    /// 0): that one if the key has it, else the one the key's range gives,
+    /// a redirect to a group the key hasn't giving its first, as xkb does.
+    fn group(&self, group: u32) -> Option<&XkbGroup> {
+        let count = self.groups.len();
+        let group = group as usize;
+        let index = if group < count {
+            group
+        } else {
+            match self.range {
+                GroupRange::Wrap => group % count.max(1),
+                GroupRange::Clamp => count.saturating_sub(1),
+                GroupRange::Redirect(to) if to < count => to,
+                GroupRange::Redirect(_) => 0,
+            }
+        };
+        self.groups.get(index)
+    }
+}
+
+/// A key type from the keymap's `xkb_types` section: the modifiers it looks
+/// at and the level each combination of them selects.
+#[derive(Clone, Debug, Default)]
+struct XkbType {
+    /// The modifier bits the type looks at (`modifiers= Shift+LevelThree`).
+    mask: u32,
+    /// Its `map[…]= N` entries in the keymap's order: the modifier bits and
+    /// the level (from 0) they select. An entry naming a virtual modifier
+    /// bound to no real one isn't here: xkb leaves it inactive.
+    map: Vec<(u32, usize)>,
+}
+
+impl XkbType {
+    /// The level (from 0) modifier state `mask` selects: the first entry for
+    /// exactly the type's modifiers held, else level 1. (`preserve[…]` says
+    /// which modifiers a level leaves unconsumed, which doesn't change it.)
+    fn level(&self, mask: u32) -> usize {
+        let held = mask & self.mask;
+        self.map
+            .iter()
+            .find(|&&(mods, _)| mods == held)
+            .map_or(0, |&(_, level)| level)
     }
 }
 
@@ -530,8 +636,10 @@ fn letter_case(name: &str) -> Option<bool> {
 /// What we read from the compositor's XKB_V1 keymap.
 #[derive(Debug)]
 struct XkbKeymap {
-    /// xkb keycode (evdev + 8) → the key's symbols by level.
-    keys: std::collections::HashMap<u32, XkbKey>,
+    /// xkb keycode (evdev + 8) → the key's symbols in each group.
+    keys: HashMap<u32, XkbKey>,
+    /// The key types the keymap defines, by name.
+    types: HashMap<String, XkbType>,
     /// The modifier bits that mean Alt and the logo (Super) key.
     alt_mask: u32,
     meta_mask: u32,
@@ -550,24 +658,35 @@ struct XkbKeymap {
 }
 
 impl XkbKeymap {
-    /// The keysym name for `keycode` under the given modifier state, at the
-    /// level xkb's standard key types pick: AltGr (level 3) and Level 5
-    /// select the key's levels 3 and 4, 5 and 6, or 7 and 8 when it has
-    /// them, and Shift the second of the two. Caps Lock inverts Shift on
-    /// letters as the key's type says (on a `SEMIALPHABETIC` key, as
-    /// German's Q is with its @ at level 3, only at levels 1 and 2). On the
-    /// keypad, whose level 1 is a navigation key (`KP_Home`) and level 2 a
-    /// digit (`KP_7`), Num Lock selects level 2 and Shift with it level 1
-    /// again, as xkb's `KEYPAD` type does. A level the key leaves empty
-    /// gives the first of its pair, else level 1.
-    fn sym(&self, keycode: u32, mask: u32) -> Option<&str> {
-        let key = self.keys.get(&keycode)?;
+    /// The keysym name for `keycode` under the given modifier state, in the
+    /// key's group for the keyboard's effective group `group` (from 0, as
+    /// `wl_keyboard.modifiers` gives it), at the level the group's type
+    /// selects. A type the keymap defines selects by its own map. One it
+    /// doesn't define selects as xkb's standard types do: AltGr (level 3)
+    /// and Level 5 select the key's levels 3 and 4, 5 and 6, or 7 and 8
+    /// when it has them, and Shift the second of the two. Caps Lock inverts
+    /// Shift on letters as the key's type says (on a `SEMIALPHABETIC` key,
+    /// as German's Q is with its @ at level 3, only at levels 1 and 2). On
+    /// the keypad, whose level 1 is a navigation key (`KP_Home`) and level
+    /// 2 a digit (`KP_7`), Num Lock selects level 2 and Shift with it level
+    /// 1 again, as xkb's `KEYPAD` type does. A level the key leaves empty
+    /// gives the one the modifiers select without Shift and Caps Lock (the
+    /// first of its pair), else level 1.
+    fn sym(&self, keycode: u32, mask: u32, group: u32) -> Option<&str> {
+        let key = self.keys.get(&keycode)?.group(group)?;
         let base = key.at(0)?;
         let keypad = key.keypad();
         // Named keys (Tab → ISO_Left_Tab, …) stay themselves: Shift is
         // reported through the modifiers instead.
         if !keypad && keysym_name_to_key(base).is_some() {
             return Some(base);
+        }
+        if let Some(kind) = key.type_name().and_then(|name| self.types.get(name)) {
+            let unshifted = kind.level(mask & !(XKB_SHIFT | XKB_LOCK));
+            return key
+                .at(kind.level(mask))
+                .or_else(|| key.at(unshifted))
+                .or(Some(base));
         }
         let held = |bits: u32| bits != 0 && mask & bits != 0;
         // Which pair of levels: a level the key's type has no room for
@@ -592,11 +711,14 @@ impl XkbKeymap {
         key.at(level).or_else(|| key.at(first)).or(Some(base))
     }
 
-    /// The keysym name for `keycode` with Shift and the locks applied as
-    /// held but not AltGr or Level 5: the key's identity, as a raw key's
-    /// `logical` and `text_ignoring_modifiers` give it.
-    fn logical_sym(&self, keycode: u32, mask: u32) -> Option<&str> {
-        self.sym(keycode, mask & !(self.level3_mask | self.level5_mask))
+    /// The keysym name for `keycode` in group `group` with Shift and the
+    /// locks applied as held, but not AltGr, Level 5, Control, Alt or the
+    /// logo key: the key's identity, as a raw key's `logical` and
+    /// `text_ignoring_modifiers` give it.
+    fn logical_sym(&self, keycode: u32, mask: u32, group: u32) -> Option<&str> {
+        let ignored =
+            self.level3_mask | self.level5_mask | XKB_CONTROL | self.alt_mask | self.meta_mask;
+        self.sym(keycode, mask & !ignored, group)
     }
 }
 
@@ -617,28 +739,6 @@ fn between(s: &str, a: char, b: char) -> Option<&str> {
     let start = s.find(a)? + 1;
     let end = s[start..].find(b)? + start;
     Some(&s[start..end])
-}
-
-/// The symbol list in a `key` line: the `[ a, A ]` after `{` or after
-/// `symbols[Group1]=`, never an `actions[…]` list. `None` if the line has none.
-fn symbol_list(t: &str) -> Option<Vec<&str>> {
-    let from = match t.find("symbols[") {
-        Some(i) => i + t[i..].find(']')? + 1,
-        None => 0,
-    };
-    let lb = t[from..].find('[')? + from;
-    // `actions[` / `vmods[`-style subscripts aren't symbol lists.
-    if from == 0
-        && t[..lb]
-            .chars()
-            .next_back()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    let inner = &t[lb + 1..];
-    let inner = &inner[..inner.find(']')?];
-    Some(inner.split(',').map(str::trim).collect())
 }
 
 /// A keysym name as the rest of the backend expects it. Keymaps written by
@@ -693,91 +793,591 @@ fn keysym_canonical_name(sym: &str) -> String {
     named.to_string()
 }
 
-/// The type a line of a `key` names for the key's first group
-/// (`type= "FOUR_LEVEL"`, `type[Group1]= "…"`), if it names one.
-fn key_type(t: &str) -> Option<&str> {
-    let at = t.find("type")?;
-    let mut rest = t[at + 4..].trim_start();
-    if let Some(sub) = rest.strip_prefix('[') {
-        let (group, after) = sub.split_once(']')?;
-        if !group.trim().eq_ignore_ascii_case("group1") {
-            return None;
-        }
-        rest = after.trim_start();
-    }
-    let rest = rest.strip_prefix('=')?.trim_start().strip_prefix('"')?;
-    Some(&rest[..rest.find('"')?])
+/// The rest of line `t` after the word `word` and the blanks after it, if
+/// `t` starts with them.
+fn keyword<'a>(t: &'a str, word: &str) -> Option<&'a str> {
+    let rest = t.strip_prefix(word)?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| rest.trim_start())
 }
 
-/// Parse an XKB_V1 keymap. We read keycode definitions `<NAME> = N;`, per-key
-/// symbols at every level of the first group (`key <NAME> { [ sym1, sym2,
-/// sym3 ] };`, or the multi-line form with a `symbols[Group1]= [ … ]` line)
-/// and the type a key names (`type= "…"`), and `modifier_map ModN { … };` to
-/// learn which modifier bits Alt, Super, Num Lock and the level 3 and level
-/// 5 shifts use.
-fn parse_xkb(text: &str) -> XkbKeymap {
-    use std::collections::HashMap;
-    let mut codes: HashMap<&str, u32> = HashMap::new();
-    let mut syms: HashMap<&str, XkbKey> = HashMap::new();
-    // (modifier bit, members: `<KEY>` names or keysym names)
-    let mut mod_maps: Vec<(u32, Vec<&str>)> = Vec::new();
-    // A multi-line `key <NAME> {` block whose symbols are still to come, and
-    // the type it named before them.
-    let mut open_key: Option<(&str, Option<&str>)> = None;
-    let mut record = |name, list: Vec<&str>, kind: Option<&str>| {
-        let levels: Vec<Option<String>> = list
-            .iter()
-            .take(8)
-            .map(|s| Some(*s).filter(|s| !s.is_empty() && *s != "NoSymbol"))
-            .map(|s| s.map(keysym_canonical_name))
-            .collect();
-        if levels.first().is_some_and(Option::is_some) {
-            let kind = kind.map(str::to_string);
-            syms.insert(name, XkbKey { levels, kind });
+/// `s` cut at each `sep` that isn't inside brackets, parentheses, braces or
+/// quotes.
+fn split_outside(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut quoted, mut start) = (0i32, false, 0);
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            _ if quoted => {}
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            _ if c == sep && depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
         }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// A field's name and its subscript: `symbols[Group2]` gives `symbols` and
+/// `Group2`.
+fn subscripted(field: &str) -> (&str, Option<&str>) {
+    match field.split_once('[') {
+        Some((name, rest)) => (name.trim(), rest.split(']').next()),
+        None => (field.trim(), None),
+    }
+}
+
+/// The index (from 0) of a numbered name such as `Group2` or `Level3`
+/// (`prefix` and the number, or the number alone), if the number is 1 to
+/// `max`.
+fn numbered(s: &str, prefix: &str, max: usize) -> Option<usize> {
+    let s = s.trim();
+    let digits = match s.get(..prefix.len()) {
+        Some(head) if head.eq_ignore_ascii_case(prefix) => &s[prefix.len()..],
+        _ => s,
     };
-    for line in text.lines() {
-        let t = line.trim();
-        // `key <NAME>`, with any run of spaces (xkbcomp pads short names).
-        let key_line = t
-            .strip_prefix("key ")
-            .and_then(|r| r.trim_start().strip_prefix('<'));
-        if let Some(rest) = key_line {
-            // key <NAME> { [ sym1, sym2 ] };
-            open_key = None;
-            if let Some(end) = rest.find('>') {
-                let name = &rest[..end];
-                match symbol_list(t) {
-                    Some(list) => record(name, list, key_type(t)),
-                    None if !t.ends_with("};") => open_key = Some((name, key_type(t))),
-                    None => {}
+    let n: usize = digits.trim().parse().ok()?;
+    n.checked_sub(1).filter(|&index| index < max)
+}
+
+/// The bits of a real modifier's name (`Shift`, `Lock`, `Control`, `Mod1`
+/// to `Mod5`), and `all` for all of them.
+fn real_mod(name: &str) -> Option<u32> {
+    let bit = match name.to_ascii_lowercase().as_str() {
+        "shift" => 0,
+        "lock" => 1,
+        "control" | "ctrl" => 2,
+        "mod1" => 3,
+        "mod2" => 4,
+        "mod3" => 5,
+        "mod4" => 6,
+        "mod5" => 7,
+        "all" => return Some(0xff),
+        _ => return None,
+    };
+    Some(1 << bit)
+}
+
+/// The real modifier bits modifier expression `expr` names
+/// (`Shift+Lock+LevelThree`, `none`), the virtual ones' bits from `vmods`;
+/// `None` when it names modifiers but they're bound to none.
+fn mod_mask(expr: &str, vmods: &HashMap<String, u32>) -> Option<u32> {
+    let mut mask = 0;
+    let mut named = false;
+    for name in expr.split('+').map(str::trim) {
+        if name.is_empty() || name.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        named = true;
+        mask |= real_mod(name)
+            .or_else(|| vmods.get(name).copied())
+            .unwrap_or(0);
+    }
+    (mask != 0 || !named).then_some(mask)
+}
+
+/// The real modifier bits a `virtual_modifiers Name= …` value gives: a
+/// number (`0x80`) or real modifiers' names (`Mod5`).
+fn mod_value(value: &str) -> u32 {
+    let value = value.trim();
+    let number = match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => value.parse().ok(),
+    };
+    number
+        .or_else(|| mod_mask(value, &HashMap::new()))
+        .unwrap_or(0)
+        & 0xff
+}
+
+/// The keysym names in a symbols list (`[ q, Q, at ]`), by level: `None`
+/// for `NoSymbol` and for a level of several keysyms (`{ a, b }`), which
+/// types no single one.
+fn levels(list: &str) -> Vec<Option<String>> {
+    let Some(inner) = list
+        .trim()
+        .strip_prefix('[')
+        .and_then(|l| l.strip_suffix(']'))
+    else {
+        return Vec::new();
+    };
+    split_outside(inner, ',')
+        .into_iter()
+        .map(str::trim)
+        .take(XKB_MAX_LEVELS)
+        .map(|s| Some(s).filter(|s| !s.is_empty() && *s != "NoSymbol" && !s.starts_with('{')))
+        .map(|s| s.map(keysym_canonical_name))
+        .collect()
+}
+
+/// Puts `value` at `index` of `list`, growing it as needed.
+fn put<T: Default>(list: &mut Vec<T>, index: usize, value: T) {
+    if list.len() <= index {
+        list.resize_with(index + 1, T::default);
+    }
+    list[index] = value;
+}
+
+/// A `key <NAME> { … }` block's body: each group's symbols
+/// (`symbols[Group2]= [ … ]`, or bare `[ … ]` lists, group after group) and
+/// type (`type[Group2]= "…"`, with `type= "…"` for every group that names
+/// none), where a group the key hasn't goes (`groupsClamp`,
+/// `groupsRedirect= Group1`, else around), and the virtual modifiers the key
+/// binds itself (`virtualMods= NumLock`).
+fn parse_key(body: &str) -> (XkbKey, Vec<String>) {
+    let mut symbols: Vec<Option<Vec<Option<String>>>> = Vec::new();
+    let mut types: Vec<Option<String>> = Vec::new();
+    let mut every_type = None;
+    let mut range = GroupRange::Wrap;
+    let mut vmods = Vec::new();
+    // The groups any field names (`actions[Group2]` too): the key has them.
+    let mut count = 0;
+    for item in split_outside(body, ',') {
+        let item = item.trim();
+        // The next group without symbols, for a list that names none.
+        let next = symbols
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(symbols.len());
+        if item.starts_with('[') {
+            // A bare list of actions (`[ SetMods(…) ]`) isn't symbols.
+            if !item.contains('(') && next < XKB_MAX_GROUPS {
+                put(&mut symbols, next, Some(levels(item)));
+                count = count.max(next + 1);
+            }
+            continue;
+        }
+        let (field, value) = item
+            .split_once('=')
+            .map_or((item, ""), |(f, v)| (f, v.trim()));
+        let (field, sub) = subscripted(field);
+        let group = match sub {
+            Some(sub) => numbered(sub, "group", XKB_MAX_GROUPS),
+            None => Some(next).filter(|&g| g < XKB_MAX_GROUPS),
+        };
+        match field.to_ascii_lowercase().as_str() {
+            "symbols" => {
+                if let Some(g) = group {
+                    put(&mut symbols, g, Some(levels(value)));
+                    count = count.max(g + 1);
                 }
             }
-        } else if let Some((name, kind)) = open_key {
-            if t.starts_with('}') {
-                open_key = None;
-            } else if (t.starts_with("symbols[") || t.starts_with('['))
-                && let Some(list) = symbol_list(t)
-            {
-                // Only the first group's symbols.
-                record(name, list, kind);
-                open_key = None;
-            } else if let Some(named) = key_type(t) {
-                open_key = Some((name, Some(named)));
+            "actions" => {
+                if let Some(g) = group.filter(|_| sub.is_some()) {
+                    count = count.max(g + 1);
+                }
             }
-        } else if let Some(rest) = t.strip_prefix("modifier_map ") {
+            "type" => {
+                let name = between(value, '"', '"').map(str::to_string);
+                match (sub, group) {
+                    (None, _) => every_type = name,
+                    (Some(_), Some(g)) => {
+                        put(&mut types, g, name);
+                        count = count.max(g + 1);
+                    }
+                    (Some(_), None) => {}
+                }
+            }
+            "groupswrap" | "wrapgroups" => range = GroupRange::Wrap,
+            "groupsclamp" | "clampgroups" => range = GroupRange::Clamp,
+            "groupsredirect" | "redirectgroups" => {
+                range = GroupRange::Redirect(numbered(value, "group", XKB_MAX_GROUPS).unwrap_or(0));
+            }
+            "virtualmods" | "vmods" | "virtualmodifiers" => {
+                vmods = value
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("none"))
+                    .map(str::to_string)
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    let groups = (0..count)
+        .map(|g| XkbGroup {
+            levels: symbols
+                .get_mut(g)
+                .and_then(Option::take)
+                .unwrap_or_default(),
+            kind: types
+                .get_mut(g)
+                .and_then(Option::take)
+                .or_else(|| every_type.clone()),
+        })
+        .collect();
+    (XkbKey { groups, range }, vmods)
+}
+
+/// A key type as the keymap writes it, before its virtual modifiers are
+/// bound.
+#[derive(Debug, Default)]
+struct TypeDef {
+    /// What `modifiers= …` names.
+    modifiers: String,
+    /// The `map[…]= N` entries: what each names, and the level from 0.
+    map: Vec<(String, usize)>,
+}
+
+/// A `type "NAME" { … }` block's body: its modifiers and `map[…]= N`
+/// entries. `preserve[…]` and `level_name[…]` don't change the level.
+fn parse_type(body: &str) -> TypeDef {
+    let mut modifiers = String::new();
+    let mut map = Vec::new();
+    for statement in split_outside(body, ';') {
+        let Some((field, value)) = statement.split_once('=') else {
+            continue;
+        };
+        let (field, sub) = subscripted(field);
+        if field.eq_ignore_ascii_case("modifiers") {
+            modifiers = value.trim().to_string();
+        } else if field.eq_ignore_ascii_case("map")
+            && let Some(sub) = sub
+            && let Some(level) = numbered(value, "level", XKB_MAX_LEVELS)
+        {
+            map.push((sub.trim().to_string(), level));
+        }
+    }
+    TypeDef { modifiers, map }
+}
+
+/// How an interpret's modifiers match a key's modifier-map bits.
+#[derive(Clone, Copy, Debug)]
+enum Match {
+    NoneOf,
+    AnyOfOrNone,
+    AnyOf,
+    AllOf,
+    Exactly,
+}
+
+/// A compat section's `interpret`, as far as binding virtual modifiers
+/// goes.
+#[derive(Clone, Debug)]
+struct Interpret {
+    /// The keysym it's for; `None` for `Any`.
+    sym: Option<String>,
+    /// How it matches a key's modifier-map bits, and the bits it matches
+    /// (`AnyOf(all)`).
+    matching: Match,
+    mods: u32,
+    /// The virtual modifier it binds (`virtualModifier= NumLock`).
+    vmod: Option<String>,
+    /// Whether it looks at a key's first level only (`useModMapMods=level1`).
+    level_one: bool,
+}
+
+/// The interprets xkb's standard compat section binds virtual modifiers
+/// with, for a keymap whose own compat section has none (`include
+/// "complete"`, or no section): the keysym, the virtual modifier, and
+/// whether only a key's first level binds it.
+const STANDARD_INTERPRETS: &[(&str, &str, bool)] = &[
+    ("Num_Lock", "NumLock", false),
+    ("Alt_L", "Alt", false),
+    ("Alt_R", "Alt", false),
+    ("Meta_L", "Meta", false),
+    ("Meta_R", "Meta", false),
+    ("Super_L", "Super", false),
+    ("Super_R", "Super", false),
+    ("Hyper_L", "Hyper", false),
+    ("Hyper_R", "Hyper", false),
+    ("Scroll_Lock", "ScrollLock", false),
+    ("ISO_Level3_Shift", "LevelThree", true),
+    ("ISO_Level3_Latch", "LevelThree", true),
+    ("ISO_Level3_Lock", "LevelThree", true),
+    ("ISO_Level5_Shift", "LevelFive", true),
+    ("ISO_Level5_Latch", "LevelFive", true),
+    ("ISO_Level5_Lock", "LevelFive", true),
+];
+
+impl Interpret {
+    /// An `interpret HEADER { BODY };` block: the header is the keysym and
+    /// the predicate (`Num_Lock+AnyOf(all)`; none means `AnyOfOrNone(all)`,
+    /// `Any` `AnyOf(all)`, and bare modifiers `Exactly` them).
+    fn parse(header: &str, body: &str) -> Self {
+        let (sym, predicate) = header.split_once('+').unwrap_or((header, ""));
+        let sym = sym.trim();
+        let predicate = predicate.trim();
+        let (matching, mods) = match predicate.split_once('(') {
+            _ if predicate.is_empty() => (Match::AnyOfOrNone, 0xff),
+            _ if predicate.eq_ignore_ascii_case("any") => (Match::AnyOf, 0xff),
+            Some((name, args)) => {
+                let matching = match name.trim().to_ascii_lowercase().as_str() {
+                    "noneof" => Match::NoneOf,
+                    "anyofornone" => Match::AnyOfOrNone,
+                    "anyof" => Match::AnyOf,
+                    "allof" => Match::AllOf,
+                    _ => Match::Exactly,
+                };
+                (matching, mod_value(args.trim_end_matches(')')))
+            }
+            None => (Match::Exactly, mod_value(predicate)),
+        };
+        let mut vmod = None;
+        let mut level_one = false;
+        for statement in split_outside(body, ';') {
+            let Some((field, value)) = statement.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match field.trim().to_ascii_lowercase().as_str() {
+                "virtualmodifier" | "virtualmod" => vmod = Some(value.to_string()),
+                "usemodmapmods" | "usemodmap" => {
+                    level_one = value.eq_ignore_ascii_case("level1")
+                        || value.eq_ignore_ascii_case("levelone");
+                }
+                _ => {}
+            }
+        }
+        Interpret {
+            sym: (!sym.eq_ignore_ascii_case("any")).then(|| keysym_canonical_name(sym)),
+            matching,
+            mods,
+            vmod,
+            level_one,
+        }
+    }
+
+    /// Whether it applies to keysym `sym` on a key whose modifier-map bits
+    /// are `mods`.
+    fn matches(&self, sym: &str, mods: u32) -> bool {
+        if self.sym.as_deref().is_some_and(|own| own != sym) {
+            return false;
+        }
+        let want = self.mods;
+        match self.matching {
+            Match::NoneOf => want & mods == 0,
+            Match::AnyOfOrNone => mods == 0 || want & mods != 0,
+            Match::AnyOf => want & mods != 0,
+            Match::AllOf => want & mods == want,
+            Match::Exactly => want == mods,
+        }
+    }
+}
+
+/// The real modifier bits each virtual modifier stands for, as xkb binds
+/// them: a key in the modifier map (`modifier_map Mod2 { <NMLK> };`) gives
+/// its bits to the virtual modifiers it binds, which are those it names
+/// itself (`virtualMods= NumLock`), else the ones the first interpret
+/// matching each of its keysyms names (`interpret Num_Lock+AnyOf(all) {
+/// virtualModifier= NumLock; … };`; with `useModMapMods=level1`, only at
+/// the key's first level). A keymap whose compat section has no such
+/// interprets gets xkb's standard ones.
+fn bind_vmods(
+    keys: &HashMap<&str, XkbKey>,
+    key_vmods: &HashMap<&str, Vec<String>>,
+    mod_maps: &[(u32, Vec<&str>)],
+    interprets: &[Interpret],
+) -> HashMap<String, u32> {
+    let standard: Vec<Interpret>;
+    let interprets = if interprets.iter().any(|i| i.vmod.is_some()) {
+        interprets
+    } else {
+        standard = STANDARD_INTERPRETS
+            .iter()
+            .map(|&(sym, vmod, level_one)| Interpret {
+                sym: Some(sym.to_string()),
+                matching: Match::AnyOf,
+                mods: 0xff,
+                vmod: Some(vmod.to_string()),
+                level_one,
+            })
+            .collect();
+        &standard
+    };
+    // Each member's bits: a key by name (`<NMLK>`), or a keysym.
+    let mut members: HashMap<&str, u32> = HashMap::new();
+    for (bit, list) in mod_maps {
+        for &member in list {
+            *members.entry(member).or_default() |= bit;
+        }
+    }
+    let mut bound: HashMap<String, u32> = HashMap::new();
+    for (&member, &mods) in &members {
+        let name = member.strip_prefix('<').and_then(|m| m.strip_suffix('>'));
+        if let Some(own) = name.and_then(|n| key_vmods.get(n)) {
+            for vmod in own {
+                *bound.entry(vmod.clone()).or_default() |= mods;
+            }
+            continue;
+        }
+        // The member's keysyms, with whether each is at the key's first
+        // level and in its first group; a keysym member is at both.
+        let mut syms = Vec::new();
+        match name {
+            Some(name) => {
+                for (g, group) in keys
+                    .get(name)
+                    .into_iter()
+                    .flat_map(|k| k.groups.iter().enumerate())
+                {
+                    for (l, sym) in group.levels.iter().enumerate() {
+                        if let Some(sym) = sym {
+                            syms.push((sym.as_str(), l == 0, g == 0 && l == 0));
+                        }
+                    }
+                }
+            }
+            None => syms.push((member, true, true)),
+        }
+        for (sym, first_level, first) in syms {
+            let found = interprets.iter().find(|i| {
+                let seen = if i.level_one && !first_level { 0 } else { mods };
+                i.matches(sym, seen)
+            });
+            if let Some(Interpret {
+                vmod: Some(vmod),
+                level_one,
+                ..
+            }) = found
+                && (first || !level_one)
+            {
+                *bound.entry(vmod.clone()).or_default() |= mods;
+            }
+        }
+    }
+    bound
+}
+
+/// A block of the keymap's text: a key's symbols (`key <NAME> { … };`), a
+/// key type (`type "NAME" { … };`) or a compat interpret
+/// (`interpret Num_Lock+AnyOf(all) { … };`), by what it names.
+#[derive(Clone, Copy, Debug)]
+enum Block<'a> {
+    Key(&'a str),
+    Type(&'a str),
+    /// The keysym and the predicate: `Num_Lock+AnyOf(all)`.
+    Interpret(&'a str),
+}
+
+impl<'a> Block<'a> {
+    /// The block line `t` opens, if it opens one.
+    fn opened_by(t: &'a str) -> Option<Self> {
+        if let Some(rest) = keyword(t, "key") {
+            let rest = rest.strip_prefix('<')?;
+            Some(Block::Key(&rest[..rest.find('>')?]))
+        } else if let Some(rest) = keyword(t, "type").filter(|r| r.starts_with('"')) {
+            between(rest, '"', '"').map(Block::Type)
+        } else {
+            let rest = keyword(t, "interpret")?;
+            Some(Block::Interpret(
+                rest.split('{').next().unwrap_or(rest).trim(),
+            ))
+        }
+    }
+}
+
+/// A block being read: what it is, its text so far, and how many of its
+/// braces are open.
+#[derive(Debug)]
+struct OpenBlock<'a> {
+    block: Block<'a>,
+    text: String,
+    depth: i32,
+}
+
+impl OpenBlock<'_> {
+    /// Adds line `t`; whether the block ends with it.
+    fn feed(&mut self, t: &str) -> bool {
+        self.text.push_str(t);
+        self.text.push('\n');
+        let mut quoted = false;
+        for c in t.chars() {
+            match c {
+                '"' => quoted = !quoted,
+                '{' if !quoted => self.depth += 1,
+                '}' if !quoted => self.depth -= 1,
+                _ => {}
+            }
+        }
+        self.depth <= 0 && self.text.contains('{')
+    }
+
+    /// The text between the block's outer braces.
+    fn body(&self) -> &str {
+        let start = self.text.find('{').map_or(0, |i| i + 1);
+        let end = self
+            .text
+            .rfind('}')
+            .filter(|&end| end >= start)
+            .unwrap_or(self.text.len());
+        &self.text[start..end]
+    }
+}
+
+/// Parse an XKB_V1 keymap. We read the keycodes (`<NAME> = N;`); each key's
+/// symbols at every level of every group, its groups' types and where a
+/// group it hasn't goes ([`parse_key`]); the key types the keymap defines
+/// (`type "NAME" { … };`); and which real modifiers the virtual ones stand
+/// for ([`bind_vmods`], from the modifier map, the compat section's
+/// interprets and any `virtual_modifiers Name= …` values), which gives the
+/// modifier bits of Alt, Super, Num Lock and the level 3 and level 5
+/// shifts, and the bits each type's map means. Alt, Super, Num Lock and
+/// AltGr bound to none take their usual bits: Mod1, Mod4, Mod2 and Mod5.
+fn parse_xkb(text: &str) -> XkbKeymap {
+    let mut codes: HashMap<&str, u32> = HashMap::new();
+    let mut syms: HashMap<&str, XkbKey> = HashMap::new();
+    // The virtual modifiers a key binds itself, by key.
+    let mut key_vmods: HashMap<&str, Vec<String>> = HashMap::new();
+    // Each type as written, by name.
+    let mut type_defs: Vec<(&str, TypeDef)> = Vec::new();
+    let mut interprets: Vec<Interpret> = Vec::new();
+    // `virtual_modifiers Name= …` values.
+    let mut declared: HashMap<String, u32> = HashMap::new();
+    // (modifier bits, members: `<KEY>` names or keysym names)
+    let mut mod_maps: Vec<(u32, Vec<&str>)> = Vec::new();
+    let mut open: Option<OpenBlock> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if open.is_none() {
+            open = Block::opened_by(t).map(|block| OpenBlock {
+                block,
+                text: String::new(),
+                depth: 0,
+            });
+        }
+        if let Some(reading) = &mut open {
+            if reading.feed(t) {
+                let body = reading.body();
+                match reading.block {
+                    Block::Key(name) => {
+                        let (key, vmods) = parse_key(body);
+                        if key
+                            .groups
+                            .iter()
+                            .any(|g| g.levels.iter().any(Option::is_some))
+                        {
+                            syms.insert(name, key);
+                        }
+                        if !vmods.is_empty() {
+                            key_vmods.insert(name, vmods);
+                        }
+                    }
+                    Block::Type(name) => type_defs.push((name, parse_type(body))),
+                    Block::Interpret(header) => interprets.push(Interpret::parse(header, body)),
+                }
+                open = None;
+            }
+            continue;
+        }
+        if let Some(rest) = keyword(t, "modifier_map") {
             // modifier_map Mod1 { <LALT>, <META> };
             let modifier = rest.split_whitespace().next().unwrap_or("");
-            let bit = match modifier {
-                "Mod1" => 3,
-                "Mod2" => 4,
-                "Mod3" => 5,
-                "Mod4" => 6,
-                "Mod5" => 7,
-                _ => continue, // Shift/Lock/Control have fixed bits
-            };
-            if let Some(members) = between(t, '{', '}') {
-                mod_maps.push((1 << bit, members.split(',').map(str::trim).collect()));
+            if let (Some(bits), Some(members)) = (real_mod(modifier), between(t, '{', '}')) {
+                let members = members.split(',').map(str::trim);
+                mod_maps.push((bits, members.filter(|m| !m.is_empty()).collect()));
+            }
+        } else if let Some(rest) = keyword(t, "virtual_modifiers") {
+            // virtual_modifiers NumLock,Alt,LevelThree= Mod5;
+            for declaration in rest.trim_end_matches(';').split(',') {
+                if let Some((name, value)) = declaration.split_once('=') {
+                    declared.insert(name.trim().to_string(), mod_value(value));
+                }
             }
         } else if t.starts_with('<') && t.contains('=') {
             // <NAME> = N;
@@ -791,29 +1391,31 @@ fn parse_xkb(text: &str) -> XkbKeymap {
             }
         }
     }
-    // Which modifier bits hold Alt/Meta, Super, Num Lock and the level
-    // shifts.
-    let (mut alt_mask, mut meta_mask, mut num_mask) = (0, 0, 0);
-    let (mut level3_mask, mut level5_mask) = (0, 0);
-    for (bit, members) in &mod_maps {
-        for member in members {
-            let sym = match member.strip_prefix('<').and_then(|m| m.strip_suffix('>')) {
-                Some(key) => syms.get(key).and_then(|k| k.at(0)).unwrap_or(""),
-                None => member,
-            };
-            if sym.starts_with("Alt_") || sym.starts_with("Meta_") {
-                alt_mask |= bit;
-            } else if sym.starts_with("Super_") {
-                meta_mask |= bit;
-            } else if sym == "Num_Lock" {
-                num_mask |= bit;
-            } else if sym.starts_with("ISO_Level3_") {
-                level3_mask |= bit;
-            } else if sym.starts_with("ISO_Level5_") {
-                level5_mask |= bit;
-            }
+    let mut vmods = bind_vmods(&syms, &key_vmods, &mod_maps, &interprets);
+    vmods.extend(declared);
+    for (name, usual) in [
+        ("Alt", XKB_MOD1),
+        ("Super", XKB_MOD4),
+        ("NumLock", XKB_MOD2),
+        ("LevelThree", XKB_MOD5),
+    ] {
+        let bits = vmods.entry(name.to_string()).or_default();
+        if *bits == 0 {
+            *bits = usual;
         }
     }
+    let types = type_defs
+        .into_iter()
+        .map(|(name, def)| {
+            let mask = mod_mask(&def.modifiers, &vmods).unwrap_or(0);
+            let map = def
+                .map
+                .iter()
+                .filter_map(|(mods, level)| Some((mod_mask(mods, &vmods)? & mask, *level)))
+                .collect();
+            (name.to_string(), XkbType { mask, map })
+        })
+        .collect();
     // Keys every PC keyboard has, at their evdev codes plus 8.
     let evdev_keycodes = [
         ("ESC", 9),
@@ -828,17 +1430,15 @@ fn parse_xkb(text: &str) -> XkbKeymap {
         .into_iter()
         .filter_map(|(name, code)| syms.get(name).map(|s| (code, s.clone())))
         .collect();
+    let bound = |name: &str| vmods.get(name).copied().unwrap_or(0);
     XkbKeymap {
         keys,
-        alt_mask: if alt_mask == 0 { XKB_MOD1 } else { alt_mask },
-        meta_mask: if meta_mask == 0 { XKB_MOD4 } else { meta_mask },
-        num_mask: if num_mask == 0 { XKB_MOD2 } else { num_mask },
-        level3_mask: if level3_mask == 0 {
-            XKB_MOD5
-        } else {
-            level3_mask
-        },
-        level5_mask,
+        types,
+        alt_mask: bound("Alt") | bound("Meta"),
+        meta_mask: bound("Super"),
+        num_mask: bound("NumLock"),
+        level3_mask: bound("LevelThree"),
+        level5_mask: bound("LevelFive"),
         evdev_keycodes,
     }
 }
@@ -2388,8 +2988,10 @@ where
     let mut pointer: Option<u32> = None;
     let mut pointer_pos = Point::new(0.0, 0.0);
     let mut keymap: Option<XkbKeymap> = None;
-    // The keyboard's modifier state (depressed | latched | locked xkb bits).
+    // The keyboard's modifier state (depressed | latched | locked xkb bits),
+    // and its effective group: the layout keys type in.
     let mut mods_mask = 0u32;
+    let mut mods_group = 0u32;
     // Dead keys and compose sequences, raw keys and key repeat: the client's
     // job on Wayland.
     let mut keys = keys::Keys::default();
@@ -2436,7 +3038,7 @@ where
                 dbg(format_args!("repeat key {key}"));
                 let flow = keys.key(
                     keymap.as_ref(),
-                    mods_mask,
+                    (mods_mask, mods_group),
                     (key, keys::Stroke::Repeat),
                     now,
                     &mut |e| handler(e, find(&windows, keyboard_focus)),
@@ -2634,6 +3236,7 @@ where
                 // release races the compositor's own teardown and can error.
                 keymap = None;
                 mods_mask = 0;
+                mods_group = 0;
                 keys.reset();
                 dbg(format_args!("keyboard dropped (caps={caps})"));
             }
@@ -2983,8 +3586,9 @@ where
             if let (1, Some(fd)) = (format, fd) {
                 keymap = read_keymap(fd, size);
                 dbg(format_args!(
-                    "keymap parsed: {} keys",
-                    keymap.as_ref().map(|m| m.keys.len()).unwrap_or(0)
+                    "keymap parsed: {} keys, {} types",
+                    keymap.as_ref().map_or(0, |m| m.keys.len()),
+                    keymap.as_ref().map_or(0, |m| m.types.len())
                 ));
             } else if let Some(fd) = fd {
                 unsafe { close(fd) };
@@ -2998,7 +3602,9 @@ where
             let pressed = u32::from_le_bytes([args[12], args[13], args[14], args[15]]) == 1;
             dbg(format_args!(
                 "raw key {key} pressed={pressed} sym={:?}",
-                keymap.as_ref().and_then(|m| m.sym(key + 8, mods_mask))
+                keymap
+                    .as_ref()
+                    .and_then(|m| m.sym(key + 8, mods_mask, mods_group))
             ));
             // Prefer the compositor's keymap (xkb keycode = evdev + 8); fall back
             // to the layout-independent evdev table when none was parsed. The
@@ -3009,7 +3615,8 @@ where
             } else {
                 keys::Stroke::Release
             };
-            let flow = keys.key(keymap.as_ref(), mods_mask, (key, stroke), now, &mut |e| {
+            let mods = (mods_mask, mods_group);
+            let flow = keys.key(keymap.as_ref(), mods, (key, stroke), now, &mut |e| {
                 dbg(format_args!("key {key} pressed={pressed} -> {e:?}"));
                 handler(e, find(&windows, keyboard_focus))
             });
@@ -3021,7 +3628,8 @@ where
             let word =
                 |i: usize| u32::from_le_bytes([args[i], args[i + 1], args[i + 2], args[i + 3]]);
             mods_mask = word(4) | word(8) | word(12);
-            dbg(format_args!("modifiers {mods_mask:#x}"));
+            mods_group = word(16);
+            dbg(format_args!("modifiers {mods_mask:#x}, group {mods_group}"));
         } else if Some(object) == keyboard && opcode == WL_KEYBOARD_LEAVE {
             // Focus left the surface: keys held now are released elsewhere.
             keys.reset();
@@ -3342,10 +3950,10 @@ xkb_symbols \"x\" {
 };
 };";
         let map = parse_xkb(keymap);
-        assert_eq!(map.sym(38, 0), Some("a"));
-        assert_eq!(map.sym(38, XKB_SHIFT), Some("A"));
-        assert_eq!(map.sym(65, 0), Some("space"));
-        assert_eq!(map.sym(23, 0), Some("Tab"));
+        assert_eq!(map.sym(38, 0, 0), Some("a"));
+        assert_eq!(map.sym(38, XKB_SHIFT, 0), Some("A"));
+        assert_eq!(map.sym(65, 0, 0), Some("space"));
+        assert_eq!(map.sym(23, 0, 0), Some("Tab"));
         // No modifier_map: Alt and the logo key default to Mod1 and Mod4.
         assert_eq!((map.alt_mask, map.meta_mask), (XKB_MOD1, XKB_MOD4));
         // Standard key names at evdev codes: a real keyboard's keymap.
@@ -3406,13 +4014,13 @@ xkb_symbols \"x\" {
 };";
         let map = parse_xkb(keymap);
         // Shift picks level 2 for printable keys, but Tab stays Tab.
-        assert_eq!(map.sym(23, XKB_SHIFT), Some("Tab"));
-        assert_eq!(map.sym(10, XKB_SHIFT), Some("exclam"));
-        assert_eq!(map.sym(10, XKB_LOCK), Some("1")); // Caps Lock: letters only
-        assert_eq!(map.sym(38, XKB_LOCK), Some("A"));
-        assert_eq!(map.sym(38, XKB_LOCK | XKB_SHIFT), Some("a"));
-        assert_eq!(map.sym(133, 0), Some("Super_L")); // not the actions list
-        assert_eq!(map.sym(112, 0), Some("Prior"));
+        assert_eq!(map.sym(23, XKB_SHIFT, 0), Some("Tab"));
+        assert_eq!(map.sym(10, XKB_SHIFT, 0), Some("exclam"));
+        assert_eq!(map.sym(10, XKB_LOCK, 0), Some("1")); // Caps Lock: letters only
+        assert_eq!(map.sym(38, XKB_LOCK, 0), Some("A"));
+        assert_eq!(map.sym(38, XKB_LOCK | XKB_SHIFT, 0), Some("a"));
+        assert_eq!(map.sym(133, 0, 0), Some("Super_L")); // not the actions list
+        assert_eq!(map.sym(112, 0, 0), Some("Prior"));
         assert_eq!((map.alt_mask, map.meta_mask), (XKB_MOD1, XKB_MOD4));
 
         // A keymap that puts the logo key on Mod3.
@@ -3521,12 +4129,12 @@ xkb_symbols \"x\" {
 };";
         let map = parse_xkb(keymap);
         assert_eq!(map.num_mask, XKB_MOD2);
-        assert_eq!(map.sym(81, 0), Some("KP_Prior"));
-        assert_eq!(map.sym(81, XKB_MOD2), Some("KP_9"));
-        assert_eq!(map.sym(81, XKB_MOD2 | XKB_SHIFT), Some("KP_Prior"));
-        assert_eq!(map.sym(81, XKB_SHIFT), Some("KP_9"));
-        assert_eq!(map.sym(84, 0), Some("KP_Begin"));
-        assert_eq!(map.sym(91, XKB_MOD2), Some("KP_Decimal"));
+        assert_eq!(map.sym(81, 0, 0), Some("KP_Prior"));
+        assert_eq!(map.sym(81, XKB_MOD2, 0), Some("KP_9"));
+        assert_eq!(map.sym(81, XKB_MOD2 | XKB_SHIFT, 0), Some("KP_Prior"));
+        assert_eq!(map.sym(81, XKB_SHIFT, 0), Some("KP_9"));
+        assert_eq!(map.sym(84, 0, 0), Some("KP_Begin"));
+        assert_eq!(map.sym(91, XKB_MOD2, 0), Some("KP_Decimal"));
         let none = Modifiers::default();
         let key = |name| match keysym_name_to_event(name, true, none) {
             Some(Event::Key { code, .. }) => Some(code),
@@ -3559,8 +4167,8 @@ xkb_symbols \"x\" {
         );
         // Num Lock on Mod3.
         let moved = parse_xkb(&keymap.replace("modifier_map Mod2", "modifier_map Mod3"));
-        assert_eq!(moved.sym(81, 1 << 5), Some("KP_9"));
-        assert_eq!(moved.sym(81, XKB_MOD2), Some("KP_Prior"));
+        assert_eq!(moved.sym(81, 1 << 5, 0), Some("KP_9"));
+        assert_eq!(moved.sym(81, XKB_MOD2, 0), Some("KP_Prior"));
         // By value.
         assert_eq!(keysym_canonical_name("0xff9a"), "KP_Prior");
         assert_eq!(keysym_canonical_name("0xffb9"), "KP_9");
@@ -3601,7 +4209,9 @@ xkb_symbols \"x\" {
     /// the letters and digits with no type named (xkb gives Q, with its @
     /// and Ω, `FOUR_LEVEL_SEMIALPHABETIC`, and A, with its æ and Æ,
     /// `FOUR_LEVEL_ALPHABETIC`), AltGr (`ISO_Level3_Shift`) on Mod5, and a
-    /// key of eight levels with Level 5 on Mod3.
+    /// key of eight levels with Level 5 on Mod3. Of its types, only
+    /// `FOUR_LEVEL` and `FOUR_LEVEL_SEMIALPHABETIC` are written out: the
+    /// others are the standard ones Stipple knows without their maps.
     pub(super) const GERMAN_KEYMAP: &str = "\
 xkb_keymap {
 xkb_keycodes \"evdev+aliases(qwertz)\" {
@@ -3625,12 +4235,30 @@ xkb_keycodes \"evdev+aliases(qwertz)\" {
 };
 xkb_types \"complete\" {
 \tvirtual_modifiers NumLock,Alt,LevelThree,LevelFive,Meta,Super;
+\ttype \"FOUR_LEVEL\" {
+\t\tmodifiers= Shift+LevelThree;
+\t\tmap[Shift]= 2;
+\t\tmap[LevelThree]= 3;
+\t\tmap[Shift+LevelThree]= 4;
+\t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Shift\";
+\t\tlevel_name[3]= \"Alt Base\";
+\t\tlevel_name[4]= \"Shift Alt\";
+\t};
 \ttype \"FOUR_LEVEL_SEMIALPHABETIC\" {
 \t\tmodifiers= Shift+Lock+LevelThree;
 \t\tmap[Shift]= 2;
 \t\tmap[Lock]= 2;
 \t\tmap[LevelThree]= 3;
+\t\tmap[Shift+LevelThree]= 4;
+\t\tmap[Lock+LevelThree]= 3;
+\t\tpreserve[Lock+LevelThree]= Lock;
+\t\tmap[Shift+Lock+LevelThree]= 4;
+\t\tpreserve[Shift+Lock+LevelThree]= Lock;
 \t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Shift\";
+\t\tlevel_name[3]= \"Alt Base\";
+\t\tlevel_name[4]= \"Shift Alt\";
 \t};
 };
 xkb_symbols \"pc+de+inet(evdev)\" {
@@ -3692,40 +4320,41 @@ xkb_symbols \"pc+de+inet(evdev)\" {
         let alt_gr = 1 << 7;
         let level5 = 1 << 5;
         assert_eq!((map.level3_mask, map.level5_mask), (alt_gr, level5));
-        assert_eq!(map.sym(24, 0), Some("q"));
-        assert_eq!(map.sym(24, XKB_SHIFT), Some("Q"));
-        assert_eq!(map.sym(24, alt_gr), Some("at"));
-        assert_eq!(map.sym(24, alt_gr | XKB_SHIFT), Some("Greek_OMEGA"));
-        assert_eq!(map.sym(24, XKB_LOCK), Some("Q"));
-        assert_eq!(map.sym(24, alt_gr | XKB_LOCK), Some("at"), "semi");
-        assert_eq!(map.sym(26, alt_gr), Some("EuroSign"));
-        assert_eq!(map.sym(38, alt_gr), Some("ae"));
-        assert_eq!(map.sym(38, alt_gr | XKB_LOCK), Some("AE"), "alphabetic");
-        assert_eq!(map.sym(29, alt_gr | XKB_LOCK), Some("yen"), "named type");
-        assert_eq!(map.sym(39, XKB_LOCK), Some("s"), "TWO_LEVEL");
-        assert_eq!(map.sym(39, alt_gr), Some("s"));
-        assert_eq!(map.sym(10, alt_gr), Some("onesuperior"));
-        assert_eq!(map.sym(10, XKB_LOCK), Some("1"));
-        assert_eq!(map.sym(20, XKB_LOCK), Some("ssharp"));
-        assert_eq!(map.sym(20, alt_gr), Some("backslash"));
-        assert_eq!(map.sym(65, alt_gr | XKB_SHIFT), Some("nobreakspace"));
-        assert_eq!(map.sym(23, alt_gr | XKB_SHIFT), Some("Tab"));
-        assert_eq!(map.sym(9, alt_gr), Some("Escape"));
+        assert_eq!(map.sym(24, 0, 0), Some("q"));
+        assert_eq!(map.sym(24, XKB_SHIFT, 0), Some("Q"));
+        assert_eq!(map.sym(24, alt_gr, 0), Some("at"));
+        assert_eq!(map.sym(24, alt_gr | XKB_SHIFT, 0), Some("Greek_OMEGA"));
+        assert_eq!(map.sym(24, XKB_LOCK, 0), Some("Q"));
+        assert_eq!(map.sym(24, alt_gr | XKB_LOCK, 0), Some("at"), "semi");
+        assert_eq!(map.sym(26, alt_gr, 0), Some("EuroSign"));
+        assert_eq!(map.sym(38, alt_gr, 0), Some("ae"));
+        assert_eq!(map.sym(38, alt_gr | XKB_LOCK, 0), Some("AE"), "alphabetic");
+        assert_eq!(map.sym(29, alt_gr | XKB_LOCK, 0), Some("yen"), "named type");
+        assert_eq!(map.sym(39, XKB_LOCK, 0), Some("s"), "TWO_LEVEL");
+        assert_eq!(map.sym(39, alt_gr, 0), Some("s"));
+        assert_eq!(map.sym(10, alt_gr, 0), Some("onesuperior"));
+        assert_eq!(map.sym(10, XKB_LOCK, 0), Some("1"));
+        assert_eq!(map.sym(20, XKB_LOCK, 0), Some("ssharp"));
+        assert_eq!(map.sym(20, alt_gr, 0), Some("backslash"));
+        assert_eq!(map.sym(65, alt_gr | XKB_SHIFT, 0), Some("nobreakspace"));
+        assert_eq!(map.sym(23, alt_gr | XKB_SHIFT, 0), Some("Tab"));
+        assert_eq!(map.sym(9, alt_gr, 0), Some("Escape"));
         // Level 5 (and with AltGr, level 7); an empty level 8 gives level 7.
-        assert_eq!(map.sym(40, level5), Some("eth"));
-        assert_eq!(map.sym(40, level5 | XKB_SHIFT), Some("ETH"));
-        assert_eq!(map.sym(40, level5 | alt_gr), Some("dstroke"));
-        assert_eq!(map.sym(40, level5 | alt_gr | XKB_SHIFT), Some("dstroke"));
-        assert_eq!(map.sym(40, alt_gr | XKB_SHIFT), Some("U1E0C"));
-        assert_eq!(map.sym(24, level5), Some("q"), "four levels");
-        assert_eq!(map.sym(24, level5 | alt_gr), Some("at"));
+        assert_eq!(map.sym(40, level5, 0), Some("eth"));
+        assert_eq!(map.sym(40, level5 | XKB_SHIFT, 0), Some("ETH"));
+        assert_eq!(map.sym(40, level5 | alt_gr, 0), Some("dstroke"));
+        assert_eq!(map.sym(40, level5 | alt_gr | XKB_SHIFT, 0), Some("dstroke"));
+        assert_eq!(map.sym(40, alt_gr | XKB_SHIFT, 0), Some("U1E0C"));
+        assert_eq!(map.sym(24, level5, 0), Some("q"), "four levels");
+        assert_eq!(map.sym(24, level5 | alt_gr, 0), Some("at"));
         // The key without AltGr.
-        assert_eq!(map.logical_sym(24, alt_gr | XKB_SHIFT), Some("Q"));
-        assert_eq!(map.logical_sym(40, level5 | alt_gr), Some("d"));
+        assert_eq!(map.logical_sym(24, alt_gr | XKB_SHIFT, 0), Some("Q"));
+        assert_eq!(map.logical_sym(40, level5 | alt_gr, 0), Some("d"));
         // AltGr isn't Alt: what it gives types.
         assert_eq!(wl_modifiers(alt_gr, Some(&map)), Modifiers::default());
-        let typed =
-            |mask| keysym_name_to_event(map.sym(24, mask)?, true, wl_modifiers(mask, Some(&map)));
+        let typed = |mask| {
+            keysym_name_to_event(map.sym(24, mask, 0)?, true, wl_modifiers(mask, Some(&map)))
+        };
         assert_eq!(typed(alt_gr), Some(Event::Text("@".into())));
         assert_eq!(
             keysym_name_to_event("EuroSign", true, Modifiers::default()),
@@ -3735,7 +4364,384 @@ xkb_symbols \"pc+de+inet(evdev)\" {
         // taken to be Mod5, and there is no Level 5.
         let plain = parse_xkb(&GERMAN_KEYMAP.replace("modifier_map", "# modifier_map"));
         assert_eq!((plain.level3_mask, plain.level5_mask), (alt_gr, 0));
-        assert_eq!(plain.sym(24, alt_gr), Some("at"));
-        assert_eq!(plain.sym(40, level5), Some("d"));
+        assert_eq!(plain.sym(24, alt_gr, 0), Some("at"));
+        assert_eq!(plain.sym(40, level5, 0), Some("d"));
+    }
+
+    /// Part of a `us,ru` keymap (Alt+Shift switching between them) as
+    /// xkbcommon serializes it: the letters and the keys whose symbols
+    /// differ have a second group, the Russian layout's; the space bar, the
+    /// keypad and the modifiers have only the first. Its types section is
+    /// the standard types' maps, its compat section binds the virtual
+    /// modifiers through interprets, and left Shift switches groups with
+    /// Alt by its `PC_ALT_LEVEL2` type.
+    pub(super) const US_RU_KEYMAP: &str = "\
+xkb_keymap {
+xkb_keycodes \"evdev+aliases(qwerty)\" {
+\tminimum = 8;
+\tmaximum = 255;
+\t<ESC>                = 9;
+\t<AE03>               = 12;
+\t<AD01>               = 24;
+\t<AC01>               = 38;
+\t<AC10>               = 47;
+\t<LFSH>               = 50;
+\t<AB10>               = 61;
+\t<LALT>               = 64;
+\t<SPCE>               = 65;
+\t<NMLK>               = 77;
+\t<KP7>                = 79;
+\t<LWIN>               = 133;
+\tindicator 1 = \"Caps Lock\";
+\talias <AC12>         = <BKSL>;
+};
+
+xkb_types \"complete\" {
+\tvirtual_modifiers NumLock,Alt,LevelThree,LevelFive,Meta,Super,ScrollLock,Hyper;
+
+\ttype \"ONE_LEVEL\" {
+\t\tmodifiers= none;
+\t\tlevel_name[1]= \"Any\";
+\t};
+\ttype \"TWO_LEVEL\" {
+\t\tmodifiers= Shift;
+\t\tmap[Shift]= 2;
+\t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Shift\";
+\t};
+\ttype \"ALPHABETIC\" {
+\t\tmodifiers= Shift+Lock;
+\t\tmap[Shift]= 2;
+\t\tmap[Lock]= 2;
+\t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Caps\";
+\t};
+\ttype \"KEYPAD\" {
+\t\tmodifiers= Shift+NumLock;
+\t\tmap[Shift]= 2;
+\t\tmap[NumLock]= 2;
+\t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Number\";
+\t};
+\ttype \"PC_ALT_LEVEL2\" {
+\t\tmodifiers= Alt;
+\t\tmap[Alt]= 2;
+\t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Alt\";
+\t};
+};
+
+xkb_compatibility \"complete\" {
+\tvirtual_modifiers NumLock,Alt,LevelThree,LevelFive,Meta,Super,ScrollLock,Hyper;
+
+\tinterpret.useModMapMods= AnyLevel;
+\tinterpret.repeat= False;
+\tinterpret ISO_Level2_Latch+Exactly(Shift) {
+\t\tuseModMapMods=level1;
+\t\taction= LatchMods(modifiers=Shift,clearLocks,latchToLock);
+\t};
+\tinterpret Num_Lock+AnyOf(all) {
+\t\tvirtualModifier= NumLock;
+\t\taction= LockMods(modifiers=NumLock);
+\t};
+\tinterpret ISO_Level3_Shift+AnyOf(all) {
+\t\tvirtualModifier= LevelThree;
+\t\tuseModMapMods=level1;
+\t\taction= SetMods(modifiers=LevelThree,clearLocks);
+\t};
+\tinterpret Alt_L+AnyOf(all) {
+\t\tvirtualModifier= Alt;
+\t\taction= SetMods(modifiers=modMapMods,clearLocks);
+\t};
+\tinterpret Super_L+AnyOf(all) {
+\t\tvirtualModifier= Super;
+\t\taction= SetMods(modifiers=modMapMods,clearLocks);
+\t};
+\tinterpret ISO_Next_Group {
+\t\tuseModMapMods=level1;
+\t\taction= LockGroup(group=+1);
+\t};
+\tinterpret Any+AnyOf(all) {
+\t\taction= SetMods(modifiers=modMapMods,clearLocks);
+\t};
+\tindicator \"Caps Lock\" {
+\t\twhichModState= locked;
+\t\tmodifiers= Lock;
+\t};
+};
+
+xkb_symbols \"pc+us+ru:2+inet(evdev)+group(alt_shift_toggle)\" {
+\tname[Group1]=\"English (US)\";
+\tname[Group2]=\"Russian\";
+
+\tkey <ESC>                {\t[          Escape ] };
+\tkey <AE03>               {
+\t\tsymbols[Group1]= [               3,      numbersign ],
+\t\tsymbols[Group2]= [               3,      numerosign ]
+\t};
+\tkey <AD01>               {
+\t\tsymbols[Group1]= [               q,               Q ],
+\t\tsymbols[Group2]= [ Cyrillic_shorti, Cyrillic_SHORTI ]
+\t};
+\tkey <AC01>               {
+\t\tsymbols[Group1]= [               a,               A ],
+\t\tsymbols[Group2]= [     Cyrillic_ef,     Cyrillic_EF ]
+\t};
+\tkey <AC10>               {
+\t\tsymbols[Group1]= [       semicolon,           colon ],
+\t\tsymbols[Group2]= [    Cyrillic_zhe,    Cyrillic_ZHE ]
+\t};
+\tkey <LFSH>               {
+\t\ttype= \"PC_ALT_LEVEL2\",
+\t\tsymbols[Group1]= [         Shift_L,  ISO_Next_Group ]
+\t};
+\tkey <AB10>               {
+\t\tsymbols[Group1]= [           slash,        question ],
+\t\tsymbols[Group2]= [          period,           comma ]
+\t};
+\tkey <LALT>               {\t[           Alt_L,  ISO_Next_Group ] };
+\tkey <SPCE>               {\t[           space ] };
+\tkey <NMLK>               {\t[        Num_Lock ] };
+\tkey  <KP7>               {\t[         KP_Home,            KP_7 ] };
+\tkey <LWIN>               {\t[         Super_L ] };
+\tmodifier_map Shift { <LFSH> };
+\tmodifier_map Mod1 { <LALT> };
+\tmodifier_map Mod2 { <NMLK> };
+\tmodifier_map Mod4 { <LWIN> };
+};
+
+};";
+
+    /// The group `wl_keyboard.modifiers` reports picks the layout a key
+    /// types in: Q types й in the second group, Shift and Caps Lock picking
+    /// its capital by the type's map, as in the first. A key with one group
+    /// types it in either (the group wraps around the key's groups), and a
+    /// group past the keymap's wraps too. The virtual modifiers are the
+    /// interprets': Alt (Mod1) picks left Shift's group switch.
+    #[test]
+    fn the_group_picks_the_layout() {
+        let map = parse_xkb(US_RU_KEYMAP);
+        assert_eq!(map.types.len(), 5);
+        assert_eq!(map.keys[&24].groups.len(), 2);
+        assert_eq!(map.keys[&65].groups.len(), 1);
+        // Q: q in English, й in Russian.
+        assert_eq!(map.sym(24, 0, 0), Some("q"));
+        assert_eq!(map.sym(24, XKB_SHIFT, 0), Some("Q"));
+        assert_eq!(map.sym(24, 0, 1), Some("Cyrillic_shorti"));
+        assert_eq!(map.sym(24, XKB_SHIFT, 1), Some("Cyrillic_SHORTI"));
+        assert_eq!(map.sym(24, XKB_LOCK, 1), Some("Cyrillic_SHORTI"));
+        assert_eq!(
+            map.sym(24, XKB_LOCK | XKB_SHIFT, 1),
+            Some("Cyrillic_shorti")
+        );
+        assert_eq!(map.sym(38, 0, 1), Some("Cyrillic_ef"));
+        assert_eq!(map.sym(47, XKB_SHIFT, 1), Some("Cyrillic_ZHE"));
+        // Punctuation moves too; digits keep their place, and Caps Lock
+        // leaves them alone (TWO_LEVEL).
+        assert_eq!(map.sym(61, 0, 0), Some("slash"));
+        assert_eq!(map.sym(61, 0, 1), Some("period"));
+        assert_eq!(map.sym(61, XKB_SHIFT, 1), Some("comma"));
+        assert_eq!(map.sym(12, XKB_SHIFT, 1), Some("numerosign"));
+        assert_eq!(map.sym(12, XKB_LOCK, 1), Some("3"));
+        // One group: the same in the second.
+        assert_eq!(map.sym(65, 0, 1), Some("space"));
+        assert_eq!(map.sym(9, 0, 1), Some("Escape"));
+        assert_eq!(map.sym(79, 0, 1), Some("KP_Home"));
+        assert_eq!(map.sym(79, XKB_MOD2, 1), Some("KP_7"));
+        assert_eq!(map.sym(79, XKB_MOD2 | XKB_SHIFT, 1), Some("KP_Home"));
+        // A group past the keymap's: around the key's groups.
+        assert_eq!(map.sym(24, 0, 2), Some("q"));
+        assert_eq!(map.sym(24, 0, 3), Some("Cyrillic_shorti"));
+        assert_eq!(map.sym(65, 0, 5), Some("space"));
+        // The interprets bind Alt, the logo key and Num Lock.
+        assert_eq!(
+            (map.alt_mask, map.meta_mask, map.num_mask),
+            (XKB_MOD1, XKB_MOD4, XKB_MOD2)
+        );
+        assert_eq!(map.sym(50, 0, 1), Some("Shift_L"));
+        assert_eq!(map.sym(50, XKB_MOD1, 1), Some("ISO_Next_Group"));
+        assert_eq!(map.sym(50, XKB_SHIFT, 1), Some("Shift_L"), "not Shift");
+        // The key's identity is the group's: й, Й with Shift.
+        assert_eq!(map.logical_sym(24, XKB_SHIFT, 1), Some("Cyrillic_SHORTI"));
+        assert_eq!(map.logical_sym(50, XKB_MOD1, 0), Some("Shift_L"));
+        assert_eq!(
+            keysym_name_to_event("Cyrillic_shorti", true, Modifiers::default()),
+            Some(Event::Text("\u{439}".into()))
+        );
+        assert_eq!(
+            keysym_name_to_event("numerosign", true, Modifiers::default()),
+            Some(Event::Text("\u{2116}".into()))
+        );
+    }
+
+    /// Groups in the compact form xkbcomp writes (`[ … ], [ … ]`, group
+    /// after group) and with a key's own rule for a group it hasn't:
+    /// around its groups by default, the last of them with `groupsClamp`,
+    /// a given one with `groupsRedirect`; a type named for one group only;
+    /// and a key whose first group is empty, which types nothing there.
+    #[test]
+    fn a_key_with_fewer_groups_wraps_clamps_or_redirects() {
+        let keymap = "\
+xkb_keymap {
+xkb_keycodes \"x\" {
+    <AC01> = 38;
+    <AC02> = 39;
+    <AC03> = 40;
+    <AC04> = 41;
+    <AC05> = 42;
+    <AC06> = 43;
+};
+xkb_types \"x\" {
+    type \"ONE_LEVEL\" {
+        modifiers= none;
+        level_name[1]= \"Any\";
+    };
+};
+xkb_symbols \"x\" {
+    key <AC01> { [ a, A ], [ Cyrillic_ef, Cyrillic_EF ], [ Greek_alpha, Greek_ALPHA ] };
+    key <AC02> { [ s, S ], [ Cyrillic_yeru, Cyrillic_YERU ] };
+    key <AC03> { groupsClamp, [ d, D ], [ Cyrillic_ve, Cyrillic_VE ] };
+    key <AC04> {
+        groupsRedirect= Group2,
+        symbols[Group1]= [ f, F ],
+        symbols[Group2]= [ Cyrillic_a, Cyrillic_A ]
+    };
+    key <AC05> {
+        type[Group2]= \"ONE_LEVEL\",
+        symbols[Group1]= [ g, G ],
+        symbols[Group2]= [ Cyrillic_pe, Cyrillic_PE ]
+    };
+    key <AC06> { symbols[Group2]= [ Cyrillic_er, Cyrillic_ER ] };
+};
+};";
+        let map = parse_xkb(keymap);
+        // The third group: AC01 has it.
+        assert_eq!(map.sym(38, 0, 2), Some("Greek_alpha"));
+        assert_eq!(map.sym(38, XKB_SHIFT, 2), Some("Greek_ALPHA"));
+        assert_eq!(map.sym(38, 0, 3), Some("a"), "wraps: 3 of 3 is 0");
+        // AC02 has two: the third wraps to the first.
+        assert_eq!(map.sym(39, 0, 1), Some("Cyrillic_yeru"));
+        assert_eq!(map.sym(39, 0, 2), Some("s"));
+        assert_eq!(map.sym(39, 0, 3), Some("Cyrillic_yeru"));
+        // AC03 clamps to its last.
+        assert_eq!(map.keys[&40].range, GroupRange::Clamp);
+        assert_eq!(map.sym(40, 0, 2), Some("Cyrillic_ve"));
+        assert_eq!(map.sym(40, XKB_SHIFT, 3), Some("Cyrillic_VE"));
+        // AC04 redirects to its second, and has its first.
+        assert_eq!(map.keys[&41].range, GroupRange::Redirect(1));
+        assert_eq!(map.sym(41, 0, 0), Some("f"));
+        assert_eq!(map.sym(41, 0, 2), Some("Cyrillic_a"));
+        // AC05's second group is ONE_LEVEL: Shift doesn't reach its П.
+        assert_eq!(map.keys[&42].groups[1].kind.as_deref(), Some("ONE_LEVEL"));
+        assert_eq!(map.keys[&42].groups[0].kind, None);
+        assert_eq!(map.sym(42, XKB_SHIFT, 0), Some("G"));
+        assert_eq!(map.sym(42, XKB_SHIFT, 1), Some("Cyrillic_pe"));
+        // AC06 has only a second group: nothing in the first.
+        assert_eq!(map.sym(43, 0, 0), None);
+        assert_eq!(map.sym(43, XKB_SHIFT, 1), Some("Cyrillic_ER"));
+    }
+
+    /// A keymap's own types: a key whose type has Control select its
+    /// second level and AltGr its third (Shift does nothing there, and the
+    /// key's identity stays its first level), with AltGr bound to Mod3 by
+    /// an interpret; the standard `TWO_LEVEL` redefined so Caps Lock shifts
+    /// digits too; and a type whose map names Level 5, which only selects
+    /// once the keymap binds Level 5 to a real modifier.
+    #[test]
+    fn a_keymaps_own_types_select_the_level() {
+        let keymap = "\
+xkb_keymap {
+xkb_keycodes \"x\" {
+\t<AE01>               = 10;
+\t<AC01>               = 38;
+\t<AC02>               = 39;
+\t<LVL3>               = 92;
+};
+xkb_types \"custom\" {
+\tvirtual_modifiers NumLock,LevelThree,LevelFive;
+
+\ttype \"TWO_LEVEL\" {
+\t\tmodifiers= Shift+Lock;
+\t\tmap[Shift]= 2;
+\t\tmap[Lock]= 2;
+\t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Shift\";
+\t};
+\ttype \"CONTROL_LEVEL2\" {
+\t\tmodifiers= Control+LevelThree;
+\t\tmap[Control]= 2;
+\t\tmap[LevelThree]= 3;
+\t\tmap[Control+LevelThree]= 3;
+\t\tpreserve[Control+LevelThree]= Control;
+\t\tlevel_name[1]= \"Base\";
+\t\tlevel_name[2]= \"Control\";
+\t\tlevel_name[3]= \"AltGr\";
+\t};
+\ttype \"LEVEL5_THIRD\" {
+\t\tmodifiers= Shift+LevelFive;
+\t\tmap[Shift]= Level2;
+\t\tmap[LevelFive]= Level3;
+\t};
+};
+xkb_compatibility \"custom\" {
+\tinterpret ISO_Level3_Shift+AnyOf(all) {
+\t\tvirtualModifier= LevelThree;
+\t\tuseModMapMods=level1;
+\t\taction= SetMods(modifiers=LevelThree,clearLocks);
+\t};
+};
+xkb_symbols \"custom\" {
+\tkey <AE01>               {\t[               1,          exclam ] };
+\tkey <AC01>               {
+\t\ttype= \"CONTROL_LEVEL2\",
+\t\tsymbols[Group1]= [               a,           U263A,              ae ]
+\t};
+\tkey <AC02>               {
+\t\ttype= \"LEVEL5_THIRD\",
+\t\tsymbols[Group1]= [               s,               S,           U2605 ]
+\t};
+\tkey <LVL3>               {
+\t\ttype= \"ONE_LEVEL\",
+\t\tsymbols[Group1]= [ ISO_Level3_Shift ]
+\t};
+\tmodifier_map Mod3 { <LVL3> };
+};
+};";
+        let map = parse_xkb(keymap);
+        let mod3 = 1 << 5;
+        assert_eq!((map.level3_mask, map.level5_mask), (mod3, 0));
+        // Control selects level 2, AltGr (Mod3 here) level 3; Shift and
+        // Caps Lock aren't the type's, and Mod5 isn't AltGr here.
+        assert_eq!(map.sym(38, 0, 0), Some("a"));
+        assert_eq!(map.sym(38, XKB_SHIFT, 0), Some("a"));
+        assert_eq!(map.sym(38, XKB_LOCK, 0), Some("a"));
+        assert_eq!(map.sym(38, XKB_CONTROL, 0), Some("U263A"));
+        assert_eq!(map.sym(38, XKB_CONTROL | XKB_SHIFT, 0), Some("U263A"));
+        assert_eq!(map.sym(38, mod3, 0), Some("ae"));
+        assert_eq!(map.sym(38, mod3 | XKB_CONTROL, 0), Some("ae"));
+        assert_eq!(map.sym(38, XKB_MOD5, 0), Some("a"));
+        // The key without Control is still a.
+        assert_eq!(map.logical_sym(38, XKB_CONTROL, 0), Some("a"));
+        // TWO_LEVEL as this keymap has it: Caps Lock shifts 1 too.
+        assert_eq!(map.sym(10, XKB_LOCK, 0), Some("exclam"));
+        assert_eq!(map.sym(10, XKB_LOCK | XKB_SHIFT, 0), Some("1"));
+        // Level 5 bound to nothing: its entry never selects.
+        assert_eq!(map.types["LEVEL5_THIRD"].map, [(XKB_SHIFT, 1)]);
+        assert_eq!(map.sym(39, 0, 0), Some("s"));
+        assert_eq!(map.sym(39, XKB_SHIFT, 0), Some("S"));
+        // Bound to Mod4 by the keymap's own value, it does.
+        let bound =
+            parse_xkb(&keymap.replace("LevelThree,LevelFive;", "LevelThree,LevelFive=Mod4;"));
+        assert_eq!(bound.level5_mask, XKB_MOD4);
+        assert_eq!(bound.sym(39, XKB_MOD4, 0), Some("U2605"));
+        assert_eq!(bound.sym(39, 0, 0), Some("s"));
+        assert_eq!(
+            keysym_name_to_event(
+                map.sym(38, XKB_CONTROL, 0).unwrap(),
+                true,
+                Modifiers::default()
+            ),
+            Some(Event::Text("\u{263a}".into()))
+        );
     }
 }

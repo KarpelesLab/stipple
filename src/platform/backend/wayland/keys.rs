@@ -46,13 +46,14 @@ impl Keys {
     }
 
     /// Key `key` (evdev) went down or up, or repeated, with the modifier
-    /// state `mods` (xkb's depressed | latched | locked). Delivers the raw
-    /// key and then, unless the app took it, the compose result or the
-    /// key's own event. Starts or stops the repeat.
+    /// state `mods` (xkb's depressed | latched | locked) and the keyboard's
+    /// effective group `group` (the layout it types in, from 0). Delivers
+    /// the raw key and then, unless the app took it, the compose result or
+    /// the key's own event. Starts or stops the repeat.
     pub(super) fn key(
         &mut self,
         keymap: Option<&XkbKeymap>,
-        mods: u32,
+        (mods, group): (u32, u32),
         (key, stroke): (u32, Stroke),
         now: std::time::Instant,
         handler: &mut dyn FnMut(Event) -> ControlFlow,
@@ -60,12 +61,12 @@ impl Keys {
         let pressed = stroke != Stroke::Release;
         let repeat = stroke == Stroke::Repeat;
         let modifiers = wl_modifiers(mods, keymap);
-        // What the key types, at the level AltGr picks too, and the key
-        // itself, at the level Shift and the locks pick.
-        let sym = keymap.and_then(|m| m.sym(key + 8, mods));
+        // What the key types in the group, at the level AltGr picks too,
+        // and the key itself, at the level Shift and the locks pick.
+        let sym = keymap.and_then(|m| m.sym(key + 8, mods, group));
         let ks = sym.and_then(keysym_value);
         let logical_ks = keymap
-            .and_then(|m| m.logical_sym(key + 8, mods))
+            .and_then(|m| m.logical_sym(key + 8, mods, group))
             .and_then(keysym_value);
         let state = if pressed {
             ButtonState::Pressed
@@ -177,7 +178,7 @@ mod tests {
             (true, false) => Stroke::Press,
             (false, false) => Stroke::Release,
         };
-        keys.key(None, 0, (key, stroke), t, &mut |e| {
+        keys.key(None, (0, 0), (key, stroke), t, &mut |e| {
             if take_raw && matches!(e, Event::RawKey(_)) {
                 crate::platform::consume_key();
             }
@@ -282,7 +283,7 @@ key <K4> {[0x62]};
         ];
         for (key, mods) in strokes {
             for stroke in [Stroke::Press, Stroke::Release] {
-                keys.key(Some(&map), mods, (key, stroke), t0, &mut |e| {
+                keys.key(Some(&map), (mods, 0), (key, stroke), t0, &mut |e| {
                     if let Event::RawKey(k) = e {
                         raw.push(k);
                     }
@@ -323,13 +324,17 @@ key <K4> {[0x62]};
         let t0 = Instant::now();
         let mut press = |key: u32, mods: u32| {
             let mut out = Vec::new();
-            keys.key(Some(&map), mods, (key, Stroke::Press), t0, &mut |e| {
+            keys.key(Some(&map), (mods, 0), (key, Stroke::Press), t0, &mut |e| {
                 out.push(e);
                 ControlFlow::Wait
             });
-            keys.key(Some(&map), mods, (key, Stroke::Release), t0, &mut |_| {
-                ControlFlow::Wait
-            });
+            keys.key(
+                Some(&map),
+                (mods, 0),
+                (key, Stroke::Release),
+                t0,
+                &mut |_| ControlFlow::Wait,
+            );
             out
         };
         // KEY_Q (16), KEY_E (18).
@@ -350,6 +355,50 @@ key <K4> {[0x62]};
                 Some(logical.to_string().as_str())
             );
             assert!(!raw.modifiers.alt, "AltGr isn't Alt");
+            assert_eq!(out.get(1), Some(&Event::Text(text.into())));
+        }
+    }
+
+    /// Q in a `us,ru` keymap with the Russian group current: the raw key's
+    /// logical key and text are the group's й (Й with Shift), its physical
+    /// key stays KeyQ, and the field gets й; back in the first group, q.
+    #[test]
+    fn the_current_group_types_its_layout() {
+        let map = super::super::parse_xkb(super::super::tests::US_RU_KEYMAP);
+        let shift = super::super::XKB_SHIFT;
+        let mut keys = Keys::default();
+        let t0 = Instant::now();
+        // KEY_Q (16).
+        for (mods, group, logical, text) in [
+            (0, 1, '\u{439}', "\u{439}"),
+            (shift, 1, '\u{419}', "\u{419}"),
+            (0, 0, 'q', "q"),
+        ] {
+            let mut out = Vec::new();
+            keys.key(
+                Some(&map),
+                (mods, group),
+                (16, Stroke::Press),
+                t0,
+                &mut |e| {
+                    out.push(e);
+                    ControlFlow::Wait
+                },
+            );
+            keys.key(
+                Some(&map),
+                (mods, group),
+                (16, Stroke::Release),
+                t0,
+                &mut |_| ControlFlow::Wait,
+            );
+            let Some(Event::RawKey(raw)) = out.first() else {
+                panic!("raw first: {out:?}")
+            };
+            assert_eq!(raw.logical, KeyCode::Char(logical), "{text}");
+            assert_eq!(raw.physical.name(), Some("KeyQ"));
+            assert_eq!(raw.text.as_deref(), Some(text));
+            assert_eq!(raw.text_ignoring_modifiers.as_deref(), Some(text));
             assert_eq!(out.get(1), Some(&Event::Text(text.into())));
         }
     }
