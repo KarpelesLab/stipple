@@ -14,13 +14,19 @@
 //! by the decoder (`Decoder::output_params`: the visible size, the layout,
 //! the color signal); MPEG-1/2's count frames and describe nothing, so each
 //! takes the smallest time of those fed and its planes say its layout.
+//!
+//! An HDR or wide-gamut frame converted here (4:2:2, 4:4:4, 12 bits) is
+//! converted as the renderers convert a YUV picture: at its full depth, a
+//! PQ or HLG one tone mapped (from the peak luminance its stream says, as
+//! far as it's known when the frame comes out) and BT.2020's primaries
+//! mapped to BT.709's, so it looks as the 4:2:0 frames handed over do.
 
 use super::VideoError;
 use super::nv12;
 use super::player::{Coded, Decoded, FrameDecoder, context, decode_err};
 use crate::geometry::PhysicalSize;
-use crate::platform::external::YuvColor;
-use crate::render::external::YuvColorSpace;
+use crate::platform::external::{Mapper, YuvColor};
+use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
 use crate::render::{ExternalImage, Pixmap, YuvFormat};
 use oxideav_core::{
     CodecParameters, ColorRange, ColorSignal, Decoder, Error, ExecutionContext, Frame, Packet,
@@ -125,7 +131,8 @@ impl SoftDecoder {
                         self.shape = Some(Shape::of(p.as_ref(), self.signal));
                     }
                     let shape = self.shape.unwrap_or_else(|| Shape::of(None, self.signal));
-                    if let Some(image) = to_image(v, &shape) {
+                    // (No stream says its peak luminance here yet.)
+                    if let Some(image) = to_image(v, &shape, 0) {
                         self.out.push(Decoded { time, image });
                     }
                 }
@@ -344,21 +351,23 @@ impl Layout {
 /// renderers take its layout and matrix ([`to_yuv`]), else its RGBA pixels,
 /// converted by what the decoder says it is where it says (any other layout
 /// through oxideav's conversion), else as 8-bit planar Y'CbCr whose planes
-/// say their size.
-fn to_image(mut v: VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
-    if let Some(image) = to_yuv(&mut v, shape) {
+/// say their size. `peak`: the stream's peak luminance (cd/m², 0 where not
+/// said).
+fn to_image(mut v: VideoFrame, shape: &Shape, peak: u16) -> Option<Arc<ExternalImage>> {
+    if let Some(image) = to_yuv(&mut v, shape, peak) {
         return Some(image);
     }
-    to_pixels(&v, shape).map(Arc::new)
+    to_pixels(&v, shape, peak).map(Arc::new)
 }
 
 /// The frame's planes as a YUV picture the renderers convert, moved out of
 /// it (not copied): 8- and 10-bit 4:2:0, planar or NV12 (what
 /// [`YuvFormat::from_pixel_format`] takes; an undescribed frame's planes
 /// saying they're 8-bit 4:2:0), in a matrix [`color_space`] has, with the
-/// stream's transfer and primaries. `None`, the frame as it was, for any
-/// other layout or matrix, or planes that don't hold the picture.
-fn to_yuv(v: &mut VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
+/// stream's transfer, primaries and peak luminance. `None`, the frame as it
+/// was, for any other layout or matrix, or planes that don't hold the
+/// picture.
+fn to_yuv(v: &mut VideoFrame, shape: &Shape, peak: u16) -> Option<Arc<ExternalImage>> {
     let planes = v.image_planes();
     let format = match shape.format {
         Some(format) => YuvFormat::from_pixel_format(format)?,
@@ -379,7 +388,7 @@ fn to_yuv(v: &mut VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
         space,
         transfer,
         primaries,
-        peak: 0,
+        peak,
     };
     let size = PhysicalSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?);
     let lent: Vec<(&[u8], usize)> = planes
@@ -397,8 +406,10 @@ fn to_yuv(v: &mut VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
     nv12::from_planes(format, size, taken, color)
 }
 
-/// A decoded frame as an image of its RGBA pixels (see [`to_image`]).
-fn to_pixels(v: &VideoFrame, shape: &Shape) -> Option<ExternalImage> {
+/// A decoded frame as an image of its RGBA pixels (see [`to_image`]): an
+/// HDR or wide-gamut one in a matrix [`color_space`] has converted at its
+/// full depth and tone mapped, any other by its [`Matrix`] at 8 bits.
+fn to_pixels(v: &VideoFrame, shape: &Shape, peak: u16) -> Option<ExternalImage> {
     let planes = v.image_planes();
     let (layout, size) = match shape.format {
         Some(format) => match Layout::of(format) {
@@ -427,8 +438,24 @@ fn to_pixels(v: &VideoFrame, shape: &Shape) -> Option<ExternalImage> {
             (y.stride / layout.bytes, y.data.len().checked_div(y.stride)?)
         }
     };
-    let color = Matrix::of(shape.matrix, shape.full, Some(h));
-    let pixels = planar_to_rgba(planes, (w, h), layout, color)?;
+    let (transfer, primaries) = nv12::transfer_and_primaries(shape.transfer, shape.primaries);
+    let plain = transfer == YuvTransfer::Sdr && primaries == YuvPrimaries::Bt709;
+    let pixels = match color_space(shape.matrix, shape.full, h) {
+        Some(space) if !plain => {
+            let color = YuvColor {
+                space,
+                transfer,
+                primaries,
+                peak,
+            };
+            let mapper = color.mapper(per_code(layout.bits));
+            planar_to_rgba_mapped(planes, (w, h), layout, &mapper)?
+        }
+        _ => {
+            let color = Matrix::of(shape.matrix, shape.full, Some(h));
+            planar_to_rgba(planes, (w, h), layout, color)?
+        }
+    };
     let pixmap = Pixmap::from_rgba8(PhysicalSize::new(w as u32, h as u32), pixels);
     Some(ExternalImage::from_pixels(Arc::new(pixmap)))
 }
@@ -446,13 +473,51 @@ fn guess_subsampling(planes: &[VideoPlane]) -> Option<(u32, u32)> {
     Some((u32::from(cw < w), u32::from(ch < h)))
 }
 
-/// Convert `w`×`h` pixels of `planes` (Y', Cb, Cr; or Y' alone) to RGBA.
-/// `None` if a plane is smaller than the size says.
+/// Convert `w`×`h` pixels of `planes` (Y', Cb, Cr; or Y' alone) to RGBA
+/// by `color`, their samples narrowed to 8 bits (rounded). `None` if a
+/// plane is smaller than the size says.
 fn planar_to_rgba(
+    planes: &[VideoPlane],
+    size: (usize, usize),
+    layout: Layout,
+    color: Matrix,
+) -> Option<Vec<u8>> {
+    let shift = layout.bits - 8;
+    let narrow = |s: u16| ((u32::from(s) + ((1 << shift) >> 1)) >> shift).min(255) as i32;
+    each_sample(planes, size, layout, |y, cb, cr| {
+        color.rgb(narrow(y), narrow(cb), narrow(cr))
+    })
+}
+
+/// Convert `w`×`h` pixels of `planes` (Y', Cb, Cr; or Y' alone) of an HDR
+/// or wide-gamut picture to RGBA at their full depth, through `mapper`
+/// (made for codes of `layout`'s depth), as the renderers convert a YUV
+/// picture's: tone mapped, mapped to BT.709's primaries.
+fn planar_to_rgba_mapped(
+    planes: &[VideoPlane],
+    size: (usize, usize),
+    layout: Layout,
+    mapper: &Mapper,
+) -> Option<Vec<u8>> {
+    each_sample(planes, size, layout, |y, cb, cr| {
+        mapper.rgb(f32::from(y), f32::from(cb), f32::from(cr))
+    })
+}
+
+/// What the matrix's weights are scaled by for samples of `bits` bits:
+/// their codes over 255 times 2^(bits − 8) (the 8-bit levels' scale).
+fn per_code(bits: u32) -> f32 {
+    1.0 / (255u32 << (bits - 8)) as f32
+}
+
+/// `w`×`h` pixels of `planes` as RGBA, each pixel's Y', Cb and Cr codes
+/// (at `layout`'s depth; neutral chroma for a gray picture) through `rgb`.
+/// `None` if a plane is smaller than the size says.
+fn each_sample(
     planes: &[VideoPlane],
     (w, h): (usize, usize),
     layout: Layout,
-    color: Matrix,
+    rgb: impl Fn(u16, u16, u16) -> [u8; 3],
 ) -> Option<Vec<u8>> {
     if w == 0 || h == 0 {
         return None;
@@ -493,15 +558,14 @@ fn planar_to_rgba(
     if y_rows < h {
         return None;
     }
-    let shift = layout.bits - 8;
-    let sample = |row: &[u8], i: usize| -> i32 {
+    let sample = |row: &[u8], i: usize| -> u16 {
         if layout.bytes == 1 {
-            i32::from(row[i])
+            u16::from(row[i])
         } else {
-            let s = u32::from(u16::from_le_bytes([row[2 * i], row[2 * i + 1]]));
-            ((s + ((1 << shift) >> 1)) >> shift).min(255) as i32
+            u16::from_le_bytes([row[2 * i], row[2 * i + 1]])
         }
     };
+    let neutral = 128u16 << (layout.bits - 8);
     let mut out = vec![0u8; w * h * 4];
     for (r, line) in out.chunks_exact_mut(w * 4).enumerate() {
         let yr = &y.data[r * y.stride..r * y.stride + w * layout.bytes];
@@ -512,13 +576,13 @@ fn planar_to_rgba(
                 let rr = &cr.data[c * cr.stride..c * cr.stride + c_have * layout.bytes];
                 for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let i = (x >> sx).min(c_have - 1);
-                    let [r, g, b] = color.rgb(sample(yr, x), sample(br, i), sample(rr, i));
+                    let [r, g, b] = rgb(sample(yr, x), sample(br, i), sample(rr, i));
                     *px = [r, g, b, 255];
                 }
             }
             _ => {
                 for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let [r, g, b] = color.rgb(sample(yr, x), 128, 128);
+                    let [r, g, b] = rgb(sample(yr, x), neutral, neutral);
                     *px = [r, g, b, 255];
                 }
             }
@@ -668,7 +732,7 @@ mod tests {
         let (cb, cr) = (vec![128u8, 128], vec![128u8, 128]);
         let at = [y.as_ptr(), cb.as_ptr(), cr.as_ptr()];
         let v = frame(vec![plane(4, y), plane(2, cb), plane(2, cr)]);
-        let image = to_image(v, &shape(PixelFormat::Yuv420P, (4, 2), 1, false)).unwrap();
+        let image = to_image(v, &shape(PixelFormat::Yuv420P, (4, 2), 1, false), 0).unwrap();
         let yuv = image.yuv_image().expect("a YUV picture");
         assert_eq!(yuv.format(), YuvFormat::I420);
         assert_eq!(yuv.size(), PhysicalSize::new(4, 2));
@@ -687,7 +751,7 @@ mod tests {
             plane(1, vec![128]),
             plane(1, vec![128]),
         ]);
-        let image = to_image(v, &shape(PixelFormat::YuvJ420P, (2, 2), 2, false)).unwrap();
+        let image = to_image(v, &shape(PixelFormat::YuvJ420P, (2, 2), 2, false), 0).unwrap();
         let yuv = image.yuv_image().unwrap();
         assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt601Full);
         assert_eq!(yuv.stride(0), 3, "the decoder's stride");
@@ -700,7 +764,7 @@ mod tests {
             plane(2, ten(512, 1)),
             plane(2, ten(512, 1)),
         ]);
-        let image = to_image(v, &shape(PixelFormat::Yuv420P10Le, (2, 2), 9, false)).unwrap();
+        let image = to_image(v, &shape(PixelFormat::Yuv420P10Le, (2, 2), 9, false), 0).unwrap();
         let yuv = image.yuv_image().unwrap();
         assert_eq!(yuv.format(), YuvFormat::I010);
         assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt2020Limited);
@@ -713,7 +777,7 @@ mod tests {
         let (y, uv) = (vec![16u8; 4], vec![128u8, 128]);
         let at = (y.as_ptr(), uv.as_ptr());
         let v = frame(vec![plane(2, y), plane(2, uv)]);
-        let image = to_image(v, &shape(PixelFormat::Nv12, (2, 2), 6, false)).unwrap();
+        let image = to_image(v, &shape(PixelFormat::Nv12, (2, 2), 6, false), 0).unwrap();
         let yuv = image.yuv_image().unwrap();
         assert_eq!(yuv.format(), YuvFormat::Nv12);
         let read = yuv.read();
@@ -727,7 +791,7 @@ mod tests {
             plane(2, vec![128; 2]),
             plane(2, vec![128; 2]),
         ]);
-        let image = to_image(v, &Shape::of(None, ColorSignal::default())).unwrap();
+        let image = to_image(v, &Shape::of(None, ColorSignal::default()), 0).unwrap();
         let yuv = image.yuv_image().unwrap();
         assert_eq!(yuv.format(), YuvFormat::I420);
         assert_eq!(yuv.size(), PhysicalSize::new(4, 2));
@@ -761,7 +825,7 @@ mod tests {
         ] {
             let mut s = shape(PixelFormat::Yuv420P10Le, (2, 2), 9, false);
             (s.transfer, s.primaries) = (transfer, primaries);
-            let image = to_image(frame10(), &s).unwrap();
+            let image = to_image(frame10(), &s, 0).unwrap();
             let yuv = image.yuv_image().unwrap();
             let got = (yuv.yuv_transfer(), yuv.yuv_primaries());
             assert_eq!(got, want, "transfer {transfer}, primaries {primaries}");
@@ -778,7 +842,7 @@ mod tests {
         p.pixel_format = Some(PixelFormat::Yuv420P10Le);
         p.color_signal = ColorSignal::from_code_points(2, 16, 9, false);
         let s = Shape::of(Some(&p), ColorSignal::from_code_points(9, 2, 2, false));
-        let yuv = to_image(frame10(), &s)
+        let yuv = to_image(frame10(), &s, 0)
             .unwrap()
             .yuv_image()
             .unwrap()
@@ -788,6 +852,103 @@ mod tests {
         assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt2020Limited);
         // PQ's 940 is 10000 cd/m2: tone mapped, white.
         assert_eq!(yuv.to_pixmap().pixel(1, 1), Some([255, 255, 255, 255]));
+    }
+
+    /// HDR and wide-gamut frames converted here (4:4:4, 4:2:2, 12 bits)
+    /// look as the 4:2:0 ones handed over do: a flat picture of each, in
+    /// PQ, HLG or SDR BT.2020, comes to the pixels the software renderer
+    /// draws the same picture's 10-bit 4:2:0 planes as (12-bit codes four
+    /// times the 10-bit ones, within a step of rounding); a PQ one tone
+    /// mapped from the peak the stream says, an HLG one from its display's.
+    #[test]
+    fn hdr_frames_converted_here_look_as_the_four_two_zero_ones() {
+        let at = |v: u16, n: usize| v.to_le_bytes().repeat(n);
+        // A bright orange, PQ's highlights (over the knee), and a dim gray.
+        for (y, cb, cr) in [(700u16, 420u16, 640u16), (600, 512, 512), (300, 500, 530)] {
+            for (transfer, primaries) in [(16u8, 9u8), (18, 9), (14, 9), (16, 1)] {
+                for peak in [0u16, 400, 4000] {
+                    let mut s = shape(PixelFormat::Yuv420P10Le, (4, 2), 9, false);
+                    (s.transfer, s.primaries) = (transfer, primaries);
+                    let four_two_zero = to_image(
+                        frame(vec![
+                            plane(8, at(y, 8)),
+                            plane(4, at(cb, 2)),
+                            plane(4, at(cr, 2)),
+                        ]),
+                        &s,
+                        peak,
+                    )
+                    .unwrap();
+                    let yuv = four_two_zero.yuv_image().expect("4:2:0: handed over");
+                    let want = yuv.to_pixmap();
+                    for (format, sub, shift) in [
+                        (PixelFormat::Yuv444P10Le, 1, 0),
+                        (PixelFormat::Yuv422P10Le, 2, 0),
+                        (PixelFormat::Yuv444P12Le, 1, 2),
+                        (PixelFormat::Yuv420P12Le, 2, 2),
+                    ] {
+                        s.format = Some(format);
+                        let cw = 4 / sub;
+                        let ch = if format == PixelFormat::Yuv420P12Le {
+                            1
+                        } else {
+                            2
+                        };
+                        let image = to_image(
+                            frame(vec![
+                                plane(8, at(y << shift, 8)),
+                                plane(cw * 2, at(cb << shift, cw * ch)),
+                                plane(cw * 2, at(cr << shift, cw * ch)),
+                            ]),
+                            &s,
+                            peak,
+                        )
+                        .unwrap();
+                        assert!(image.yuv_image().is_none(), "{format:?}: converted here");
+                        let got = image.pixmap().unwrap();
+                        let far = got
+                            .as_bytes()
+                            .iter()
+                            .zip(want.as_bytes())
+                            .map(|(a, b)| a.abs_diff(*b))
+                            .max();
+                        let within = if shift == 0 { 0 } else { 1 };
+                        assert!(
+                            far <= Some(within),
+                            "{format:?} ({y}, {cb}, {cr}) transfer {transfer} primaries \
+                             {primaries} peak {peak}: {:?} vs {:?}",
+                            got.pixel(0, 0),
+                            want.pixel(0, 0)
+                        );
+                    }
+                }
+            }
+        }
+        // The peak moves a PQ frame's highlights, here as there: PQ's 700
+        // (about 790 cd/m²) is white from a 400 cd/m² peak, under it from
+        // the nominal 1000, further under from 4000.
+        let mut s = shape(PixelFormat::Yuv444P10Le, (1, 1), 9, false);
+        (s.transfer, s.primaries) = (16, 9);
+        let one = |peak| {
+            let image = to_image(
+                frame(vec![
+                    plane(2, at(700, 1)),
+                    plane(2, at(512, 1)),
+                    plane(2, at(512, 1)),
+                ]),
+                &s,
+                peak,
+            )
+            .unwrap();
+            image.pixmap().unwrap().pixel(0, 0).unwrap()[1]
+        };
+        assert_eq!(one(400), 255);
+        assert!(
+            one(4000) < one(0) && one(0) < 255,
+            "{} {}",
+            one(4000),
+            one(0)
+        );
     }
 
     /// 4:2:2, 4:4:4, 12 bits, gray, the matrices the renderers don't have
@@ -834,7 +995,7 @@ mod tests {
             ),
         ];
         for (i, (shape, planes)) in cases.into_iter().enumerate() {
-            let image = to_image(frame(planes), &shape).unwrap_or_else(|| panic!("case {i}"));
+            let image = to_image(frame(planes), &shape, 0).unwrap_or_else(|| panic!("case {i}"));
             assert!(image.yuv_image().is_none(), "case {i}: {shape:?}");
             assert!(image.pixmap().is_some(), "case {i}");
         }
