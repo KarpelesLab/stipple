@@ -81,6 +81,8 @@ mod edit_menu;
 mod files;
 /// A folder picked as a Storage Access Framework document tree.
 mod folder;
+/// HDR output: the display's headroom, the window's color mode.
+mod hdr;
 /// The input method's `InputConnection` to the focused text field.
 mod ime;
 /// The geometry of the system bars' insets (Android-free, tested on hosts).
@@ -1356,6 +1358,9 @@ struct View {
     /// The window is translucent (see `translucent`): its buffers keep the
     /// frames' alpha.
     transparent: bool,
+    /// The app asked for HDR output (see [`hdr`]): the display's HDR is
+    /// read when a window comes and the configuration changes.
+    hdr: bool,
 }
 
 impl View {
@@ -1398,6 +1403,15 @@ impl View {
     fn request_insets(&self) {
         let sdk = unsafe { (*self.instance.activity).sdk_version };
         run_on_main(move |jni, activity| screen::report(jni, activity, sdk));
+    }
+
+    /// For an app that asked for HDR output, ask the main thread to read
+    /// the display's HDR again (and set the window's color mode for it).
+    fn request_hdr(&self) {
+        if self.hdr {
+            let sdk = unsafe { (*self.instance.activity).sdk_version };
+            run_on_main(move |jni, activity| hdr::read_and_apply(jni, activity, sdk));
+        }
     }
 
     fn inner_size(&self) -> PhysicalSize {
@@ -1756,6 +1770,9 @@ impl Window for AndroidWindow {
             alpha: self.view.transparent,
         })
     }
+    fn headroom(&self) -> crate::platform::Headroom {
+        hdr::current()
+    }
     fn gpu_frame(&self, pixel: &dyn Fn(u32, u32) -> Option<[u8; 4]>) -> bool {
         // As `present` does from a pixmap: the GPU's frame is at the content
         // rectangle, the rest of the window in the color of its corner.
@@ -1864,6 +1881,7 @@ impl Loop<'_> {
                 self.view.presented.set(false);
                 self.resized();
                 self.view.request_insets();
+                self.view.request_hdr();
                 if std::mem::take(&mut self.occluded) {
                     self.deliver(Event::Occluded(false));
                 }
@@ -1955,6 +1973,8 @@ impl Loop<'_> {
                     self.resized();
                 }
                 self.view.request_insets();
+                // The activity may be on another display now.
+                self.view.request_hdr();
                 if config.dark != old.dark {
                     // Delivered as `ThemeChanged` ahead of the wake this causes.
                     crate::platform::native::note_changed();
@@ -2563,6 +2583,7 @@ where
         soft_input: Cell::new(false),
         presented: Cell::new(false),
         transparent: attrs.is_transparent(),
+        hdr: attrs.hdr,
     });
     let mut lp = Loop {
         instance: instance.clone(),

@@ -487,6 +487,11 @@ pub(super) unsafe extern "C" fn invoke(
                     super::audio_focus::changed(jni, args.first().copied()?);
                     None
                 }
+                // And the display's HDR/SDR ratio listener.
+                "accept" if super::hdr::is_listener(jni, proxy) => {
+                    super::hdr::changed(jni, args.first().copied()?);
+                    None
+                }
                 // So do the task listeners of Play's other libraries.
                 "onComplete" => {
                     super::play::completed(jni, proxy, args.first().copied()?);
