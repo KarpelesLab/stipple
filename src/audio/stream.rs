@@ -784,6 +784,10 @@ pub(crate) struct Consumer {
     /// On the web, the decoder runs here, on the audio callback.
     #[cfg(target_arch = "wasm32")]
     feeder: Option<Feeder>,
+    /// In the crate's tests: a wait for the decoder thread timed out, and
+    /// it hasn't caught up since.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    stalled: bool,
 }
 
 impl Consumer {
@@ -809,14 +813,23 @@ impl Consumer {
         // In the crate's tests, an offline render waits for the decoder
         // thread instead of racing it, however loaded the runner (and for
         // the flush a seek waits for).
+        // A thread that doesn't come within 10 s isn't waited for again
+        // until it has: the test fails on what it heard, rather than wait
+        // 10 s a frame for hours.
         #[cfg(all(test, not(target_arch = "wasm32")))]
         {
-            let waited = std::time::Instant::now();
-            while ((self.ring.len_frames() == 0 && !self.ring.is_ended()) || self.ring.fenced())
-                && !self.ring.is_closed()
-                && waited.elapsed() < std::time::Duration::from_secs(10)
-            {
-                std::thread::sleep(std::time::Duration::from_micros(200));
+            let ring = &self.ring;
+            let behind = || {
+                ((ring.len_frames() == 0 && !ring.is_ended()) || ring.fenced()) && !ring.is_closed()
+            };
+            if !behind() {
+                self.stalled = false;
+            } else if !self.stalled {
+                let waited = std::time::Instant::now();
+                while behind() && waited.elapsed() < std::time::Duration::from_secs(10) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                self.stalled = behind();
             }
         }
         self.reader.pull(underruns)
@@ -832,6 +845,8 @@ impl Consumer {
             ring,
             #[cfg(target_arch = "wasm32")]
             feeder,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            stalled: false,
         }
     }
 
@@ -896,14 +911,18 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints, output: &Spea
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if step == Step::Done {
+        // A stream the head start decoded whole needs no thread, unless it
+        // may still be told to go on from elsewhere (a video's sound,
+        // sought): the thread then waits for that at once.
+        if step == Step::Done && !feeder.stream.may_jump() {
             return Consumer::new(ring, rate);
         }
         let spawned = std::thread::Builder::new()
             .name("stipple-music".into())
             .spawn(move || {
+                let mut step = step;
                 loop {
-                    match feeder.step() {
+                    match step {
                         Step::Progress => {}
                         // Until the consumer has made room; `close` wakes
                         // it sooner.
@@ -913,6 +932,7 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints, output: &Spea
                         Step::Done if feeder.wait_for_jump() => {}
                         Step::Done => break,
                     }
+                    step = feeder.step();
                 }
             });
         match spawned {
