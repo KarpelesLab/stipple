@@ -855,13 +855,31 @@ fn the_picture_follows_the_sound_at_a_playback_rate() {
     // The 40 ms sequence playing when the rate changed ends at 2 (at most
     // 30 ms heard: 45 ms more of the clip than at 0.5).
     rig.limit.fetch_add(45_000, Ordering::SeqCst);
-    // 0.16 s heard: 0.08 to 0.125 s of the clip, 0.64 s to 0.685 s.
-    let _ = render_at(ms(160), 0.5);
-    rig.wait_position(ms(600));
-    // 0.16 s more: 0.08 s of the clip, to between 0.72 s and 0.765 s.
-    let out = render_at(ms(160), 0.5);
-    assert_pitch(part(&out, 0.02, 0.16), RATE, 880.0, "at 0.5");
-    rig.wait_position(ms(700));
+    // Rendered a little at a time, as a device takes it, until the
+    // picture shows `at`: the player drops a frame it finds more than
+    // 60 ms late (in real time: 30 ms of the clip at 0.5), so a render
+    // that moved the clock that far past a frame at once would have it
+    // dropped. 5 ms heard moves it 10 ms at most (while the sequence at
+    // 2 plays out), and the player looks at least every 10 ms.
+    let play_to = |at: Duration| {
+        let mut heard = Duration::ZERO;
+        while video.position() < at {
+            assert!(
+                heard < ms(600),
+                "the picture is at {:?}, {heard:?} heard at 0.5",
+                video.position()
+            );
+            let _ = render_at(ms(5), 0.5);
+            heard += ms(5);
+            std::thread::sleep(ms(20));
+        }
+    };
+    play_to(ms(600));
+    // On from there, 0.12 s heard: 0.06 s of the clip (and what's left of
+    // the sequence at 2), to about 0.7 s.
+    let out = render_at(ms(120), 0.5);
+    assert_pitch(part(&out, 0.02, 0.12), RATE, 880.0, "at 0.5");
+    play_to(ms(700));
     rig.assert_never_ahead();
 }
 
