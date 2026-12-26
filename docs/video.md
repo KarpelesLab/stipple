@@ -9,10 +9,10 @@ decoder's buffers can be imported by the GPU renderer, they reach the
 screen without a copy: on macOS and iOS, VideoToolbox's `CVPixelBuffer`s are
 `IOSurface`s that Metal binds as textures and converts in its shader; on
 Android, `MediaCodec`'s pictures are `AHardwareBuffer`s the GPU renderer
-samples; on Windows, Media Foundation's pictures become shared NV12 textures
-Direct3D 11 samples. A picture decoded into memory (by oxideav's software
-decoders, or read back from VA-API) goes to the GPU as its YUV planes and is
-converted in the shader too.
+samples; on Windows, Media Foundation's pictures become shared NV12 (or, for
+a 10-bit stream, P010) textures Direct3D 11 samples. A picture decoded into
+memory (by oxideav's software decoders, or read back from VA-API) goes to
+the GPU as its YUV planes and is converted in the shader too.
 
 ```sh
 cargo run --example videoplayer --features video
@@ -758,8 +758,8 @@ is none among the committed clips.
 |---|---|---|---|---|
 | macOS, iOS | MP4, Matroska | H.264, HEVC; AV1 where the media engine has it (Apple's M3, A17 Pro and later); VP9 through the system's decoder (macOS 11, iOS 26.2) | VideoToolbox (the media engine) | `IOSurface`-backed NV12 `CVPixelBuffer`s (a stream of more than 8 bits at 10: `x420`/`xf20`, P010's layout): drawn by Metal without a copy, locked and converted by the software renderer |
 | Linux | MP4, Matroska | H.264, HEVC (Main, Main 10), AV1 (profile 0, 8 and 10 bits), VP9 (profiles 0 and 2: 4:2:0, 8 and 10 bits) | VA-API (the GPU), through `oxideav-vaapi` | read back from the surface once (NV12, or P010) into a `YuvImage`: its planes uploaded and converted in the GPU renderer's shader, converted once by the software renderer |
-| Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed), VP9 (the system's VP9 decoder), AV1 (where the AV1 Video Extension is installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | while Direct3D 11 draws: a shared NV12 texture (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views; else NV12 read once into a `YuvImage`, its planes uploaded and converted in the shader |
-| Android | MP4, Matroska | H.264, HEVC, AV1, VP9, as the device has them | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer` (a picture smaller than its buffer as its crop), sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into a `YuvImage` (I420 where they're planar, NV12 where Cb and Cr are interleaved), uploaded and converted in the shader |
+| Windows | MP4, Matroska | H.264, HEVC (where the HEVC Video Extensions are installed; Main 10 too), VP9 (the system's VP9 decoder), AV1 (where the AV1 Video Extension is installed) | Media Foundation: the system's decoder, on the GPU (DXVA) where there's a hardware Direct3D 11 device, else in software | NV12; a stream of more than 8 bits P010, where the decoder offers it. While Direct3D 11 draws (and, for P010, samples it): a shared texture of that format (copied on the GPU from DXVA's, or uploaded once from the software decoder's memory) sampled through two plane views (`R8`/`R8G8`, P010's `R16`/`R16G16` at 10 bits); else read once into an NV12 or P010 `YuvImage`, its planes uploaded and converted in the shader |
+| Android | MP4, Matroska | H.264, HEVC, AV1, VP9, as the device has them | `MediaCodec`: the device's decoder (the emulator's is software) | while the GPU renderer imports YUV buffers: the `AImageReader`'s `AHardwareBuffer` (a picture smaller than its buffer as its crop), sampled by GLES as an external texture (Vulkan through a sampler YCbCr conversion); else its planes copied once into a `YuvImage` (I420 where they're planar, NV12 where Cb and Cr are interleaved), uploaded and converted in the shader. A stream of more than 8 bits is asked for P010 (`COLOR_FormatYUVP010`): copied once from the decoder's own buffers into a P010 `YuvImage`, or, an SDR one while the renderer imports P010 buffers, a `YCBCR_P010` reader's `AHardwareBuffer` (Android 12) |
 | all of the above | MP4 (fragmented too), Matroska | MPEG-1/2; with their features H.264 (`h264`), HEVC (`hevc`), AV1 (`av1`), VP9 (`vp9`) | oxideav (software, pure Rust), where the platform's decoder is missing, can't be opened or refuses the stream (at the start, or partway: [below](#software-decoding)), and for everything with `hardware(false)` | 8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020: the decoder's planes, moved into a `YuvImage` (not copied), uploaded and converted in the GPU renderer's shader; anything else (4:2:2, 4:4:4, 12 bits, gray, SMPTE 240M, FCC, GBR) RGBA pixels converted on the player's thread (an HDR one tone mapped as the renderers do), uploaded |
 | Web | what the browser plays | what the browser plays | the browser, in a `<video>` | the `<video>` itself: imported each frame by WebGPU (`importExternalTexture`), handed to WebGL2's `texImage2D`, drawn into a 2D canvas and read back by the software renderer |
 
@@ -883,11 +883,14 @@ Not yet:
   a software decoder's frame converted on the player's thread, but: an
   `AHardwareBuffer` (`MediaCodec` while GLES or Vulkan import YUV
   buffers) is converted by the driver as SDR, so an HDR stream's frames
-  are copied into a `YuvImage` instead; Media Foundation and `MediaCodec`
-  give 8-bit NV12 (or the device's 8-bit YUV) whatever the stream's
-  depth, so a 10-bit HDR stream there is tone mapped from 8-bit samples
-  (VA-API reads 10-bit pictures as P010, VideoToolbox gives them at 10
-  bits). A stream's peak
+  are copied into a `YuvImage` instead. Media Foundation's and
+  `MediaCodec`'s 10-bit output (P010, [below](#media-foundation-and-mediacodec))
+  has been compile-checked only: the only 10-bit clip committed is HEVC
+  Main 10, which CI's Windows (no HEVC Video Extensions) and the
+  emulator's HEVC decoder (8-bit only) don't decode, and no DXVA device,
+  phone decoder or P010 `AHardwareBuffer` import has run it. A decoder
+  that won't give P010 there still gives 8 bits, tone mapped from those.
+  A stream's peak
   (MaxCLL, the mastering display's) is read from the SEI messages, AV1's
   metadata OBUs and the containers' boxes as far as [HDR](#hdr) says, not
   from a VP9 stream's own bitstream (it has none) nor an MPEG-TS stream's
@@ -975,12 +978,22 @@ and a seek flushes them.
   joins the MTA. Where a hardware Direct3D 11 device with video support
   comes up and the decoder is `MF_SA_D3D11_AWARE`, it gets the device
   through an `IMFDXGIDeviceManager` and decodes on the GPU into textures;
-  otherwise in software into memory. Each picture is handed over by what
-  the renderer is doing at the time: while Direct3D 11 imports NV12 (it drew
-  in the last half second), a shared NV12 texture (`D3D11_RESOURCE_MISC_SHARED`,
-  its legacy handle an `ExternalImage::dxgi_shared_handle`); otherwise NV12
-  read once (a staging texture for DXVA's) into a `YuvImage`, converted as
-  it's drawn. A Windows without
+  otherwise in software into memory. Its output is NV12; for a stream of
+  more than 8 bits (its pixel format, else its `hvcC`, `av1C` or `vpcC`
+  says so) P010 (`MFVideoFormat_P010`) where the decoder offers it (the
+  HEVC decoder does for Main 10), else NV12 as before (and P010 for any
+  stream from a decoder that offers no NV12). Each picture is handed over by what the renderer is doing at the
+  time: while Direct3D 11 imports the output's format (it drew in the last
+  half second; P010 only where its device samples P010 textures,
+  `CheckFormatSupport`), a shared texture of it (`DXGI_FORMAT_NV12` or
+  `DXGI_FORMAT_P010`, `D3D11_RESOURCE_MISC_SHARED`, its legacy handle an
+  `ExternalImage::dxgi_shared_handle`), which Direct3D 11 samples through
+  two plane views (P010's `R16_UNORM` and `R16G16_UNORM`, at its 10 bits);
+  otherwise read once (a staging texture for DXVA's) into an NV12 or P010
+  `YuvImage`, converted as it's drawn. The output type's color
+  (`MF_MT_YUV_MATRIX`, `MF_MT_VIDEO_NOMINAL_RANGE`,
+  `MF_MT_TRANSFER_FUNCTION`, `MF_MT_VIDEO_PRIMARIES`) goes on each
+  picture, what it leaves unsaid the container's. A Windows without
   Media Foundation (the N editions without the Media Feature Pack, a Server
   without the feature) says `Unsupported`. `STIPPLE_VIDEO_NO_DXVA` keeps it
   in software.
@@ -1003,7 +1016,26 @@ and a seek flushes them.
   buffers, planar or semi-planar as its output format's keys say, or for
   flexible YUV its `image-data` (a `MediaImage2`: each plane's offset and
   strides), copied the same way: planar output once into I420, not
-  interleaved first. A native executable
+  interleaved first. A stream of more than 8 bits asks the decoder for
+  `COLOR_FormatYUVP010` (Android 10) and goes to its own buffers, each
+  picture copied once into a P010 `YuvImage` (its keys' layout, stride in
+  bytes, or a `MediaImage2` of 10 bits in 16 with Cb and Cr interleaved);
+  where its pictures could be handed over as they are (SDR in BT.709's
+  primaries, as the container signals it, while GLES or Vulkan import P010
+  `AHardwareBuffer`s: the system makes them for the GPU,
+  `AHardwareBuffer_isSupported`, and Vulkan's device converts
+  `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`) it renders into a
+  reader of `YCBCR_P010` images instead (Android 12), each picture's
+  buffer an `ExternalFormat::P010` image the driver converts, an HDR
+  one's planes copied at 10 bits. Should that reader get no picture
+  within half a second of the first one rendered (a decoder rendering a
+  format the reader won't take), the decoder is opened again into its
+  own buffers and given the packets since the start or the last seek,
+  kept until then. An image a flexible reader gets with 16-bit luma (a
+  decoder that rendered P010 into it) is copied into P010 too. A decoder
+  that won't take P010 is opened as for an 8-bit stream. Pictures are in
+  the container's color until the output format says the decoder's. A
+  native executable
   has no binder threads for the media service to call back on:
   `ABinderProcess_startThreadPool` starts them (a no-op in an app).
 
@@ -1147,7 +1179,13 @@ its `hvcC`, `av1C`, `vpcC` or `avcC` says so) as 10-bit `x420` surfaces
 (`xf20` for a full-range stream; `420v` should the decoder refuse them):
 Metal draws them from their 10 bits (`R16Unorm` and `RG16Unorm` planes),
 the software renderer locks and converts them at 10 bits, so an HDR
-stream's tone mapping starts from its own samples.
+stream's tone mapping starts from its own samples. Media Foundation gives
+such a stream as P010 (shared `DXGI_FORMAT_P010` textures Direct3D 11
+samples at 10 bits, else P010 `YuvImage`s) and `MediaCodec` too (P010
+`YuvImage`s copied from its buffers, or an SDR stream's P010
+`AHardwareBuffer`s), where their decoders do
+([above](#media-foundation-and-mediacodec)); the transfer, primaries and
+peak ride on those pictures as on the others.
 
 ## Checking it
 
@@ -1206,7 +1244,18 @@ lime and yellow (the sound's tests follow):
   playing took: a loaded machine makes them slower, not red.
 - On Windows, while Direct3D 11 imports NV12, every frame is a shared NV12
   texture, and with the `d3d` feature Direct3D 11 draws them (nothing
-  uploaded) with the right colors.
+  uploaded) with the right colors. `src/video/mf.rs`'s tests check that a
+  10-bit stream takes P010 where the decoder offers it and NV12 where not
+  (an 8-bit one NV12 first), a picture's color from the output type and
+  else the container, and the shared and staging textures' descriptions;
+  `src/gpu/d3d/scene/external.rs`'s draw a shared P010 texture made on
+  another device (WARP on CI), and a cropped HDR10 one with its peak,
+  against the CPU's conversion of the same samples, nothing uploaded.
+- `an_hdr10_clip_is_tone_mapped_whichever_decoder_takes_it` plays
+  `gray-pq-hevc10-cll.mp4` through whichever decoder takes it (the
+  platform's where it decodes HEVC Main 10, else the software one; it
+  skips where none does): every picture says PQ, BT.2020 and 1000 cd/m²,
+  and is drawn tone mapped as the software decoder's are.
 - On Android, while the renderer imports YUV buffers, every frame is an
   `AHardwareBuffer` with the right colors when its planes are read, and
   with the `gl` feature GLES draws them (nothing uploaded); every frame
@@ -1228,9 +1277,15 @@ lime and yellow (the sound's tests follow):
   of the CPU conversion it replaced, and planes handed over whole are taken
   without a copy; a decoder's planar planes are copied once into I420 and
   its interleaved ones into NV12 (an `AImage`'s, a `ByteBuffer`'s cropped,
-  laid out by a made-up `MediaImage2` too); a container's and an Android
+  laid out by a made-up `MediaImage2` too); 10-bit ones into P010, their
+  samples as they are (Media Foundation's padded rows; a `ByteBuffer` of
+  `COLOR_FormatYUVP010` by its keys, its stride in bytes or in samples, and
+  by a `MediaImage2` of 10 bits in 16, cropped; an `AImage`'s pairs, Cr
+  first, or planar, gathered); a container's and an Android
   output format's color signals give the matrix, range, transfer and
-  primaries. With the `hevc`
+  primaries. `src/video/mediacodec.rs`'s check where a stream's pictures
+  go (a 10-bit one's to P010 buffers, or a P010 reader where they can be
+  handed over as they are). With the `hevc`
   feature, `gray-pq-hevc10.mp4` (HEVC Main 10, 64×48, three frames of PQ
   grays at 100, 203 and 1000 cd/m², tagged BT.2020 and PQ in its VUI and
   `colr`; the ffmpeg command is in `soft.rs`) decodes into I010 pictures

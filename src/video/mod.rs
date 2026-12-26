@@ -65,7 +65,7 @@
 //! |---|---|---|---|
 //! | macOS, iOS | MP4, Matroska | H.264, HEVC; AV1 (Apple's M3, A17 Pro and later) and VP9 (the system's decoder, macOS 11, iOS 26.2): VideoToolbox (hardware) | the decoder's `CVPixelBuffer` as an `IOSurface` (NV12), drawn by Metal without a copy |
 //! | Linux | MP4, Matroska | H.264, HEVC, AV1 and VP9: VA-API (hardware) | read back from the decoder's surface once, drawn as an image |
-//! | Windows | MP4, Matroska | H.264, HEVC, VP9; AV1 with the AV1 Video Extension: Media Foundation (DXVA on a GPU, else software) | a shared NV12 texture while Direct3D 11 draws, else an image |
+//! | Windows | MP4, Matroska | H.264, HEVC, VP9; AV1 with the AV1 Video Extension: Media Foundation (DXVA on a GPU, else software) | a shared NV12 texture (a 10-bit stream's P010) while Direct3D 11 draws, else an image |
 //! | Android | MP4, Matroska | H.264, HEVC, AV1 and VP9, as the device has them: `MediaCodec` | the decoder's `AHardwareBuffer` while the GPU renderer imports it, else an image |
 //! | everywhere native | MP4, Matroska | software (oxideav): MPEG-1/2; H.264, HEVC, AV1 and VP9 with the `h264`, `hevc`, `av1` and `vp9` features, where the platform's decoder is missing or refuses the stream (at the start or partway) | an image |
 //! | Web | what the browser plays | the browser, in a `<video>` | the `<video>` itself, imported by WebGPU or WebGL2 |
@@ -360,11 +360,11 @@ pub struct VideoFrame {
     /// Its presentation time, from the start of the video.
     pub timestamp: Duration,
     /// The decoder's buffer (an `IOSurface` from VideoToolbox, a shared NV12
-    /// texture from Media Foundation, an `AHardwareBuffer` from `MediaCodec`,
-    /// the page's `<video>`), or the picture decoded into memory (by a
-    /// software decoder, or read back): its YUV planes where the renderers
-    /// take their layout ([`ExternalImage::yuv_image`]: 8- and 10-bit
-    /// 4:2:0), else its pixels. Draw it with
+    /// or P010 texture from Media Foundation, an `AHardwareBuffer` from
+    /// `MediaCodec`, the page's `<video>`), or the picture decoded into
+    /// memory (by a software decoder, or read back): its YUV planes where
+    /// the renderers take their layout ([`ExternalImage::yuv_image`]: 8- and
+    /// 10-bit 4:2:0), else its pixels. Draw it with
     /// [`Scene::draw_external`](crate::render::Scene::draw_external).
     pub image: Arc<ExternalImage>,
 }

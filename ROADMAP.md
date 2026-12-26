@@ -1156,10 +1156,13 @@ abstraction is frozen at the end of Phase 2.
   `yuv-i010-wide`, `yuv-p010-pq-400`, `yuv-i010-pq-4000`), not run yet.
   VideoToolbox gives a 10-bit stream as 10-bit `x420` surfaces, which Metal
   draws from 16-bit planes; a software decoder's 4:2:2, 4:4:4 and 12-bit
-  HDR frames are tone mapped as the 4:2:0 ones. Not done: Media
-  Foundation's and `MediaCodec`'s 10-bit output (an HDR stream arrives
-  there at 8 bits), Dolby Vision's and HDR10+'s dynamic metadata, HDR
-  output.*
+  HDR frames are tone mapped as the 4:2:0 ones. Media Foundation and
+  `MediaCodec` give a 10-bit stream as P010 where their decoders do (shared
+  `DXGI_FORMAT_P010` textures Direct3D 11 samples through 16-bit plane
+  views, else P010 `YuvImage`s; `MediaCodec`'s copied from its buffers,
+  an SDR stream's `YCBCR_P010` hardware buffers while GLES or Vulkan
+  import them), compile-checked only (no 10-bit decoder on CI). Not done:
+  Dolby Vision's and HDR10+'s dynamic metadata, HDR output.*
 - Performance: render thread, layer caching, glyph atlas.
 - **Exit criteria:** a non-trivial reference application (e.g., a file/media
   browser using oxideav decoders) ships on all three desktops, accessible and
@@ -1506,12 +1509,12 @@ CPU elsewhere, and the CPU is always the fallback.
   AV1 and VP9 compile-checked); Media Foundation's H.264 and
   HEVC (AV1 and VP9 compile-checked; Windows: a hand-driven `IMFTransform`, DXVA through an
   `IMFDXGIDeviceManager` where there's a GPU, else software) are shared
-  NV12 textures while Direct3D 11 draws, else NV12 `YuvImage`s (run on CI's
+  NV12 (a 10-bit stream's P010) textures while Direct3D 11 draws, else NV12 (P010) `YuvImage`s (run on CI's
   WARP-only runner: software decoding, D3D11 drawing the textures);
   `MediaCodec`'s (Android; AV1 and VP9 compile-checked) are an `AImageReader`'s `AHardwareBuffer`s
   while the GPU renderer imports them (a picture smaller than its buffer as
   the buffer's crop, `ExternalImage::crop`, which every renderer
-  samples within), else `YuvImage`s copied once (I420 or NV12), with a `ByteBuffer`
+  samples within), else `YuvImage`s copied once (I420 or NV12; a 10-bit stream's P010, from its own buffers), with a `ByteBuffer`
   fallback (run on the API 34 emulator, GLES drawing the buffers); MPEG-2
   decodes in software (oxideav) into `YuvImage`s, and with the `h264`, `hevc`,
   `av1` and `vp9` features so do H.264, HEVC, AV1 and VP9 (`oxideav-h264`, `-h265`,

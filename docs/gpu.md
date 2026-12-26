@@ -376,7 +376,8 @@ A buffer that lives in another API's memory is drawn as an
 `VideoFrame`, an `ImageBitmap`, a canvas: `ExternalImage::web_source`), with
 its size, format (`Rgba8`, `Bgra8`, their `X` forms; `Nv12`, two-plane YUV
 4:2:0; `P010`, NV12 at 10 bits in 16-bit samples' high bits, an
-`IOSurface`'s only; and `Yuv420`, the YUV of an Android camera's
+`IOSurface`'s, a DXGI shared texture's (`DXGI_FORMAT_P010`) or an
+`AHardwareBuffer`'s (`YCbCr_P010`), not a `dma-buf`'s; and `Yuv420`, the YUV of an Android camera's
 `AHardwareBuffer`, laid out as only its driver knows), each plane's offset
 and stride and, for a
 `dma-buf`, the DRM format modifier. YUV is full range BT.601 (as cameras
@@ -391,7 +392,9 @@ embedded viewport shows one with `App::set_viewport_external` /
 `AppHandle::set_viewport_external`, and the camera's preview hands its
 frames over this way (below), as a video does
 ([video.md](video.md): VideoToolbox's NV12 `IOSurface`s, P010 ones for a
-stream of more than 8 bits, the page's `<video>`).
+stream of more than 8 bits; Media Foundation's NV12 and P010 shared
+textures; `MediaCodec`'s `AHardwareBuffer`s, P010 ones for an SDR 10-bit
+stream; the page's `<video>`).
 
 **A crop.** A buffer may hold more than its picture: a video decoder
 aligns its rows and lines (a 1920×1088 buffer for a 1080-line frame) and
@@ -409,8 +412,8 @@ crop too. Half a texel in for RGBA; for YUV, at an edge inside the buffer,
 a texel in, so the chroma (a sample for each 2×2 pixels, read between its
 samples) is the crop's as well: NV12's planes, which the shaders sample at
 one point with the chroma sited between its pixels, and a texel and a half
-at the right and bottom edges for an Android `Yuv420` buffer, which the
-driver converts (GLES's external texture, Vulkan's sampler YCbCr
+at the right and bottom edges for an Android `Yuv420` buffer (and a `P010`
+`AHardwareBuffer`), which the driver converts (GLES's external texture, Vulkan's sampler YCbCr
 conversion at its suggested siting) and may site with the even pixels. It
 is what Android's own `GLConsumer` does to a YUV buffer's crop (a texel
 in). No shader changed: the clamp was there. The software renderer draws
@@ -425,9 +428,9 @@ identity as a `Pixmap`'s texture is:
 | `dma-buf` | GLES (Linux) | `EGL_EXT_image_dma_buf_import`, an `EGLImage` per plane (the modifier echoed), `glEGLImageTargetTexture2DOES`; a layout the driver says it samples only as an external texture (`eglQueryDmaBufModifiersEXT`, NVIDIA's linear one) as a `GL_TEXTURE_EXTERNAL_OES` texture | all; NV12 as an `R8` and a `GR88` plane, converted in the shader, or (external only) as one image the driver converts, its color space and range given as hints (limited range only: NVIDIA's takes full range as limited) |
 | `dma-buf` | Vulkan (Linux) | `VK_EXT_external_memory_dma_buf` and `VK_KHR_external_memory_fd`, laid out with `VK_EXT_image_drm_format_modifier` (modifier, offset, pitch), the whole buffer imported into a dedicated allocation per plane; a plane whose rows the driver lays out otherwise (`vkGetImageSubresourceLayout`) is refused | all; NV12 as an `R8` and an `R8G8` image (each at its own offset and pitch), converted by `quad_yuv.frag` |
 | `IOSurface` | Metal | `newTextureWithDescriptor:iosurface:plane:`, a texture per plane | BGRA, RGBA, NV12 (`R8Unorm` + `RG8Unorm`, converted in the shader), P010 (`x420`, `xf20`: `R16Unorm` + `RG16Unorm`, the formats Core Video's Metal texture cache makes of those planes, converted in the shader at 10 bits, the matrix scaled for a code times 64 over 65535) |
-| DXGI shared handle | Direct3D 11 | `ID3D11Device1::OpenSharedResource1` (NT handle) or `OpenSharedResource`, a view in the texture's format | all; a `DXGI_FORMAT_NV12` texture through an `R8_UNORM` and an `R8G8_UNORM` view, converted by `quad_yuv_ps` |
-| `AHardwareBuffer` | GLES (Android) | `eglGetNativeClientBufferANDROID`, `EGL_NATIVE_BUFFER_ANDROID` | `R8G8B8A8`, `R8G8B8X8`; `Y8Cb8Cr8_420` (`Yuv420`, the camera's) as a `GL_TEXTURE_EXTERNAL_OES` texture, which the driver converts as it samples (`samplerExternalOES`) |
-| `AHardwareBuffer` | Vulkan (Android) | `VK_ANDROID_external_memory_android_hardware_buffer`: the buffer's properties (`vkGetAndroidHardwareBufferPropertiesANDROID`), an image of its format (an external format through `VkExternalFormatANDROID` where it has no Vulkan one), its memory imported into a dedicated allocation, cached by buffer | `R8G8B8A8`, `R8G8B8X8` as they are; `Y8Cb8Cr8_420` (`Yuv420`) through a sampler YCbCr conversion with the model, range and chroma siting the driver suggests, its sampler immutable in a set layout (and pipeline) of its own |
+| DXGI shared handle | Direct3D 11 | `ID3D11Device1::OpenSharedResource1` (NT handle) or `OpenSharedResource`, a view in the texture's format | all; a `DXGI_FORMAT_NV12` texture through an `R8_UNORM` and an `R8G8_UNORM` view, a `DXGI_FORMAT_P010` one through an `R16_UNORM` and an `R16G16_UNORM` view (at 10 bits, the matrix scaled for a code times 64 over 65535; said to be imported only where the device samples P010, `CheckFormatSupport`), converted by `quad_yuv_ps` |
+| `AHardwareBuffer` | GLES (Android) | `eglGetNativeClientBufferANDROID`, `EGL_NATIVE_BUFFER_ANDROID` | `R8G8B8A8`, `R8G8B8X8`; `Y8Cb8Cr8_420` (`Yuv420`, the camera's) and `YCbCr_P010` (`P010`, a 10-bit decoder's; said to be imported where the system makes P010 buffers the GPU samples, `AHardwareBuffer_isSupported`) as a `GL_TEXTURE_EXTERNAL_OES` texture, which the driver converts as it samples (`samplerExternalOES`) |
+| `AHardwareBuffer` | Vulkan (Android) | `VK_ANDROID_external_memory_android_hardware_buffer`: the buffer's properties (`vkGetAndroidHardwareBufferPropertiesANDROID`), an image of its format (an external format through `VkExternalFormatANDROID` where it has no Vulkan one), its memory imported into a dedicated allocation, cached by buffer | `R8G8B8A8`, `R8G8B8X8` as they are; `Y8Cb8Cr8_420` (`Yuv420`) and `YCbCr_P010` (`P010`; said to be imported where the system makes such buffers and the device converts `VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16`) through a sampler YCbCr conversion with the model, range and chroma siting the driver suggests, its sampler immutable in a set layout (and pipeline) of its own |
 | web source | WebGPU | a `<video>` or `VideoFrame` imported each frame (`importExternalTexture`, a `texture_external` sampled by `quad_ext_fs`); an `ImageBitmap` or canvas copied on the GPU (`copyExternalImageToTexture`) | what the browser decodes |
 | web source | WebGL2 | `texImage2D` from the source each frame (the browser copies a video on the GPU) | what the browser decodes |
 
@@ -551,7 +554,12 @@ Run so far:
   data) is opened, sampled through its two plane views and converted in
   the shader, within a mean of 0.2 of the CPU's conversion of the same
   bytes, with no upload (`gpu::d3d::scene::external::tests`, run by the
-  Windows job's `gpu::` tests).
+  Windows job's `gpu::` tests). The same tests draw a shared P010 texture
+  (10-bit codes a step apart) through its 16-bit plane views, and a
+  cropped HDR10 one (PQ, BT.2020, its peak said) tone mapped in the
+  shader, against the CPU's conversion; written and compile-checked, not
+  run yet (a WARP device without P010 shared textures skips them, and
+  they say whether `CheckFormatSupport` has it sample P010).
 - GLES and Vulkan on an NVIDIA GPU (RTX 5080, driver 595): a buffer the
   GPU rendered and exported (modifier `0x0300000000606011`, block-linear)
   is imported and drawn, as are the `udmabuf` (system memory) BGRA, BGRX
@@ -683,7 +691,9 @@ sampled for each of the last few peaks it drew. External NV12 and P010
 images (an `IOSurface`, a `dma-buf`, a DXGI texture) carry a transfer,
 primaries and peak too (`ExternalImage::transfer`, `primaries`,
 `peak_luminance`) and go through the same shader; an `AHardwareBuffer`
-sampled through the driver's conversion doesn't.
+sampled through the driver's conversion (`Yuv420`, `P010`) doesn't: a
+video decoder hands one over only for an SDR picture in BT.709's
+primaries.
 
 A picture past the texture size limit is left out, as a bitmap that size
 would be; one whose textures couldn't be made (Direct3D 11) or that has no
