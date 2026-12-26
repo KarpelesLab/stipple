@@ -91,6 +91,8 @@ pub mod geometry;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(test)]
+mod hover_scroll_tests;
+#[cfg(test)]
 mod interaction_tests;
 pub mod layout;
 pub mod locale;
