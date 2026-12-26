@@ -884,15 +884,17 @@ also composes Japanese into a live `EDIT` (required).
 See [native-theme.md](native-theme.md#text-fields).
 
 ⁹⁵ MP4 (fragmented too) and Matroska natively, with the `video` feature:
-H.264 and HEVC through VideoToolbox on macOS and iOS (its `IOSurface`s
-drawn by Metal without a copy), H.264, HEVC and AV1 through VA-API on
-Linux (read back once), H.264 and HEVC through Media Foundation on Windows
-(DXVA where there's a GPU, else software; shared NV12 textures while
-Direct3D 11 draws) and `MediaCodec` on Android (`AHardwareBuffer`s while
-the GPU renderer imports them), and MPEG-1/2 everywhere through oxideav's
-software decoder; with the `h264`, `hevc` and `av1` features, oxideav's
-software decoders for those where the platform's decoder is missing or
-refuses the stream; on the web, whatever the browser plays, in a
+H.264, HEVC, AV1 and VP9 through VideoToolbox on macOS and iOS (AV1 where
+the media engine has it, VP9 through the system's decoder; its
+`IOSurface`s drawn by Metal without a copy), VA-API on Linux (read back
+once), Media Foundation on Windows (AV1 with the AV1 Video Extension; DXVA
+where there's a GPU, else software; shared NV12 textures while Direct3D
+11 draws) and `MediaCodec` on Android (as the device has them;
+`AHardwareBuffer`s while the GPU renderer imports them), and MPEG-1/2
+everywhere through oxideav's software decoder; with the `h264`, `hevc`,
+`av1` and `vp9` features, oxideav's software decoders for those where the
+platform's decoder is missing or refuses the stream, at the start or
+partway; on the web, whatever the browser plays, in a
 `<video>` the GPU renderer imports. The sound plays through
 `stipple::audio`: PCM, and with the `audio` feature AAC (HE-AAC too),
 Opus, Vorbis, MP3 and FLAC. A stream the app feeds segment by segment
@@ -1146,7 +1148,7 @@ they: use `open_file_contents` and `save_file_contents` there.
 - [Windows and cursors](windows-and-cursors.md): several windows opened and closed at run time, titles, position, size and state, size limits, maximize, fullscreen, the icon, and cursor shapes
 - [Closing, quitting, focus and attention](window-lifecycle.md): asking before a window closes or the app quits, window focus, attention requests, the bell, Wayland title bars, and mobile apps going to the background
 - [The camera and permissions](camera.md): `stipple::camera`'s live preview, frames on a capture thread, torch, zoom, focus and lenses; asking for the camera, microphone, notifications, photos and location
-- [Video](video.md): `stipple::video`: playing MP4 and Matroska files decoded in hardware (VideoToolbox, VA-API, Media Foundation, MediaCodec) or software (MPEG-2; H.264, HEVC and AV1 with their features), their sound (AAC, Opus, Vorbis, MP3, FLAC, PCM), streams the app feeds segment by segment (fragmented MP4; Media Source Extensions on the web), `video_view`, and frames drawn on the GPU without a copy
+- [Video](video.md): `stipple::video`: playing MP4 and Matroska files decoded in hardware (VideoToolbox, VA-API, Media Foundation, MediaCodec) or software (MPEG-2; H.264, HEVC, AV1 and VP9 with their features), their sound (AAC, Opus, Vorbis, MP3, FLAC, PCM), streams the app feeds segment by segment (fragmented MP4; Media Source Extensions on the web), `video_view`, and frames drawn on the GPU without a copy
 - [Sound](audio.md): `stipple::audio`: sound effects, streamed music, volume groups, streams the app decodes itself and their clock, the formats, each platform's output, latency, and the web's autoplay rule
 - [Rendering on the GPU](gpu.md): `stipple::gpu` under `App::render_with`, what it draws how, how close it is to the software renderer, where it's the default, and hidden windows
 - [High-DPI](high-dpi.md): logical and physical pixels, and where the scale comes from

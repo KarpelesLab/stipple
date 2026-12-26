@@ -10,10 +10,22 @@
 //! `STIPPLE_REQUIRE_VIDEO` set, the decoder must open (CI's Windows and
 //! Android runs).
 //!
-//! With the `h264`, `hevc` and `av1` features, that clip, `bars-hevc.mp4`
-//! (x265, Main with B-frames, `hvc1`) and `bars-av1.mp4` (SVT-AV1 in
-//! fragmented MP4, as CMAF segments are) decode in software everywhere,
-//! checked the same way.
+//! With the `h264`, `hevc`, `av1` and `vp9` features, that clip,
+//! `bars-hevc.mp4` (x265, Main with B-frames, `hvc1`), `bars-av1.mp4`
+//! (SVT-AV1 in fragmented MP4, as CMAF segments are) and `bars-vp9.webm`
+//! with `bars-vp9.mp4` (libvpx-vp9 in WebM, and the same remuxed into MP4
+//! with its `vpcC` record: key frames at 0 and 0.5 s, a hidden alternate
+//! reference frame in a superframe at 0.1 s) decode in software
+//! everywhere, checked the same way. The VP9 clips were made from the
+//! MPEG-2 one with ffmpeg 9.0.1 and libvpx, in two passes:
+//!
+//! ```text
+//! vp9="-c:v libvpx-vp9 -crf 24 -b:v 0 -g 5 -keyint_min 5 -auto-alt-ref 1
+//!   -arnr-maxframes 7 -arnr-strength 5 -lag-in-frames 25 -deadline good -cpu-used 1"
+//! ffmpeg -i bars-mpeg2.mkv $vp9 -pass 1 -passlogfile p -f null -
+//! ffmpeg -i bars-mpeg2.mkv $vp9 -pass 2 -passlogfile p -an bars-vp9.webm
+//! ffmpeg -i bars-vp9.webm -c copy bars-vp9.mp4
+//! ```
 
 use super::player::Stream;
 use super::*;
@@ -25,6 +37,9 @@ const MPEG2: &[u8] = include_bytes!("testdata/bars-mpeg2.mkv");
 const H264: &[u8] = include_bytes!("testdata/bars-h264.mp4");
 const HEVC: &[u8] = include_bytes!("testdata/bars-hevc.mp4");
 const AV1: &[u8] = include_bytes!("testdata/bars-av1.mp4");
+const VP9: &[u8] = include_bytes!("testdata/bars-vp9.webm");
+#[cfg(feature = "vp9")]
+const VP9_MP4: &[u8] = include_bytes!("testdata/bars-vp9.mp4");
 
 const RED: [u8; 3] = [255, 0, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
@@ -298,6 +313,7 @@ fn a_codec_without_its_software_decoder_names_its_feature() {
         (H264, "h264", cfg!(feature = "h264")),
         (HEVC, "hevc", cfg!(feature = "hevc")),
         (AV1, "av1", cfg!(feature = "av1")),
+        (VP9, "vp9", cfg!(feature = "vp9")),
     ] {
         match Video::open(clip, VideoOptions::new().hardware(false)) {
             Ok(v) => {
@@ -315,7 +331,7 @@ fn a_codec_without_its_software_decoder_names_its_feature() {
 
 /// A clip in software: every frame in presentation order at its time with
 /// the right colors, seeking; then a `Video` of it, played to the end.
-#[cfg(any(feature = "h264", feature = "hevc", feature = "av1"))]
+#[cfg(any(feature = "h264", feature = "hevc", feature = "av1", feature = "vp9"))]
 fn decodes_in_software(clip: &'static [u8]) {
     let s = Stream::open(Source::Bytes(clip.into()), false).unwrap();
     assert_eq!(s.decoder_name(), "software");
@@ -344,6 +360,29 @@ fn hevc_decodes_in_software() {
 #[test]
 fn av1_in_fragmented_mp4_decodes_in_software() {
     decodes_in_software(AV1);
+}
+
+#[cfg(feature = "vp9")]
+#[test]
+fn vp9_in_webm_decodes_in_software() {
+    decodes_in_software(VP9);
+}
+
+#[cfg(feature = "vp9")]
+#[test]
+fn vp9_in_mp4_decodes_in_software() {
+    decodes_in_software(VP9_MP4);
+}
+
+/// Where the platform has no VP9 decoder that opens, the software one
+/// takes the stream.
+#[cfg(feature = "vp9")]
+#[test]
+fn vp9_falls_back_to_software_where_the_platform_has_no_decoder() {
+    let video = Video::open(VP9, VideoOptions::new()).unwrap();
+    if Some(video.decoder()) != platform_decoder() {
+        assert_eq!(video.decoder(), "software");
+    }
 }
 
 /// Where the platform has no decoder that opens, the software one takes

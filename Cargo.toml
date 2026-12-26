@@ -52,11 +52,12 @@ audio = [
 ]
 # `stipple::video`'s native playback: oxideav's MP4 and Matroska demuxers,
 # its pure-Rust MPEG-1/2 decoder, and its VA-API bridge on Linux (H.264,
-# HEVC and AV1 on the GPU, libva loaded at run time). H.264 and HEVC decode
-# through VideoToolbox on macOS and iOS, Media Foundation on Windows and
-# MediaCodec on Android (no crate: each loaded at run time). Its MPEG-TS
-# demuxer reads a fed stream's MPEG-TS segments, natively and on the web.
-# Off by default; the web plays video without it.
+# HEVC, AV1 and VP9 on the GPU, libva loaded at run time). The same codecs
+# decode through VideoToolbox on macOS and iOS, Media Foundation on Windows
+# and MediaCodec on Android where the system and its hardware have them (no
+# crate: each loaded at run time). Its MPEG-TS demuxer reads a fed stream's
+# MPEG-TS segments, natively and on the web. Off by default; the web plays
+# video without it.
 video = [
     "dep:oxideav-mp4",
     "dep:oxideav-mpegts",
@@ -71,13 +72,15 @@ video = [
 # which plays video without `video`. Drawing the cues needs nothing.
 subtitles = ["dep:oxideav-subtitle"]
 # oxideav's pure-Rust decoders for one codec each, used where the platform's
-# decoder is missing or refuses the stream, and for everything with
-# `VideoOptions::hardware(false)`: on Linux without VA-API, AV1 on the
-# systems whose decoders Stipple doesn't drive for it. Each implies `video`
-# and is a feature of its own because each is a large crate to compile.
+# decoder is missing or refuses the stream (at the start or partway), and
+# for everything with `VideoOptions::hardware(false)`: on Linux without
+# VA-API, AV1 and VP9 where the hardware or the system has no decoder for
+# them. Each implies `video` and is a feature of its own because each is a
+# large crate to compile.
 h264 = ["video", "dep:oxideav-h264"]
 hevc = ["video", "dep:oxideav-h265"]
 av1 = ["video", "dep:oxideav-av1"]
+vp9 = ["video", "dep:oxideav-vp9"]
 
 # --- oxideav media stack (the one sanctioned heavy dependency) ---
 # Pure-Rust content rendering: scene graph, CPU rasterizer, font shaping,
@@ -172,11 +175,13 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 # the web plays video through the browser).
 oxideav-mkv = { version = "0.0.12", optional = true }
 oxideav-mpeg12video = { version = "0.0.14", optional = true }
-# The software decoders of the `h264`, `hevc` and `av1` features. AV1's
-# encoder half is left out.
+# The software decoders of the `h264`, `hevc`, `av1` and `vp9` features.
+# AV1's encoder half is left out (VP9's crate has no features to leave its
+# encoder out with).
 oxideav-h264 = { version = "0.2.1", optional = true }
 oxideav-h265 = { version = "0.0.20", optional = true }
 oxideav-av1 = { version = "0.1.25", optional = true, default-features = false, features = ["decoder", "registry"] }
+oxideav-vp9 = { version = "0.0.16", optional = true }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

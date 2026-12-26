@@ -2,7 +2,7 @@
 //! MP4 and Matroska demuxers), feeds the video stream's packets to a
 //! decoder (VideoToolbox, VA-API, Media Foundation, `MediaCodec`, or one
 //! of oxideav's software decoders: MPEG-1/2, and with their features
-//! H.264, HEVC and AV1),
+//! H.264, HEVC, AV1 and VP9),
 //! puts the frames back in presentation order and shows each when its time
 //! comes, waking the views that draw it. The time is the sound's while the
 //! file's audio track plays (what the output has played of it: see
@@ -74,6 +74,8 @@ pub(super) fn context() -> &'static RuntimeContext {
         oxideav_h265::register(&mut ctx);
         #[cfg(feature = "av1")]
         oxideav_av1::register(&mut ctx);
+        #[cfg(feature = "vp9")]
+        oxideav_vp9::register(&mut ctx);
         ctx
     })
 }

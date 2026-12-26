@@ -63,19 +63,19 @@
 //!
 //! | | Containers | Decoded by | Frames |
 //! |---|---|---|---|
-//! | macOS, iOS | MP4, Matroska | H.264 and HEVC: VideoToolbox (hardware) | the decoder's `CVPixelBuffer` as an `IOSurface` (NV12), drawn by Metal without a copy |
-//! | Linux | MP4, Matroska | H.264, HEVC and AV1: VA-API (hardware) | read back from the decoder's surface once, drawn as an image |
-//! | Windows | MP4, Matroska | H.264 and HEVC: Media Foundation (DXVA on a GPU, else software) | a shared NV12 texture while Direct3D 11 draws, else an image |
-//! | Android | MP4, Matroska | H.264 and HEVC: `MediaCodec` | the decoder's `AHardwareBuffer` while the GPU renderer imports it, else an image |
-//! | everywhere native | MP4, Matroska | software (oxideav): MPEG-1/2; H.264, HEVC and AV1 with the `h264`, `hevc` and `av1` features, where the platform's decoder is missing or refuses the stream | an image |
+//! | macOS, iOS | MP4, Matroska | H.264, HEVC; AV1 (Apple's M3, A17 Pro and later) and VP9 (the system's decoder, macOS 11, iOS 26.2): VideoToolbox (hardware) | the decoder's `CVPixelBuffer` as an `IOSurface` (NV12), drawn by Metal without a copy |
+//! | Linux | MP4, Matroska | H.264, HEVC, AV1 and VP9: VA-API (hardware) | read back from the decoder's surface once, drawn as an image |
+//! | Windows | MP4, Matroska | H.264, HEVC, VP9; AV1 with the AV1 Video Extension: Media Foundation (DXVA on a GPU, else software) | a shared NV12 texture while Direct3D 11 draws, else an image |
+//! | Android | MP4, Matroska | H.264, HEVC, AV1 and VP9, as the device has them: `MediaCodec` | the decoder's `AHardwareBuffer` while the GPU renderer imports it, else an image |
+//! | everywhere native | MP4, Matroska | software (oxideav): MPEG-1/2; H.264, HEVC, AV1 and VP9 with the `h264`, `hevc`, `av1` and `vp9` features, where the platform's decoder is missing or refuses the stream (at the start or partway) | an image |
 //! | Web | what the browser plays | the browser, in a `<video>` | the `<video>` itself, imported by WebGPU or WebGL2 |
 //!
 //! Decoding natively needs the `video` feature (oxideav's MP4 and Matroska
 //! demuxers, its MPEG-1/2 decoder and its VA-API bridge; VideoToolbox,
 //! Media Foundation and `MediaCodec` are loaded at run time); without it,
 //! [`Video::open`] says [`VideoError::Unsupported`] except on the web. The
-//! `h264`, `hevc` and `av1` features add oxideav's software decoders for
-//! those codecs (each a large crate to compile). The audio track plays
+//! `h264`, `hevc`, `av1` and `vp9` features add oxideav's software decoders
+//! for those codecs (each a large crate to compile). The audio track plays
 //! where it is PCM or, with the `audio` feature too, Vorbis, Opus, MP3, FLAC
 //! or AAC (HE-AAC and HE-AAC v2 included); without it the track is left
 //! silent, the picture playing on. See `docs/video.md`.
@@ -163,9 +163,10 @@ pub struct VideoOptions {
     /// Decode with the platform's decoder where it has one (`true` by
     /// default): VideoToolbox, VA-API, Media Foundation (in hardware where
     /// there's a GPU, else in software) or `MediaCodec`, falling back to
-    /// oxideav's software decoders where it can't; `false` keeps to those:
-    /// MPEG-1/2, and H.264, HEVC and AV1 with the `h264`, `hevc` and `av1`
-    /// features. The web always plays through the browser.
+    /// oxideav's software decoders where it can't (or refuses the stream
+    /// partway); `false` keeps to those: MPEG-1/2, and H.264, HEVC, AV1 and
+    /// VP9 with the `h264`, `hevc`, `av1` and `vp9` features. The web
+    /// always plays through the browser.
     pub hardware: bool,
     /// Start without sound (`false` by default); see
     /// [`Video::set_muted`]. On the web, a video that plays by itself
@@ -281,9 +282,9 @@ impl VideoOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VideoError {
     /// A container or codec this build or platform can't decode (natively
-    /// everything needs the `video` feature; H.264, HEVC and AV1 need the
-    /// platform's decoder, VideoToolbox, VA-API, Media Foundation or
-    /// `MediaCodec`, or the `h264`, `hevc` or `av1` feature).
+    /// everything needs the `video` feature; H.264, HEVC, AV1 and VP9 need
+    /// the platform's decoder, VideoToolbox, VA-API, Media Foundation or
+    /// `MediaCodec`, or the `h264`, `hevc`, `av1` or `vp9` feature).
     Unsupported(String),
     /// The file is damaged or not what it claims to be, or the decoder
     /// failed.
@@ -1073,7 +1074,7 @@ impl Video {
 
     /// What decodes it: `"VideoToolbox"`, `"VA-API"`, `"Media Foundation"`,
     /// `"MediaCodec"`, `"software"` (oxideav's decoders: MPEG-1/2, and
-    /// H.264, HEVC and AV1 with their features) or `"browser"`.
+    /// H.264, HEVC, AV1 and VP9 with their features) or `"browser"`.
     ///
     /// A platform decoder that takes the stream and refuses it later (a
     /// profile, a size change or a feature it turns out not to do, a

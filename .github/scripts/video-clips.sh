@@ -91,6 +91,21 @@ if ((${#av1[@]})); then
   echo "audio av1-1080p-frag.mp4 48000 2 2.0 0.08" >> clips.txt
 fi
 
+# VP9 (libvpx-vp9) 720p in WebM, two-pass so it has hidden alternate
+# reference frames in superframes, and the same remuxed into MP4 (`vp09`
+# with its `vpcC` record). No sound: the picture is what's checked.
+if has libvpx-vp9; then
+  vp9=(-c:v libvpx-vp9 -b:v 1M -g 30 -auto-alt-ref 1 -lag-in-frames 16 -deadline good -cpu-used 4 -row-mt 1)
+  ff "${p720[@]}" "${bt709[@]}" "${vp9[@]}" -pass 1 -passlogfile vp9-pass -an -f null -
+  ff "${p720[@]}" "${bt709[@]}" "${vp9[@]}" -pass 2 -passlogfile vp9-pass -an vp9-720p.webm
+  rm -f vp9-pass*.log
+  video vp9-720p.webm 1280 720 60 30
+  ff -i vp9-720p.webm -c copy vp9-720p.mp4
+  video vp9-720p.mp4 1280 720 60 30
+else
+  echo "::warning title=video clips::no libvpx-vp9 in this ffmpeg: no VP9 clips"
+fi
+
 # AAC on its own: ADTS and M4A, as play_music reads them.
 ff "${sine[@]}" -c:a aac -ac 2 -f adts aac-lc.aac
 echo "music aac-lc.aac 48000 2 2.0 0.08" >> clips.txt

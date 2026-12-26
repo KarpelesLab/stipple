@@ -18,9 +18,10 @@
 //! Linux, Media Foundation on Windows and `MediaCodec` on Android, and with
 //! the `h264` feature oxideav's software decoder where none of them can;
 //! without it, the same clip in MPEG-2 (`clip.mkv`) plays there through
-//! oxideav's MPEG-2 decoder. (`--features video,h264,hevc,av1` and a file's
-//! path play H.264, HEVC and AV1 everywhere; build it `--release`.) In the browser, the MP4 plays in a
-//! `<video>` the GPU renderer draws from.
+//! oxideav's MPEG-2 decoder. (`--features video,h264,hevc,av1,vp9` and a
+//! file's path play H.264, HEVC, AV1 and VP9 everywhere; build it
+//! `--release`.) In the browser, the MP4 plays in a `<video>` the GPU
+//! renderer draws from.
 //!
 //! Both clips have a sound track, in Opus (which needs the `audio` feature
 //! natively): a blip as each second starts, a step higher each time, so the

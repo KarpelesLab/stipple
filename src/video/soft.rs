@@ -1,14 +1,14 @@
 //! Software decoding through oxideav's codec registry, pure Rust: MPEG-1/2
 //! (`oxideav-mpeg12video`, always), and H.264 (`oxideav-h264`), HEVC
-//! (`oxideav-h265`) and AV1 (`oxideav-av1`) with the features of those
-//! names. Their frames come out in presentation order as planar Y'CbCr
-//! (8 to 12 bits, 4:2:0, 4:2:2 or 4:4:4). Those the renderers take as they
-//! are (8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020) are handed over
-//! as YUV pictures, their planes moved out of the frame, and converted as
-//! they're drawn (by the GPU renderers in their shaders); the others are
-//! converted here to RGBA and handed over as pixels.
+//! (`oxideav-h265`), AV1 (`oxideav-av1`) and VP9 (`oxideav-vp9`) with the
+//! features of those names. Their frames come out in presentation order as
+//! planar Y'CbCr (8 to 12 bits, 4:2:0, 4:2:2 or 4:4:4). Those the renderers
+//! take as they are (8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020) are
+//! handed over as YUV pictures, their planes moved out of the frame, and
+//! converted as they're drawn (by the GPU renderers in their shaders); the
+//! others are converted here to RGBA and handed over as pixels.
 //!
-//! H.264, HEVC and AV1 frames carry their packet's time and are described
+//! H.264, HEVC, AV1 and VP9 frames carry their packet's time and are described
 //! by the decoder (`Decoder::output_params`: the visible size, the layout,
 //! the color signal); MPEG-1/2's count frames and describe nothing, so each
 //! takes the smallest time of those fed and its planes say its layout.
@@ -34,6 +34,7 @@ pub(super) fn decodes(codec: &str) -> bool {
         || (cfg!(feature = "h264") && codec == "h264")
         || (cfg!(feature = "hevc") && matches!(codec, "hevc" | "h265"))
         || (cfg!(feature = "av1") && codec == "av1")
+        || (cfg!(feature = "vp9") && codec == "vp9")
 }
 
 /// The feature that brings `codec`'s software decoder.
@@ -42,6 +43,7 @@ pub(super) fn feature_for(codec: &str) -> Option<&'static str> {
         "h264" => Some("h264"),
         "hevc" | "h265" => Some("hevc"),
         "av1" => Some("av1"),
+        "vp9" => Some("vp9"),
         _ => None,
     }
 }
