@@ -3,7 +3,7 @@
 //! WebGPU and WebGL2), with the tolerances each is held to.
 
 use crate::geometry::{Affine, PhysicalSize, Point, Rect, Size, Vec2};
-use crate::render::external::YuvColorSpace;
+use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
 use crate::render::{
     BlendMode, Color, Font, Path as SPath, Pixmap, Scene, StrokeStyle, YuvFormat, YuvImage,
 };
@@ -67,6 +67,10 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
     add("blend-nesting", blend_nesting(), &[1.0, 2.0], 0.8, 0.01);
     for (name, format) in YUVS {
         add(name, yuv_images(format), &[1.0, 2.0], 1.5, 0.02);
+    }
+    for (name, format, transfer, primaries) in YUVS_HDR {
+        let scene = yuv_hdr_images(format, transfer, primaries);
+        add(name, scene, &[1.0, 2.0], 1.5, 0.02);
     }
     add("blend-adjacent", blend_adjacent(), &[1.0, 2.0], 0.8, 0.01);
     if let Some(font) = font {
@@ -257,11 +261,42 @@ pub(crate) const YUVS: [(&str, YuvFormat); 4] = [
     ("yuv-p010", YuvFormat::P010),
 ];
 
+/// HDR and wide-gamut YUV pictures (`yuv_hdr_images`), with their case's
+/// name: 10-bit PQ and HLG in BT.2020, 8-bit PQ (as a platform decoder
+/// hands an HDR stream over at 8 bits), and SDR in BT.2020's primaries.
+pub(crate) const YUVS_HDR: [(&str, YuvFormat, YuvTransfer, YuvPrimaries); 4] = [
+    (
+        "yuv-p010-pq",
+        YuvFormat::P010,
+        YuvTransfer::Pq,
+        YuvPrimaries::Bt2020,
+    ),
+    (
+        "yuv-i010-hlg",
+        YuvFormat::I010,
+        YuvTransfer::Hlg,
+        YuvPrimaries::Bt2020,
+    ),
+    (
+        "yuv-nv12-pq",
+        YuvFormat::Nv12,
+        YuvTransfer::Pq,
+        YuvPrimaries::Bt2020,
+    ),
+    (
+        "yuv-i010-wide",
+        YuvFormat::I010,
+        YuvTransfer::Sdr,
+        YuvPrimaries::Bt2020,
+    ),
+];
+
 /// A `size` YUV picture in `format` and `color`: a luma ramp across with
 /// a checker of 6-pixel squares over it, and chroma ramps (Cb across, Cr
 /// down), gentle ones, since the GPU samples chroma between its texels and
-/// the CPU takes each 2×2 block's. Every plane's rows are padded with bytes
-/// that would show if a stride were taken wrong.
+/// the CPU takes each 2×2 block's. A 10-bit picture's samples use their low
+/// two bits too (codes between the 8-bit values). Every plane's rows are
+/// padded with bytes that would show if a stride were taken wrong.
 pub(crate) fn yuv_picture(
     format: YuvFormat,
     size: PhysicalSize,
@@ -269,10 +304,14 @@ pub(crate) fn yuv_picture(
 ) -> Arc<YuvImage> {
     let (w, h) = (size.width as usize, size.height as usize);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let put = |out: &mut Vec<u8>, v: u8| match format {
-        YuvFormat::I010 => out.extend((u16::from(v) << 2).to_le_bytes()),
-        YuvFormat::P010 => out.extend((u16::from(v) << 8).to_le_bytes()),
-        _ => out.push(v),
+    // An 8-bit value `v`, and at 10 bits `fine` (0 to 3) quarters above it.
+    let put = |out: &mut Vec<u8>, v: u8, fine: usize| {
+        let ten = (u16::from(v) << 2) + fine as u16 % 4;
+        match format {
+            YuvFormat::I010 => out.extend(ten.to_le_bytes()),
+            YuvFormat::P010 => out.extend((ten << 6).to_le_bytes()),
+            _ => out.push(v),
+        }
     };
     const PAD: [u8; 6] = [0xee, 0x11, 0xee, 0x11, 0xee, 0x11];
     let mut y = Vec::new();
@@ -280,7 +319,7 @@ pub(crate) fn yuv_picture(
         for x in 0..w {
             let ramp = 40 + x * 150 / (w - 1).max(1);
             let check = if (x / 6 + r / 6) % 2 == 0 { 30 } else { 0 };
-            put(&mut y, (ramp + check) as u8);
+            put(&mut y, (ramp + check) as u8, x + r);
         }
         y.extend(PAD);
     }
@@ -292,8 +331,8 @@ pub(crate) fn yuv_picture(
         let (mut u, mut v) = (Vec::new(), Vec::new());
         for r in 0..ch {
             for x in 0..cw {
-                put(&mut u, cb(x));
-                put(&mut v, cr(r));
+                put(&mut u, cb(x), x);
+                put(&mut v, cr(r), r);
             }
             u.extend(&PAD[..4]);
             v.extend(&PAD[..2]);
@@ -304,8 +343,8 @@ pub(crate) fn yuv_picture(
         let mut uv = Vec::new();
         for r in 0..ch {
             for x in 0..cw {
-                put(&mut uv, cb(x));
-                put(&mut uv, cr(r));
+                put(&mut uv, cb(x), x);
+                put(&mut uv, cr(r), r);
             }
             uv.extend(&PAD[..4]);
         }
@@ -329,6 +368,48 @@ pub(crate) fn yuv_images(format: YuvFormat) -> Scene {
         YuvColorSpace::Bt709Limited,
     );
     let b = yuv_picture(format, PhysicalSize::new(30, 19), YuvColorSpace::Bt601Full);
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.fill_rect(
+        Rect::from_xywh(0.0, 60.0, 160.0, 60.0),
+        Color::rgb(0x40, 0x40, 0x40),
+    );
+    s.draw_yuv_image(Rect::from_xywh(4.0, 4.0, 37.0, 23.0), &a);
+    s.draw_yuv_image(Rect::from_xywh(50.0, 4.0, 74.0, 46.0), &a);
+    let o = ImageOptions::new();
+    let part = Rect::from_xywh(10.0, 4.0, 18.0, 12.0);
+    let dst = Rect::from_xywh(4.0, 66.0, 36.0, 24.0);
+    s.draw_yuv_image_region(part, dst, &a, &o.flip_x(true));
+    let turned = o.rotate(0.4).tint(Color::rgb(255, 200, 160)).opacity(0.8);
+    let whole = Rect::from_xywh(0.0, 0.0, 30.0, 19.0);
+    s.draw_yuv_image_region(whole, Rect::from_xywh(76.0, 64.0, 60.0, 38.0), &b, &turned);
+    s
+}
+
+/// HDR or wide-gamut YUV pictures in `format`, laid out as
+/// [`yuv_images`]' are: BT.2020 (limited range, and full range for the
+/// turned one) in `transfer` and `primaries`. The luma ramp runs from near
+/// black past white, so a PQ picture's light spans the tone curve's knee
+/// and its peak.
+pub(crate) fn yuv_hdr_images(
+    format: YuvFormat,
+    transfer: YuvTransfer,
+    primaries: YuvPrimaries,
+) -> Scene {
+    use crate::render::ImageOptions;
+    let hdr = |image: Arc<YuvImage>| {
+        let image = Arc::into_inner(image).expect("a picture of its own");
+        Arc::new(image.transfer(transfer).primaries(primaries))
+    };
+    let a = hdr(yuv_picture(
+        format,
+        PhysicalSize::new(37, 23),
+        YuvColorSpace::Bt2020Limited,
+    ));
+    let b = hdr(yuv_picture(
+        format,
+        PhysicalSize::new(30, 19),
+        YuvColorSpace::Bt2020Full,
+    ));
     let mut s = Scene::new(Size::new(160.0, 120.0));
     s.fill_rect(
         Rect::from_xywh(0.0, 60.0, 160.0, 60.0),

@@ -263,13 +263,31 @@ fn yuv_pictures_match_the_software_renderer() {
     }
 }
 
+/// HDR pictures (10-bit PQ and HLG, 8-bit PQ) and a wide-gamut SDR one in
+/// BT.2020, tone mapped and mapped to BT.709 in the GPU's shader, against
+/// the software renderer's tables.
+#[test]
+fn hdr_yuv_pictures_match_the_software_renderer() {
+    for (name, format, transfer, primaries) in YUVS_HDR {
+        let scene = yuv_hdr_images(format, transfer, primaries);
+        if agree(name, &scene, 1.0, 1.5, 0.02).is_none() {
+            return;
+        }
+        agree(&format!("{name}@2"), &scene, 2.0, 1.5, 0.02);
+    }
+}
+
 /// A YUV picture's planes are uploaded once, then only a plane written
 /// since, into the texture it has: and what's drawn is the new frame.
 #[test]
 fn a_yuv_picture_uploads_only_the_planes_written() {
     use crate::render::YuvFormat;
     use crate::render::external::YuvColorSpace;
-    for (format, planes) in [(YuvFormat::I420, 3), (YuvFormat::Nv12, 2)] {
+    for (format, planes) in [
+        (YuvFormat::I420, 3),
+        (YuvFormat::Nv12, 2),
+        (YuvFormat::P010, 2),
+    ] {
         let size = crate::geometry::PhysicalSize::new(37, 23);
         let image = yuv_picture(format, size, YuvColorSpace::Bt709Limited);
         let mut scene = Scene::new(Size::new(160.0, 120.0));
@@ -285,7 +303,7 @@ fn a_yuv_picture_uploads_only_the_planes_written() {
         let luma: Vec<u8> = (0..37 * 23).map(|i| (i % 200) as u8 + 30).collect();
         let samples: Vec<u8> = if format.bytes_per_sample() == 2 {
             luma.iter()
-                .flat_map(|&v| (u16::from(v) << 2).to_le_bytes())
+                .flat_map(|&v| (u16::from(v) << 8).to_le_bytes())
                 .collect()
         } else {
             luma
