@@ -7281,6 +7281,46 @@ jobs:
           grep -q "cameraview: open failed: NoCamera" "$LOG"
           grep -q "cameraview: selftest passed" "$LOG"
 
+      # Game Center and the review prompt (platform::game_services,
+      # platform::request_review): gameservices asks StoreKit for a review
+      # and starts Game Center's sign-in, which for this unregistered bundle
+      # answers "not recognized" or hands over a sign-in sheet; either way
+      # the first answer must arrive, without a crash or a hang. On trial:
+      # not blocking (continue-on-error) until it has passed on the runner.
+      - name: Game Center answers and a review is asked for (gameservices self-test, on trial)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          xcrun simctl boot "$DEV" || true
+          xcrun simctl bootstatus "$DEV" -b || true
+          cargo build --release --example gameservices --target aarch64-apple-ios-sim
+          APP="$RUNNER_TEMP/games/Stipple.app"
+          rm -rf "$RUNNER_TEMP/games"
+          mkdir -p "$RUNNER_TEMP/games"
+          cp -R Stipple.app "$APP"
+          cp target/aarch64-apple-ios-sim/release/examples/gameservices "$APP/window"
+          xcrun simctl terminate "$DEV" com.karpeleslab.stipple || true
+          xcrun simctl install "$DEV" "$APP"
+          SIMCTL_CHILD_GAMESERVICES_SELFTEST=1 xcrun simctl launch \
+            --stderr="$PWD/visual_output/gameservices-stderr.log" "$DEV" com.karpeleslab.stipple
+          DATA=$(xcrun simctl get_app_container "$DEV" com.karpeleslab.stipple data)
+          LOG="$DATA/tmp/gameservices.log"
+          for _ in $(seq 1 60); do
+            grep -qE "gameservices: selftest (passed|FAILED)" "$LOG" 2>/dev/null && break
+            sleep 1
+          done
+          xcrun simctl io "$DEV" screenshot visual_output/stipple-ios-gameservices.png || true
+          echo "=== gameservices.log ==="; cat "$LOG" || true
+          echo "=== stderr ==="; cat visual_output/gameservices-stderr.log || true
+          cp "$LOG" visual_output/gameservices.log || true
+          xcrun simctl terminate "$DEV" com.karpeleslab.stipple || true
+          grep -q "gameservices: review Requested" "$LOG" \
+            || echo "::error::gameservices: request_review didn't answer Requested"
+          grep -q "gameservices: player authenticated=" "$LOG" \
+            || echo "::error::gameservices: Game Center never answered"
+          grep -q "gameservices: selftest passed" "$LOG"
+
       # URLs that open the app (App::on_open_url): touchdemo's bundle claims
       # the stipple-demo scheme (CFBundleURLTypes), and an XCUITest
       # (StippleOpenURLTests) opens it as a link would, through the system
