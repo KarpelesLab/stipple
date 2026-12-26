@@ -1,20 +1,21 @@
 //! Reading a rendition's media segments after its init segment: the one
 //! place that knows how they are demuxed.
 //!
-//! oxideav-mp4 0.0.12, the release Stipple depends on, reads a complete
-//! file only. So [`Reopen`] reads each segment as a small file of its own:
-//! the init segment, then the segment, opened with that demuxer and read to
-//! its end. Its `FragmentDemuxer` (OxideAV/oxideav-mp4#23: the init once,
-//! then each `moof`+`mdat` as it arrives) is on oxideav-mp4's master but
-//! not released; once it is, a [`SegmentReader`] over it replaces
-//! [`Reopen`] in [`open`] and nothing else changes.
+//! A rendition's reader is oxideav-mp4's `FragmentDemuxer`, made from its
+//! init segment once (`from_init`), each media segment pushed to it as it
+//! is fed and read out to its end. One per init segment fed: a segment is
+//! read with the init that was in force when it was fed, whatever another
+//! thread of the app's feeds meanwhile, so a rendition switch is a reader of
+//! its own rather than the demuxer's `set_init`. A discontinuity the app
+//! marks is the reader's too: a fragment without a `tfdt` after it is timed
+//! afresh rather than from the end of the one before.
 
 use super::VideoError;
 use super::mp4box;
 use super::player::{context, decode_err};
-use oxideav_core::{Demuxer, Error, Packet, StreamInfo};
-use std::io::Cursor;
-use std::sync::Arc;
+use oxideav_core::{Error, Packet, StreamInfo};
+use oxideav_mp4::{FragmentDemuxer, FragmentEvent};
+use std::sync::{Arc, Mutex};
 
 /// What reads a rendition's media segments.
 pub(super) trait SegmentReader: Send + Sync {
@@ -25,37 +26,42 @@ pub(super) trait SegmentReader: Send + Sync {
     /// order), timed as the segment says (its `tfdt`, in each track's time
     /// base, an edit list applied).
     fn read(&self, segment: &[u8]) -> Result<Vec<Packet>, VideoError>;
+    /// The segments read after this don't follow the ones before (the
+    /// app's [`discontinuity`](super::TrackFeed::discontinuity)).
+    fn discontinuity(&self);
 }
 
 /// The reader for a rendition whose init segment is `init`.
 pub(super) fn open(init: Arc<[u8]>) -> Result<Arc<dyn SegmentReader>, VideoError> {
-    Ok(Arc::new(Reopen::new(init)?))
+    Ok(Arc::new(Fragments::new(&init)?))
 }
 
-/// Each segment read as a file: the init segment followed by it.
-pub(super) struct Reopen {
-    init: Arc<[u8]>,
+/// A rendition's movie fragments, read as they are fed.
+struct Fragments {
+    demuxer: Mutex<FragmentDemuxer>,
     streams: Vec<StreamInfo>,
 }
 
-impl Reopen {
-    fn new(init: Arc<[u8]>) -> Result<Self, VideoError> {
-        if mp4box::child(&init, b"moov").is_none() {
+impl Fragments {
+    fn new(init: &[u8]) -> Result<Self, VideoError> {
+        if mp4box::child(init, b"moov").is_none() {
             return Err(VideoError::Decode(
                 "not an init segment (no `moov` box)".into(),
             ));
         }
-        // The init alone: its tracks, no samples.
-        let demuxer = demuxer(init.to_vec())?;
+        let demuxer = FragmentDemuxer::from_init(init, &context().codecs).map_err(decode_err)?;
         let streams = demuxer.streams().to_vec();
         if streams.is_empty() {
             return Err(VideoError::Decode("an init segment without tracks".into()));
         }
-        Ok(Self { init, streams })
+        Ok(Self {
+            demuxer: Mutex::new(demuxer),
+            streams,
+        })
     }
 }
 
-impl SegmentReader for Reopen {
+impl SegmentReader for Fragments {
     fn streams(&self) -> &[StreamInfo] {
         &self.streams
     }
@@ -66,27 +72,46 @@ impl SegmentReader for Reopen {
                 "not a media segment (no `moof` box)".into(),
             ));
         }
-        let mut file = Vec::with_capacity(self.init.len() + segment.len());
-        file.extend_from_slice(&self.init);
-        let at = file.len();
-        file.extend_from_slice(segment);
-        // Offsets a `tfhd` states are where the segment was cut from.
-        mp4box::rebase(&mut file[at..], at);
-        let mut demuxer = demuxer(file)?;
+        // (A `moov` in it would put other streams in force under this
+        // rendition's.)
+        if mp4box::child(segment, b"moov").is_some() {
+            return Err(VideoError::Decode(
+                "an init segment where a media segment should be".into(),
+            ));
+        }
+        // Offsets a `tfhd` states are where the segment was cut from: they
+        // are made its `moof`'s place in the segment, which is read as a
+        // resource of its own.
+        let mut bytes = segment.to_vec();
+        mp4box::rebase(&mut bytes, 0);
+        let mut d = self.demuxer.lock().unwrap_or_else(|e| e.into_inner());
+        let cut = d.truncations();
+        d.push_segment_at(0, &bytes).map_err(decode_err)?;
+        // All of it is there: what's cut short is dropped, not waited for.
+        d.end();
         let mut out = Vec::new();
         loop {
-            match demuxer.next_packet() {
-                Ok(p) => out.push(p),
-                Err(Error::Eof) => return Ok(out),
-                Err(e) => return Err(decode_err(e)),
+            match d.poll_event() {
+                Ok(Some(FragmentEvent::Packet(p))) => out.push(p),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(Error::Eof) => break,
+                Err(e) => {
+                    // What's left of it isn't read with the next one.
+                    d.flush();
+                    return Err(decode_err(e));
+                }
             }
         }
+        if d.truncations() != cut {
+            return Err(VideoError::Decode("a media segment cut short".into()));
+        }
+        Ok(out)
     }
-}
 
-fn demuxer(file: Vec<u8>) -> Result<Box<dyn Demuxer>, VideoError> {
-    let ctx = context();
-    ctx.containers
-        .open_demuxer("mp4", Box::new(Cursor::new(file)), &ctx.codecs)
-        .map_err(decode_err)
+    fn discontinuity(&self) {
+        self.demuxer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .discontinuity();
+    }
 }

@@ -121,7 +121,7 @@ oxideav-opus = { version = "0.0.15", optional = true }
 oxideav-aac = { version = "0.2.0", optional = true }
 # The MP4 demuxer, for `.m4a` (the `audio` feature) and a video's file (the
 # `video` feature, with the Matroska one below).
-oxideav-mp4 = { version = "0.0.12", optional = true }
+oxideav-mp4 = { version = "0.1.0", optional = true }
 # SRT and WebVTT parsing for `stipple::video::Subtitles` (the `subtitles`
 # feature): its parsers alone, not its text renderer (Stipple draws the
 # cues).

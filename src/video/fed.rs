@@ -528,7 +528,14 @@ impl FeedBackend for Store {
     }
 
     fn discontinuity(&self, track: StreamTrack, sequence: u64) {
-        self.lock().tracks[track.index()].epoch = sequence;
+        let mut st = self.lock();
+        let t = &mut st.tracks[track.index()];
+        if t.epoch != sequence
+            && let Some(r) = &t.rendition
+        {
+            r.reader.discontinuity();
+        }
+        t.epoch = sequence;
     }
 
     fn end(&self) {
