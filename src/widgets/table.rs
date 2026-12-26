@@ -411,6 +411,11 @@ fn place_columns<S>(
 /// (each row's [`frozen_columns`](TableSpec::frozen_columns) too, which stay
 /// put). Right to left, the columns start at the right.
 ///
+/// To assistive technologies each cell reads as one node named by its text,
+/// or, when it holds a control (a check box), has its content as its
+/// children; the [`a11y_label`](Element::a11y_label) of the element `cell`
+/// returns (unless it is a control itself) names the cell instead.
+///
 /// ```
 /// use stipple::prelude::*;
 /// use stipple::widgets::{Column, SelectionMode, TableSpec, TableState, table};
@@ -474,7 +479,9 @@ pub fn table<S: 'static>(
             if !shown(col) {
                 continue;
             }
-            let content = cell(cx, index, col);
+            let mut content = cell(cx, index, col);
+            // The label of the element the builder returned names the cell.
+            let label = crate::core::a11y::take_item_label(&mut content);
             let mut el = Element::stack(Axis::Horizontal, vec![content])
                 .width(widths[col])
                 .height(spec.row_height)
@@ -483,6 +490,9 @@ pub fn table<S: 'static>(
                 .clip()
                 .role(Role::Cell)
                 .a11y_column(col);
+            if let Some(label) = label {
+                el = el.a11y_label(label);
+            }
             if cursor && cursor_column == Some(col) {
                 el = el.border(p.focus_ring, 1.0);
             }
@@ -886,5 +896,77 @@ mod tests {
             "{:?}",
             first.bounds
         );
+    }
+
+    #[test]
+    fn a_cells_label_names_the_cell_holding_its_controls() {
+        struct Tasks {
+            table: TableState,
+        }
+        let cols = [Column::new("Task", 120.0), Column::new("Actions", 120.0)];
+        let mut app = crate::App::new(
+            Tasks {
+                table: TableState::new(SelectionMode::Single),
+            },
+            move |s: &Tasks, cx: &mut Cx<Tasks>| {
+                let grid = table(
+                    cx,
+                    &s.table,
+                    |s| &mut s.table,
+                    TableSpec::new(&cols, 3).row_height(24.0).height(120.0),
+                    |cx, row, col| {
+                        if col == 0 {
+                            return Element::text(
+                                format!("Task {row}"),
+                                14.0,
+                                crate::render::Color::BLACK,
+                            );
+                        }
+                        // A labelled group of controls names its cell.
+                        let edit = crate::widgets::button(cx, "Edit");
+                        let edit = edit.on_tap(cx, |_: &mut Tasks| {});
+                        Element::stack(Axis::Horizontal, vec![edit])
+                            .a11y_label(format!("Actions for task {row}"))
+                    },
+                );
+                crate::widgets::column(vec![grid])
+            },
+        )
+        .no_font()
+        .logical_size(Size::new(400.0, 200.0));
+        app.render_once();
+        let a = app.accessibility_tree().unwrap();
+        let body = rows(&a);
+        assert_eq!(body.len(), 3);
+        for (i, row) in body.iter().enumerate() {
+            let cells: Vec<(&str, Vec<(Role, &str)>)> = row
+                .children
+                .iter()
+                .map(|c| {
+                    let held = c
+                        .children
+                        .iter()
+                        .map(|k| (k.role, k.name.as_str()))
+                        .collect();
+                    (c.name.as_str(), held)
+                })
+                .collect();
+            let actions = format!("Actions for task {i}");
+            let task = format!("Task {i}");
+            assert_eq!(
+                cells,
+                [
+                    (task.as_str(), vec![]),
+                    (actions.as_str(), vec![(Role::Button, "Edit")]),
+                ]
+            );
+        }
+        // Not said again by what the cell holds.
+        let named = a
+            .descendants()
+            .into_iter()
+            .filter(|n| n.name == "Actions for task 1")
+            .count();
+        assert_eq!(named, 1);
     }
 }

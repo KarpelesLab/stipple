@@ -250,7 +250,37 @@ pub(crate) fn flatten(root: &A11yNode) -> Vec<Item> {
         None,
         &mut out,
     );
+    name_first_inside(&mut out);
     out
+}
+
+/// A list item or a table cell holding controls isn't an element (see
+/// [`item`]), so its name (a card's label: "Card 1") is read with the
+/// first element inside it, as a caption is with what it labels: "Card 1,
+/// Open".
+fn name_first_inside(items: &mut [Item]) {
+    for i in 0..items.len() {
+        let it = &items[i];
+        if it.is_element
+            || !matches!(it.role, A11yRole::ListItem | A11yRole::Cell)
+            || it.label.is_empty()
+        {
+            continue;
+        }
+        let (name, inside) = (it.label.clone(), it.path.clone());
+        // Its descendants follow it, in reading order.
+        let first = (i + 1..items.len())
+            .take_while(|&j| items[j].path.starts_with(&inside))
+            .find(|&j| items[j].is_element);
+        if let Some(first) = first {
+            let label = &mut items[first].label;
+            if label.is_empty() {
+                *label = name;
+            } else if !label.contains(name.as_str()) {
+                *label = format!("{name}, {label}");
+            }
+        }
+    }
 }
 
 /// The items `container`'s element vends (the view's for `None`), by index,
@@ -795,6 +825,59 @@ mod tests {
         );
         // The table's cell is found as the check box it holds.
         assert_eq!(cell_at(&items, 5, 0, 0), Some(8));
+    }
+
+    #[test]
+    fn a_named_item_holding_controls_is_read_with_the_first_of_them() {
+        let with = |role, name, children| A11yNode {
+            children,
+            ..node(role, name)
+        };
+        let tree = window(vec![with(
+            A11yRole::List,
+            "",
+            vec![
+                node(A11yRole::ListItem, "Text only"),
+                // A card labelled by the app: its name comes with its
+                // first button, not again with the second.
+                with(
+                    A11yRole::ListItem,
+                    "Card 1",
+                    vec![
+                        node(A11yRole::Button, "Open 1"),
+                        node(A11yRole::Button, "Share 1"),
+                    ],
+                ),
+                // Past what isn't an element (a group), and not twice.
+                with(
+                    A11yRole::ListItem,
+                    "Open",
+                    vec![with(
+                        A11yRole::Group,
+                        "",
+                        vec![node(A11yRole::Button, "Open")],
+                    )],
+                ),
+                // Unnamed: its controls read as they are.
+                with(A11yRole::ListItem, "", vec![node(A11yRole::Button, "Play")]),
+            ],
+        )]);
+        let items = flatten(&tree);
+        let elements: Vec<_> = items
+            .iter()
+            .filter(|i| i.is_element)
+            .map(|i| (i.role, i.label.as_str()))
+            .collect();
+        assert_eq!(
+            elements,
+            [
+                (A11yRole::ListItem, "Text only"),
+                (A11yRole::Button, "Card 1, Open 1"),
+                (A11yRole::Button, "Share 1"),
+                (A11yRole::Button, "Open"),
+                (A11yRole::Button, "Play"),
+            ]
+        );
     }
 
     #[test]

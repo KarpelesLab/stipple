@@ -798,6 +798,31 @@ fn content_of_item(node: &LayoutNode, cx: &Ctx<'_>, own: ElementKey) -> Option<V
     content.iter().any(holds_control).then_some(content)
 }
 
+/// The name the content `el` of a list item or a table cell gives the item
+/// a widget wraps it in (a `virtual_list` row, a `table` cell): the
+/// [`a11y_label`](crate::core::Element::a11y_label) of its top element,
+/// when that is no control of its own (a group laying the row out, a text,
+/// a picture), taken off it so it isn't read twice. A control keeps its
+/// label (a row that is one button reads as that button), and content
+/// without one gives none: its item is then named by its text, as before.
+pub(crate) fn take_item_label(el: &mut crate::core::Element) -> Option<String> {
+    let sem = el.semantics.as_mut()?;
+    let plain = matches!(sem.role, None | Some(Role::Group) | Some(Role::Text))
+        && el.action.is_none()
+        && el.focus.is_none()
+        // Named by another's relation, or read as lines of its own.
+        && sem.id.is_none()
+        && sem.text_lines.is_none();
+    if !plain {
+        return None;
+    }
+    let label = sem.label.take()?;
+    if *sem == Semantics::default() {
+        el.semantics = None;
+    }
+    Some(label)
+}
+
 /// Whether `n` is or holds more than text to read: a control (a button, a
 /// field, a check box, a slider…), a list of its own, a progress bar, a
 /// scroll bar.
@@ -1302,6 +1327,49 @@ mod tests {
         assert_eq!(cells[0].cell, Some(AccessCell { row: 0, column: 0 }));
         assert_eq!((cells[1].name.as_str(), cells[1].children.len()), ("x", 0));
         assert_eq!(cells[1].cell, Some(AccessCell { row: 0, column: 1 }));
+    }
+
+    #[test]
+    fn an_items_content_gives_it_its_label_unless_it_is_a_control() {
+        let theme = Theme::light();
+        let mut cx = Cx::<()>::new(&theme);
+        let text = |t: &str| Element::text(t, 14.0, Color::BLACK);
+        // A group laying out a card: its label goes, and nothing is left
+        // declared on it.
+        let mut card = Element::stack(Axis::Horizontal, vec![text("a")]).a11y_label("Card 1");
+        assert_eq!(take_item_label(&mut card).as_deref(), Some("Card 1"));
+        assert!(card.semantics.is_none());
+        // A text, or a group declared one, gives its label too.
+        let mut note = text("Note").a11y_label("First note");
+        assert_eq!(take_item_label(&mut note).as_deref(), Some("First note"));
+        let mut group = Element::stack(Axis::Vertical, vec![])
+            .role(Role::Group)
+            .a11y_label("Tile");
+        assert_eq!(take_item_label(&mut group).as_deref(), Some("Tile"));
+        assert_eq!(
+            group.semantics.as_ref().and_then(|s| s.role),
+            Some(Role::Group)
+        );
+        // A control keeps its own: a button, a declared check box, a field.
+        let mut tap = text("Open")
+            .a11y_label("Open card")
+            .on_tap(&mut cx, |_: &mut ()| {});
+        assert_eq!(take_item_label(&mut tap), None);
+        assert_eq!(
+            tap.semantics.as_ref().and_then(|s| s.label.as_deref()),
+            Some("Open card")
+        );
+        let mut check = text("Done").role(Role::CheckBox).a11y_label("Done");
+        assert_eq!(take_item_label(&mut check), None);
+        let mut field = text("x")
+            .a11y_label("Name")
+            .on_key(&mut cx, |_: &mut (), _| {});
+        assert_eq!(take_item_label(&mut field), None);
+        // So does one another element is labelled by; and content with
+        // no label gives none.
+        let mut caption = text("Due").a11y_label("Due date").a11y_id("due");
+        assert_eq!(take_item_label(&mut caption), None);
+        assert_eq!(take_item_label(&mut text("Row 3")), None);
     }
 
     #[test]

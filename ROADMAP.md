@@ -2475,7 +2475,9 @@ Most input only works on X11 today.
   parent (built for the height the last frame gave it, rebuilt when the
   layout gives another), `plain` rows, `on_end_reached` paging and keyed
   scroll ids (#84, #98); the controls in a row (or a table cell) are its
-  item's children to assistive technologies (#121). `text_view` shows a
+  item's children to assistive technologies (#121), and the `a11y_label` of
+  the element a row or cell builder returns names its item (on iOS, read
+  with the first control in it). `text_view` shows a
   `TextView` of lines on the same engine: selection across lines, copy,
   append with a cap, find with `SpanStyle::background` highlights (#90),
   regex find

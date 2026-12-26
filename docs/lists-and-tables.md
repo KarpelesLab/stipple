@@ -336,8 +336,11 @@ text. A row holding controls of its own (the buttons of a plain list's tile,
 a delete button beside a selectable row's text, a check box in a cell) has
 its content as its item's children instead, where screen readers and
 `App::find` / `App::click` reach them, and keeps its place in the list and
-its selection; its text being among them, it has no name of its own (but an
-`a11y_label` on an item you build). See
+its selection; its text being among them, it is named by a label only. The
+`a11y_label` of the element your row builder (or `table`'s cell builder)
+returns is that label: it goes to the item (or cell), so a card labelled
+`"Card 1"` reads as the list item "Card 1" holding its buttons. A builder
+returning a single control (a button) keeps the label on it. See
 [items holding controls](accessibility.md#items-holding-controls).
 
 Each list, table or tree takes keyboard focus as one control and draws one

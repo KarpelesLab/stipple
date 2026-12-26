@@ -458,3 +458,144 @@ fn a_selectable_rows_button_is_reachable_and_the_row_keeps_its_selection() {
     assert!(app.click_at(delete));
     assert_eq!(app.state().deleted, [2]);
 }
+
+/// Rows of cards the builder labels ("Card 0", "Card 1"), each holding its
+/// `Open` and `Share` buttons; the last row is text only, unlabelled.
+struct Labelled {
+    list: ListState,
+    plain: bool,
+}
+
+fn labelled(s: &Labelled, cx: &mut Cx<Labelled>) -> Element {
+    let spec = VirtualList::fixed(3, 48.0).height(240.0).plain(s.plain);
+    virtual_list(
+        cx,
+        &s.list,
+        |s| &mut s.list,
+        spec,
+        |cx, row| {
+            let i = row.index;
+            if i == 2 {
+                return Element::text(format!("Note {i}"), 14.0, Color::BLACK);
+            }
+            Element::stack(
+                Axis::Horizontal,
+                vec![
+                    button(cx, format!("Open {i}")).on_tap(cx, |_: &mut Labelled| {}),
+                    button(cx, format!("Share {i}")).on_tap(cx, |_: &mut Labelled| {}),
+                ],
+            )
+            .a11y_label(format!("Card {i}"))
+        },
+    )
+}
+
+fn labelled_app(plain: bool, mode: SelectionMode) -> App<Labelled> {
+    let mut app = App::new(
+        Labelled {
+            list: ListState::new(mode),
+            plain,
+        },
+        labelled,
+    )
+    .no_font()
+    .logical_size(Size::new(400.0, 300.0));
+    app.render_once();
+    app
+}
+
+/// A list item as [`named_items`] reads it: its name, whether it is
+/// selected, and the role and name of each of its children.
+type Item = (String, bool, Vec<(Role, String)>);
+
+/// The list items.
+fn named_items(app: &App<Labelled>) -> Vec<Item> {
+    let tree = app.accessibility_tree().unwrap();
+    tree.descendants()
+        .into_iter()
+        .filter(|n| n.role == Role::ListItem)
+        .map(|n| {
+            let held = n
+                .children
+                .iter()
+                .map(|c| (c.role, c.name.clone()))
+                .collect();
+            (n.name.clone(), n.selected, held)
+        })
+        .collect()
+}
+
+/// The card rows (and the row of text) as `named_items` reads them, with
+/// `selected` the row that is.
+fn expected_cards(selected: Option<usize>) -> Vec<Item> {
+    let card = |i: usize| {
+        (
+            format!("Card {i}"),
+            selected == Some(i),
+            vec![
+                (Role::Button, format!("Open {i}")),
+                (Role::Button, format!("Share {i}")),
+            ],
+        )
+    };
+    vec![
+        card(0),
+        card(1),
+        ("Note 2".into(), selected == Some(2), Vec::new()),
+    ]
+}
+
+#[test]
+fn a_plain_rows_label_names_its_item_holding_its_buttons() {
+    let mut app = labelled_app(true, SelectionMode::None);
+    assert_eq!(named_items(&app), expected_cards(None));
+    assert!(app.find(Role::ListItem, "Card 1").is_some());
+    assert!(app.find(Role::Button, "Share 1").is_some());
+    // The label is the item's only: the content doesn't say it again.
+    let tree = app.accessibility_tree().unwrap();
+    let named = |name: &str| {
+        tree.descendants()
+            .iter()
+            .filter(|n| n.name == name)
+            .map(|n| n.role)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(named("Card 1"), [Role::ListItem]);
+
+    // Each platform gets the name on the item.
+    let platform = crate::to_platform_a11y(&tree);
+    let paths = platform.find_paths(&|n| n.name == "Card 1");
+    assert_eq!(paths.len(), 1);
+    let item = platform.at_path(&paths[0]).unwrap();
+    assert_eq!(item.role, crate::platform::A11yRole::ListItem);
+    assert_eq!(item.children.len(), 2);
+    let at = platform.set_position(&paths[0]).unwrap();
+    assert_eq!((at.position, at.size), (2, 3));
+    // UI Automation's Name; the web overlay's `aria-label` on a `listitem`
+    // holding its buttons.
+    assert_eq!(
+        crate::platform::uia_logic::uia_name(&platform, item),
+        "Card 1"
+    );
+    let json = crate::platform::access::aria_json(&platform);
+    assert!(json.contains(r#""r":"listitem","n":"Card 1""#), "{json}");
+    assert!(json.contains(r#""r":"listitem","n":"Note 2""#), "{json}");
+}
+
+#[test]
+fn a_selectable_rows_label_names_its_selected_item() {
+    let mut app = labelled_app(false, SelectionMode::Single);
+    app.handle().update(|s: &mut Labelled| s.list.select(1));
+    assert!(app.run_pending());
+    app.render_once();
+    assert_eq!(named_items(&app), expected_cards(Some(1)));
+    // Selected and named, as Windows announces it.
+    let platform = crate::to_platform_a11y(&app.accessibility_tree().unwrap());
+    let paths = platform.find_paths(&|n| n.name == "Card 1");
+    let item = platform.at_path(&paths[0]).unwrap();
+    assert!(item.selected);
+    assert_eq!(
+        crate::platform::uia_logic::uia_name(&platform, item),
+        "Card 1"
+    );
+}

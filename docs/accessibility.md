@@ -246,6 +246,27 @@ virtual_list(cx, &s.list, |s| &mut s.list, spec, |cx, row| {
 assert!(app.click(Role::Button, "Open 1"));
 ```
 
+Such an item is named by the element the row builder returns (or a `table`'s
+cell builder): its `a11y_label` goes to the list item (or the cell) the
+widget wraps it in, and the element no longer says it, so the row reads as
+one named item holding its controls rather than an unnamed item holding a
+named group. A selected row is then announced by its name on every platform.
+A builder that returns one control (a button) keeps the label on the control,
+and a row without a label is named as before, by its text:
+
+```rust
+virtual_list(cx, &s.list, |s| &mut s.list, spec, |cx, row| {
+    let i = row.index;
+    Element::stack(Axis::Horizontal, vec![
+        button(cx, format!("Open {i}")).on_tap(cx, |s: &mut S| s.taps += 1),
+        button(cx, format!("Share {i}")).on_tap(cx, |s: &mut S| s.taps += 1),
+    ])
+    .a11y_label(format!("Card {i}"))
+});
+// List → ListItem "Card 0" (1 of 3) → Button "Open 0", Button "Share 0"; …
+assert!(app.find(Role::ListItem, "Card 1").is_some());
+```
+
 A tree item isn't one of these: its disclosure toggle is part of it (the
 item expands and collapses itself), and it absorbs its content as before.
 
@@ -255,7 +276,7 @@ item expands and collapses itself), and it absorbs its content as before.
 | macOS | an `AXRow` (a list item) or `AXCell` whose children are its content |
 | Linux (AT-SPI) | a `list item` or `table cell` whose children are its content |
 | Android | a virtual view (its `CollectionItemInfo` kept) whose children are its content's virtual views |
-| iOS | no element of its own, as a container: its text and its controls are the elements (one spanning them would cover them from a finger exploring the row); a table's cell lookup answers with the first element in the cell |
+| iOS | no element of its own, as a container: its text and its controls are the elements (one spanning them would cover them from a finger exploring the row), the first of them reading the item's name before its own ("Card 1, Open 0"); a table's cell lookup answers with the first element in the cell |
 | Web | a list any of whose items holds controls is an ARIA `list` of `listitem`s rather than a `listbox` of `option`s, whose children ARIA makes presentational (the row's buttons would be lost); a `listitem` has no `aria-selected` in ARIA, so a selectable list's rows holding controls don't say they are selected there |
 
 `src/widgets/virtual_list_tests.rs` finds and clicks a plain row's button

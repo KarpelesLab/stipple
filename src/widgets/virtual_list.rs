@@ -810,7 +810,10 @@ pub(crate) fn framed(theme: &Theme, el: Element) -> Element {
 /// its text; a row holding controls of its own (a button, a check box, a
 /// field) has its content as its item's children, the controls reachable
 /// by screen readers and by [`App::find`](crate::App::find) and
-/// [`App::click`](crate::App::click).
+/// [`App::click`](crate::App::click). Such an item is named by the
+/// [`a11y_label`](Element::a11y_label) of the element the builder returns
+/// (a group laying out a card: "Card 1"), which goes to the item instead;
+/// a row that is one control (a button) keeps its label on the control.
 ///
 /// Unless [`height`](VirtualList::height) fixes it, the list fills its parent
 /// as [`scroll`](crate::widgets::scroll) does (built for the height the last
@@ -880,13 +883,19 @@ pub fn virtual_list<S: 'static>(
         // A swipeable row takes the padding and the tint onto its sliding
         // content, so its actions span the whole row.
         super::swipe::offer_chrome(super::swipe::RowChrome { padding, fill });
-        let content = row(cx, info);
+        let mut content = row(cx, info);
         let (swipes, entries) = super::swipe::chrome_taken::<S>();
         if info.cursor {
             cursor_entries = entries;
         }
+        // The label of the element the builder returned names the row's
+        // item (a row of controls has no name of its own otherwise).
+        let label = crate::core::a11y::take_item_label(&mut content);
         let mut el =
             Element::stack(Axis::Horizontal, vec![content]).height(window.rows.height(index));
+        if let Some(label) = label {
+            el = el.a11y_label(label);
+        }
         if plain {
             rows.push(el.role(Role::ListItem).a11y_position(index, total));
             continue;
