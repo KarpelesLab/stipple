@@ -50,7 +50,14 @@ pub enum DrawCmd {
     ///
     /// [`PopClip`]: DrawCmd::PopClip
     PushClip(Rect),
-    /// End the innermost clip region opened by [`PushClip`](DrawCmd::PushClip).
+    /// Begin clipping subsequent primitives to `rect` with its corners
+    /// rounded by `radius` (above 0, at most half the shorter side),
+    /// antialiased (nests until [`PopClip`]; see [`Scene::push_round_clip`]).
+    ///
+    /// [`PopClip`]: DrawCmd::PopClip
+    PushRoundClip { rect: Rect, radius: f64 },
+    /// End the innermost clip region opened by [`PushClip`](DrawCmd::PushClip)
+    /// or [`PushRoundClip`](DrawCmd::PushRoundClip).
     PopClip,
     /// Begin a layer: subsequent primitives (until the matching [`PopLayer`])
     /// are drawn through `transform` (logical pixels in, logical pixels out,
@@ -404,9 +411,45 @@ impl Scene {
         self.commands.push(DrawCmd::PushClip(rect));
     }
 
-    /// End the innermost clip region opened by [`push_clip`](Scene::push_clip),
-    /// folding its primitives into a clipped group. A no-op if none is open
-    /// (or the innermost open region is a layer or a blend scope).
+    /// Begin clipping subsequently-emitted primitives to `rect` with its
+    /// corners rounded by `radius` (logical pixels, clamped to half the
+    /// shorter side; 0 is a plain [`push_clip`](Scene::push_clip)); nests
+    /// until the matching [`pop_clip`](Scene::pop_clip). The clip's edge is
+    /// antialiased, in the software renderer and on the GPU alike: a
+    /// thumbnail with rounded corners, a round avatar (a square clipped with
+    /// half its side as the radius is a disc), a rounded card's children
+    /// where they overflow it. Clips nest: what shows is inside all of them.
+    ///
+    /// ```
+    /// use stipple::geometry::{Rect, ScaleFactor, Size};
+    /// use stipple::render::{Color, Scene, SoftwareRenderer};
+    ///
+    /// let mut scene = Scene::new(Size::new(40.0, 40.0));
+    /// let all = Rect::from_xywh(0.0, 0.0, 40.0, 40.0);
+    /// // A disc: a 40×40 clip whose corners are rounded by 20.
+    /// scene.push_round_clip(all, 20.0);
+    /// scene.fill_rect(all, Color::rgb(255, 0, 0));
+    /// scene.pop_clip();
+    /// let out = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+    /// assert_eq!(out.pixel(20, 20), Some([255, 0, 0, 255]), "the middle");
+    /// assert_eq!(out.pixel(1, 1), Some([0, 0, 0, 0]), "a corner, outside");
+    /// ```
+    pub fn push_round_clip(&mut self, rect: Rect, radius: f64) {
+        let radius = radius.max(0.0).min(rect.width().min(rect.height()) / 2.0);
+        if radius <= 0.0 {
+            return self.push_clip(rect);
+        }
+        self.stack.push(ClipFrame {
+            clip: Some(round_rect_path(rect, radius)),
+            ..ClipFrame::base()
+        });
+        self.commands.push(DrawCmd::PushRoundClip { rect, radius });
+    }
+
+    /// End the innermost clip region opened by [`push_clip`](Scene::push_clip)
+    /// or [`push_round_clip`](Scene::push_round_clip), folding its primitives
+    /// into a clipped group. A no-op if none is open (or the innermost open
+    /// region is a layer or a blend scope).
     pub fn pop_clip(&mut self) {
         if self.stack.len() <= 1 || self.stack.last().is_some_and(|f| !f.is_clip()) {
             return; // unbalanced pop — ignore rather than drop the base frame

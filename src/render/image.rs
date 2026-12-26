@@ -364,13 +364,51 @@ impl Scene {
     /// rasterized at `bounds`' physical size (see [`Scene::scale`]) so it stays
     /// sharp.
     pub fn draw_image_source(&mut self, bounds: Rect, source: &ImageSource, fit: ImageFit) {
+        self.draw_image_source_rounded(bounds, source, fit, 0.0);
+    }
+
+    /// [`draw_image_source`](Self::draw_image_source) with the corners of
+    /// `bounds` rounded by `radius` (logical pixels, at most half the
+    /// shorter side): what of the picture lies outside the rounded box is
+    /// clipped away, its edge antialiased (see
+    /// [`push_round_clip`](Self::push_round_clip)). A thumbnail with rounded
+    /// corners, or, with half the side of a square as the radius, a round
+    /// avatar. As with CSS's `border-radius`, it's the box that is rounded:
+    /// a picture letterboxed by [`ImageFit::Contain`] keeps the corners it
+    /// has inside it.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use stipple::geometry::{PhysicalSize, Rect, ScaleFactor, Size};
+    /// use stipple::render::{ImageFit, ImageSource, Pixmap, Scene, SoftwareRenderer};
+    ///
+    /// let red = Arc::new(Pixmap::from_rgba8(PhysicalSize::new(1, 1), vec![255, 0, 0, 255]));
+    /// let mut scene = Scene::new(Size::new(40.0, 40.0));
+    /// let avatar = Rect::from_xywh(0.0, 0.0, 40.0, 40.0);
+    /// scene.draw_image_source_rounded(avatar, &ImageSource::from(red), ImageFit::Cover, 20.0);
+    /// let out = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+    /// assert_eq!(out.pixel(20, 20), Some([255, 0, 0, 255]), "the middle");
+    /// assert_eq!(out.pixel(1, 1), Some([0, 0, 0, 0]), "a corner, outside the disc");
+    /// ```
+    pub fn draw_image_source_rounded(
+        &mut self,
+        bounds: Rect,
+        source: &ImageSource,
+        fit: ImageFit,
+        radius: f64,
+    ) {
         if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
             return;
+        }
+        let rounded = radius > 0.0;
+        if rounded {
+            self.push_round_clip(bounds, radius);
         }
         match source {
             ImageSource::Bitmap(pm) => {
                 let rect = fit.place(source.size(), bounds);
-                if fit == ImageFit::Cover {
+                // The rounded clip already keeps a cover inside the box.
+                if fit == ImageFit::Cover && !rounded {
                     self.push_clip(bounds);
                     self.draw_image(rect, pm.clone());
                     self.pop_clip();
@@ -386,6 +424,28 @@ impl Scene {
                 );
                 self.draw_image(bounds, svg.rasterize_cached(size, fit));
             }
+        }
+        if rounded {
+            self.pop_clip();
+        }
+    }
+
+    /// An element's background (see
+    /// [`draw_background`](Self::draw_background)) in its box with corners
+    /// rounded by `radius`: a plain image is clipped to the rounded box, as
+    /// the element's fill is rounded; a nine-slice frame, art with corners
+    /// of its own, is drawn whole.
+    pub(crate) fn draw_background_rounded(
+        &mut self,
+        bounds: Rect,
+        background: &crate::render::BackgroundImage,
+        radius: f64,
+    ) {
+        match background {
+            crate::render::BackgroundImage::Image { source, fit } if radius > 0.0 => {
+                self.draw_image_source_rounded(bounds, source, *fit, radius)
+            }
+            _ => self.draw_background(bounds, background),
         }
     }
 }

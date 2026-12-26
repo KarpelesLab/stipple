@@ -1788,7 +1788,11 @@ fn paint_node(node: &LayoutNode, scene: &mut Scene, font: Option<&Font>, visible
             fit,
             padding,
         } => {
-            scene.draw_image_source(node.bounds.inset(*padding), source, *fit);
+            // Rounded with the element's corners: inside its padding, by
+            // what of the radius the padding leaves (concentric corners).
+            let p = [padding.top, padding.right, padding.bottom, padding.left];
+            let radius = node.decoration.radius - p.into_iter().fold(0.0, f64::max);
+            scene.draw_image_source_rounded(node.bounds.inset(*padding), source, *fit, radius);
         }
         // The app draws it, when it is rasterized (see `Scene::draw_canvas`).
         NodeContent::Canvas { paint, id, .. } => {
@@ -1814,7 +1818,8 @@ fn paint_node(node: &LayoutNode, scene: &mut Scene, font: Option<&Font>, visible
         if visible.is_some() && clipped.is_none() {
             return;
         }
-        scene.push_clip(node.bounds);
+        // To its rounded box, when it has rounded corners.
+        scene.push_round_clip(node.bounds, node.decoration.radius);
         children(clipped, scene);
         scene.pop_clip();
     } else {
@@ -2126,7 +2131,7 @@ fn paint_decoration(
         }
     }
     if let Some(background) = background {
-        scene.draw_background(bounds, background);
+        scene.draw_background_rounded(bounds, background, deco.radius);
     }
     if let Some((color, width)) = deco.border {
         if deco.radius > 0.0 {

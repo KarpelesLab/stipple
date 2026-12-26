@@ -107,6 +107,8 @@ mod reactivity_tests;
 mod rebuild_tests;
 pub mod render;
 #[cfg(test)]
+mod round_clip_tests;
+#[cfg(test)]
 mod scroll_bar_more_tests;
 #[cfg(test)]
 mod scroll_bar_tests;

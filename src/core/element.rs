@@ -699,7 +699,8 @@ impl Element {
 
     /// An image leaf showing `source` (a bitmap or SVG behind an `Arc`), sized
     /// to its natural size and placed with [`ImageFit::Contain`] by default
-    /// (see [`fit`](Element::fit)).
+    /// (see [`fit`](Element::fit)). A [`radius`](Element::radius) rounds the
+    /// picture's corners (half the side of a square is a round avatar).
     pub fn image(source: impl Into<ImageSource>) -> Self {
         Self {
             layout: LayoutStyle::default(),
@@ -1266,6 +1267,11 @@ impl Element {
         self
     }
 
+    /// Round the corners of the element's box by `radius` logical pixels:
+    /// its fill, its border, its background image and the picture an
+    /// [`image`](Element::image) shows (clamped to half the shorter side, so
+    /// half a square's side makes it round). Its children are rounded with it
+    /// when it [clips](Element::clip) them.
     pub fn radius(mut self, radius: f64) -> Self {
         self.decoration.radius = radius;
         self
@@ -2033,7 +2039,10 @@ impl Element {
     }
 
     /// Clip this element's children to its painted bounds (e.g. for an overlay
-    /// panel). [`scrollable`](Element::scrollable) sets this implicitly.
+    /// panel): to its rounded box, antialiased, when it has a
+    /// [`radius`](Element::radius), so a rounded card's picture or the
+    /// children overflowing it keep its corners.
+    /// [`scrollable`](Element::scrollable) sets this implicitly.
     pub fn clip(mut self) -> Self {
         self.clip = true;
         self

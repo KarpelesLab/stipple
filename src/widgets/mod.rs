@@ -370,6 +370,11 @@ pub fn viewport<S>(cx: &Cx<S>, id: ViewportId, width: f64, height: f64) -> Eleme
 /// aspect ratio) and choose placement with [`fit`](Element::fit) (default
 /// [`ImageFit::Contain`]).
 ///
+/// A [`radius`](Element::radius) rounds the picture's corners, antialiased:
+/// `.fit(ImageFit::Cover).width(320.0).height(180.0).radius(10.0)` is a
+/// thumbnail with rounded corners, `.width(40.0).height(40.0).radius(20.0)`
+/// a round avatar.
+///
 /// Keep the `Arc` in your state or a `static` rather than decoding in the view:
 /// images compare by identity, so a fresh `Arc` each frame repaints each frame.
 ///
