@@ -1197,14 +1197,15 @@ fn assert_same_pictures(got: &[Packet], want: &[Packet], units: impl Fn(&[u8]) -
 #[test]
 #[ignore = "on trial: CI's on-trial steps run it"]
 fn annex_b_units_and_adts_headers() {
+    // (A unit never ends in a zero: one before a start code is its.)
     let es = [
         0, 0, 0, 1, 9, 0xf0, // a delimiter after a 4-byte start code
-        0, 0, 1, 0x67, 1, 0, 0, 3, 0, // an SPS with an emulation prevention byte
+        0, 0, 1, 0x67, 1, 0, 0, 3, 1, // an SPS with an emulation prevention byte
         0, 0, 1, 0x65, 7, 0, 0, // an IDR slice, trailing zeros
     ];
     assert_eq!(
         ts::units(&es),
-        [&[9, 0xf0][..], &[0x67, 1, 0, 0, 3, 0], &[0x65, 7]]
+        [&[9, 0xf0][..], &[0x67, 1, 0, 0, 3, 1], &[0x65, 7]]
     );
     assert!(ts::units(&[1, 2, 3]).is_empty());
     // AAC-LC, 16 kHz (index 8), mono, a 10-byte frame with no CRC.
