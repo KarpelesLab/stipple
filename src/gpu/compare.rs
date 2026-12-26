@@ -249,6 +249,56 @@ fn a_pixel_viewport_matches_the_software_renderer_without_uploads() {
     assert_eq!(uploads(), 0, "the low-resolution frame stays on the GPU");
 }
 
+/// YUV pictures (I420, NV12 and their 10-bit forms, of odd sizes and
+/// padded rows, in three color spaces) converted in the GPU's shader
+/// against the software renderer's conversion.
+#[test]
+fn yuv_pictures_match_the_software_renderer() {
+    for (name, format) in YUVS {
+        let scene = yuv_images(format);
+        if agree(name, &scene, 1.0, 1.5, 0.02).is_none() {
+            return;
+        }
+        agree(&format!("{name}@2"), &scene, 2.0, 1.5, 0.02);
+    }
+}
+
+/// A YUV picture's planes are uploaded once, then only a plane written
+/// since, into the texture it has: and what's drawn is the new frame.
+#[test]
+fn a_yuv_picture_uploads_only_the_planes_written() {
+    use crate::render::YuvFormat;
+    use crate::render::external::YuvColorSpace;
+    for (format, planes) in [(YuvFormat::I420, 3), (YuvFormat::Nv12, 2)] {
+        let size = crate::geometry::PhysicalSize::new(37, 23);
+        let image = yuv_picture(format, size, YuvColorSpace::Bt709Limited);
+        let mut scene = Scene::new(Size::new(160.0, 120.0));
+        scene.draw_yuv_image(Rect::from_xywh(4.0, 4.0, 74.0, 46.0), &image);
+        scene.draw_yuv_image(Rect::from_xywh(90.0, 60.0, 37.0, 23.0), &image);
+        if gpu(&scene, BACKGROUND, 1.0).is_none() {
+            return;
+        }
+        assert_eq!(uploads(), planes, "{format:?}: each plane, once");
+        gpu(&scene, BACKGROUND, 1.0).unwrap();
+        assert_eq!(uploads(), 0, "{format:?}: unchanged, nothing uploaded");
+        // A new frame's luma: that plane alone goes up again.
+        let luma: Vec<u8> = (0..37 * 23).map(|i| (i % 200) as u8 + 30).collect();
+        let samples: Vec<u8> = if format.bytes_per_sample() == 2 {
+            luma.iter()
+                .flat_map(|&v| (u16::from(v) << 2).to_le_bytes())
+                .collect()
+        } else {
+            luma
+        };
+        image
+            .write_plane(0, &samples, 37 * format.bytes_per_sample())
+            .unwrap();
+        let name = format!("yuv-written-{format:?}");
+        agree(&name, &scene, 1.0, 1.5, 0.02);
+        assert_eq!(uploads(), 1, "{format:?}: the luma alone");
+    }
+}
+
 /// Each blend mode against the software renderer's arithmetic, on every
 /// kind of primitive.
 #[test]

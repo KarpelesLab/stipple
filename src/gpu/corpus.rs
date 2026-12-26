@@ -3,7 +3,10 @@
 //! WebGPU and WebGL2), with the tolerances each is held to.
 
 use crate::geometry::{Affine, PhysicalSize, Point, Rect, Size, Vec2};
-use crate::render::{BlendMode, Color, Font, Path as SPath, Pixmap, Scene, StrokeStyle};
+use crate::render::external::YuvColorSpace;
+use crate::render::{
+    BlendMode, Color, Font, Path as SPath, Pixmap, Scene, StrokeStyle, YuvFormat, YuvImage,
+};
 use std::sync::Arc;
 
 /// A scene, the scale it's drawn at, and how close the two frames must be:
@@ -62,6 +65,9 @@ pub(crate) fn cases(font: Option<&Font>) -> Vec<Case> {
         add(name, blends(mode, font), &[1.0, 2.0, 1.5], 0.8, 0.01);
     }
     add("blend-nesting", blend_nesting(), &[1.0, 2.0], 0.8, 0.01);
+    for (name, format) in YUVS {
+        add(name, yuv_images(format), &[1.0, 2.0], 1.5, 0.02);
+    }
     add("blend-adjacent", blend_adjacent(), &[1.0, 2.0], 0.8, 0.01);
     if let Some(font) = font {
         add("text", text(font), &[1.0, 2.0], 1.0, 0.01);
@@ -240,6 +246,103 @@ pub(crate) fn images() -> Scene {
     s.draw_image(Rect::from_xywh(30.0, 4.0, 64.0, 48.0), image.clone());
     s.draw_image(Rect::from_xywh(100.5, 10.25, 8.0, 8.0), image.clone());
     s.draw_image(Rect::from_xywh(110.0, 64.0, 40.0, 40.0), image);
+    s
+}
+
+/// The YUV layouts, with their case's name.
+pub(crate) const YUVS: [(&str, YuvFormat); 4] = [
+    ("yuv-i420", YuvFormat::I420),
+    ("yuv-nv12", YuvFormat::Nv12),
+    ("yuv-i010", YuvFormat::I010),
+    ("yuv-p010", YuvFormat::P010),
+];
+
+/// A `size` YUV picture in `format` and `color`: a luma ramp across with
+/// a checker of 6-pixel squares over it, and chroma ramps (Cb across, Cr
+/// down), gentle ones, since the GPU samples chroma between its texels and
+/// the CPU takes each 2×2 block's. Every plane's rows are padded with bytes
+/// that would show if a stride were taken wrong.
+pub(crate) fn yuv_picture(
+    format: YuvFormat,
+    size: PhysicalSize,
+    color: YuvColorSpace,
+) -> Arc<YuvImage> {
+    let (w, h) = (size.width as usize, size.height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let put = |out: &mut Vec<u8>, v: u8| match format {
+        YuvFormat::I010 => out.extend((u16::from(v) << 2).to_le_bytes()),
+        YuvFormat::P010 => out.extend((u16::from(v) << 8).to_le_bytes()),
+        _ => out.push(v),
+    };
+    const PAD: [u8; 6] = [0xee, 0x11, 0xee, 0x11, 0xee, 0x11];
+    let mut y = Vec::new();
+    for r in 0..h {
+        for x in 0..w {
+            let ramp = 40 + x * 150 / (w - 1).max(1);
+            let check = if (x / 6 + r / 6) % 2 == 0 { 30 } else { 0 };
+            put(&mut y, (ramp + check) as u8);
+        }
+        y.extend(PAD);
+    }
+    let bps = format.bytes_per_sample();
+    let cb = |x: usize| (128 + 2 * x as i32 - cw as i32) as u8;
+    let cr = |r: usize| (128 + 3 * r as i32 - 3 * (ch as i32 / 2)) as u8;
+    let mut planes = vec![(y, w * bps + PAD.len())];
+    if matches!(format, YuvFormat::I420 | YuvFormat::I010) {
+        let (mut u, mut v) = (Vec::new(), Vec::new());
+        for r in 0..ch {
+            for x in 0..cw {
+                put(&mut u, cb(x));
+                put(&mut v, cr(r));
+            }
+            u.extend(&PAD[..4]);
+            v.extend(&PAD[..2]);
+        }
+        planes.push((u, cw * bps + 4));
+        planes.push((v, cw * bps + 2));
+    } else {
+        let mut uv = Vec::new();
+        for r in 0..ch {
+            for x in 0..cw {
+                put(&mut uv, cb(x));
+                put(&mut uv, cr(r));
+            }
+            uv.extend(&PAD[..4]);
+        }
+        planes.push((uv, 2 * cw * bps + 4));
+    }
+    Arc::new(
+        YuvImage::from_planes(format, size, planes)
+            .expect("the picture's planes")
+            .color_space(color),
+    )
+}
+
+/// YUV pictures in `format`, of odd sizes and padded rows: one drawn at its
+/// size, the same scaled up, a part of it mirrored, and another in another
+/// color space turned, tinted and faded.
+pub(crate) fn yuv_images(format: YuvFormat) -> Scene {
+    use crate::render::ImageOptions;
+    let a = yuv_picture(
+        format,
+        PhysicalSize::new(37, 23),
+        YuvColorSpace::Bt709Limited,
+    );
+    let b = yuv_picture(format, PhysicalSize::new(30, 19), YuvColorSpace::Bt601Full);
+    let mut s = Scene::new(Size::new(160.0, 120.0));
+    s.fill_rect(
+        Rect::from_xywh(0.0, 60.0, 160.0, 60.0),
+        Color::rgb(0x40, 0x40, 0x40),
+    );
+    s.draw_yuv_image(Rect::from_xywh(4.0, 4.0, 37.0, 23.0), &a);
+    s.draw_yuv_image(Rect::from_xywh(50.0, 4.0, 74.0, 46.0), &a);
+    let o = ImageOptions::new();
+    let part = Rect::from_xywh(10.0, 4.0, 18.0, 12.0);
+    let dst = Rect::from_xywh(4.0, 66.0, 36.0, 24.0);
+    s.draw_yuv_image_region(part, dst, &a, &o.flip_x(true));
+    let turned = o.rotate(0.4).tint(Color::rgb(255, 200, 160)).opacity(0.8);
+    let whole = Rect::from_xywh(0.0, 0.0, 30.0, 19.0);
+    s.draw_yuv_image_region(whole, Rect::from_xywh(76.0, 64.0, 60.0, 38.0), &b, &turned);
     s
 }
 
