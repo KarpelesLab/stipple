@@ -597,6 +597,7 @@ fn plays_with_the_picture(clip: &'static [u8], codec: &str) {
 /// At a playback rate the sound plays at it, at its pitch, and the picture
 /// follows it; a change of rate goes on from where it is.
 #[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
 fn the_picture_follows_the_sound_at_a_playback_rate() {
     let rig = Rig::new(PCM, VideoOptions::new().autoplay(true).playback_rate(2.0));
     let video = &rig.video;

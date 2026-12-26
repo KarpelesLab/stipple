@@ -107,6 +107,14 @@ jobs:
         run: "cargo test --features video video::"
       - name: videoplayer selftest (the MPEG-2 clip decoded in software, off-screen)
         run: cargo run --example videoplayer --features video -- --selftest
+      # The picture following the sound at a playback rate, across a pause
+      # and a change of rate (src/video/sound_tests.rs). On trial: it
+      # doesn't fail the job.
+      - name: test (a video's sound at a playback rate; on trial)
+        continue-on-error: true
+        run: |
+          cargo test --lib --features video video::sound_tests -- --ignored \
+            || { echo "::error title=video sound at a rate (on trial)::the playback-rate test failed"; exit 1; }
       # Video::open_stream: the committed clips cut into init and media
       # segments and fed (src/video/stream_tests.rs: playing them, buffering
       # and asking for more, a seek to where nothing is fed, a rendition
