@@ -466,9 +466,12 @@ struct Labelled {
     plain: bool,
 }
 
+/// The list in a column: the tree's root reads as the window, whatever it
+/// is, so a list at the root wouldn't be one (to the web, its items with
+/// nothing of their own would be a listbox's options).
 fn labelled(s: &Labelled, cx: &mut Cx<Labelled>) -> Element {
     let spec = VirtualList::fixed(3, 48.0).height(240.0).plain(s.plain);
-    virtual_list(
+    let list = virtual_list(
         cx,
         &s.list,
         |s| &mut s.list,
@@ -487,7 +490,8 @@ fn labelled(s: &Labelled, cx: &mut Cx<Labelled>) -> Element {
             )
             .a11y_label(format!("Card {i}"))
         },
-    )
+    );
+    Element::stack(Axis::Vertical, vec![list])
 }
 
 fn labelled_app(plain: bool, mode: SelectionMode) -> App<Labelled> {
