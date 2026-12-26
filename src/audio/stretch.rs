@@ -26,6 +26,8 @@
 //! it), and steps forward by that offset, at most 15 ms, where the tempo
 //! goes back to 1 and the stream plays through again.
 
+use super::downmix::{Frame, MAX_CHANNELS};
+
 /// The slowest tempo a voice plays at.
 pub(crate) const MIN_TEMPO: f32 = 0.25;
 /// The fastest.
@@ -45,19 +47,21 @@ pub(crate) fn sanitize_tempo(tempo: f32) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Pulled {
     /// Its next frame.
-    Frame([f32; 2]),
+    Frame(Frame),
     /// The stream's next frame, after a break in it (a flush): what was
     /// read before doesn't go on into it.
-    Jump([f32; 2]),
+    Jump(Frame),
     /// No frame yet (the writer is behind): this plays meanwhile, and isn't
     /// part of the stream.
-    Dry([f32; 2]),
+    Dry(Frame),
     /// The end.
     End,
 }
 
 /// A stream stretched in time; see the [module](self).
 pub(crate) struct Stretch {
+    /// Channels in a frame (the rest of each is zero).
+    channels: usize,
     /// A sequence, the crossfade between two, and how far from its place a
     /// sequence may be taken: frames at the stream's rate.
     seq: usize,
@@ -69,13 +73,13 @@ pub(crate) struct Stretch {
     engaged: bool,
     /// Frames read and not yet passed: from where the next sequence
     /// nominally starts (`frac` of a frame further on).
-    input: Vec<[f32; 2]>,
+    input: Vec<Frame>,
     /// The continuation of the last sequence, faded out into the next
     /// (empty before the first), and its mono mix.
-    mid: Vec<[f32; 2]>,
+    mid: Vec<Frame>,
     mid_mono: Vec<f32>,
     /// The sequence being played, and how far.
-    out: Vec<[f32; 2]>,
+    out: Vec<Frame>,
     out_pos: usize,
     /// Where `out[0]` is in the stream (frames since the stretcher last
     /// started over), and the stream's frames per frame of `out`.
@@ -90,7 +94,7 @@ pub(crate) struct Stretch {
     skip: u64,
     /// The stream ended.
     ended: bool,
-    scratch: Vec<[f32; 2]>,
+    scratch: Vec<Frame>,
 }
 
 impl std::fmt::Debug for Stretch {
@@ -103,14 +107,16 @@ impl std::fmt::Debug for Stretch {
 }
 
 impl Stretch {
-    /// A stretcher for a stream at `rate` frames per second, at tempo 1.
-    pub(crate) fn new(rate: u32) -> Self {
+    /// A stretcher for a stream at `rate` frames per second, of
+    /// `channels` channels, at tempo 1.
+    pub(crate) fn new(rate: u32, channels: usize) -> Self {
         let rate = rate.max(1) as usize;
         let overlap = (rate / 100).max(8);
         let seq = (rate / 25).max(3 * overlap);
         let window = (rate * 15 / 1000).max(8);
         let input = window + seq + 1;
         Self {
+            channels: channels.clamp(1, MAX_CHANNELS),
             seq,
             overlap,
             window,
@@ -176,7 +182,7 @@ impl Stretch {
 
     /// The next frame to hear, reading the stream through `pull`; `None`
     /// once it ended and everything was heard.
-    pub(crate) fn next(&mut self, pull: &mut dyn FnMut() -> Pulled) -> Option<[f32; 2]> {
+    pub(crate) fn next(&mut self, pull: &mut dyn FnMut() -> Pulled) -> Option<Frame> {
         loop {
             if self.out_pos < self.out.len() {
                 let f = self.out[self.out_pos];
@@ -252,7 +258,9 @@ impl Stretch {
             self.mid.clear();
         }
         self.mid_mono.clear();
-        self.mid_mono.extend(self.mid.iter().map(|f| f[0] + f[1]));
+        let ch = self.channels;
+        self.mid_mono
+            .extend(self.mid.iter().map(|f| f[..ch].iter().sum::<f32>()));
         self.start_over();
     }
 
@@ -296,7 +304,9 @@ impl Stretch {
         self.mid
             .extend_from_slice(&self.input[delta + seq - o..delta + seq]);
         self.mid_mono.clear();
-        self.mid_mono.extend(self.mid.iter().map(|f| f[0] + f[1]));
+        let ch = self.channels;
+        self.mid_mono
+            .extend(self.mid.iter().map(|f| f[..ch].iter().sum::<f32>()));
         self.out_at = self.removed as f64 + self.frac;
         self.out_tempo = self.tempo;
         // On to where the next sequence nominally starts.
@@ -336,8 +346,11 @@ impl Stretch {
         }
         for (i, (m, x)) in self.mid.iter().zip(src).enumerate() {
             let w = (i as f32 + 0.5) / len as f32;
-            self.out
-                .push([m[0] + (x[0] - m[0]) * w, m[1] + (x[1] - m[1]) * w]);
+            let mut f = *m;
+            for (f, x) in f.iter_mut().zip(x).take(self.channels) {
+                *f += (x - *f) * w;
+            }
+            self.out.push(f);
         }
     }
 
@@ -347,12 +360,12 @@ impl Stretch {
     /// around the best of it.
     fn best_offset(&self, window: usize) -> usize {
         let o = self.overlap;
+        let ch = self.channels;
         let score = |d: usize, step: usize| -> f32 {
             let (mut num, mut den) = (0.0f32, 1e-9f32);
             let mut i = 0;
             while i < o {
-                let f = self.input[d + i];
-                let x = f[0] + f[1];
+                let x = self.input[d + i][..ch].iter().sum::<f32>();
                 num += self.mid_mono[i] * x;
                 den += x * x;
                 i += step;
@@ -387,20 +400,28 @@ mod tests {
 
     const RATE: u32 = 16_000;
 
+    /// A frame with `l` and `r` in its two channels.
+    fn frame(l: f32, r: f32) -> Frame {
+        let mut f = [0.0; MAX_CHANNELS];
+        f[0] = l;
+        f[1] = r;
+        f
+    }
+
     /// A mono sine (in both channels) at `freq`, `frames` long.
-    fn sine(freq: f32, frames: usize) -> Vec<[f32; 2]> {
+    fn sine(freq: f32, frames: usize) -> Vec<Frame> {
         (0..frames)
             .map(|i| {
                 let s = (i as f32 * freq / RATE as f32 * std::f32::consts::TAU).sin() * 0.5;
-                [s, s]
+                frame(s, s)
             })
             .collect()
     }
 
     /// Everything `input` stretches to at `tempo`, and the stream's
     /// position heard after each frame (frames read less the lag).
-    fn stretch(input: &[[f32; 2]], tempo: f32) -> (Vec<[f32; 2]>, Vec<f64>) {
-        let mut s = Stretch::new(RATE);
+    fn stretch(input: &[Frame], tempo: f32) -> (Vec<Frame>, Vec<f64>) {
+        let mut s = Stretch::new(RATE, 2);
         s.set_tempo(tempo);
         let mut read = 0usize;
         let mut out = Vec::new();
@@ -424,7 +445,7 @@ mod tests {
 
     /// The frequency of `x` (left channel), from its rising zero crossings
     /// between the first and the last.
-    fn pitch(x: &[[f32; 2]]) -> f64 {
+    fn pitch(x: &[Frame]) -> f64 {
         let rising: Vec<f64> = x
             .windows(2)
             .enumerate()
@@ -528,7 +549,7 @@ mod tests {
             (40000, 1.5),
         ];
         let window = 0.015 * f64::from(RATE);
-        let mut s = Stretch::new(RATE);
+        let mut s = Stretch::new(RATE, 2);
         let mut read = 0usize;
         let mut last: Option<f64> = None;
         for i in 0..48_000 {
@@ -563,7 +584,7 @@ mod tests {
     #[test]
     fn a_dry_stream_plays_its_filler_and_carries_on() {
         let input = sine(440.0, RATE as usize);
-        let mut s = Stretch::new(RATE);
+        let mut s = Stretch::new(RATE, 2);
         s.set_tempo(2.0);
         let mut read = 0usize;
         let mut dry = 0;
@@ -573,7 +594,7 @@ mod tests {
                 // Dry for a while after the first 2000 frames.
                 if read == 2000 && dry < 500 {
                     dry += 1;
-                    return Pulled::Dry([0.25, 0.25]);
+                    return Pulled::Dry(frame(0.25, 0.25));
                 }
                 read += 1;
                 Pulled::Frame(input[read - 1])
@@ -590,7 +611,7 @@ mod tests {
     #[test]
     fn a_flush_starts_over_from_the_frame_after_it() {
         let input = sine(440.0, RATE as usize);
-        let mut s = Stretch::new(RATE);
+        let mut s = Stretch::new(RATE, 2);
         s.set_tempo(1.5);
         let mut read = 0usize;
         for _ in 0..2000 {
@@ -607,9 +628,9 @@ mod tests {
             let mut pull = || {
                 since += 1;
                 if std::mem::replace(&mut jumped, true) {
-                    Pulled::Frame([0.1; 2])
+                    Pulled::Frame(frame(0.1, 0.1))
                 } else {
-                    Pulled::Jump([0.1; 2])
+                    Pulled::Jump(frame(0.1, 0.1))
                 }
             };
             s.next(&mut pull).unwrap();

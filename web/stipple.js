@@ -175,8 +175,11 @@ const TEXT_ROLES = new Set(["textbox", "spinbutton"]);
 //
 // The module has no threads, so the page pulls the mix: `audio_open` makes an
 // AudioContext with a ScriptProcessorNode whose callback asks the module's
-// `stipple_audio_render(frames)` for each buffer of interleaved stereo f32 and
-// splits it into the two channels. Browsers keep a context suspended until the
+// `stipple_audio_render(frames)` for each buffer of interleaved f32 and
+// splits it into its channels. Those are two, or, where the destination can
+// take more (`maxChannelCount`) and the module asks for them as it's offered
+// them (`stipple_audio_channels`), 5.1 or quad, which the destination takes
+// with the "speakers" interpretation. Browsers keep a context suspended until the
 // user interacts with the page (the autoplay policy), so the first click, tap
 // or key press anywhere resumes it. Imported only by apps that use audio.
 //
@@ -206,24 +209,38 @@ function audioHost(exports) {
       } catch (_) {
         return 0;
       }
-      const node = ctx.createScriptProcessor(AUDIO_FRAMES, 0, 2);
+      // The channels: as many as the module asks for of those the
+      // destination can take (two for a module that doesn't ask).
+      let channels = 2;
+      const asks = exports()?.stipple_audio_channels;
+      if (asks) {
+        channels = asks(ctx.destination.maxChannelCount || 2) || 2;
+        if (channels > 2) {
+          try {
+            ctx.destination.channelCount = channels;
+            ctx.destination.channelInterpretation = "speakers";
+          } catch (_) {
+            channels = asks(2) || 2;
+          }
+        }
+      }
+      const node = ctx.createScriptProcessor(AUDIO_FRAMES, 0, channels);
       node.onaudioprocess = (ev) => {
         const out = ev.outputBuffer;
-        const left = out.getChannelData(0);
-        const right = out.getChannelData(1);
+        const planes = [];
+        for (let c = 0; c < channels; c++) planes.push(out.getChannelData(c));
         const e = exports();
         const ahead = Math.max(0, (ev.playbackTime ?? ctx.currentTime) - ctx.currentTime);
         e?.stipple_audio_latency?.(ahead + (ctx.baseLatency || 0) + (ctx.outputLatency || 0));
         const ptr = e?.stipple_audio_render?.(out.length) ?? 0;
         if (!ptr) {
-          left.fill(0);
-          right.fill(0);
+          for (const p of planes) p.fill(0);
           return;
         }
-        const mix = new Float32Array(e.memory.buffer, ptr, out.length * 2);
-        for (let i = 0; i < out.length; i++) {
-          left[i] = mix[2 * i];
-          right[i] = mix[2 * i + 1];
+        const mix = new Float32Array(e.memory.buffer, ptr, out.length * channels);
+        for (let c = 0; c < channels; c++) {
+          const p = planes[c];
+          for (let i = 0; i < out.length; i++) p[i] = mix[i * channels + c];
         }
       };
       node.connect(ctx.destination);

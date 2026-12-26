@@ -2,7 +2,7 @@
 //! ([`Audio::play_stream`](super::Audio::play_stream)): the app's end, a
 //! [`StreamWriter`], and the audio thread's, which reads it.
 //!
-//! The two meet in a [`Ring`] of stereo frames. The writer may drop what it
+//! The two meet in a [`Ring`] of frames. The writer may drop what it
 //! wrote and the output hasn't taken (a flush, for a seek): the reader
 //! notices the frames it reads now follow the flush and starts the stream's
 //! time again where the flush said. Wherever what it plays breaks (a flush,
@@ -10,7 +10,7 @@
 //! fades to silence over 5 ms while the frames after the break rise from
 //! it over the same time.
 
-use super::downmix::{Downmix, Order};
+use super::downmix::{Fit, Frame, MAX_CHANNELS, Order, Speakers, voice_speakers};
 use super::stream::{Progress, Ring, StreamClock};
 use super::stretch::Pulled;
 use std::fmt;
@@ -61,8 +61,8 @@ pub struct StreamWriter {
     ring: Arc<Ring>,
     rate: u32,
     channels: u16,
-    /// How a frame folds down to the ring's stereo.
-    mix: Downmix,
+    /// How a frame written becomes the ring's.
+    fit: Fit,
 }
 
 impl fmt::Debug for StreamWriter {
@@ -83,16 +83,18 @@ fn clean(s: f32) -> f32 {
 
 impl StreamWriter {
     /// The writer of a stream at `rate` frames per second, `channels`
-    /// samples a frame.
-    pub(crate) fn new(rate: u32, channels: u16) -> Self {
+    /// samples a frame, for a voice on an output of `output`'s speakers.
+    pub(crate) fn new(rate: u32, channels: u16, output: &Speakers) -> Self {
         // About a second of sound, whatever its rate (the ring holds a
         // power of two).
         let frames = (rate as usize).clamp(4096, 1 << 20);
+        let from = Order::Wave.positions(usize::from(channels));
+        let speakers = voice_speakers(&from, output);
         Self {
-            ring: Ring::new(frames),
+            ring: Ring::new(frames, speakers),
             rate,
             channels,
-            mix: Downmix::new(usize::from(channels), None, Order::Wave),
+            fit: Fit::new(&from, &speakers),
         }
     }
 
@@ -128,11 +130,12 @@ impl StreamWriter {
     /// Write interleaved samples, `channels` a frame, as many whole frames as
     /// there's room for; returns how many samples it took (so the rest is
     /// `&samples[taken..]`). It never waits. More than two channels are
-    /// folded down to stereo, taken in WAVE's order (L R C LFE Ls Rs Lb Rb;
-    /// 3.0, quad, 5.0, 6.1 for those counts): the centre and the surrounds
-    /// at -3 dB into their side, the LFE dropped, as ITU-R BS.775 has it,
-    /// and scaled so it doesn't clip. Samples that aren't numbers (NaN,
-    /// infinities) play as silence.
+    /// taken in WAVE's order (L R C LFE Ls Rs Lb Rb; 3.0, quad, 5.0, 6.1
+    /// for those counts) and play on the output's own channels where it
+    /// has them; on a stereo output (or of more than eight) they are
+    /// folded down to stereo: the centre and the surrounds at -3 dB into
+    /// their side, the LFE dropped, as ITU-R BS.775 has it. Samples that
+    /// aren't numbers (NaN, infinities) play as silence.
     ///
     /// It takes nothing once the voice is over ([`is_closed`](Self::is_closed)).
     pub fn write(&mut self, samples: &[f32]) -> usize {
@@ -141,10 +144,10 @@ impl StreamWriter {
         }
         let ch = usize::from(self.channels);
         let frames = samples.len() / ch;
-        let mix = &self.mix;
+        let fit = &self.fit;
         let n = self.ring.push_frames(frames, |i| {
             let f = &samples[i * ch..];
-            mix.stereo(|c| clean(f[c]))
+            fit.frame(|c| clean(f[c]))
         });
         n * ch
     }
@@ -209,11 +212,13 @@ pub(crate) struct FedConsumer {
     flowing: bool,
     /// Frames a fade lasts: 5 ms at the stream's rate.
     fade: u32,
+    /// Samples in a frame.
+    channels: usize,
     /// The last frame given to the mixer.
-    last: [f32; 2],
+    last: Frame,
     /// A frame fading to silence (where the sound broke), and the frames
     /// of its fade still to come.
-    held: [f32; 2],
+    held: Frame,
     held_left: u32,
     /// Frames of a fade in still to come (after a break).
     rise_left: u32,
@@ -224,6 +229,7 @@ pub(crate) struct FedConsumer {
 
 impl FedConsumer {
     pub(crate) fn new(ring: Arc<Ring>, rate: u32) -> Self {
+        let channels = ring.channels();
         Self {
             ring,
             next: 0,
@@ -231,8 +237,9 @@ impl FedConsumer {
             expect: 0,
             flowing: false,
             fade: (rate / 200).max(1),
-            last: [0.0; 2],
-            held: [0.0; 2],
+            channels,
+            last: [0.0; MAX_CHANNELS],
+            held: [0.0; MAX_CHANNELS],
             held_left: 0,
             rise_left: 0,
             broke: false,
@@ -244,7 +251,7 @@ impl FedConsumer {
     /// `underruns` once the stream has been playing), `None` once it ended
     /// and everything was played.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn next(&mut self, underruns: &AtomicU64) -> Option<[f32; 2]> {
+    pub(crate) fn next(&mut self, underruns: &AtomicU64) -> Option<Frame> {
         match self.pull(underruns) {
             Pulled::Frame(f) | Pulled::Jump(f) | Pulled::Dry(f) => Some(f),
             Pulled::End => None,
@@ -271,6 +278,7 @@ impl FedConsumer {
             }
         }
         let mut jumped = false;
+        let ch = self.channels;
         let fresh = match self.ring.take() {
             Some((at, frame)) => {
                 let mut broke = at != self.expect;
@@ -281,14 +289,14 @@ impl FedConsumer {
                     // The first frame after a flush (or a later one, if
                     // the flush came while this read): the stream's time
                     // starts again from the flush's.
-                    let to = base.saturating_add((at.wrapping_sub(flushed_at) / 2) as u64);
+                    let to = base.saturating_add((at.wrapping_sub(flushed_at) / ch) as u64);
                     self.progress.jump(self.next, to);
                     self.next = to;
                     self.flush = n;
                     broke = true;
                     jumped = true;
                 }
-                self.expect = at.wrapping_add(2);
+                self.expect = at.wrapping_add(ch);
                 self.next = self.next.saturating_add(1);
                 if (broke || self.broke) && self.flowing {
                     self.start_hold();
@@ -314,7 +322,7 @@ impl FedConsumer {
                 None
             }
         };
-        let mut out = [0.0f32; 2];
+        let mut out = [0.0f32; MAX_CHANNELS];
         if let Some(f) = fresh {
             let gain = if self.rise_left > 0 {
                 let g = 1.0 - self.rise_left as f32 / self.fade as f32;
@@ -323,13 +331,16 @@ impl FedConsumer {
             } else {
                 1.0
             };
-            out = [f[0] * gain, f[1] * gain];
+            for (o, x) in out[..ch].iter_mut().zip(&f) {
+                *o = x * gain;
+            }
         }
         if self.held_left > 0 {
             let g = self.held_left as f32 / self.fade as f32;
             self.held_left -= 1;
-            out[0] += self.held[0] * g;
-            out[1] += self.held[1] * g;
+            for (o, x) in out[..ch].iter_mut().zip(&self.held) {
+                *o += x * g;
+            }
         }
         self.last = out;
         match fresh {
@@ -337,6 +348,11 @@ impl FedConsumer {
             Some(_) => Pulled::Frame(out),
             None => Pulled::Dry(out),
         }
+    }
+
+    /// Where the channels of the frames it gives stand.
+    pub(crate) fn speakers(&self) -> Speakers {
+        self.ring.speakers()
     }
 
     /// Fade the last frame out from here, unless one is fading already.
@@ -355,7 +371,7 @@ impl FedConsumer {
         self.broke = false;
         self.held_left = 0;
         self.rise_left = 0;
-        self.last = [0.0; 2];
+        self.last = [0.0; MAX_CHANNELS];
     }
 
     /// Whether a flush came that this hasn't read past: the frames the

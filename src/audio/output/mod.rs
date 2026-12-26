@@ -1,5 +1,7 @@
-//! Audio output: a stereo `f32` stream at the device's preferred rate, pulled
-//! by the OS (or a thread of ours) through a render callback.
+//! Audio output: an `f32` stream at the device's preferred rate, of its
+//! channels (stereo, or up to eight where it has more and says where they
+//! stand), pulled by the OS (or a thread of ours) through a render
+//! callback.
 //!
 //! | Platform | API |
 //! |---|---|
@@ -12,11 +14,25 @@
 //! | Web | Web Audio, pulled by `web/stipple.js` |
 //!
 //! Where none opens, a null output plays silence at real-time pace.
+//!
+//! Each asks the device what speakers it has: Core Audio its preferred
+//! channel layout (macOS), WASAPI its mix format's channel mask, ALSA its
+//! channel maps, AAudio the channel count and mask it opens with, Web
+//! Audio the destination's channel count. Where it has more than two
+//! (and a front left and right among them), the mixer fills them all;
+//! where it says nothing, or that can't be read, or the app asked for
+//! stereo, two. See [`layout`] for how each one's answer is read.
 
+use super::downmix::Speakers;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-/// The mixer's render function: fills interleaved stereo `f32` frames.
+/// The mixer's render function: fills interleaved `f32` frames of the
+/// output's channels.
 pub(crate) type Render = Box<dyn FnMut(&mut [f32]) + Send>;
+
+/// Makes the mixer's render function, given the device's rate and
+/// speakers.
+pub(crate) type Make<'a> = &'a mut dyn FnMut(u32, Speakers) -> Render;
 
 /// An open output stream.
 pub(crate) trait Device: Send {
@@ -51,6 +67,7 @@ mod alsa;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 mod coreaudio;
+pub(crate) mod layout;
 mod null;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -60,29 +77,32 @@ mod wasapi;
 mod web;
 
 /// The platform's output, if one opens. `make` gets the device's rate and
-/// returns the render function.
+/// speakers (stereo if `stereo`) and returns the render function.
 #[allow(unused_variables, clippy::needless_return)]
-fn open_platform(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device>> {
+fn open_platform(make: Make<'_>, stereo: bool) -> Option<Box<dyn Device>> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    return coreaudio::open(make);
+    return coreaudio::open(make, stereo);
     #[cfg(target_os = "windows")]
-    return wasapi::open(make);
+    return wasapi::open(make, stereo);
     #[cfg(any(target_os = "linux", target_os = "fullrust"))]
-    return alsa::open(make);
+    return alsa::open(make, stereo);
     #[cfg(target_os = "android")]
-    return aaudio::open(make);
+    return aaudio::open(make, stereo);
     #[cfg(target_arch = "wasm32")]
-    return web::open(make);
+    return web::open(make, stereo);
     #[allow(unreachable_code)]
     None
 }
 
 /// Open the default output, falling back to the null output (straight away
-/// with `null`, or when `STIPPLE_AUDIO=null` is set in the environment).
-pub(crate) fn open(make: &mut dyn FnMut(u32) -> Render, null: bool) -> Arc<Mutex<Box<dyn Device>>> {
-    let forced_null = null || std::env::var_os("STIPPLE_AUDIO").is_some_and(|v| v == "null");
+/// with `null`, or when `STIPPLE_AUDIO=null` is set in the environment);
+/// in stereo with `stereo` or `STIPPLE_AUDIO=stereo`.
+pub(crate) fn open(make: Make<'_>, null: bool, stereo: bool) -> Arc<Mutex<Box<dyn Device>>> {
+    let env = std::env::var_os("STIPPLE_AUDIO");
+    let forced_null = null || env.as_ref().is_some_and(|v| v == "null");
+    let stereo = stereo || env.as_ref().is_some_and(|v| v == "stereo");
     let device = (!forced_null)
-        .then(|| open_platform(make))
+        .then(|| open_platform(make, stereo))
         .flatten()
         .unwrap_or_else(|| null::open(make));
     let device = Arc::new(Mutex::new(device));
@@ -140,7 +160,7 @@ pub(crate) fn configure_session(kind: super::session::SessionKind) {
 #[cfg(test)]
 pub(crate) fn null_for_tests(render: Render) -> Box<dyn Device> {
     let mut render = Some(render);
-    null::open(&mut |_| render.take().expect("one render function"))
+    null::open(&mut |_, _| render.take().expect("one render function"))
 }
 
 /// A latency an output measures as it plays, read from other threads:

@@ -12,8 +12,16 @@
 //! focus is the [session](crate::audio::session)'s business, through
 //! `backend::android::audio_focus`; it pauses this stream while the focus
 //! is away.
+//!
+//! The device's channels are asked of a stream opened without a channel
+//! count (AAudio picks the device's), with their mask from API 32
+//! (`AAudioStream_getChannelMask`), Android's usual layout for the count
+//! before. Where that's more than two, the stream is opened with them
+//! (by mask where it can be) and keeps them when it's opened again;
+//! stereo otherwise, or if it won't take them.
 
-use super::{Device, Render};
+use super::{Device, Make, Render};
+use crate::audio::downmix::Speakers;
 use crate::audio::session::Usage;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -66,6 +74,10 @@ dlsym::library! {
             fn set_format(b: Builder, format: i32);
             #[link_name = "AAudioStreamBuilder_setChannelCount"]
             fn set_channel_count(b: Builder, count: i32);
+            /// API 32 and later.
+            #[optional]
+            #[link_name = "AAudioStreamBuilder_setChannelMask"]
+            fn set_channel_mask(b: Builder, mask: u32);
             #[link_name = "AAudioStreamBuilder_setSampleRate"]
             fn set_sample_rate(b: Builder, rate: i32);
             #[link_name = "AAudioStreamBuilder_setPerformanceMode"]
@@ -86,6 +98,13 @@ dlsym::library! {
             fn delete_builder(b: Builder) -> i32;
             #[link_name = "AAudioStream_getSampleRate"]
             fn get_sample_rate(s: Stream) -> i32;
+            #[optional]
+            #[link_name = "AAudioStream_getChannelCount"]
+            fn get_channel_count(s: Stream) -> i32;
+            /// API 32 and later.
+            #[optional]
+            #[link_name = "AAudioStream_getChannelMask"]
+            fn get_channel_mask(s: Stream) -> u32;
             #[optional]
             #[link_name = "AAudioStream_getBufferSizeInFrames"]
             fn get_buffer_size(s: Stream) -> i32;
@@ -119,12 +138,28 @@ fn lib() -> Option<&'static Lib> {
     .as_ref()
 }
 
+/// The channels a stream is opened with: a count (0: AAudio's choice),
+/// and a channel mask where the API takes one (0: none).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Channels {
+    count: i32,
+    mask: u32,
+}
+
+impl Channels {
+    const STEREO: Channels = Channels { count: 2, mask: 0 };
+    const ANY: Channels = Channels { count: 0, mask: 0 };
+}
+
 /// What the callbacks share with the device.
 struct State {
     render: Mutex<Render>,
     /// The open stream (null while reopening or after a failed reopen).
     stream: Mutex<StreamPtr>,
     rate: u32,
+    /// The channels it plays, as asked for and as many.
+    channels: Channels,
+    samples_per_frame: usize,
     paused: AtomicBool,
     closed: AtomicBool,
     /// How long after a callback its first frame is played: from the
@@ -185,9 +220,14 @@ unsafe extern "C" fn data_cb(s: Stream, user: *mut c_void, data: *mut c_void, fr
     } else {
         state.since_measured.store(since, Ordering::Relaxed);
     }
-    // SAFETY: AAudio hands `frames` frames of the stream's format (stereo
-    // float).
-    let out = unsafe { std::slice::from_raw_parts_mut(data.cast::<f32>(), frames as usize * 2) };
+    // SAFETY: AAudio hands `frames` frames of the stream's format (float,
+    // of the channels it was opened with).
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(
+            data.cast::<f32>(),
+            frames as usize * state.samples_per_frame,
+        )
+    };
     match state.render.try_lock() {
         Ok(mut r) => super::render_guarded(&mut r, out),
         Err(_) => out.fill(0.0),
@@ -217,16 +257,27 @@ fn session_usage() -> Usage {
     crate::audio::session::kind().usage()
 }
 
-/// Open a stream at `rate` (0 for the device's own) playing as `usage`,
-/// wired to `state`.
-fn open_stream(lib: &Lib, rate: u32, usage: Usage, user: *mut c_void) -> Option<Stream> {
+/// Open a stream at `rate` (0 for the device's own) of `channels`,
+/// playing as `usage`, wired to `state`.
+fn open_stream(
+    lib: &Lib,
+    rate: u32,
+    channels: Channels,
+    usage: Usage,
+    user: *mut c_void,
+) -> Option<Stream> {
     unsafe {
         let mut b: Builder = std::ptr::null_mut();
         if lib.create_builder(&mut b) != 0 || b.is_null() {
             return None;
         }
         lib.set_format(b, AAUDIO_FORMAT_PCM_FLOAT);
-        lib.set_channel_count(b, 2);
+        // The mask where there's one (it says the count too), else the
+        // count; neither for AAudio's choice.
+        let masked = channels.mask != 0 && lib.set_channel_mask(b, channels.mask).is_some();
+        if !masked && channels.count > 0 {
+            lib.set_channel_count(b, channels.count);
+        }
         if rate > 0 {
             lib.set_sample_rate(b, rate as i32);
         }
@@ -262,7 +313,7 @@ fn reopen(state: &State) {
     }
     stream.0 = std::ptr::null_mut();
     let user = (state as *const State).cast_mut().cast();
-    if let Some(s) = open_stream(lib, state.rate, session_usage(), user) {
+    if let Some(s) = open_stream(lib, state.rate, state.channels, session_usage(), user) {
         if !state.paused.load(Ordering::Relaxed) {
             unsafe { lib.request_start(s) };
         }
@@ -285,7 +336,7 @@ fn change_usage(state: &State, usage: Usage) {
         return;
     }
     let user = (state as *const State).cast_mut().cast();
-    let Some(new) = open_stream(lib, state.rate, usage, user) else {
+    let Some(new) = open_stream(lib, state.rate, state.channels, usage, user) else {
         return;
     };
     unsafe {
@@ -305,25 +356,70 @@ struct AAudio {
     state: Arc<State>,
 }
 
-pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device>> {
+/// The speakers an open stream plays: its channel count, and its mask
+/// from API 32.
+fn speakers_of(lib: &Lib, s: Stream) -> Option<Speakers> {
+    // SAFETY: an open stream.
+    let (count, mask) = unsafe { (lib.get_channel_count(s)?, lib.get_channel_mask(s)) };
+    super::layout::aaudio(count, mask.unwrap_or(0))
+}
+
+/// The channels to open the stream with: the device's where it has more
+/// than two, and the stream, opened with them, has them; stereo
+/// otherwise.
+fn channels(lib: &Lib, rate: u32, probe: Stream) -> (Channels, Speakers) {
+    let stereo = (Channels::STEREO, Speakers::STEREO);
+    let Some(speakers) = speakers_of(lib, probe) else {
+        return stereo;
+    };
+    // (By mask where the API takes one: from API 32, as it gives one.)
+    // SAFETY: an open stream.
+    let mask = unsafe { lib.get_channel_mask(probe) }
+        .and_then(|_| speakers.mask())
+        .unwrap_or(0);
+    let wanted = Channels {
+        count: speakers.len() as i32,
+        mask,
+    };
+    let Some(s) = open_stream(lib, rate, wanted, session_usage(), std::ptr::null_mut()) else {
+        return stereo;
+    };
+    // SAFETY: an open stream, closed once asked.
+    let count = unsafe { lib.get_channel_count(s) };
+    unsafe { lib.close(s) };
+    if count == Some(wanted.count) {
+        (wanted, speakers)
+    } else {
+        stereo
+    }
+}
+
+pub(super) fn open(make: Make<'_>, stereo: bool) -> Option<Box<dyn Device>> {
     let lib = lib()?;
-    // Open once to learn the device's rate, then for real with the render
-    // function in place.
-    let probe = open_stream(lib, 0, session_usage(), std::ptr::null_mut())?;
+    // Open once to learn the device's rate and channels, then for real
+    // with the render function in place.
+    let probe = open_stream(lib, 0, Channels::ANY, session_usage(), std::ptr::null_mut())?;
     let rate = unsafe { lib.get_sample_rate(probe) };
-    unsafe { lib.close(probe) };
     let rate = if rate >= 8000 { rate as u32 } else { 48_000 };
+    let (channels, speakers) = if stereo {
+        (Channels::STEREO, Speakers::STEREO)
+    } else {
+        channels(lib, rate, probe)
+    };
+    unsafe { lib.close(probe) };
     let state = Arc::new(State {
-        render: Mutex::new(make(rate)),
+        render: Mutex::new(make(rate, speakers)),
         stream: Mutex::new(StreamPtr(std::ptr::null_mut())),
         rate,
+        channels,
+        samples_per_frame: speakers.len(),
         paused: AtomicBool::new(false),
         closed: AtomicBool::new(false),
         latency: super::Latency::new(),
         since_measured: AtomicU32::new(0),
     });
     let user = Arc::as_ptr(&state).cast_mut().cast();
-    let s = open_stream(lib, rate, session_usage(), user)?;
+    let s = open_stream(lib, rate, channels, session_usage(), user)?;
     // Until the stream has a timestamp: what its buffer holds.
     if let Some(frames) = unsafe { lib.get_buffer_size(s) }
         && frames > 0

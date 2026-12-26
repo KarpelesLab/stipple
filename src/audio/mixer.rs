@@ -1,4 +1,6 @@
-//! The mixer: voices summed into one stereo stream at the device's rate.
+//! The mixer: voices summed into one stream at the device's rate, of the
+//! device's channels (stereo, or more where the device has them: see
+//! [`downmix`](super::downmix)), through a limiter.
 //!
 //! The game's thread talks to the mixer through [`Shared`]: commands go into a
 //! short queue (locked only to push or to swap it out), group volumes and the
@@ -6,6 +8,7 @@
 //! the output callback calls [`Renderer::render`], which only `try_lock`s the
 //! queue, so a game thread holding it never stalls the audio thread.
 
+use super::downmix::{Frame, MAX_CHANNELS, Route, Speakers};
 use super::feed::FedConsumer;
 use super::limiter::Limiter;
 use super::sound::SoundData;
@@ -65,7 +68,9 @@ pub struct PlayParams {
     /// amplifies (where the mix would go past full scale, the mixer's
     /// limiter turns it down).
     pub volume: f32,
-    /// Stereo position, from -1 (left) through 0 (centre) to 1 (right).
+    /// Stereo position, from -1 (left) through 0 (centre) to 1 (right),
+    /// between the front left and right speakers. A stream of more than
+    /// two channels plays them where they stand, and isn't panned.
     pub pan: f32,
     /// Playback speed: 2 plays twice as fast and an octave higher, 0.5 half
     /// as fast and an octave lower.
@@ -225,7 +230,7 @@ impl Voice {
         // The stretcher is made here, off the audio thread, the first time
         // the voice needs one.
         let stretch = (tempo != 1.0 && !self.state.stretch.swap(true, Ordering::AcqRel))
-            .then(|| Box::new(Stretch::new(self.state.rate)));
+            .then(|| Box::new(Stretch::new(self.state.rate, self.state.channels)));
         self.send(Cmd::Tempo(self.id, tempo, stretch));
     }
 
@@ -325,6 +330,8 @@ struct VoiceState {
     position: AtomicU64,
     /// The source's frame rate.
     rate: u32,
+    /// Channels in the frames the voice reads.
+    channels: usize,
     /// Whether the source can seek (a sound in memory).
     seekable: bool,
     /// A stream the app writes: its clock is the voice's position.
@@ -370,6 +377,8 @@ pub struct AudioStats {
 /// The game's side of the mixer.
 pub(crate) struct Shared {
     pub(crate) rate: u32,
+    /// The output's speakers: what the mixer fills.
+    pub(crate) speakers: Speakers,
     cmds: Mutex<Vec<Cmd>>,
     group_volume: [AtomicU32; MAX_GROUPS],
     group_paused: [AtomicBool; MAX_GROUPS],
@@ -397,14 +406,20 @@ pub(crate) struct Shared {
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Shared").field("rate", &self.rate).finish()
+        f.debug_struct("Shared")
+            .field("rate", &self.rate)
+            .field("speakers", &self.speakers)
+            .finish()
     }
 }
 
 impl Shared {
-    pub(crate) fn new(rate: u32) -> Arc<Self> {
+    /// A mixer at `rate` for an output of `speakers` (an output's: see
+    /// [`Speakers::output`]).
+    pub(crate) fn new(rate: u32, speakers: Speakers) -> Arc<Self> {
         Arc::new(Self {
             rate,
+            speakers: speakers.output(),
             cmds: Mutex::new(Vec::with_capacity(64)),
             group_volume: std::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             group_paused: std::array::from_fn(|_| AtomicBool::new(false)),
@@ -449,8 +464,14 @@ impl Shared {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let paused = p.paused;
         let tempo = sanitize_tempo(p.tempo);
+        // Mono and stereo play in the fronts, panned; more channels where
+        // they stand.
+        let speakers = source.speakers();
+        let width = speakers.len();
+        let route = (speakers != Speakers::STEREO)
+            .then(|| Route::new(speakers.positions(), &self.speakers));
         let stretch = (tempo != 1.0).then(|| {
-            let mut s = Box::new(Stretch::new(source_rate));
+            let mut s = Box::new(Stretch::new(source_rate, width));
             s.set_tempo(tempo);
             s
         });
@@ -459,6 +480,7 @@ impl Shared {
             paused: AtomicBool::new(paused),
             position: AtomicU64::new(0),
             rate: source_rate.max(1),
+            channels: width,
             seekable: matches!(source, Source::Buffer { .. }),
             clock,
             stretch: AtomicBool::new(stretch.is_some()),
@@ -470,6 +492,8 @@ impl Shared {
             state: state.clone(),
             source,
             mono,
+            width,
+            route,
             group: p.group.index().min(MAX_GROUPS - 1),
             volume: if fade_frames > 0 { 0.0 } else { volume },
             pan: sanitize_pan(p.pan),
@@ -485,7 +509,7 @@ impl Shared {
                 stop: false,
             }),
             paused,
-            hist: [[0.0; 2]; 4],
+            hist: [[0.0; MAX_CHANNELS]; 4],
             frac: 0.0,
             tail: 0,
             primed: false,
@@ -600,19 +624,32 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    /// Where the channels of its frames stand: stereo for a sound (a mono
+    /// one's sample in both), a stream's ring's.
+    fn speakers(&self) -> Speakers {
+        match self {
+            Source::Buffer { .. } => Speakers::STEREO,
+            Source::Stream(c) => c.speakers(),
+            Source::Fed(c) => c.speakers(),
+        }
+    }
+
     /// The voice isn't mixed this block.
     fn idle(&mut self) {
-        if let Source::Fed(c) = self {
-            c.idle();
+        match self {
+            Source::Stream(c) => c.idle(),
+            Source::Fed(c) => c.idle(),
+            Source::Buffer { .. } => {}
         }
     }
 
     /// Whether the frames the voice read ahead are from before a flush it
-    /// hasn't reached (a stream the app writes), so to drop.
+    /// hasn't reached (a stream's seek), so to drop.
     fn flushed(&self) -> bool {
         match self {
+            Source::Stream(c) => c.flushed(),
             Source::Fed(c) => c.flushed(),
-            _ => false,
+            Source::Buffer { .. } => false,
         }
     }
 
@@ -636,9 +673,9 @@ impl Source {
         }
     }
 
-    /// The next frame (left, right; a mono sound repeats its sample): one
-    /// of the stream's, or silence while a stream's writer is behind, or
-    /// the end.
+    /// The next frame (of its [`speakers`](Self::speakers); a mono sound
+    /// repeats its sample in both): one of the stream's, or silence while
+    /// a stream's writer is behind, or the end.
     fn pull(&mut self, shared: &Shared) -> Pulled {
         match self {
             Source::Buffer {
@@ -678,6 +715,12 @@ pub(crate) struct VoiceRt {
     state: Arc<VoiceState>,
     source: Source,
     mono: bool,
+    /// Channels in its frames.
+    width: usize,
+    /// How its channels reach the output's, for a stream of more than
+    /// two; `None` for stereo (a mono sound's in both), panned between the
+    /// fronts.
+    route: Option<Route>,
     group: usize,
     volume: f32,
     pan: f32,
@@ -692,7 +735,7 @@ pub(crate) struct VoiceRt {
     paused: bool,
     /// Four source frames around the read position, which sits between
     /// `hist[1]` and `hist[2]`, `frac` of the way.
-    hist: [[f32; 2]; 4],
+    hist: [Frame; 4],
     frac: f64,
     /// Silent frames pushed into `hist` since the source ended.
     tail: u8,
@@ -710,10 +753,10 @@ pub(crate) struct VoiceRt {
 }
 
 impl VoiceRt {
-    fn pull(&mut self, shared: &Shared) -> [f32; 2] {
+    fn pull(&mut self, shared: &Shared) -> Frame {
         if self.tail > 0 {
             self.tail = self.tail.saturating_add(1);
-            return [0.0; 2];
+            return [0.0; MAX_CHANNELS];
         }
         let source = &mut self.source;
         let fed = &mut self.fed;
@@ -735,7 +778,7 @@ impl VoiceRt {
             Some(f) => f,
             None => {
                 self.tail = 1;
-                [0.0; 2]
+                [0.0; MAX_CHANNELS]
             }
         }
     }
@@ -755,7 +798,7 @@ impl VoiceRt {
 
     /// The next output frame, interpolated (exactly the source's frames at
     /// matching rates and speed 1).
-    fn next(&mut self, shared: &Shared) -> [f32; 2] {
+    fn next(&mut self, shared: &Shared) -> Frame {
         if !self.primed {
             // The first output frame is the source's first.
             self.primed = true;
@@ -768,10 +811,11 @@ impl VoiceRt {
         let out = if t == 0.0 {
             h[1]
         } else {
-            [
-                hermite(h[0][0], h[1][0], h[2][0], h[3][0], t),
-                hermite(h[0][1], h[1][1], h[2][1], h[3][1], t),
-            ]
+            let mut o = [0.0; MAX_CHANNELS];
+            for (c, o) in o[..self.width].iter_mut().enumerate() {
+                *o = hermite(h[0][c], h[1][c], h[2][c], h[3][c], t);
+            }
+            o
         };
         self.frac += self.base_step * f64::from(self.speed);
         while self.frac >= 1.0 {
@@ -829,7 +873,7 @@ impl VoiceRt {
         self.primed = false;
         self.frac = 0.0;
         self.tail = 0;
-        self.hist = [[0.0; 2]; 4];
+        self.hist = [[0.0; MAX_CHANNELS]; 4];
         if let Some(s) = &mut self.stretch {
             s.reset();
         }
@@ -847,8 +891,12 @@ impl VoiceRt {
 
     /// The gains for the left and right outputs, from volume and pan: a
     /// constant-power pan for mono sounds (−3 dB each side at the centre),
-    /// a balance for stereo ones (both at full at the centre).
+    /// a balance for stereo ones (both at full at the centre). A stream of
+    /// more channels isn't panned: the volume, for all of them.
     fn pan_gains(&self, volume: f32) -> [f32; 2] {
+        if self.route.is_some() {
+            return [volume; 2];
+        }
         pan_gains(self.mono, self.pan, volume)
     }
 
@@ -900,6 +948,10 @@ pub(crate) struct Renderer {
     voices: Vec<Box<VoiceRt>>,
     pending: Vec<Cmd>,
     group_gain: [f32; MAX_GROUPS],
+    /// The output's channels, and which of them are the front left and
+    /// right.
+    channels: usize,
+    fronts: (usize, usize),
     limiter: Limiter,
     /// The buffer being rendered: when it was asked for (0 without a
     /// device), and its number.
@@ -925,21 +977,26 @@ impl Renderer {
                 master * shared.volume(Group(g as u8))
             }
         });
+        let speakers = shared.speakers;
         let rate = shared.rate;
         Self {
             shared,
             voices: Vec::with_capacity(64),
             pending: Vec::with_capacity(64),
             group_gain,
+            channels: speakers.len(),
+            fronts: speakers.fronts().unwrap_or((0, 1)),
             limiter: Limiter::new(rate),
             stamp: 0,
             buffer: 0,
         }
     }
 
-    /// Fill `out` (interleaved stereo) with the mix.
+    /// Fill `out` (interleaved, the output's channels a frame) with the
+    /// mix.
     pub(crate) fn render(&mut self, out: &mut [f32]) {
         out.fill(0.0);
+        let dc = self.channels;
         let shared = self.shared.clone();
         self.stamp = if shared.realtime.load(Ordering::Relaxed) {
             super::stream::stamp()
@@ -950,7 +1007,7 @@ impl Renderer {
         shared.callbacks.fetch_add(1, Ordering::Relaxed);
         shared
             .frames
-            .fetch_add((out.len() / 2) as u64, Ordering::Relaxed);
+            .fetch_add((out.len() / dc) as u64, Ordering::Relaxed);
         if let Ok(mut q) = shared.cmds.try_lock() {
             std::mem::swap(&mut *q, &mut self.pending);
         }
@@ -960,9 +1017,9 @@ impl Renderer {
         }
         self.pending = cmds;
         if !shared.paused() {
-            for block in out.chunks_mut(BLOCK * 2) {
+            for block in out.chunks_mut(BLOCK * dc) {
                 self.mix(block);
-                self.limiter.process(block, 2);
+                self.limiter.process(block, dc);
             }
             // (Anything the limiter couldn't take: an over at a block's
             // very start, after a quiet block.)
@@ -1085,7 +1142,9 @@ impl Renderer {
     }
 
     fn mix(&mut self, block: &mut [f32]) {
-        let n = block.len() / 2;
+        let dc = self.channels;
+        let (fl, fr) = self.fronts;
+        let n = block.len() / dc;
         let shared = &*self.shared;
         let master = shared.master_gain();
         let mut target = [0.0f32; MAX_GROUPS];
@@ -1120,8 +1179,14 @@ impl Renderer {
                 let gl = start[0] + (end[0] - start[0]) * t;
                 let gr = start[1] + (end[1] - start[1]) * t;
                 let f = v.next(shared);
-                block[2 * i] += f[0] * gl;
-                block[2 * i + 1] += f[1] * gr;
+                let o = &mut block[i * dc..i * dc + dc];
+                match &v.route {
+                    None => {
+                        o[fl] += f[0] * gl;
+                        o[fr] += f[1] * gr;
+                    }
+                    Some(route) => route.add(|c| f[c] * gl, o),
+                }
             }
             v.done = v.ended || stop;
             v.publish_position();

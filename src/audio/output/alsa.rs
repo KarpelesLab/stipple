@@ -5,8 +5,17 @@
 //! reaches the sound server too. A thread of ours writes interleaved float
 //! frames with `snd_pcm_writei`, which blocks while the device's buffer is
 //! full, and recovers from underruns and suspends with `snd_pcm_recover`.
+//!
+//! It plays more than two channels where the PCM offers a channel map of
+//! more (`snd_pcm_query_chmaps`: an HDMI receiver's, a surround card's)
+//! and, opened with that many, says it has them (`snd_pcm_get_chmap`):
+//! where a plugin between would mix them down to two its own way, or
+//! doesn't say, it plays two, folded down by the mixer. (Not in a static
+//! fullrust build, which has no `free` of libasound's to give the map
+//! back with.)
 
-use super::{Device, Render};
+use super::{Device, Make};
+use crate::audio::downmix::Speakers;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,8 +67,26 @@ dlsym::library! {
             fn prepare(pcm: Pcm) -> c_int;
             #[link_name = "snd_pcm_close"]
             fn close(pcm: Pcm) -> c_int;
+            /// The channel maps the PCM offers: a null-ended list of
+            /// `snd_pcm_chmap_query_t` (a type, a count, the positions).
+            #[optional]
+            #[link_name = "snd_pcm_query_chmaps"]
+            fn query_chmaps(pcm: Pcm) -> *mut *mut c_uint;
+            #[optional]
+            #[link_name = "snd_pcm_free_chmaps"]
+            fn free_chmaps(maps: *mut *mut c_uint);
+            /// The channel map in effect (`snd_pcm_chmap_t`: a count, the
+            /// positions), to `free`.
+            #[optional]
+            #[link_name = "snd_pcm_get_chmap"]
+            fn get_chmap(pcm: Pcm) -> *mut c_uint;
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn free(p: *mut c_void);
 }
 
 /// libasound, or `None` where it isn't installed (or lacks one of these).
@@ -110,37 +137,115 @@ fn pulseaudio_server() -> bool {
     dir.join("pulse/native").exists() && !dir.join("pipewire-0").exists()
 }
 
-pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device>> {
+/// The `default` PCM, opened; `None` if it won't open.
+fn open_default(lib: &Lib) -> Option<Pcm> {
+    let mut pcm: Pcm = std::ptr::null_mut();
+    // SAFETY: a fresh handle to fill, a C string.
+    let r = unsafe { lib.open(&mut pcm, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) };
+    (r >= 0 && !pcm.is_null()).then_some(pcm)
+}
+
+/// Set `pcm` up for interleaved float frames of `channels` at [`RATE`];
+/// whether it took them.
+fn set_up(lib: &Lib, pcm: Pcm, channels: usize) -> bool {
+    // SAFETY: an open PCM.
+    unsafe {
+        lib.set_params(
+            pcm,
+            SND_PCM_FORMAT_FLOAT_LE,
+            SND_PCM_ACCESS_RW_INTERLEAVED,
+            channels as c_uint,
+            RATE,
+            1,
+            LATENCY_US,
+        ) >= 0
+    }
+}
+
+/// The best channel map `pcm` offers, of more than two channels.
+#[cfg(target_os = "linux")]
+fn offered(lib: &Lib, pcm: Pcm) -> Option<Speakers> {
+    // SAFETY: an open PCM; the list is read up to its null end, each map
+    // as its count says, and handed back.
+    unsafe {
+        let maps = lib.query_chmaps(pcm)?;
+        if maps.is_null() {
+            return None;
+        }
+        let mut list = Vec::new();
+        for i in 0..64 {
+            let m = *maps.add(i);
+            if m.is_null() {
+                break;
+            }
+            let kind = *m;
+            let n = (*m.add(1)).min(64) as usize;
+            list.push((kind, std::slice::from_raw_parts(m.add(2), n).to_vec()));
+        }
+        lib.free_chmaps(maps);
+        super::layout::alsa_maps(&list)
+    }
+}
+
+/// The channel map in effect on `pcm`, if it says, as an output's.
+#[cfg(target_os = "linux")]
+fn in_effect(lib: &Lib, pcm: Pcm) -> Option<Speakers> {
+    // SAFETY: an open PCM; the map is read as its count says, and freed
+    // as libasound asks.
+    unsafe {
+        let map = lib.get_chmap(pcm)?;
+        if map.is_null() {
+            return None;
+        }
+        let n = (*map).min(64) as usize;
+        let s = super::layout::alsa_map(std::slice::from_raw_parts(map.add(1), n));
+        free(map.cast());
+        s
+    }
+}
+
+/// The `default` PCM set up for the most channels it says it has (see the
+/// [module](self)), or stereo; `None` if it won't open.
+fn open_pcm(lib: &Lib, stereo: bool) -> Option<(Pcm, Speakers)> {
+    let pcm = open_default(lib)?;
+    #[cfg(target_os = "linux")]
+    if !stereo && let Some(wanted) = offered(lib, pcm) {
+        if set_up(lib, pcm, wanted.len())
+            && let Some(got) = in_effect(lib, pcm).filter(|g| g.len() == wanted.len())
+        {
+            return Some((pcm, got));
+        }
+        // (Opened again, as it was.)
+        unsafe { lib.close(pcm) };
+        let pcm = open_default(lib)?;
+        return set_up_stereo(lib, pcm);
+    }
+    let _ = stereo;
+    set_up_stereo(lib, pcm)
+}
+
+fn set_up_stereo(lib: &Lib, pcm: Pcm) -> Option<(Pcm, Speakers)> {
+    if set_up(lib, pcm, 2) {
+        Some((pcm, Speakers::STEREO))
+    } else {
+        unsafe { lib.close(pcm) };
+        None
+    }
+}
+
+pub(super) fn open(make: Make<'_>, stereo: bool) -> Option<Box<dyn Device>> {
     #[cfg(target_os = "fullrust")]
     if pulseaudio_server() {
         return None;
     }
     let lib = lib()?;
-    let mut pcm: Pcm = std::ptr::null_mut();
-    unsafe {
-        if lib.open(&mut pcm, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) < 0 || pcm.is_null()
-        {
-            return None;
-        }
-        if lib.set_params(
-            pcm,
-            SND_PCM_FORMAT_FLOAT_LE,
-            SND_PCM_ACCESS_RW_INTERLEAVED,
-            2,
-            RATE,
-            1,
-            LATENCY_US,
-        ) < 0
-        {
-            lib.close(pcm);
-            return None;
-        }
-    }
+    let (pcm, speakers) = open_pcm(lib, stereo)?;
+    let ch = speakers.len();
     let mut buffer: c_ulong = 0;
     let mut period: c_ulong = 0;
     unsafe { lib.get_params(pcm, &mut buffer, &mut period) };
     let period = if period == 0 { 512 } else { period as usize }.clamp(64, 8192);
-    let mut render = make(RATE);
+    let mut render = make(RATE, speakers);
     let ctl = Arc::new(Ctl {
         stop: AtomicBool::new(false),
         paused: AtomicBool::new(false),
@@ -159,7 +264,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         .spawn(move || {
             let handle = handle;
             let pcm = handle.0;
-            let mut buf = vec![0.0f32; period * 2];
+            let mut buf = vec![0.0f32; period * ch];
             let mut dropped = false;
             let mut lost = false;
             while !c.stop.load(Ordering::Relaxed) {
@@ -168,7 +273,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
                     // real-time pace, as the null output does, so sounds
                     // still end.
                     std::thread::sleep(std::time::Duration::from_millis(10));
-                    let n = (RATE as usize / 100).min(period) * 2;
+                    let n = (RATE as usize / 100).min(period) * ch;
                     super::render_guarded(&mut render, &mut buf[..n]);
                     continue;
                 }
@@ -203,7 +308,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
                     let n = unsafe {
                         lib.writei(
                             pcm,
-                            buf[done * 2..].as_ptr().cast(),
+                            buf[done * ch..].as_ptr().cast(),
                             (period - done) as c_ulong,
                         )
                     };

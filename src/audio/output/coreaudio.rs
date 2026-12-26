@@ -1,6 +1,17 @@
 //! macOS and iOS: an output `AudioUnit` (the default output on macOS,
 //! RemoteIO on iOS) with a render callback, through AudioToolbox.
 //!
+//! On macOS the unit takes as many channels as the device's preferred
+//! channel layout names (`kAudioDevicePropertyPreferredChannelLayout`:
+//! a 5.1 receiver's six, in its channel order), where that's more than
+//! two with a front left and right among them; two otherwise. The unit
+//! follows the system's default output to another device, handing it the
+//! channels in order (it doesn't fold them down), so while the default
+//! output is a device without those speakers the mix is folded into the
+//! first two, a stereo device's left and right (a listener on the default
+//! output says when). On iOS it takes two (the session's route would have
+//! to be asked for more).
+//!
 //! On iOS the app's `AVAudioSession` is given the category of the
 //! [session's kind](crate::audio::session::SessionKind) first (ambient for a
 //! game: its audio mixes with other apps' and follows the silent switch),
@@ -9,8 +20,11 @@
 //! [session](crate::audio::session), which stops and restarts the unit
 //! through [`Device::set_paused`] and has it made again after a reset.
 
-use super::{Device, Render};
+use super::{Device, Make, Render};
+use crate::audio::downmix::{Route, Speakers};
 use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[repr(C)]
 struct AudioComponentDescription {
@@ -109,8 +123,30 @@ mod hal {
         element: u32,
     }
 
+    type Listener =
+        unsafe extern "C" fn(u32, u32, *const AudioObjectPropertyAddress, *mut c_void) -> i32;
+
     #[link(name = "CoreAudio", kind = "framework")]
     unsafe extern "C" {
+        fn AudioObjectAddPropertyListener(
+            object: u32,
+            address: *const AudioObjectPropertyAddress,
+            listener: Listener,
+            client: *mut c_void,
+        ) -> i32;
+        fn AudioObjectRemovePropertyListener(
+            object: u32,
+            address: *const AudioObjectPropertyAddress,
+            listener: Listener,
+            client: *mut c_void,
+        ) -> i32;
+        fn AudioObjectGetPropertyDataSize(
+            object: u32,
+            address: *const AudioObjectPropertyAddress,
+            qualifier_size: u32,
+            qualifier: *const c_void,
+            size: *mut u32,
+        ) -> i32;
         fn AudioObjectGetPropertyData(
             object: u32,
             address: *const AudioObjectPropertyAddress,
@@ -131,6 +167,17 @@ mod hal {
     const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
     const NOMINAL_SAMPLE_RATE: u32 = fourcc(b"nsrt");
     const STREAMS: u32 = fourcc(b"stm#");
+    /// `kAudioDevicePropertyPreferredChannelLayout`.
+    const PREFERRED_CHANNEL_LAYOUT: u32 = fourcc(b"srnd");
+    /// `kAudioObjectSystemObject`, and its
+    /// `kAudioHardwarePropertyDefaultOutputDevice`.
+    const SYSTEM_OBJECT: u32 = 1;
+    const DEFAULT_OUTPUT_DEVICE: u32 = fourcc(b"dOut");
+    const DEFAULT_OUTPUT: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
+        selector: DEFAULT_OUTPUT_DEVICE,
+        scope: SCOPE_GLOBAL,
+        element: 0,
+    };
 
     /// A property of `object` read into `out`; whether all of it came.
     ///
@@ -157,30 +204,144 @@ mod hal {
         }
     }
 
-    /// The latency of the device `unit` plays through: its buffer, its
-    /// safety offset, the device's own latency and its first output
-    /// stream's, in frames at the device's rate. `None` if the device or
-    /// its rate can't be asked; a part that can't be counts for nothing.
-    pub(super) fn latency(unit: AudioUnit) -> Option<Duration> {
+    /// The device `unit` plays through.
+    fn device(unit: AudioUnit) -> Option<u32> {
         if unit.is_null() {
             return None;
         }
-        unsafe {
-            let mut device: u32 = 0;
-            let mut size = 4u32;
-            if AudioUnitGetProperty(
+        let mut device: u32 = 0;
+        let mut size = 4u32;
+        let got = unsafe {
+            AudioUnitGetProperty(
                 unit,
                 K_AUDIO_OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE,
                 K_AUDIO_UNIT_SCOPE_GLOBAL,
                 0,
                 (&raw mut device).cast(),
                 &mut size,
-            ) != 0
-                || size != 4
-                || device == 0
-            {
-                return None;
-            }
+            )
+        };
+        (got == 0 && size == 4 && device != 0).then_some(device)
+    }
+
+    /// The speakers of the device `unit` plays through, from its preferred
+    /// channel layout; `None` where it has no more than two (or says
+    /// nothing the mixer can use).
+    pub(super) fn speakers(unit: AudioUnit) -> Option<crate::audio::downmix::Speakers> {
+        speakers_of(device(unit)?)
+    }
+
+    /// The system's default output device.
+    fn default_output() -> Option<u32> {
+        let mut device = 0u32;
+        // SAFETY: a `u32` is what the property holds.
+        let got = unsafe {
+            get(
+                SYSTEM_OBJECT,
+                DEFAULT_OUTPUT_DEVICE,
+                SCOPE_GLOBAL,
+                &mut device,
+            )
+        };
+        (got && device != 0).then_some(device)
+    }
+
+    /// The default output changed: fold the mix down unless the new one
+    /// has the mixer's speakers.
+    unsafe extern "C" fn default_changed(
+        _object: u32,
+        _count: u32,
+        _addresses: *const AudioObjectPropertyAddress,
+        client: *mut c_void,
+    ) -> i32 {
+        // SAFETY: `client` is the `Watched` `watch` handed over, whose
+        // count it keeps.
+        let watched = unsafe { &*client.cast::<super::Watched>() };
+        let same = default_output().and_then(speakers_of) == Some(watched.speakers);
+        watched.folding.store(!same, super::Ordering::Relaxed);
+        0
+    }
+
+    /// Have `watched` told when the system's default output changes; what
+    /// to stop it with.
+    pub(super) fn watch(watched: &super::Arc<super::Watched>) -> Option<*const super::Watched> {
+        let client = super::Arc::into_raw(watched.clone());
+        // SAFETY: the address is a constant, the client a counted pointer
+        // kept until the listener is removed (and after: see `unwatch`).
+        let ok = unsafe {
+            AudioObjectAddPropertyListener(
+                SYSTEM_OBJECT,
+                &DEFAULT_OUTPUT,
+                default_changed,
+                client.cast_mut().cast(),
+            )
+        } == 0;
+        if ok {
+            Some(client)
+        } else {
+            // SAFETY: the count taken above, not handed over after all.
+            drop(unsafe { super::Arc::from_raw(client) });
+            None
+        }
+    }
+
+    /// Stop telling `client` (from [`watch`]). Its count is kept: a
+    /// notification may still be running as this returns.
+    pub(super) fn unwatch(client: *const super::Watched) {
+        // SAFETY: the listener and client `watch` added.
+        unsafe {
+            AudioObjectRemovePropertyListener(
+                SYSTEM_OBJECT,
+                &DEFAULT_OUTPUT,
+                default_changed,
+                client.cast_mut().cast(),
+            );
+        }
+    }
+
+    /// The speakers of `device`, from its preferred channel layout (see
+    /// [`speakers`]).
+    fn speakers_of(device: u32) -> Option<crate::audio::downmix::Speakers> {
+        let address = AudioObjectPropertyAddress {
+            selector: PREFERRED_CHANNEL_LAYOUT,
+            scope: SCOPE_OUTPUT,
+            element: 0,
+        };
+        let mut size = 0u32;
+        // SAFETY: the address and the size are locals.
+        let got = unsafe {
+            AudioObjectGetPropertyDataSize(device, &address, 0, std::ptr::null(), &mut size)
+        };
+        if got != 0 || !(12..=64 * 1024).contains(&size) {
+            return None;
+        }
+        // (In `u32`s, for the layout's alignment.)
+        let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+        // SAFETY: `buf` has room for `size` bytes.
+        let got = unsafe {
+            AudioObjectGetPropertyData(
+                device,
+                &address,
+                0,
+                std::ptr::null(),
+                &mut size,
+                buf.as_mut_ptr().cast(),
+            )
+        };
+        if got != 0 {
+            return None;
+        }
+        let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        super::super::layout::core_audio(&bytes[..(size as usize).min(bytes.len())])
+    }
+
+    /// The latency of the device `unit` plays through: its buffer, its
+    /// safety offset, the device's own latency and its first output
+    /// stream's, in frames at the device's rate. `None` if the device or
+    /// its rate can't be asked; a part that can't be counts for nothing.
+    pub(super) fn latency(unit: AudioUnit) -> Option<Duration> {
+        let device = device(unit)?;
+        unsafe {
             let mut rate = 0f64;
             if !get(device, NOMINAL_SAMPLE_RATE, SCOPE_GLOBAL, &mut rate)
                 || !(8000.0..=768_000.0).contains(&rate)
@@ -230,6 +391,36 @@ const K_AUDIO_UNIT_PROPERTY_SET_RENDER_CALLBACK: u32 = 23;
 const K_AUDIO_UNIT_SCOPE_INPUT: u32 = 1;
 const K_AUDIO_UNIT_SCOPE_OUTPUT: u32 = 2;
 
+/// Whether the device the unit plays through lacks the mixer's speakers
+/// (so the mix is folded down), as the default output's listener last
+/// found.
+struct Watched {
+    folding: AtomicBool,
+    /// The mixer's (read by the listener, on macOS).
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    speakers: Speakers,
+}
+
+/// What the render callback has: the mixer's render function, and how to
+/// fold its channels into the first two while `watched` says so.
+struct Callback {
+    render: Render,
+    fold: Option<Route>,
+    watched: Arc<Watched>,
+}
+
+/// Fold each frame of `out` (`channels` a frame) by `fold` into its first
+/// two channels, the rest silent.
+fn fold_to_front(fold: &Route, out: &mut [f32], channels: usize) {
+    for f in out.chunks_exact_mut(channels) {
+        let mut lr = [0.0f32; 2];
+        fold.add(|c| f[c], &mut lr);
+        f[0] = lr[0].clamp(-1.0, 1.0);
+        f[1] = lr[1].clamp(-1.0, 1.0);
+        f[2..].fill(0.0);
+    }
+}
+
 /// The render callback: fill the unit's buffer from the mixer.
 unsafe extern "C" fn render_cb(
     refcon: *mut c_void,
@@ -239,30 +430,44 @@ unsafe extern "C" fn render_cb(
     frames: u32,
     data: *mut AudioBufferList,
 ) -> i32 {
-    // SAFETY: `refcon` is the `Box<Render>` the unit was given, alive until
-    // the unit is disposed; the unit calls this on one thread at a time.
-    let render = unsafe { &mut *refcon.cast::<Render>() };
+    // SAFETY: `refcon` is the `Box<Callback>` the unit was given, alive
+    // until the unit is disposed; the unit calls this on one thread at a
+    // time.
+    let callback = unsafe { &mut *refcon.cast::<Callback>() };
     let list = unsafe { &mut *data };
     if list.number_buffers == 0 {
         return 0;
     }
     let buf = &mut list.buffers[0];
-    let n = (frames as usize * 2).min(buf.data_byte_size as usize / 4);
+    // (Interleaved: one buffer of all the channels the unit was given.)
+    let channels = buf.number_channels.max(1) as usize;
+    let n = (frames as usize * channels).min(buf.data_byte_size as usize / 4);
     if buf.data.is_null() || n == 0 {
         return 0;
     }
     // SAFETY: the unit hands a buffer of `data_byte_size` bytes of
     // interleaved f32 (the format set on its input).
     let out = unsafe { std::slice::from_raw_parts_mut(buf.data.cast::<f32>(), n) };
-    super::render_guarded(render, out);
+    super::render_guarded(&mut callback.render, out);
+    if let Some(fold) = &callback.fold
+        && channels > 2
+        && callback.watched.folding.load(Ordering::Relaxed)
+    {
+        fold_to_front(fold, out, channels);
+    }
     0
 }
 
 struct CoreAudio {
     unit: AudioUnit,
-    render: *mut Render,
-    /// The rate the mixer renders at, which the unit is told to take.
+    callback: *mut Callback,
+    /// The default output's listener, while there's one.
+    #[cfg(target_os = "macos")]
+    watch: Option<*const Watched>,
+    /// The rate the mixer renders at, which the unit is told to take, and
+    /// its channels.
     rate: u32,
+    channels: u32,
     running: bool,
     /// The latency the system last gave, and when it was asked.
     latency: std::cell::Cell<Option<(std::time::Instant, std::time::Duration)>>,
@@ -281,6 +486,35 @@ impl CoreAudio {
 
 // SAFETY: the unit may be started, stopped and disposed from any thread.
 unsafe impl Send for CoreAudio {}
+
+/// Have `unit` take interleaved `f32` frames of `channels` at `rate`;
+/// whether it will.
+///
+/// # Safety
+/// `unit` must be an uninitialized output unit.
+unsafe fn set_format(unit: AudioUnit, rate: u32, channels: u32) -> bool {
+    let format = AudioStreamBasicDescription {
+        sample_rate: f64::from(rate),
+        format_id: K_AUDIO_FORMAT_LINEAR_PCM,
+        format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
+        bytes_per_packet: 4 * channels,
+        frames_per_packet: 1,
+        bytes_per_frame: 4 * channels,
+        channels_per_frame: channels,
+        bits_per_channel: 32,
+        reserved: 0,
+    };
+    unsafe {
+        AudioUnitSetProperty(
+            unit,
+            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
+            K_AUDIO_UNIT_SCOPE_INPUT,
+            0,
+            (&raw const format).cast(),
+            std::mem::size_of::<AudioStreamBasicDescription>() as u32,
+        ) == 0
+    }
+}
 
 /// A new output unit, taking stereo `f32` at `rate`, or at the session's or
 /// the hardware's rate when `rate` is `None`; the unit and that rate.
@@ -319,26 +553,7 @@ fn new_unit(rate: Option<u32>, session_rate: Option<f64>) -> Option<(AudioUnit, 
                 .unwrap_or(48_000.0)
                 .round() as u32
         });
-        let format = AudioStreamBasicDescription {
-            sample_rate: f64::from(rate),
-            format_id: K_AUDIO_FORMAT_LINEAR_PCM,
-            format_flags: K_AUDIO_FORMAT_FLAG_IS_FLOAT | K_AUDIO_FORMAT_FLAG_IS_PACKED,
-            bytes_per_packet: 8,
-            frames_per_packet: 1,
-            bytes_per_frame: 8,
-            channels_per_frame: 2,
-            bits_per_channel: 32,
-            reserved: 0,
-        };
-        if AudioUnitSetProperty(
-            unit,
-            K_AUDIO_UNIT_PROPERTY_STREAM_FORMAT,
-            K_AUDIO_UNIT_SCOPE_INPUT,
-            0,
-            (&raw const format).cast(),
-            std::mem::size_of::<AudioStreamBasicDescription>() as u32,
-        ) != 0
-        {
+        if !set_format(unit, rate, 2) {
             AudioComponentInstanceDispose(unit);
             return None;
         }
@@ -346,15 +561,15 @@ fn new_unit(rate: Option<u32>, session_rate: Option<f64>) -> Option<(AudioUnit, 
     }
 }
 
-/// Give `unit` its render function and initialize it. Disposes of it if
+/// Give `unit` its render callback and initialize it. Disposes of it if
 /// that fails.
 ///
 /// # Safety
-/// `render` must stay valid until the unit is disposed.
-unsafe fn attach(unit: AudioUnit, render: *mut Render) -> bool {
+/// `callback` must stay valid until the unit is disposed.
+unsafe fn attach(unit: AudioUnit, callback: *mut Callback) -> bool {
     let callback = AuRenderCallbackStruct {
         input_proc: render_cb,
-        input_proc_ref_con: render.cast(),
+        input_proc_ref_con: callback.cast(),
     };
     unsafe {
         if AudioUnitSetProperty(
@@ -374,29 +589,60 @@ unsafe fn attach(unit: AudioUnit, render: *mut Render) -> bool {
     true
 }
 
-pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device>> {
+/// The speakers of the device `unit` plays through, if it has more than
+/// two and takes them all; stereo otherwise (and on iOS).
+fn speakers(unit: AudioUnit, rate: u32) -> Speakers {
+    #[cfg(target_os = "macos")]
+    if let Some(s) = hal::speakers(unit)
+        // SAFETY: the unit isn't initialized yet.
+        && unsafe { set_format(unit, rate, s.len() as u32) }
+    {
+        return s;
+    }
+    let _ = (unit, rate);
+    Speakers::STEREO
+}
+
+pub(super) fn open(make: Make<'_>, stereo: bool) -> Option<Box<dyn Device>> {
     #[cfg(target_os = "ios")]
     let session_rate = ios::activate_session();
     #[cfg(not(target_os = "ios"))]
     let session_rate: Option<f64> = None;
     let (unit, rate) = new_unit(None, session_rate)?;
-    let render: *mut Render = Box::into_raw(Box::new(make(rate)));
+    let speakers = if stereo {
+        Speakers::STEREO
+    } else {
+        speakers(unit, rate)
+    };
+    let watched = Arc::new(Watched {
+        folding: AtomicBool::new(false),
+        speakers,
+    });
+    let callback: *mut Callback = Box::into_raw(Box::new(Callback {
+        render: make(rate, speakers),
+        // (Stereo has nothing to fold.)
+        fold: (speakers.len() > 2).then(|| Route::new(speakers.positions(), &Speakers::STEREO)),
+        watched: watched.clone(),
+    }));
     unsafe {
-        if !attach(unit, render) {
-            drop(Box::from_raw(render));
+        if !attach(unit, callback) {
+            drop(Box::from_raw(callback));
             return None;
         }
         if AudioOutputUnitStart(unit) != 0 {
             AudioUnitUninitialize(unit);
             AudioComponentInstanceDispose(unit);
-            drop(Box::from_raw(render));
+            drop(Box::from_raw(callback));
             return None;
         }
     }
     Some(Box::new(CoreAudio {
         unit,
-        render,
+        callback,
+        #[cfg(target_os = "macos")]
+        watch: (speakers.len() > 2).then(|| hal::watch(&watched)).flatten(),
         rate,
+        channels: speakers.len() as u32,
         running: true,
         latency: std::cell::Cell::new(None),
     }))
@@ -466,7 +712,13 @@ impl Device for CoreAudio {
             let Some((unit, _)) = new_unit(Some(self.rate), None) else {
                 return;
             };
-            if !attach(unit, self.render) {
+            // As many channels as the mixer fills, whatever the device has
+            // now: the unit maps them onto its channels in order.
+            if self.channels != 2 && !set_format(unit, self.rate, self.channels) {
+                AudioComponentInstanceDispose(unit);
+                return;
+            }
+            if !attach(unit, self.callback) {
                 return;
             }
             self.unit = unit;
@@ -479,6 +731,10 @@ impl Device for CoreAudio {
 
 impl Drop for CoreAudio {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(client) = self.watch.take() {
+            hal::unwatch(client);
+        }
         unsafe {
             // Stopping waits for a callback in progress, so the render
             // function is free to go after it.
@@ -487,7 +743,7 @@ impl Drop for CoreAudio {
                 AudioUnitUninitialize(self.unit);
                 AudioComponentInstanceDispose(self.unit);
             }
-            drop(Box::from_raw(self.render));
+            drop(Box::from_raw(self.callback));
         }
     }
 }

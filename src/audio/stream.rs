@@ -13,9 +13,16 @@
 //! written so far (a flush): the consumer takes each frame by a
 //! compare-and-swap of the read position, so a frame dropped under it is
 //! never played.
+//!
+//! Each frame in the ring has the voice's channels: one or two channels
+//! as stereo (mono in both), more as the stream has them where the output
+//! has more than two, folded down to stereo where it hasn't (see
+//! [`downmix`](super::downmix)).
 
 use super::AudioError;
 use super::decode::PcmStream;
+use super::downmix::{Fit, Frame, MAX_CHANNELS, Speakers, voice_speakers};
+use super::feed::FedConsumer;
 use super::stretch::Pulled;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -28,10 +35,13 @@ const RING_FRAMES: usize = 1 << 15;
 /// Frames decoded before music starts, on the caller's thread.
 const PREFILL_FRAMES: usize = 4096;
 
-/// A lock-free single-producer, single-consumer ring of stereo frames.
+/// A lock-free single-producer, single-consumer ring of frames.
 pub(crate) struct Ring {
     slots: Box<[AtomicU32]>,
     mask: usize,
+    /// Where a frame's channels stand, and how many there are.
+    speakers: Speakers,
+    channels: usize,
     /// Samples written / read so far (they only grow, wrapping).
     head: AtomicUsize,
     tail: AtomicUsize,
@@ -209,11 +219,15 @@ fn at_or_past(a: usize, b: usize) -> bool {
 }
 
 impl Ring {
-    pub(crate) fn new(frames: usize) -> Arc<Self> {
-        let samples = (frames * 2).next_power_of_two();
+    /// A ring of at least `frames` frames, each of `speakers`' channels.
+    pub(crate) fn new(frames: usize, speakers: Speakers) -> Arc<Self> {
+        let channels = speakers.len();
+        let samples = (frames * channels).next_power_of_two();
         Arc::new(Self {
             slots: (0..samples).map(|_| AtomicU32::new(0)).collect(),
             mask: samples - 1,
+            speakers,
+            channels,
             head: AtomicUsize::new(0),
             tail: AtomicUsize::new(0),
             ended: AtomicBool::new(false),
@@ -231,6 +245,16 @@ impl Ring {
             #[cfg(not(target_arch = "wasm32"))]
             worker: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Where a frame's channels stand.
+    pub(crate) fn speakers(&self) -> Speakers {
+        self.speakers
+    }
+
+    /// Samples in a frame.
+    pub(crate) fn channels(&self) -> usize {
+        self.channels
     }
 
     /// Publish what was played. Consumer only.
@@ -315,7 +339,7 @@ impl Ring {
 
     /// Frames it holds.
     pub(crate) fn capacity_frames(&self) -> usize {
-        self.slots.len() / 2
+        self.slots.len() / self.channels
     }
 
     /// Frames there's room for.
@@ -324,7 +348,7 @@ impl Ring {
             .head
             .load(Ordering::Relaxed)
             .wrapping_sub(self.tail.load(Ordering::Acquire));
-        (self.slots.len() - used) / 2
+        (self.slots.len() - used) / self.channels
     }
 
     /// Frames waiting to be read.
@@ -332,59 +356,68 @@ impl Ring {
         self.head
             .load(Ordering::Acquire)
             .wrapping_sub(self.tail.load(Ordering::Acquire))
-            / 2
+            / self.channels
     }
 
-    /// Write as many whole frames of `samples` (interleaved stereo) as fit;
-    /// returns how many samples went in. Producer only.
+    /// Write as many whole frames of `samples` (interleaved, the ring's
+    /// channels a frame) as fit; returns how many samples went in.
+    /// Producer only.
     pub(crate) fn push(&self, samples: &[f32]) -> usize {
-        2 * self.push_frames(samples.len() / 2, |i| [samples[2 * i], samples[2 * i + 1]])
+        let ch = self.channels;
+        let n = self.push_frames(samples.len() / ch, |i| {
+            let mut f = [0.0; MAX_CHANNELS];
+            f[..ch].copy_from_slice(&samples[i * ch..i * ch + ch]);
+            f
+        });
+        n * ch
     }
 
-    /// Write frames `frame(0)`, `frame(1)`, ... up to `frames` of them, as
-    /// many as fit; returns how many went in. Producer only.
-    pub(crate) fn push_frames(&self, frames: usize, frame: impl Fn(usize) -> [f32; 2]) -> usize {
+    /// Write frames `frame(0)`, `frame(1)`, ... up to `frames` of them (the
+    /// ring's channels of each), as many as fit; returns how many went in.
+    /// Producer only.
+    pub(crate) fn push_frames(&self, frames: usize, frame: impl Fn(usize) -> Frame) -> usize {
+        let ch = self.channels;
         let n = self.free_frames().min(frames);
         let head = self.head.load(Ordering::Relaxed);
         for i in 0..n {
-            let [l, r] = frame(i);
-            let at = head.wrapping_add(2 * i);
-            self.slots[at & self.mask].store(l.to_bits(), Ordering::Relaxed);
-            self.slots[at.wrapping_add(1) & self.mask].store(r.to_bits(), Ordering::Relaxed);
+            let f = frame(i);
+            let at = head.wrapping_add(ch * i);
+            for (c, x) in f[..ch].iter().enumerate() {
+                self.slots[at.wrapping_add(c) & self.mask].store(x.to_bits(), Ordering::Relaxed);
+            }
         }
-        self.head.store(head.wrapping_add(2 * n), Ordering::Release);
+        self.head
+            .store(head.wrapping_add(ch * n), Ordering::Release);
         n
     }
 
     /// Read one frame, and the ring position it was at. Consumer only.
-    pub(crate) fn take(&self) -> Option<(usize, [f32; 2])> {
+    pub(crate) fn take(&self) -> Option<(usize, Frame)> {
+        let ch = self.channels;
         let mut tail = self.tail.load(Ordering::Acquire);
         loop {
             let head = self.head.load(Ordering::Acquire);
-            if (head.wrapping_sub(tail) as isize) < 2 {
+            if (head.wrapping_sub(tail) as isize) < ch as isize {
                 return None;
             }
-            let l = f32::from_bits(self.slots[tail & self.mask].load(Ordering::Relaxed));
-            let r = f32::from_bits(
-                self.slots[tail.wrapping_add(1) & self.mask].load(Ordering::Relaxed),
-            );
+            let mut f = [0.0; MAX_CHANNELS];
+            for (c, x) in f[..ch].iter_mut().enumerate() {
+                *x = f32::from_bits(
+                    self.slots[tail.wrapping_add(c) & self.mask].load(Ordering::Relaxed),
+                );
+            }
             // The producer moves the read position only forward, past what
             // it drops: if it did, read again from there.
             match self.tail.compare_exchange_weak(
                 tail,
-                tail.wrapping_add(2),
+                tail.wrapping_add(ch),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some((tail, [l, r])),
+                Ok(_) => return Some((tail, f)),
                 Err(now) => tail = now,
             }
         }
-    }
-
-    /// Read one frame. Consumer only.
-    pub(crate) fn pop(&self) -> Option<[f32; 2]> {
-        self.take().map(|(_, f)| f)
     }
 
     pub(crate) fn set_ended(&self) {
@@ -465,7 +498,11 @@ pub(crate) struct Feeder {
     stream: Box<dyn PcmStream>,
     ring: Arc<Ring>,
     loops: LoopPoints,
-    /// Decoded stereo samples not yet in the ring.
+    /// Where the stream's channels stand, as of its last chunk, and how
+    /// its frames become the ring's.
+    from: Speakers,
+    fit: Fit,
+    /// Decoded samples (as the ring's frames) not yet in the ring.
     pending: Vec<f32>,
     offset: usize,
     /// The stream frame the next decoded chunk starts at.
@@ -479,10 +516,14 @@ pub(crate) struct Feeder {
 
 impl Feeder {
     pub(crate) fn new(stream: Box<dyn PcmStream>, ring: Arc<Ring>, loops: LoopPoints) -> Self {
+        let from = stream.speakers();
+        let fit = Fit::new(from.positions(), &ring.speakers());
         Self {
             stream,
             ring,
             loops,
+            from,
+            fit,
             pending: Vec::new(),
             offset: 0,
             pos: 0,
@@ -514,8 +555,8 @@ impl Feeder {
         if n == 0 { Step::Full } else { Step::Progress }
     }
 
-    /// Fill `pending` with the next chunk (as stereo, inside the loop
-    /// points); `false` at the end.
+    /// Fill `pending` with the next chunk (as the ring's frames, inside
+    /// the loop points); `false` at the end.
     fn decode(&mut self) -> Result<bool, AudioError> {
         self.pending.clear();
         self.offset = 0;
@@ -538,7 +579,12 @@ impl Feeder {
                 self.looped = true;
                 continue;
             };
-            let ch = usize::from(self.stream.channels()).max(1);
+            let from = self.stream.speakers();
+            if from != self.from {
+                self.fit = Fit::new(from.positions(), &self.ring.speakers());
+                self.from = from;
+            }
+            let ch = from.len();
             let frames = chunk.len() / ch;
             let first = self.pos;
             self.pos += frames as u64;
@@ -556,12 +602,12 @@ impl Feeder {
             if hi <= lo {
                 continue;
             }
-            self.pending.reserve((hi - lo) * 2);
+            let out = self.ring.channels();
+            self.pending.reserve((hi - lo) * out);
             for f in lo..hi {
-                let l = chunk[f * ch];
-                let r = if ch > 1 { chunk[f * ch + 1] } else { l };
-                self.pending.push(l);
-                self.pending.push(r);
+                let s = &chunk[f * ch..f * ch + ch];
+                let frame = self.fit.frame(|c| s[c]);
+                self.pending.extend_from_slice(&frame[..out]);
             }
             self.since_rewind += (hi - lo) as u64;
             return Ok(true);
@@ -621,12 +667,12 @@ impl Progress {
     }
 }
 
-/// The audio thread's end of a music stream.
+/// The audio thread's end of a stream Stipple decodes (music, a video's
+/// sound): the reader of a stream the app writes, so a flush (a seek's)
+/// is followed as it is there, and a break fades rather than clicks.
 pub(crate) struct Consumer {
+    reader: FedConsumer,
     ring: Arc<Ring>,
-    /// Frames read from the ring.
-    read: u64,
-    progress: Progress,
     /// On the web, the decoder runs here, on the audio callback.
     #[cfg(target_arch = "wasm32")]
     feeder: Option<Feeder>,
@@ -664,29 +710,25 @@ impl Consumer {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
-        match self.ring.pop() {
-            Some(f) => {
-                self.read += 1;
-                Pulled::Frame(f)
-            }
-            None if self.ring.is_ended() => Pulled::End,
-            None => {
-                underruns.fetch_add(1, Ordering::Relaxed);
-                Pulled::Dry([0.0; 2])
-            }
-        }
+        self.reader.pull(underruns)
     }
-}
 
-impl Consumer {
-    fn new(ring: Arc<Ring>, #[cfg(target_arch = "wasm32")] feeder: Option<Feeder>) -> Self {
+    fn new(
+        ring: Arc<Ring>,
+        rate: u32,
+        #[cfg(target_arch = "wasm32")] feeder: Option<Feeder>,
+    ) -> Self {
         Self {
+            reader: FedConsumer::new(ring.clone(), rate),
             ring,
-            read: 0,
-            progress: Progress::default(),
             #[cfg(target_arch = "wasm32")]
             feeder,
         }
+    }
+
+    /// Where the channels of the frames it gives stand.
+    pub(crate) fn speakers(&self) -> Speakers {
+        self.ring.speakers()
     }
 
     /// The clock of what this plays, at the stream's `rate`.
@@ -702,31 +744,37 @@ impl Consumer {
     /// buffer stamped `at` ([`stamp`]; 0 without a device): what was read
     /// less `lag` frames a stretcher read ahead, moving on at `tempo`.
     pub(crate) fn publish_heard(&mut self, at: u64, buffer: u64, lag: f64, tempo: f64) {
-        let frame = (self.read as f64 - lag).round().max(0.0) as u64;
-        self.progress
-            .publish(&self.ring, frame, at, buffer, 0, tempo);
+        self.reader.publish_heard(at, buffer, lag, tempo);
     }
-}
 
-impl Consumer {
+    /// The voice isn't mixed this block (see [`FedConsumer::idle`]).
+    pub(crate) fn idle(&mut self) {
+        self.reader.idle();
+    }
+
+    /// Whether a flush came that this hasn't read past (see
+    /// [`FedConsumer::flushed`]).
+    pub(crate) fn flushed(&self) -> bool {
+        self.reader.flushed()
+    }
+
     /// The voice is over: stop the decoder now (an atomic store, fit for
     /// the audio thread) rather than when the voice is freed, which waits
     /// for the next sound to be played.
     pub(crate) fn close(&self) {
-        self.ring.close();
+        self.reader.close();
     }
 }
 
-impl Drop for Consumer {
-    fn drop(&mut self) {
-        self.ring.close();
-    }
-}
-
-/// Start decoding `stream` ahead: on a worker thread where there are
-/// threads, else on the audio callback.
-pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints) -> Consumer {
-    let ring = Ring::new(RING_FRAMES);
+/// Start decoding `stream` ahead, for a voice on an output of `output`'s
+/// speakers: on a worker thread where there are threads, else on the
+/// audio callback.
+pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints, output: &Speakers) -> Consumer {
+    let rate = stream.rate();
+    let ring = Ring::new(
+        RING_FRAMES,
+        voice_speakers(stream.speakers().positions(), output),
+    );
     let mut feeder = Feeder::new(stream, ring.clone(), loops);
     // A head start, so the first callbacks have frames.
     let mut step = Step::Progress;
@@ -735,12 +783,12 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints) -> Consumer {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Consumer::new(ring, (step != Step::Done).then_some(feeder))
+        Consumer::new(ring, rate, (step != Step::Done).then_some(feeder))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if step == Step::Done {
-            return Consumer::new(ring);
+            return Consumer::new(ring, rate);
         }
         let spawned = std::thread::Builder::new()
             .name("stipple-music".into())
@@ -763,7 +811,7 @@ pub(crate) fn start(stream: Box<dyn PcmStream>, loops: LoopPoints) -> Consumer {
             }
             Err(_) => ring.set_ended(),
         }
-        Consumer::new(ring)
+        Consumer::new(ring, rate)
     }
 }
 
@@ -793,7 +841,7 @@ mod tests {
     /// line through the rest of it, from where the flush put it.
     #[test]
     fn a_flush_in_a_buffer_moves_where_the_buffer_started_with_it() {
-        let ring = Ring::new(4096);
+        let ring = Ring::new(4096, Speakers::STEREO);
         let mut p = Progress::default();
         p.publish(&ring, 4800, 7, 1, 0, 1.0);
         // The next buffer: 100 frames, a flush to frame 96 000, 380 more.

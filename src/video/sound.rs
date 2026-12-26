@@ -12,15 +12,18 @@
 //! The rate and the channels are the decoder's, as its first frame has
 //! them, not the container's: HE-AAC's sample entry may state its core's
 //! rate (half the one decoded, SBR doubling it) and one channel where
-//! parametric stereo makes two. More than two channels are folded down to
-//! stereo ([`Downmix`]), by the layout the decoder states, else the
-//! codec's order.
+//! parametric stereo makes two. More than two channels ([`Downmix`]: where
+//! the decoder says they stand, else where the codec's order puts them)
+//! play on the output's own where it has them, folded down to stereo
+//! where it hasn't. (A stream's sound, decoded a packet at a time by
+//! [`AudioDec`], is folded down to stereo.)
 
 use super::player::{open_demuxer, open_input, to_duration, to_ticks};
 use super::tracks::{self, AudioTrack};
 use super::{Source, VideoSound, mp4box};
 use crate::audio::{
-    Audio, AudioError, Downmix, Group, Order, PcmStream, PlayParams, StreamClock, Voice,
+    Audio, AudioError, Downmix, Group, Order, PcmStream, PlayParams, Speakers, StreamClock, Voice,
+    fold_to_stereo,
 };
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
 use std::collections::VecDeque;
@@ -89,7 +92,7 @@ impl Pcm {
         }
     }
 
-    /// A packet's samples, interleaved, its channels folded down by `mix`.
+    /// A packet's samples, interleaved, its channels as `mix` has them.
     fn decode(&self, data: &[u8], mix: &Downmix) -> Vec<f32> {
         let frame = self.bytes * mix.channels();
         let mut out = Vec::with_capacity(data.len() / frame * mix.out_channels());
@@ -604,7 +607,7 @@ impl Pass {
 }
 
 /// Samples decoded from a stream's packet: interleaved, `channels` (one
-/// or two: more are folded down) a frame.
+/// or two: more are folded down to stereo) a frame.
 pub(super) struct Chunk {
     pub(super) samples: Vec<f32>,
     pub(super) channels: usize,
@@ -615,8 +618,17 @@ pub(super) struct AudioDec {
     dec: Dec,
     /// The decoder's rate (the container's until its first frame).
     rate: u32,
-    /// How the channels decoded fold down to the one or two that play.
+    /// How the channels decoded come out (folded down to stereo after).
     mix: Downmix,
+}
+
+/// `samples` of `mix`'s channels as a stream's sound plays them: one or
+/// two, more folded down to stereo.
+fn chunk_of(mix: &Downmix, samples: Vec<f32>) -> Chunk {
+    Chunk {
+        samples: fold_to_stereo(&mix.speakers(), samples),
+        channels: mix.out_channels().min(2),
+    }
 }
 
 impl AudioDec {
@@ -647,10 +659,7 @@ impl AudioDec {
             Dec::Pcm(pcm) => {
                 let samples = pcm.decode(&packet.data, &self.mix);
                 if !samples.is_empty() {
-                    out.push(Chunk {
-                        samples,
-                        channels: self.mix.out_channels(),
-                    });
+                    out.push(chunk_of(&self.mix, samples));
                 }
             }
             #[cfg(feature = "audio")]
@@ -702,10 +711,7 @@ impl AudioDec {
                         a.samples as usize,
                     );
                     if !samples.is_empty() {
-                        out.push(Chunk {
-                            samples,
-                            channels: self.mix.out_channels(),
-                        });
+                        out.push(chunk_of(&self.mix, samples));
                     }
                 }
                 Ok(oxideav_core::Frame::StreamParams(p)) => {
@@ -730,8 +736,8 @@ fn mix_of(params: &CodecParameters) -> Downmix {
 }
 
 impl Pass {
-    /// The next samples, interleaved, one or two channels; `None` at the
-    /// track's end.
+    /// The next samples, interleaved, of the channels `mix` has; `None` at
+    /// the track's end.
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
         let out_ch = self.mix.out_channels();
         if self.lead > 0 {
@@ -909,6 +915,10 @@ impl PcmStream for TrackStream {
 
     fn channels(&self) -> u16 {
         self.pass.mix.out_channels() as u16
+    }
+
+    fn speakers(&self) -> Speakers {
+        self.pass.mix.speakers()
     }
 
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {

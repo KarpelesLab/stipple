@@ -1,5 +1,6 @@
 //! Decoded sounds, kept in memory.
 
+use super::downmix::{Frame, MAX_CHANNELS};
 use super::{AudioError, decode, resample};
 use std::fmt;
 use std::sync::Arc;
@@ -20,14 +21,17 @@ impl SoundData {
         self.samples.len() / usize::from(self.channels)
     }
 
-    /// Frame `i` as left and right.
-    pub(crate) fn frame(&self, i: usize) -> [f32; 2] {
+    /// Frame `i` as left and right (a mono sample in both).
+    pub(crate) fn frame(&self, i: usize) -> Frame {
+        let mut f = [0.0; MAX_CHANNELS];
         if self.channels == 1 {
-            let s = self.samples[i];
-            [s, s]
+            f[0] = self.samples[i];
+            f[1] = f[0];
         } else {
-            [self.samples[2 * i], self.samples[2 * i + 1]]
+            f[0] = self.samples[2 * i];
+            f[1] = self.samples[2 * i + 1];
         }
+        f
     }
 }
 
@@ -61,7 +65,10 @@ impl Sound {
     ///
     /// More than two channels are folded down to stereo: 5.1 and 7.1 as
     /// ITU-R BS.775 has it (the centre and the surrounds at -3 dB into
-    /// their side, the LFE dropped), scaled so it doesn't clip.
+    /// their side, the LFE dropped), not scaled down, so a loud frame may
+    /// go past full scale (the mixer's limiter takes it as it plays). A
+    /// surround track played as it streams ([`Audio::play_music`](super::Audio::play_music))
+    /// keeps its channels on an output that has them.
     pub fn decode(bytes: &[u8]) -> Result<Sound, AudioError> {
         let (samples, channels, rate) = decode::decode_all(Arc::from(bytes))?;
         Ok(Self::from_samples(rate, channels, samples))

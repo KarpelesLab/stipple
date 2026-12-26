@@ -99,8 +99,8 @@ fn channels_play_as_a_sounds_do() {
     assert!((out[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
     assert!((out[1] - out[0]).abs() < 1e-6);
     // Six channels are 5.1 (L R C LFE Ls Rs), folded down to stereo: the
-    // centre and the surrounds at -3 dB into their side, the LFE dropped,
-    // scaled by 1 + √2. A NaN plays as silence.
+    // centre and the surrounds at -3 dB into their side, the LFE dropped.
+    // A NaN plays as silence.
     let audio = Audio::offline(RATE);
     let (_v, mut writer) = audio.play_stream(RATE, 6, PlayParams::default());
     let six = [
@@ -121,11 +121,7 @@ fn channels_play_as_a_sounds_do() {
     assert_eq!(writer.write(&six[..5]), 0, "no whole frame");
     let out = render(&audio, 2);
     let h = std::f32::consts::FRAC_1_SQRT_2;
-    let k = 1.0 / (1.0 + 2.0 * h);
-    let want = [
-        k * (0.25 + h * 0.3 + h * 0.2),
-        k * (-0.5 + h * 0.3 + h * 0.1),
-    ];
+    let want = [0.25 + h * 0.3 + h * 0.2, -0.5 + h * 0.3 + h * 0.1];
     assert!(
         (out[0] - want[0]).abs() < 1e-6 && (out[1] - want[1]).abs() < 1e-6,
         "{out:?}, not {want:?}"
@@ -367,7 +363,7 @@ fn a_flush_before_the_first_frame_sets_where_the_stream_starts() {
 /// across flushes made before, after and while it reads.
 #[test]
 fn the_reader_follows_each_flush_to_the_frame() {
-    let ring = Ring::new(4096);
+    let ring = Ring::new(4096, Speakers::STEREO);
     let mut c = FedConsumer::new(ring.clone(), RATE);
     let underruns = AtomicU64::new(0);
     let clock = StreamClock::new(ring.clone(), RATE);

@@ -35,6 +35,11 @@
 //!   [`Group::MUSIC`], [`Group::EFFECTS`] and any made with [`Audio::group`],
 //!   each with a volume and a pause.
 //!
+//! The output plays in stereo, or on more channels where the device has
+//! them (a 5.1 or 7.1 receiver): a surround stream plays on its own
+//! channels there, and is folded down to stereo on a stereo device.
+//! [`AudioOptions::stereo`] keeps it to stereo.
+//!
 //! Formats: PCM and float WAV always; Ogg Vorbis, MP3, FLAC, Opus and AAC
 //! (ADTS, M4A) with the `audio` feature, which brings oxideav's decoders. Output stops while a
 //! phone app is in the background or interrupted (a call, another app's
@@ -81,7 +86,7 @@ pub(crate) use decode::oxide::{
     not(all(feature = "video", not(target_arch = "wasm32"))),
     allow(unused_imports)
 )]
-pub(crate) use downmix::{Downmix, Order};
+pub(crate) use downmix::{Downmix, Order, Speakers, fold_to_stereo};
 
 use mixer::{Renderer, Shared, Source};
 use std::fmt;
@@ -173,6 +178,32 @@ impl MusicParams {
     }
 }
 
+/// How [`Audio::with_options`] opens the output.
+///
+/// ```no_run
+/// use stipple::audio::{Audio, AudioOptions};
+/// // Two channels, whatever the device has.
+/// let audio = Audio::with_options(AudioOptions::default().stereo(true));
+/// assert_eq!(audio.channels(), 2);
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AudioOptions {
+    /// Play in stereo whatever the device has: a surround stream is folded
+    /// down to two channels, as it is on a stereo device. (`false`: as
+    /// many channels as the device says it has, up to eight.) Also set by
+    /// `STIPPLE_AUDIO=stereo` in the environment.
+    pub stereo: bool,
+}
+
+impl AudioOptions {
+    /// Set [`stereo`](Self::stereo).
+    pub fn stereo(mut self, stereo: bool) -> Self {
+        self.stereo = stereo;
+        self
+    }
+}
+
 /// The mixer and the output it plays through. Clones share both; the output
 /// closes when the last clone is dropped.
 ///
@@ -221,26 +252,33 @@ impl Audio {
     /// audio library, or `STIPPLE_AUDIO=null` in the environment), a silent
     /// null output plays instead, so the game works the same without sound.
     pub fn new() -> Audio {
-        Self::open(false)
+        Self::with_options(AudioOptions::default())
+    }
+
+    /// Open the default output device as `options` say (see
+    /// [`new`](Self::new)).
+    pub fn with_options(options: AudioOptions) -> Audio {
+        Self::open(false, options)
     }
 
     /// An `Audio` on the null output, whatever devices there are.
     #[cfg(test)]
     pub(crate) fn with_null_output() -> Audio {
-        Self::open(true)
+        Self::open(true, AudioOptions::default())
     }
 
-    fn open(null: bool) -> Audio {
+    fn open(null: bool, options: AudioOptions) -> Audio {
         let mut shared = None;
         let device = output::open(
-            &mut |rate| {
-                let s = Shared::new(rate);
+            &mut |rate, speakers| {
+                let s = Shared::new(rate, speakers);
                 s.realtime.store(true, std::sync::atomic::Ordering::Relaxed);
                 shared = Some(s.clone());
                 let mut renderer = Renderer::new(s);
                 Box::new(move |buf: &mut [f32]| renderer.render(buf))
             },
             null,
+            options.stereo,
         );
         let backend = output::lock(&device).name();
         let shared = shared.expect("the output asked for a renderer");
@@ -266,7 +304,15 @@ impl Audio {
     /// until [`render`](Self::render) pulls the mix (to write it to a file,
     /// or in tests).
     pub fn offline(rate: u32) -> Audio {
-        let shared = Shared::new(rate.max(1));
+        Self::offline_on(rate, Speakers::STEREO)
+    }
+
+    /// An offline mixer for an output of `speakers` (an output's: stereo
+    /// if they aren't), whose [`render`](Self::render) takes frames of
+    /// their channels.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn offline_on(rate: u32, speakers: Speakers) -> Audio {
+        let shared = Shared::new(rate.max(1), speakers);
         Audio {
             inner: Arc::new(Inner {
                 shared: shared.clone(),
@@ -294,6 +340,13 @@ impl Audio {
     /// devices).
     pub fn rate(&self) -> u32 {
         self.inner.shared.rate
+    }
+
+    /// The output's channels: 2 for stereo (an offline mixer's, the null
+    /// output's, and a device's that has no more or doesn't say), up to 8
+    /// where the device has more (6 for 5.1, 8 for 7.1).
+    pub fn channels(&self) -> u16 {
+        self.inner.shared.speakers.len() as u16
     }
 
     /// Which output this plays through: `"coreaudio"`, `"wasapi"`,
@@ -347,6 +400,7 @@ impl Audio {
                 start: frames(params.loop_start),
                 end: params.loop_end.map(frames),
             },
+            &self.inner.shared.speakers,
         );
         let p = PlayParams {
             volume: params.volume,
@@ -373,8 +427,9 @@ impl Audio {
     ///
     /// `params` are a sound's ([`Audio::play`]'s), [`looping`](PlayParams::looping)
     /// aside (a stream has no end to loop from). A mono stream pans as a
-    /// mono sound does; more than two channels are folded down to stereo
-    /// (see [`StreamWriter::write`]).
+    /// mono sound does; more than two channels play on the output's own
+    /// where it has them, folded down to stereo where it hasn't (see
+    /// [`StreamWriter::write`]).
     /// [`paused`](PlayParams::paused) holds it at its first frame, so the
     /// app can write some before it starts.
     ///
@@ -418,7 +473,7 @@ impl Audio {
     ) -> (Voice, StreamWriter) {
         assert!(channels > 0, "a stream has at least one channel");
         assert!(rate > 0, "a stream's rate can't be 0");
-        let writer = StreamWriter::new(rate, channels);
+        let writer = StreamWriter::new(rate, channels, &self.inner.shared.speakers);
         let ring = writer.ring().clone();
         let p = PlayParams {
             looping: false,
@@ -457,6 +512,7 @@ impl Audio {
                 start: 0,
                 end: None,
             },
+            &self.inner.shared.speakers,
         );
         let clock = consumer.clock(rate);
         let p = PlayParams {

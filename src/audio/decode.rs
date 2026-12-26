@@ -7,13 +7,13 @@
 //! into samples. The rate and channels are the decoder's, as its first
 //! frame has them (HE-AAC's are not what its container says).
 //!
-//! Every stream comes out as one or two channels: mono and stereo stay as
-//! they are, and more are folded down to stereo ([`downmix`](super::downmix):
-//! 5.1 and 7.1 as ITU-R BS.775 has it, by the layout the decoder or the
-//! file states, else the codec's order).
+//! A stream comes out as it was recorded, up to eight channels, each
+//! where the decoder or the file says it stands, else where the codec's
+//! order puts it ([`downmix`](super::downmix)); more are folded into 7.1.
+//! A sound decoded whole ([`decode_all`]) is folded down to stereo.
 
 use super::AudioError;
-use super::downmix::Downmix;
+use super::downmix::{Downmix, Speakers, fold_to_stereo};
 use std::sync::Arc;
 
 /// Frames per chunk read from a WAV file.
@@ -23,8 +23,11 @@ const WAV_CHUNK: usize = 4096;
 pub(crate) trait PcmStream: Send {
     /// Frames per second.
     fn rate(&self) -> u32;
-    /// 1 or 2.
+    /// Samples in a frame: 1 to 8.
     fn channels(&self) -> u16;
+    /// Where the channels stand (as many as [`channels`](Self::channels)
+    /// says).
+    fn speakers(&self) -> Speakers;
     /// The next interleaved samples (a whole number of frames), or `None` at
     /// the end.
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError>;
@@ -51,7 +54,8 @@ pub(crate) fn open(data: Arc<[u8]>) -> Result<Box<dyn PcmStream>, AudioError> {
     }
 }
 
-/// Decode all of `data`: (interleaved samples, channels, rate).
+/// Decode all of `data`: (interleaved samples, channels, rate), mono or
+/// stereo; more channels are folded down to stereo.
 ///
 /// The channels are each chunk's, as the stream says after it: a stream
 /// whose channels change (HE-AAC v2 is mono until its decoder has read the
@@ -62,14 +66,17 @@ pub(crate) fn decode_all(data: Arc<[u8]>) -> Result<(Vec<f32>, u16, u32), AudioE
     // Where each stretch of one channel count starts in `out`.
     let mut stretches: Vec<(usize, u16)> = Vec::new();
     while let Some(chunk) = s.next_chunk()? {
-        let ch = s.channels();
+        let ch = s.channels().min(2);
+        let chunk = fold_to_stereo(&s.speakers(), chunk);
         if stretches.last().is_none_or(|&(_, c)| c != ch) {
             stretches.push((out.len(), ch));
         }
         out.extend_from_slice(&chunk);
     }
     if stretches.len() < 2 {
-        let ch = stretches.first().map_or_else(|| s.channels(), |&(_, c)| c);
+        let ch = stretches
+            .first()
+            .map_or_else(|| s.channels().min(2), |&(_, c)| c);
         return Ok((out, ch, s.rate()));
     }
     let mut stereo = Vec::with_capacity(out.len() * 2);
@@ -209,6 +216,10 @@ impl PcmStream for Wav {
         self.mix.out_channels() as u16
     }
 
+    fn speakers(&self) -> Speakers {
+        self.mix.speakers()
+    }
+
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
         let bytes = match self.format {
             WavFormat::Int(n) | WavFormat::Float(n) => n,
@@ -261,7 +272,7 @@ pub(crate) fn encode_wav(samples: &[f32], channels: u16, rate: u32) -> Vec<u8> {
 pub(crate) mod oxide {
     //! Everything else, through oxideav's demuxers and decoders.
 
-    use super::{AudioError, Downmix, PcmStream};
+    use super::{AudioError, Downmix, PcmStream, Speakers};
     use crate::audio::downmix::Order;
     use oxideav_core::{
         CodecParameters, Decoder, Demuxer, Error, Frame, MediaType, Packet, RuntimeContext,
@@ -531,8 +542,8 @@ pub(crate) mod oxide {
         }
     }
 
-    /// Convert one decoded frame (of a stream whose channels `mix` folds
-    /// down, in `format`) to interleaved `f32`, one or two channels.
+    /// Convert one decoded frame (of a stream whose channels `mix` keeps
+    /// or folds, in `format`) to interleaved `f32`, as `mix` has them.
     pub(crate) fn convert(
         format: SampleFormat,
         mix: &Downmix,
@@ -592,6 +603,10 @@ pub(crate) mod oxide {
 
         fn channels(&self) -> u16 {
             self.mix.out_channels() as u16
+        }
+
+        fn speakers(&self) -> Speakers {
+            self.mix.speakers()
         }
 
         fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
@@ -685,11 +700,7 @@ mod aac_tests {
         let s = Sound::decode(include_bytes!("testdata/sine440-4.0.m4a")).unwrap();
         assert_eq!((s.rate(), s.channels()), (48_000, 2));
         let h = std::f32::consts::FRAC_1_SQRT_2;
-        let k = 1.0 / (1.0 + h + 0.5);
-        let want = [
-            k * (0.1 + h * 0.3 + 0.5 * 0.4),
-            k * (0.2 + h * 0.3 + 0.5 * 0.4),
-        ];
+        let want = [0.1 + h * 0.3 + 0.5 * 0.4, 0.2 + h * 0.3 + 0.5 * 0.4];
         for (ch, want) in want.into_iter().enumerate() {
             let side: Vec<f32> = s.samples().iter().skip(ch).step_by(2).copied().collect();
             let mid = &side[side.len() / 5..side.len() * 4 / 5];

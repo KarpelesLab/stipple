@@ -372,8 +372,8 @@ fn wav_extensible(samples: &[f32], channels: u16, rate: u32, mask: u32) -> Vec<u
 
 /// A WAVE file's channel mask says where its channels stand: 5.1 (with
 /// side surrounds, 0x60F) folds down as ITU-R BS.775 has it, the LFE
-/// dropped; four channels masked as 4.0 (L R C and a back centre, 0x107)
-/// are not quad.
+/// dropped, not scaled down; four channels masked as 4.0 (L R C and a
+/// back centre, 0x107) are not quad.
 #[test]
 fn surround_wav_folds_down_to_stereo_as_its_mask_says() {
     let h = std::f32::consts::FRAC_1_SQRT_2;
@@ -383,24 +383,101 @@ fn surround_wav_folds_down_to_stereo_as_its_mask_says() {
     let five_one: Vec<f32> = frame.iter().copied().cycle().take(6 * 8).collect();
     let s = Sound::decode(&wav_extensible(&five_one, 6, RATE, 0x60F)).unwrap();
     assert_eq!((s.channels(), s.frames()), (2, 8));
-    let k = 1.0 / (1.0 + 2.0 * h);
     let (l, r) = (s.samples()[0], s.samples()[1]);
-    assert!(close(l, k * (0.1 + h * 0.3 + h * 0.5)), "left {l}");
-    assert!(close(r, k * (0.2 + h * 0.3 + h * 0.6)), "right {r}");
-    // All six at full scale stays at full scale.
+    assert!(close(l, 0.1 + h * 0.3 + h * 0.5), "left {l}");
+    assert!(close(r, 0.2 + h * 0.3 + h * 0.6), "right {r}");
+    // All six at full scale goes past it (the mixer's limiter takes it
+    // as it plays): the front as loud as a stereo sound's.
     let loud = Sound::decode(&wav_extensible(&[1.0; 6], 6, RATE, 0x60F)).unwrap();
     assert!(
-        loud.samples().iter().all(|&x| close(x, 1.0)),
+        loud.samples().iter().all(|&x| close(x, 1.0 + 2.0 * h)),
         "{:?}",
         loud.samples()
     );
 
     let four = [0.1f32, 0.2, 0.3, 0.4];
     let s = Sound::decode(&wav_extensible(&four, 4, RATE, 0x107)).unwrap();
-    let k = 1.0 / (1.0 + h + 0.5);
     let (l, r) = (s.samples()[0], s.samples()[1]);
-    assert!(close(l, k * (0.1 + h * 0.3 + 0.5 * 0.4)), "left {l}");
-    assert!(close(r, k * (0.2 + h * 0.3 + 0.5 * 0.4)), "right {r}");
+    assert!(close(l, 0.1 + h * 0.3 + 0.5 * 0.4), "left {l}");
+    assert!(close(r, 0.2 + h * 0.3 + 0.5 * 0.4), "right {r}");
+}
+
+/// Render `frames` frames of `channels` from an offline mixer.
+fn render_on(audio: &Audio, channels: usize, frames: usize) -> Vec<f32> {
+    let mut out = vec![0.0; frames * channels];
+    assert!(audio.render(&mut out));
+    out
+}
+
+/// On a 5.1 output (an offline mixer for one): a mono sound plays in the
+/// front left and right at -3 dB, a stereo one in them as it is, a 5.1
+/// stream or music track each channel on its own, a 7.1 stream with its
+/// back pair in the sides. On a stereo output the same 5.1 stream folds
+/// down.
+#[test]
+fn a_six_channel_output_plays_each_source_where_it_stands() {
+    let h = std::f32::consts::FRAC_1_SQRT_2;
+    let close = |a: &[f32], b: &[f32]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+    };
+    let five_one = Speakers::new(&Order::Wave.positions(6)).unwrap();
+    let audio = || Audio::offline_on(RATE, five_one);
+    assert_eq!(audio().channels(), 6);
+    assert_eq!(Audio::offline(RATE).channels(), 2);
+
+    let a = audio();
+    a.play(
+        &Sound::from_samples(RATE, 1, vec![1.0; 16]),
+        PlayParams::default(),
+    );
+    let out = render_on(&a, 6, 1);
+    assert!(close(&out, &[h, h, 0.0, 0.0, 0.0, 0.0]), "mono: {out:?}");
+
+    let a = audio();
+    a.play(
+        &Sound::from_samples(RATE, 2, [0.25, -0.5].repeat(16)),
+        PlayParams::default(),
+    );
+    let out = render_on(&a, 6, 1);
+    assert!(
+        close(&out, &[0.25, -0.5, 0.0, 0.0, 0.0, 0.0]),
+        "stereo: {out:?}"
+    );
+
+    // A stream of 5.1 (WAVE's order), and of 7.1.
+    let frame = [0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6];
+    let a = audio();
+    let (_v, mut w) = a.play_stream(RATE, 6, PlayParams::default());
+    w.write(&frame.repeat(16));
+    let out = render_on(&a, 6, 2);
+    assert!(close(&out, &frame.repeat(2)), "5.1: {out:?}");
+    let a = audio();
+    let (_v, mut w) = a.play_stream(RATE, 8, PlayParams::default());
+    w.write(&[0.1f32, 0.2, 0.3, 0.4, 0.05, 0.06, 0.2, 0.3].repeat(16));
+    let out = render_on(&a, 6, 1);
+    assert!(
+        close(&out, &[0.1, 0.2, 0.3, 0.4, 0.25, 0.36]),
+        "7.1: {out:?}"
+    );
+
+    // 5.1 music, streamed: its channels as they are.
+    let a = audio();
+    let wav = wav_extensible(&frame.repeat(4800), 6, RATE, 0x60F);
+    let _music = a.play_music(wav.clone(), MusicParams::default()).unwrap();
+    let out = render_on(&a, 6, 4);
+    assert!(close(&out, &frame.repeat(4)), "music: {out:?}");
+
+    // On a stereo output, folded down, not scaled.
+    let fold = [0.1 + h * 0.3 + h * 0.5, 0.2 + h * 0.3 + h * 0.6];
+    let a = Audio::offline(RATE);
+    let (_v, mut w) = a.play_stream(RATE, 6, PlayParams::default());
+    w.write(&frame.repeat(16));
+    let out = render(&a, 1);
+    assert!(close(&out, &fold), "stream on stereo: {out:?}");
+    let a = Audio::offline(RATE);
+    let _music = a.play_music(wav, MusicParams::default()).unwrap();
+    let out = render(&a, 1);
+    assert!(close(&out, &fold), "music on stereo: {out:?}");
 }
 
 #[test]

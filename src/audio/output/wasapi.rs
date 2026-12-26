@@ -6,8 +6,15 @@
 //! multi-threaded apartment; the device's mix rate is sent back to `open`.
 //! When the device goes away (unplugged, the default changes) the thread
 //! opens the new default and carries on at the same rate; WASAPI converts.
+//!
+//! The stream takes the channels of the device's mix format where its
+//! channel mask names more than two (a 5.1 or 7.1 speaker setup, an HDMI
+//! receiver), two otherwise. Its format keeps them when the device
+//! changes: the audio engine maps them onto the new device's by their
+//! mask (`AUTOCONVERTPCM`), folding down where it has fewer.
 
-use super::{Device, Render};
+use super::{Device, Make, Render};
+use crate::audio::downmix::Speakers;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,8 +152,9 @@ struct Client {
     client: Com,
     event: Handle,
     buffer_frames: u32,
-    /// The rate its frames are counted at.
+    /// The rate its frames are counted at, and their channels.
     rate: u32,
+    channels: usize,
     /// `IAudioClient::GetStreamLatency`: what the audio engine and the
     /// device add after the buffer, in nanoseconds (0 if it didn't say).
     stream_latency_ns: u64,
@@ -163,8 +171,9 @@ impl Drop for Client {
     }
 }
 
-/// The default render device's mix rate.
-unsafe fn mix_rate() -> Result<u32, Hresult> {
+/// The default render device's mix rate, and its speakers where it has
+/// more than two (from the mix format's channel mask).
+unsafe fn mix_format() -> Result<(u32, Option<Speakers>), Hresult> {
     unsafe {
         let device = default_device()?;
         let client = activate(&device)?;
@@ -174,9 +183,17 @@ unsafe fn mix_rate() -> Result<u32, Hresult> {
         ) -> Hresult = std::mem::transmute(client.method(8));
         let mut fmt: *mut WaveFormatEx = std::ptr::null_mut();
         ok(get_mix_format(client.0, &mut fmt))?;
+        if fmt.is_null() {
+            return Err(-1);
+        }
         let rate = std::ptr::addr_of!((*fmt).samples_per_sec).read_unaligned();
+        // The format's bytes: the base, and as many more as it says
+        // follow (a WAVEFORMATEXTENSIBLE's 22).
+        let extra = std::ptr::addr_of!((*fmt).cb_size).read_unaligned();
+        let len = std::mem::size_of::<WaveFormatEx>() + usize::from(extra.min(22));
+        let bytes = std::slice::from_raw_parts(fmt.cast::<u8>(), len).to_vec();
         CoTaskMemFree(fmt.cast());
-        Ok(rate)
+        Ok((rate, super::layout::wave_format(&bytes)))
     }
 }
 
@@ -226,24 +243,27 @@ unsafe fn activate(device: &Com) -> Result<Com, Hresult> {
     }
 }
 
-/// Open the default device as stereo float at `rate` (WASAPI converts to the
-/// device's own format), event-driven, and start it.
-unsafe fn open_client(rate: u32) -> Result<Client, Hresult> {
+/// Open the default device as float at `rate`, of `speakers`' channels
+/// (WASAPI converts to the device's own format), event-driven, and start
+/// it.
+unsafe fn open_client(rate: u32, speakers: Speakers) -> Result<Client, Hresult> {
     unsafe {
         let device = default_device()?;
         let client = activate(&device)?;
+        let channels = speakers.len() as u16;
         let format = WaveFormatExtensible {
             format: WaveFormatEx {
                 format_tag: WAVE_FORMAT_EXTENSIBLE,
-                channels: 2,
+                channels,
                 samples_per_sec: rate,
-                avg_bytes_per_sec: rate * 8,
-                block_align: 8,
+                avg_bytes_per_sec: rate * 4 * u32::from(channels),
+                block_align: 4 * channels,
                 bits_per_sample: 32,
                 cb_size: 22,
             },
             valid_bits_per_sample: 32,
-            channel_mask: 0x3, // front left, front right
+            // (Front left and right for stereo.)
+            channel_mask: speakers.mask().unwrap_or(0x3),
             sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
         };
         // IAudioClient::Initialize
@@ -309,6 +329,7 @@ unsafe fn open_client(rate: u32) -> Result<Client, Hresult> {
             event,
             buffer_frames,
             rate,
+            channels: usize::from(channels),
             stream_latency_ns,
         };
         let start: unsafe extern "system" fn(*mut c_void) -> Hresult =
@@ -349,7 +370,7 @@ unsafe fn feed(
         if data.is_null() {
             return ok(release_buffer(c.render.0, frames, 2));
         }
-        let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), frames as usize * 2);
+        let out = std::slice::from_raw_parts_mut(data.cast::<f32>(), frames as usize * c.channels);
         if silent {
             out.fill(0.0);
         } else {
@@ -392,8 +413,8 @@ struct Wasapi {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device>> {
-    let (tx, rx) = mpsc::channel::<Option<u32>>();
+pub(super) fn open(make: Make<'_>, stereo: bool) -> Option<Box<dyn Device>> {
+    let (tx, rx) = mpsc::channel::<Option<(u32, Speakers)>>();
     let (render_tx, render_rx) = mpsc::channel::<Render>();
     let ctl = Arc::new(Ctl {
         stop: AtomicBool::new(false),
@@ -405,8 +426,8 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         .name("stipple-audio".into())
         .spawn(move || unsafe {
             let co = CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED);
-            let rate = match mix_rate() {
-                Ok(r) if r >= 8000 => r,
+            let (rate, speakers) = match mix_format() {
+                Ok((r, speakers)) if r >= 8000 => (r, speakers),
                 _ => {
                     let _ = tx.send(None);
                     if co >= 0 {
@@ -415,8 +436,16 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
                     return;
                 }
             };
-            let mut client = open_client(rate).ok();
-            let _ = tx.send(client.as_ref().map(|_| rate));
+            let wanted = speakers.filter(|_| !stereo).unwrap_or(Speakers::STEREO);
+            // (Stereo if the device won't take its own channels after all.)
+            let (mut client, speakers) = match open_client(rate, wanted) {
+                Ok(c) => (Some(c), wanted),
+                Err(_) if wanted != Speakers::STEREO => {
+                    (open_client(rate, Speakers::STEREO).ok(), Speakers::STEREO)
+                }
+                Err(_) => (None, wanted),
+            };
+            let _ = tx.send(client.as_ref().map(|_| (rate, speakers)));
             if client.is_none() {
                 if co >= 0 {
                     CoUninitialize();
@@ -434,7 +463,7 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
                 let Some(cl) = &client else {
                     // The device went away: try the (new) default.
                     std::thread::sleep(Duration::from_millis(500));
-                    client = open_client(rate).ok();
+                    client = open_client(rate, speakers).ok();
                     continue;
                 };
                 if WaitForSingleObject(cl.event, 200) != WAIT_OBJECT_0 {
@@ -452,8 +481,8 @@ pub(super) fn open(make: &mut dyn FnMut(u32) -> Render) -> Option<Box<dyn Device
         })
         .ok()?;
     match rx.recv() {
-        Ok(Some(rate)) => {
-            let _ = render_tx.send(make(rate));
+        Ok(Some((rate, speakers))) => {
+            let _ = render_tx.send(make(rate, speakers));
             Some(Box::new(Wasapi {
                 ctl,
                 thread: Some(thread),

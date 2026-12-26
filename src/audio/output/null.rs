@@ -2,7 +2,8 @@
 //! voices still advance and end as they would on a device. (On the web there
 //! are no threads, so nothing is pulled there.)
 
-use super::{Device, Render};
+use super::{Device, Make};
+use crate::audio::downmix::Speakers;
 
 /// The rate the null output runs at.
 pub(crate) const RATE: u32 = 48_000;
@@ -22,16 +23,17 @@ struct Ctl {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn open(make: &mut dyn FnMut(u32) -> Render) -> Box<dyn Device> {
-    drop(make(RATE));
+pub(crate) fn open(make: Make<'_>) -> Box<dyn Device> {
+    drop(make(RATE, Speakers::STEREO));
     Box::new(Null {})
 }
 
+/// Stereo, at [`RATE`].
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn open(make: &mut dyn FnMut(u32) -> Render) -> Box<dyn Device> {
+pub(crate) fn open(make: Make<'_>) -> Box<dyn Device> {
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
-    let mut render = make(RATE);
+    let mut render = make(RATE, Speakers::STEREO);
     let ctl = std::sync::Arc::new(Ctl::default());
     let c = ctl.clone();
     let thread = std::thread::Builder::new()
