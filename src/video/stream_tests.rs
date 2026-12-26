@@ -34,13 +34,46 @@
 //! overwritten in place by filler data (NAL type 12) of their length: a
 //! segment that has no parameter sets of its own.
 //!
+//! The other codecs in MPEG-TS, cut the same way where there are
+//! segments (`bars-mpeg2-*.ts` from 0, 0.4 and 0.8 s, as the fragmented
+//! clip's; `tones-mp3-*.ts` from 0 and 0.5 s):
+//!
+//! ```text
+//! ffmpeg -i bars-mpeg2.mkv -i tones-aac.mp4 -map 0:v -map 1:a -c copy -f hls \
+//!     -hls_time 0.4 -hls_playlist_type vod -hls_segment_filename 'bars-mpeg2-%d.ts' big.m3u8
+//! ffmpeg -i bars-mpeg2-small-frag.mp4 -i tones-aac.mp4 -map 0:v -map 1:a -c copy -f hls \
+//!     -hls_time 0.4 -hls_playlist_type vod -hls_segment_filename 'bars-mpeg2-small-%d.ts' small.m3u8
+//! ffmpeg -i tones-mp3.mp4 -c copy -f hls -hls_time 0.5 -hls_playlist_type vod \
+//!     -hls_segment_filename 'tones-mp3-%d.ts' mp3.m3u8
+//! ffmpeg -i bars-mpeg2.mkv -i tones-aac.mp4 -map 0:v -map 1:a -c:v copy \
+//!     -c:a ac3 -ar 48000 -b:a 64k -f mpegts bars-mpeg2-ac3.ts
+//! ffmpeg -i tones-aac.mp4 -vn -t 0.5 -c:a eac3 -ar 48000 -b:a 64k -f mpegts tones-eac3.ts
+//! ```
+//!
+//! HLS's packed audio is built here from elementary streams, an ID3 tag
+//! with the timestamp put before them ([`packed`]):
+//!
+//! ```text
+//! ffmpeg -i tones-aac.mp4 -vn -c copy -f adts tones-aac.aac
+//! ffmpeg -i tones-mp3.mp4 -vn -c copy -write_xing 0 -id3v2_version 0 -f mp3 tones-mp3.mp3
+//! ffmpeg -i bars-mpeg2-ac3.ts -vn -c copy -frames:a 8 -f ac3 tones-ac3.ac3
+//! ffmpeg -i tones-eac3.ts -c copy -frames:a 8 -f eac3 tones-eac3.ec3
+//! ffmpeg -i tones-aac.mp4 -vn -c:a aac -aac_pce 1 -b:a 24k -f adts tones-aac-pce.aac
+//! ```
+//!
+//! The last has its channels in a program config element, in its first
+//! frame only (as ffmpeg's ADTS muxer writes one). `bars-mpeg2.mp4` is the
+//! MPEG-2 clip in a whole MP4 file (`ffmpeg -i bars-mpeg2.mkv -c copy
+//! bars-mpeg2.mp4`).
+//!
 //! Every test here is on trial (`#[ignore]`d, so the steps that run all of
 //! `video::` skip them): CI's on-trial steps run them with `--ignored`
 //! until they have passed on the runners.
 
 use super::mp4box;
-use super::stream::ts::{self, Want};
-use super::stream::{Timeline, covered, intersect, merge, run_end, wanted};
+use super::stream::audio;
+use super::stream::ts::{self, TsFeed, Want};
+use super::stream::{FeedBackend, NeedFn, Timeline, covered, intersect, merge, run_end, wanted};
 use super::*;
 use crate::audio::Audio;
 use crate::geometry::{Rect, ScaleFactor, Size};
@@ -1087,7 +1120,7 @@ fn remux_all(files: &[&[u8]], want: Want) -> Vec<ts::Remuxed> {
         )
         .unwrap();
         video = r.video.clone();
-        audio = r.audio;
+        audio = r.audio.clone();
         out.push(r);
     }
     out
@@ -1176,22 +1209,74 @@ fn annex_b_units_and_adts_headers() {
     assert!(ts::units(&[1, 2, 3]).is_empty());
     // AAC-LC, 16 kHz (index 8), mono, a 10-byte frame with no CRC.
     let frame = [0xff, 0xf1, 0x60, 0x40, 0x01, 0x5f, 0xfc, 1, 2, 3];
-    let (config, raw) = ts::adts(&frame, *b"und").unwrap();
-    assert_eq!(raw, [1, 2, 3]);
+    let f = audio::adts(&frame).unwrap();
+    assert_eq!(f.blocks, [&[1, 2, 3][..]]);
+    let config = f.config(*b"und").unwrap();
+    assert_eq!(
+        (config.rate(), config.channels(), config.config()),
+        (16_000, 1, &[0x14, 0x08][..])
+    );
     // With a CRC: two more bytes of header.
     let mut crc = frame;
     crc[1] = 0xf0;
-    assert_eq!(ts::adts(&crc, *b"und").unwrap().1, [3]);
-    assert_eq!(ts::adts(&crc, *b"und").unwrap().0, config);
-    // Two raw data blocks, no channels said, not ADTS: not written.
+    let f = audio::adts(&crc).unwrap();
+    assert_eq!(f.blocks, [&[3][..]]);
+    assert_eq!(f.config(*b"und"), Some(config));
+    // Two raw data blocks with a CRC: where the second starts (from the
+    // first), the header's CRC, each block with a CRC after it.
+    let (b0, b1) = ([1u8, 2, 3], [4u8, 5]);
+    let two = adts_with_crc(&frame, &[&b0, &b1]);
+    assert_eq!(audio::adts(&two).unwrap().blocks, [&b0[..], &b1[..]]);
+    // Without a CRC nothing says where the second starts: not written.
     let mut blocks = frame;
     blocks[6] |= 1;
-    assert!(ts::adts(&blocks, *b"und").is_none());
-    let mut pce = frame;
-    pce[3] &= 0x3f;
-    assert!(ts::adts(&pce, *b"und").is_none());
-    assert!(ts::adts(&frame[..6], *b"und").is_none());
-    assert!(ts::adts(&[0x47; 10], *b"und").is_none());
+    assert!(audio::adts(&blocks).is_none());
+    // No channels said and no program config element to say them: its
+    // block, but no settings of its own.
+    let mut bare = frame;
+    bare[3] &= 0x3f;
+    assert_eq!(audio::adts(&bare).unwrap().config(*b"und"), None);
+    assert!(audio::adts(&frame[..6]).is_none());
+    assert!(audio::adts(&[0x47; 10]).is_none());
+}
+
+/// An ADTS frame with a CRC of `blocks` (raw data blocks), its header
+/// otherwise `like`'s (its first 7 bytes): a block's CRC after each but a
+/// lone one, the positions of those after the first and the header's CRC
+/// before them (the CRCs zero: nothing checks them).
+fn adts_with_crc(like: &[u8], blocks: &[&[u8]]) -> Vec<u8> {
+    let n = blocks.len();
+    let trailing = if n > 1 { 2 } else { 0 };
+    let len = 7 + 2 * (n - 1) + 2 + blocks.iter().map(|b| b.len() + trailing).sum::<usize>();
+    let mut f = like[..7].to_vec();
+    f[1] &= 0xfe;
+    f[3] = (f[3] & 0xfc) | (len >> 11) as u8;
+    f[4] = (len >> 3) as u8;
+    f[5] = (f[5] & 0x1f) | ((len & 7) << 5) as u8;
+    f[6] = (f[6] & 0xfc) | (n - 1) as u8;
+    let mut at = 0;
+    for b in &blocks[..n - 1] {
+        at += b.len() + 2;
+        f.extend_from_slice(&(at as u16).to_be_bytes());
+    }
+    f.extend_from_slice(&[0, 0]);
+    for b in blocks {
+        f.extend_from_slice(b);
+        f.extend(std::iter::repeat_n(0, trailing));
+    }
+    f
+}
+
+/// The ADTS frames of `es`, by the lengths their headers say.
+fn adts_frames(mut es: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    while es.len() >= 7 {
+        let len =
+            (usize::from(es[3] & 3) << 11) | (usize::from(es[4]) << 3) | usize::from(es[5] >> 5);
+        out.push(&es[..len]);
+        es = &es[len..];
+    }
+    out
 }
 
 /// H.264 and AAC in MPEG-TS remuxed: an init segment that names them as
@@ -1441,4 +1526,573 @@ fn hevc_ts_segments_play() {
         YELLOW,
         "the last frame",
     );
+}
+
+// --- More of MPEG-TS, and packed audio ------------------------------------
+
+const TS_MPEG2: [&[u8]; 3] = [
+    include_bytes!("testdata/bars-mpeg2-0.ts"),
+    include_bytes!("testdata/bars-mpeg2-1.ts"),
+    include_bytes!("testdata/bars-mpeg2-2.ts"),
+];
+const TS_MPEG2_SMALL: [&[u8]; 3] = [
+    include_bytes!("testdata/bars-mpeg2-small-0.ts"),
+    include_bytes!("testdata/bars-mpeg2-small-1.ts"),
+    include_bytes!("testdata/bars-mpeg2-small-2.ts"),
+];
+const TS_MP3: [&[u8]; 2] = [
+    include_bytes!("testdata/tones-mp3-0.ts"),
+    include_bytes!("testdata/tones-mp3-1.ts"),
+];
+const TONES_MP3: &[u8] = include_bytes!("testdata/tones-mp3.mp4");
+const TS_AC3: &[u8] = include_bytes!("testdata/bars-mpeg2-ac3.ts");
+const TS_EAC3: &[u8] = include_bytes!("testdata/tones-eac3.ts");
+const ES_AAC: &[u8] = include_bytes!("testdata/tones-aac.aac");
+const ES_AAC_PCE: &[u8] = include_bytes!("testdata/tones-aac-pce.aac");
+const ES_MP3: &[u8] = include_bytes!("testdata/tones-mp3.mp3");
+const ES_AC3: &[u8] = include_bytes!("testdata/tones-ac3.ac3");
+const ES_EAC3: &[u8] = include_bytes!("testdata/tones-eac3.ec3");
+
+const SOUND: Want = Want {
+    video: false,
+    audio: true,
+};
+
+/// HLS's packed audio: an ID3v2.4 tag whose `PRIV` frame
+/// (`com.apple.streaming.transportStreamTimestamp`) says `at` (90 kHz),
+/// then `es`.
+fn packed(at: u64, es: &[u8]) -> Vec<u8> {
+    let owner = b"com.apple.streaming.transportStreamTimestamp\0";
+    let body = [&owner[..], &at.to_be_bytes()].concat();
+    // (Under 128 bytes: the sizes' 7-bit groups are their bytes.)
+    let frame = [
+        &b"PRIV"[..],
+        &(body.len() as u32).to_be_bytes(),
+        &[0, 0],
+        &body,
+    ]
+    .concat();
+    [
+        &b"ID3\x04\x00\x00"[..],
+        &(frame.len() as u32).to_be_bytes(),
+        &frame,
+        es,
+    ]
+    .concat()
+}
+
+/// Each packet's bytes.
+fn datas(p: &[Packet]) -> Vec<Vec<u8>> {
+    p.iter().map(|p| p.data.clone()).collect()
+}
+
+/// Each packet's decode time.
+fn dts(p: &[Packet]) -> Vec<i64> {
+    p.iter().map(|p| p.dts.unwrap()).collect()
+}
+
+/// The ID3 tags of packed audio: HLS's timestamp among other frames, in
+/// ID3v2.4 and v2.3, its 33 bits taken; an ID3v1 tag at the end left out.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn packed_audio_is_timed_by_its_id3_tag() {
+    let tagged = packed(126_000, b"frames");
+    assert_eq!(audio::packed(&tagged), (Some(126_000), &b"frames"[..]));
+    // ID3v2.3 (its frames' sizes plain), a title first, bits set above
+    // the 33, padding after.
+    let title = [&b"TIT2"[..], &5u32.to_be_bytes(), &[0, 0, 3], b"name"].concat();
+    let owner = b"com.apple.streaming.transportStreamTimestamp\0";
+    let body = [&owner[..], &0xf000_0001_0000_0005u64.to_be_bytes()].concat();
+    let stamp = [
+        &b"PRIV"[..],
+        &(body.len() as u32).to_be_bytes(),
+        &[0, 0],
+        &body,
+    ]
+    .concat();
+    let frames = [title, stamp, vec![0; 4]].concat();
+    let v23 = [
+        &b"ID3\x03\x00\x00"[..],
+        &(frames.len() as u32).to_be_bytes(),
+        &frames,
+        b"rest",
+    ]
+    .concat();
+    assert_eq!(audio::packed(&v23), (Some(0x1_0000_0005), &b"rest"[..]));
+    let v1 = [&tagged[..], b"TAG", &[0; 125]].concat();
+    assert_eq!(audio::packed(&v1), (Some(126_000), &b"frames"[..]));
+    assert_eq!(audio::packed(b"frames"), (None, &b"frames"[..]));
+}
+
+/// Packed audio of each codec remuxed as the sound of the same frames in
+/// MPEG-TS is (the same init segment), timed from its ID3 tag; and what
+/// isn't to be taken.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn packed_audio_remuxes_into_fragmented_mp4() {
+    let ts_sound = |ts: &[u8]| ts::remux(Arc::from(ts), SOUND, None, None, 1).unwrap();
+    // (Each from 1.4 s.)
+    for (es, ts, codec, rate, count, step) in [
+        (ES_AAC, TS_H264[0], "mp4a.40.2", 16_000, 17, 1024),
+        (ES_MP3, TS_MP3[0], "mp4a.69", 16_000, 30, 576),
+        (ES_AC3, TS_AC3, "ac-3", 48_000, 8, 1536),
+        (ES_EAC3, TS_EAC3, "ec-3", 48_000, 8, 1536),
+    ] {
+        let r = ts::remux(packed(126_000, es).into(), SOUND, None, None, 1).unwrap();
+        assert_eq!(r.init, ts_sound(ts).init, "{codec}");
+        let tracks = mp4box::init_tracks(&r.init).unwrap();
+        assert_eq!(
+            (tracks[0].codec.as_deref(), tracks[0].timescale),
+            (Some(codec), rate)
+        );
+        assert_eq!(
+            mp4box::decode_time(&r.segment, 1),
+            Some(126_000 * u64::from(rate) / 90_000),
+            "{codec}"
+        );
+        let (_, packets) = read_remuxed(std::slice::from_ref(&r));
+        assert_eq!(packets[0].len(), count, "{codec}");
+        assert!(
+            dts(&packets[0]).windows(2).all(|w| w[1] - w[0] == step),
+            "{codec}: {:?}",
+            dts(&packets[0])
+        );
+    }
+    // The frames: AAC's and MP3's the MP4 files', AC-3's and E-AC-3's
+    // those of the MPEG-TS segments they were cut from.
+    let packed_frames = |es: &[u8]| {
+        let r = ts::remux(packed(126_000, es).into(), SOUND, None, None, 1).unwrap();
+        datas(&read_remuxed(&[r]).1[0])
+    };
+    let ts_frames = |ts: &[u8], n: usize| {
+        let mut d = datas(&read_remuxed(&[ts_sound(ts)]).1[0]);
+        d.truncate(n);
+        d
+    };
+    assert_eq!(
+        packed_frames(ES_AAC),
+        datas(&mp4_track(TONES_AAC, MediaType::Audio).1)
+    );
+    assert_eq!(
+        packed_frames(ES_MP3),
+        datas(&mp4_track(TONES_MP3, MediaType::Audio).1)
+    );
+    assert_eq!(packed_frames(ES_AC3), ts_frames(TS_AC3, 8));
+    assert_eq!(packed_frames(ES_EAC3), ts_frames(TS_EAC3, 8));
+
+    // Not the picture's; nothing without its timestamp; Layer II isn't
+    // taken.
+    assert!(matches!(
+        ts::remux(packed(126_000, ES_AAC).into(), BOTH, None, None, 1),
+        Err(VideoError::Decode(_))
+    ));
+    assert!(matches!(
+        ts::remux(Arc::from(ES_AAC), SOUND, None, None, 1),
+        Err(VideoError::Decode(_))
+    ));
+    let layer2 = [0xff, 0xfd, 0x90, 0x00, 0, 0, 0, 0];
+    assert!(matches!(
+        ts::remux(packed(126_000, &layer2).into(), SOUND, None, None, 1),
+        Err(VideoError::Unsupported(_))
+    ));
+}
+
+/// ADTS frames of two raw data blocks each (with the CRC part that says
+/// where the second starts) are split into the blocks: the same samples as
+/// a block a frame.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn adts_frames_of_several_blocks_are_split() {
+    let frames = adts_frames(ES_AAC);
+    assert_eq!(frames.len(), 17);
+    let es: Vec<u8> = frames
+        .chunks(2)
+        .flat_map(|pair| {
+            let blocks: Vec<&[u8]> = pair.iter().map(|f| &f[7..]).collect();
+            adts_with_crc(pair[0], &blocks)
+        })
+        .collect();
+    let r = ts::remux(packed(126_000, &es).into(), SOUND, None, None, 1).unwrap();
+    let (_, packets) = read_remuxed(&[r]);
+    assert_eq!(
+        datas(&packets[0]),
+        frames.iter().map(|f| f[7..].to_vec()).collect::<Vec<_>>()
+    );
+    assert!(dts(&packets[0]).windows(2).all(|w| w[1] - w[0] == 1024));
+}
+
+/// ffmpeg's AudioSpecificConfig for `tones-aac-pce.aac` (`ffmpeg -i
+/// tones-aac-pce.aac -c copy x.m4a`, its `esds`): AAC-LC at 16 kHz, its
+/// channels a program config element's (one front channel, ffmpeg's name
+/// as its comment).
+const PCE_ASC: &[u8] = b"\x14\x00\x06\x04\x00\x00\x00\x0cLavc63.1.101";
+
+/// ADTS whose channels a program config element gives: the element goes
+/// into the AudioSpecificConfig (as ffmpeg's MP4 muxer has it) and out of
+/// the first sample; a segment without one has the last one's settings.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn an_adts_program_config_element_goes_into_the_audio_specific_config() {
+    let r = ts::remux(packed(126_000, ES_AAC_PCE).into(), SOUND, None, None, 1).unwrap();
+    let config = r.audio.clone().unwrap();
+    assert_eq!((config.channels(), config.config()), (1, PCE_ASC));
+    let (streams, packets) = read_remuxed(std::slice::from_ref(&r));
+    assert_eq!(streams[0].params.extradata, PCE_ASC);
+    let frames = adts_frames(ES_AAC_PCE);
+    assert_eq!(packets[0].len(), frames.len());
+    // The element: its 3-bit id, 39 bits, an alignment, then its comment's
+    // length and 12 bytes.
+    assert_eq!(packets[0][0].data, frames[0][7 + 19..]);
+    assert_eq!(packets[0][1].data, frames[1][7..]);
+    // A later segment's frames have no element: the last one's settings.
+    let rest = frames[8..].concat();
+    let later = ts::remux(
+        packed(126_000 + 8 * 5760, &rest).into(),
+        SOUND,
+        None,
+        Some(&config),
+        2,
+    )
+    .unwrap();
+    assert_eq!(later.init, r.init);
+    // Alone, nothing says their channels.
+    assert!(matches!(
+        ts::remux(packed(126_000, &rest).into(), SOUND, None, None, 1),
+        Err(VideoError::Decode(_))
+    ));
+}
+
+/// E-AC-3 sync frames of two blocks each, with a dependent substream (a
+/// channel map of Lrs/Rrs) after each: an access unit of six blocks is three
+/// of each, and its `dec3` says the dependent substream.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn eac3_frames_go_into_access_units_of_six_blocks() {
+    // 64 bytes each: 48 kHz, two blocks, 2/0, bsid 16; the dependent one
+    // with its channel map.
+    let frame = |head: &[u8]| {
+        let mut f = head.to_vec();
+        f.resize(64, 0);
+        f
+    };
+    let independent = frame(&[0x0b, 0x77, 0x00, 0x1f, 0x14, 0x87, 0xc0]);
+    let dependent = frame(&[0x0b, 0x77, 0x40, 0x1f, 0x14, 0x87, 0xd0, 0x20, 0x00]);
+    let es: Vec<u8> = (0..6)
+        .flat_map(|_| [independent.clone(), dependent.clone()].concat())
+        .collect();
+    let r = ts::remux(packed(126_000, &es).into(), SOUND, None, None, 1).unwrap();
+    let config = r.audio.clone().unwrap();
+    // 96 kbit/s, one independent substream with one dependent one.
+    assert_eq!(config.config(), [0x03, 0x00, 0x20, 0x04, 0x02, 0x80]);
+    assert_eq!(config.channels(), 4);
+    let (_, packets) = read_remuxed(&[r]);
+    assert_eq!(packets[0].len(), 2);
+    assert!(packets[0].iter().all(|p| p.data == es[..384]));
+    assert_eq!(dts(&packets[0]), [67_200, 67_200 + 1536]);
+}
+
+/// MP3 in MPEG-TS remuxed: an `mp4a` entry of object type 0x69 (MPEG-2's
+/// 16 kHz), the MP4 file's frames, 576 samples apart from the first's
+/// time.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn mp3_in_ts_segments_remuxes_into_fragmented_mp4() {
+    let r = remux_all(&TS_MP3, BOTH);
+    assert_eq!(r[0].init, r[1].init);
+    let tracks = mp4box::init_tracks(&r[0].init).unwrap();
+    assert_eq!(
+        mp4box::mime(&tracks, &[mp4box::Kind::Video, mp4box::Kind::Audio]).as_deref(),
+        Some("video/mp4; codecs=\"avc1.4D400A,mp4a.69\"")
+    );
+    assert_eq!(
+        (
+            tracks[1].timescale,
+            tracks[1].channels,
+            tracks[1].sample_rate
+        ),
+        (16_000, Some(1), Some(16_000))
+    );
+    let (streams, packets) = read_remuxed(&r);
+    assert_eq!(streams[1].params.codec_id.as_str(), "mp3");
+    assert_eq!(
+        datas(&packets[1]),
+        datas(&mp4_track(TONES_MP3, MediaType::Audio).1)
+    );
+    // From 1.530933 s (137 784 on the 90 kHz clock).
+    let at = dts(&packets[1]);
+    assert_eq!(at[0], 24_495);
+    assert!(at.windows(2).all(|w| w[1] - w[0] == 576), "{at:?}");
+}
+
+/// AC-3 in MPEG-TS remuxed beside its MPEG-2 picture, and E-AC-3 alone:
+/// `ac-3` and `ec-3` entries whose `dac3` and `dec3` are ffmpeg's for the
+/// same streams (`ffmpeg -i x.ts -c copy x.mp4`: 48 kHz, one channel,
+/// 64 kbit/s), each access unit (a sync frame of six blocks) a sample of
+/// 1536.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn ac3_and_eac3_in_ts_segments_remux_into_fragmented_mp4() {
+    let r = remux_all(&[TS_AC3], BOTH);
+    let tracks = mp4box::init_tracks(&r[0].init).unwrap();
+    assert_eq!(tracks.len(), 2);
+    // (MPEG-2 has no name a browser takes.)
+    assert_eq!(tracks[0].codec, None);
+    assert_eq!(tracks[1].codec.as_deref(), Some("ac-3"));
+    assert_eq!(
+        (
+            tracks[1].timescale,
+            tracks[1].channels,
+            tracks[1].sample_rate
+        ),
+        (48_000, Some(1), Some(48_000))
+    );
+    let (streams, packets) = read_remuxed(&r);
+    assert_eq!(streams[0].params.codec_id.as_str(), "mpeg2video");
+    assert_eq!(streams[1].params.codec_id.as_str(), "ac3");
+    assert_eq!(streams[1].params.extradata, [0x10, 0x08, 0x80]);
+    assert_eq!(packets[1].len(), 32);
+    assert!(
+        packets[1]
+            .iter()
+            .all(|p| p.data.len() == 256 && p.data[..2] == [0x0b, 0x77])
+    );
+    // From 1.4947 s (134 520 on the 90 kHz clock).
+    let at = dts(&packets[1]);
+    assert_eq!(at[0], 71_744);
+    assert!(at.windows(2).all(|w| w[1] - w[0] == 1536), "{at:?}");
+
+    let r = remux_all(&[TS_EAC3], SOUND);
+    let tracks = mp4box::init_tracks(&r[0].init).unwrap();
+    assert_eq!(tracks[0].codec.as_deref(), Some("ec-3"));
+    let (streams, packets) = read_remuxed(&r);
+    assert_eq!(streams[0].params.codec_id.as_str(), "eac3");
+    assert_eq!(streams[0].params.extradata, [0x02, 0x00, 0x20, 0x02, 0x00]);
+    assert_eq!(packets[0].len(), 16);
+    assert_eq!(dts(&packets[0])[0], 67_200);
+    assert!(dts(&packets[0]).windows(2).all(|w| w[1] - w[0] == 1536));
+}
+
+/// MPEG-2 in MPEG-TS remuxed: an `mp4v` entry whose sequence header is
+/// ffmpeg's in the fragmented clip, and that clip's samples.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn mpeg2_ts_segments_remux_into_fragmented_mp4() {
+    let r = remux_all(&TS_MPEG2, BOTH);
+    assert!(r.windows(2).all(|w| w[0].init == w[1].init));
+    let (streams, packets) = read_remuxed(&r);
+    let c = cut(MPEG2);
+    let file = super::fragment::open(c.init.clone().into()).unwrap();
+    let file_packets: Vec<Packet> = c
+        .segments
+        .iter()
+        .flat_map(|(_, s)| file.read(s).unwrap())
+        .collect();
+    assert_eq!(streams[0].params.codec_id.as_str(), "mpeg2video");
+    assert_eq!(
+        streams[0].params.extradata,
+        file.streams()[0].params.extradata
+    );
+    assert_eq!(
+        (streams[0].params.width, streams[0].params.height),
+        (Some(160), Some(120))
+    );
+    assert_same_pictures(&packets[0], &file_packets, |d| vec![d.to_vec()]);
+    assert_eq!(streams[1].params.codec_id.as_str(), "aac");
+}
+
+/// MPEG-2 in MPEG-TS segments plays in software everywhere, and the small
+/// rendition's segments switch the decoder where they begin.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn mpeg2_ts_segments_play_and_switch_rendition() {
+    let (video, feed) = Video::open_stream(
+        StreamOptions::new().duration(ms(1000)),
+        VideoOptions::new().autoplay(true),
+    )
+    .unwrap();
+    let shown = record(&video);
+    feed.video().ts_segment(ms(0), TS_MPEG2[0]).unwrap();
+    assert_eq!(video.size(), PhysicalSize::new(160, 120));
+    for (i, ts) in TS_MPEG2_SMALL.iter().enumerate().skip(1) {
+        feed.video().ts_segment(ms(400 * i as u64), *ts).unwrap();
+    }
+    feed.end();
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    assert_eq!(video.decoder(), "software");
+    let shown = shown.lock().unwrap();
+    assert_played(&shown, 100, 1000);
+    for f in shown.iter() {
+        let want = if f.timestamp < ms(500) {
+            PhysicalSize::new(160, 120)
+        } else {
+            PhysicalSize::new(80, 60)
+        };
+        assert_eq!(f.image.size(), want, "the frame at {:?}", f.timestamp);
+    }
+    assert_halves(&shown[0].image, RED, BLUE, "the first frame");
+    assert_halves(
+        &shown[shown.len() - 1].image,
+        LIME,
+        YELLOW,
+        "the last frame",
+    );
+}
+
+/// Natively nothing decodes AC-3 or E-AC-3: the picture of a segment with
+/// AC-3 plays by itself (the sound says why it's silent), and the sound's
+/// own segments of E-AC-3 are refused.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn ac3_is_silent_natively_and_its_picture_plays() {
+    let (video, feed) =
+        Video::open_stream(StreamOptions::new(), VideoOptions::new().autoplay(true)).unwrap();
+    let shown = record(&video);
+    feed.video().ts_segment(Duration::ZERO, TS_AC3).unwrap();
+    feed.end();
+    match video.sound() {
+        VideoSound::Silent { reason } => assert!(reason.contains("ac3"), "{reason}"),
+        other => panic!("the sound: {other:?}"),
+    }
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    assert_played(&shown.lock().unwrap(), 100, 1000);
+    let (_video, feed) = Video::open_stream(
+        StreamOptions::new().separate_audio(true),
+        VideoOptions::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        feed.audio().ts_segment(Duration::ZERO, TS_EAC3),
+        Err(VideoError::Unsupported(_))
+    ));
+}
+
+/// A backend that refuses init segments with AC-3 in them (as a browser
+/// without it does), and keeps what it takes.
+#[derive(Default)]
+struct NoAc3 {
+    inits: Mutex<Vec<Vec<u8>>>,
+    segments: Mutex<Vec<Vec<u8>>>,
+}
+
+impl FeedBackend for NoAc3 {
+    fn init(&self, _: StreamTrack, bytes: Arc<[u8]>) -> Result<(), VideoError> {
+        let tracks = mp4box::init_tracks(&bytes).unwrap();
+        if tracks.iter().any(|t| t.codec.as_deref() == Some("ac-3")) {
+            return Err(VideoError::Unsupported("ac-3".into()));
+        }
+        self.inits.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+
+    fn segment(&self, _: StreamTrack, _: Duration, bytes: Arc<[u8]>) -> Result<(), VideoError> {
+        self.segments.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }
+
+    fn ts_segment(&self, _: StreamTrack, _: Duration, _: Arc<[u8]>) -> Result<(), VideoError> {
+        unreachable!("the feed remuxes")
+    }
+
+    fn discontinuity(&self, _: StreamTrack, _: u64) {}
+
+    fn end(&self) {}
+
+    fn on_need(&self, _: NeedFn) {}
+}
+
+/// Where the backend refuses the picture's init segment for its sound, the
+/// picture goes on without it, its init segment fed once.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn sound_the_backend_refuses_is_left_out_of_the_picture() {
+    let backend = NoAc3::default();
+    let feed = TsFeed::default();
+    for _ in 0..2 {
+        feed.feed(
+            &backend,
+            StreamTrack::Video,
+            Duration::ZERO,
+            Arc::from(TS_AC3),
+            false,
+        )
+        .unwrap();
+    }
+    let inits = backend.inits.lock().unwrap();
+    assert_eq!(inits.len(), 1);
+    let tracks = mp4box::init_tracks(&inits[0]).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].kind, mp4box::Kind::Video);
+    let segments = backend.segments.lock().unwrap();
+    assert_eq!(segments.len(), 2);
+    for s in segments.iter() {
+        assert_eq!(mp4box::decode_time(s, 1), Some(126_000));
+        assert_eq!(mp4box::decode_time(s, 2), None);
+    }
+}
+
+/// MPEG-2 in a whole MP4 file (its `mp4v` entry's object type 0x61, which
+/// oxideav-mp4 0.1 reads as MPEG-2) plays as the Matroska clip does: from
+/// its first frame at 0 (its edit list taking the B-frame's delay off) to
+/// its last.
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn mpeg2_in_an_mp4_file_plays() {
+    let clip: &[u8] = include_bytes!("testdata/bars-mpeg2.mp4");
+    let video = Video::open(clip, VideoOptions::new()).unwrap();
+    reached(&video, "the first frame", || {
+        video.frame().is_some() && video.status() == VideoStatus::Paused
+    });
+    assert_eq!(video.decoder(), "software");
+    assert_eq!(video.size(), PhysicalSize::new(160, 120));
+    let first = video.frame().unwrap();
+    assert_eq!(first.timestamp, Duration::ZERO);
+    assert_halves(&first.image, RED, BLUE, "the first frame");
+    let shown = record(&video);
+    video.play();
+    reached(&video, "the end", || video.status() == VideoStatus::Ended);
+    let shown = shown.lock().unwrap();
+    let t = times(&shown);
+    assert!(t.windows(2).all(|w| w[0] < w[1]), "out of order: {t:?}");
+    assert_eq!(t.last(), Some(&900), "{t:?}");
+    assert_halves(
+        &shown[shown.len() - 1].image,
+        LIME,
+        YELLOW,
+        "the last frame",
+    );
+}
+
+/// MP3 in MPEG-TS segments plays with the picture (the `audio` feature's
+/// decoder).
+#[cfg(all(feature = "h264", feature = "audio"))]
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn mp3_ts_segments_play_with_their_sound() {
+    let rig = Rig::new(StreamOptions::new(), VideoOptions::new().hardware(false));
+    rig.start(ms(200));
+    for (i, ts) in TS_MP3.iter().enumerate() {
+        rig.feed
+            .video()
+            .ts_segment(ms(500 * i as u64), *ts)
+            .unwrap();
+    }
+    rig.feed.end();
+    assert_eq!(
+        rig.video.sound(),
+        VideoSound::Plays {
+            codec: "mp3".into()
+        }
+    );
+    reached(&rig.video, "the first frame", || {
+        rig.video.frame().is_some() && rig.video.status() == VideoStatus::Paused
+    });
+    rig.video.play();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    let out = rig.render(ms(350));
+    assert_pitch(part(&out, 0.05, 0.3), 440.0, "the start");
+    let out = rig.render(ms(400));
+    assert_pitch(part(&out, 0.2, 0.35), 880.0, "the second half");
+    rig.assert_never_ahead();
 }
