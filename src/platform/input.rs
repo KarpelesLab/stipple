@@ -284,6 +284,42 @@ pub(crate) fn mac_keycode(kc: u16) -> Option<KeyCode> {
     })
 }
 
+/// `NSEventSubtype` 8 of an `NSEventTypeSystemDefined` event
+/// (`NX_SUBTYPE_AUX_CONTROL_BUTTONS`): the keys a keyboard's own controls
+/// send (volume, brightness, the media keys).
+pub(crate) const MAC_AUX_CONTROL_BUTTONS: i16 = 8;
+
+/// The media key in an `NSEventTypeSystemDefined` event of `subtype`, its
+/// `data1` holding the key (`NX_KEYTYPE_*`, IOKit's `ev_keymap.h`) in bits
+/// 16 to 31 and its flags below: `0x0A00` down, `0x0B00` up, bit 0 a
+/// repeat. Play is `MediaPlayPause`; Next and Fast, Previous and Rewind are
+/// `MediaTrackNext` and `MediaTrackPrevious` (Apple's keyboards send Fast and
+/// Rewind for their ⏩ and ⏪ keys, as next and previous track). `None` for
+/// any other key (volume, brightness) or event.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mac_media_key(subtype: i16, data1: i64) -> Option<crate::platform::KeyEvent> {
+    if subtype != MAC_AUX_CONTROL_BUTTONS {
+        return None;
+    }
+    let key = (data1 >> 16) & 0xffff;
+    let flags = data1 & 0xffff;
+    let state = match (flags >> 8) & 0xff {
+        0x0a => ButtonState::Pressed,
+        0x0b => ButtonState::Released,
+        _ => return None,
+    };
+    let (logical, usage) = match key {
+        16 => (KeyCode::MediaPlayPause, 0x0ccd), // NX_KEYTYPE_PLAY
+        17 | 19 => (KeyCode::MediaTrackNext, 0x0cb5), // NX_KEYTYPE_NEXT, _FAST
+        18 | 20 => (KeyCode::MediaTrackPrevious, 0x0cb6), // NX_KEYTYPE_PREVIOUS, _REWIND
+        _ => return None,
+    };
+    let mut event = crate::platform::KeyEvent::new(state, logical, PhysicalKey(usage));
+    event.repeat = state == ButtonState::Pressed && flags & 1 != 0;
+    event.scancode = key as u32;
+    Some(event)
+}
+
 /// Decode `-[NSEvent modifierFlags]`. Command is reported as `meta`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn mac_modifiers(flags: u64) -> Modifiers {
@@ -965,6 +1001,50 @@ pub(crate) fn win32_named(vk: usize) -> Option<KeyCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_media_keys_come_from_system_defined_events() {
+        // data1 as IOKit packs it: the key type, then 0x0A00 (down) or
+        // 0x0B00 (up), bit 0 a repeat.
+        let data1 = |key: i64, flags: i64| (key << 16) | flags;
+        let play = mac_media_key(8, data1(16, 0x0a00)).expect("play down");
+        assert_eq!(play.logical, KeyCode::MediaPlayPause);
+        assert_eq!(play.physical, PhysicalKey(0x0ccd));
+        assert_eq!(play.physical.name(), Some("MediaPlayPause"));
+        assert_eq!(play.state, ButtonState::Pressed);
+        assert!(!play.repeat);
+        assert_eq!(play.scancode, 16);
+        assert!(play.text.is_none(), "a media key types nothing");
+        let up = mac_media_key(8, data1(16, 0x0b00)).expect("play up");
+        assert_eq!(up.state, ButtonState::Released);
+        // Next and Fast forward, Previous and Rewind.
+        for (key, code, name) in [
+            (17, KeyCode::MediaTrackNext, "MediaTrackNext"),
+            (19, KeyCode::MediaTrackNext, "MediaTrackNext"),
+            (18, KeyCode::MediaTrackPrevious, "MediaTrackPrevious"),
+            (20, KeyCode::MediaTrackPrevious, "MediaTrackPrevious"),
+        ] {
+            let e = mac_media_key(8, data1(key, 0x0a00)).expect("a media key");
+            assert_eq!(e.logical, code, "NX key type {key}");
+            assert_eq!(e.physical.name(), Some(name));
+        }
+        // A held key repeats.
+        let held = mac_media_key(8, data1(19, 0x0a01)).expect("a repeat");
+        assert!(held.repeat);
+        // The volume, mute and brightness keys aren't media keys; nor is
+        // another subtype or a state that's neither down nor up.
+        for key in [0, 1, 2, 3, 7] {
+            assert!(mac_media_key(8, data1(key, 0x0a00)).is_none(), "{key}");
+        }
+        assert!(mac_media_key(7, data1(16, 0x0a00)).is_none());
+        assert!(mac_media_key(8, data1(16, 0x0c00)).is_none());
+        // Bits above 31 (data1 is an NSInteger) don't matter.
+        let high = (0x7f_i64 << 40) | data1(17, 0x0a00);
+        assert_eq!(
+            mac_media_key(8, high).map(|e| e.logical),
+            Some(KeyCode::MediaTrackNext)
+        );
+    }
 
     #[test]
     fn warp_lock_measures_moves_and_skips_its_warps() {

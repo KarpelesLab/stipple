@@ -2292,6 +2292,7 @@ where
         menu_check::start(window, view);
         lifecycle::self_test(window);
         dock::self_test();
+        keys::self_test();
         finish_window(&primary, &attrs);
         drop(primary);
 
@@ -2366,13 +2367,25 @@ where
                     // Positions stay in points, which are logical pixels.
                     let view_h = msg_rect(view, sel("bounds")).size.height;
                     // Every key and modifier change is a raw key first (see
-                    // `keys`), after the input method had its look.
+                    // `keys`), after the input method had its look. So is a
+                    // media key, a system-defined event, while no media
+                    // session takes it.
                     let mut raw = match etype {
                         NS_KEY_DOWN | NS_KEY_UP | keys::NS_FLAGS_CHANGED => {
                             keys::raw_event(etype, ev)
                         }
+                        keys::NS_SYSTEM_DEFINED => keys::media_key(ev),
                         _ => None,
                     };
+                    // A media key the app doesn't take raw is a key next.
+                    let media = raw
+                        .as_ref()
+                        .filter(|_| etype == keys::NS_SYSTEM_DEFINED)
+                        .map(|k| Event::Key {
+                            code: k.logical,
+                            state: k.state,
+                            modifiers: k.modifiers,
+                        });
                     // With a text field focused, key-downs go through the input
                     // method instead (and not on to AppKit: we've handled them),
                     // unless an Option key held acts as Meta.
@@ -2452,6 +2465,8 @@ where
                         use crate::platform::native::os_views::WheelRoute;
                         let event = if wheel == WheelRoute::Slider {
                             None
+                        } else if etype == keys::NS_SYSTEM_DEFINED {
+                            media
                         } else if win.pointer_locked.get() && pointer::is_motion(etype) {
                             let (dx, dy) = (msg_f64(ev, sel("deltaX")), msg_f64(ev, sel("deltaY")));
                             (dx != 0.0 || dy != 0.0).then_some(Event::PointerDelta { dx, dy })
