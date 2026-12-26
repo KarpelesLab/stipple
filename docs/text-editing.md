@@ -171,7 +171,11 @@ paragraph start. PageDown (on an Apple host Option+PageDown or Ctrl+V,
 Cocoa's `pageDown:`; Cmd+V pastes) moves the caret down as many lines as
 the field shows (the App measures that, its height over a line's), and
 from the last page to the text's end; PageUp (Option+PageUp there) moves
-it up so, to the text's start. In a single-line field, a paragraph and a
+it up so, to the text's start. A text area's lines scroll by as much with
+it, so the caret keeps its place on screen, as Windows' edit control,
+GTK's text view, a browser's textarea and AppKit's `pageDown:` do; at the
+text's end they go no further and the caret goes on down to the end. In
+a single-line field, a paragraph and a
 page are the whole field: Option+Up and PageUp go to its start,
 Option+Down, PageDown and Ctrl+V to its end. Up and Down, and so a page,
 move by the text's lines, not by wrapped rows.
@@ -201,7 +205,8 @@ Off an Apple host Home and End stay the line's ends.
 A text area's text longer than the area scrolls inside it, under its frame:
 the wheel or a trackpad over it, a finger, its scroll bar and these keys
 scroll it, and the caret is kept in view whenever it moves (its lines
-scroll first, then the containers around the area). While the text fits,
+scroll first, just far enough, or after a page key by the page; then the
+containers around the area). While the text fits,
 the wheel and a finger over the area scroll what is around it.
 
 In an element that edits no text, PageUp and PageDown, with Shift or not,
@@ -213,7 +218,11 @@ element gets the key too, as `KeyInput::PageUp` or `PageDown`; one that
 pages itself takes the key in `Element::on_raw_key` instead, which keeps it
 from the App. A select whose list is open pages the list: PageDown and
 PageUp move the highlighted option by as many as the list shows, less one,
-to the last or the first, and the form behind it stays.
+to the last or the first, and the form behind it stays. A combo box whose
+suggestions show pages them so too, the typed text standing just above
+the first suggestion (PageDown from it goes to the page's last row,
+PageUp from the first suggestion back to it); Home and End stay the
+field's.
 
 An element's own `on_key` handler gets the new ones as
 `KeyInput::DocumentStart` and `DocumentEnd` (with Shift,

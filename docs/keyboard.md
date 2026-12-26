@@ -160,10 +160,20 @@ an app make the same choice itself.
   keymap uses xkb's evdev keycodes, as a real keyboard's does. A virtual
   keyboard such as `wtype`'s numbers its own keycodes in the order it first
   types the keys, so there the physical key is unidentified
-  (`PhysicalKey::UNIDENTIFIED`) rather than wrong. The logical key and the
-  text come from the keymap's symbols (Shift and Caps Lock levels, and Num
-  Lock's on the keypad). Sides are
-  tracked from the modifier keys' own events.
+  (`PhysicalKey::UNIDENTIFIED`) rather than wrong. Stipple reads the
+  keymap's text itself (no libxkbcommon): every level of a key's first
+  group, the type a key names, and which modifiers its `modifier_map` binds
+  Num Lock, AltGr (`ISO_Level3_Shift`, Mod5 unless it says otherwise) and
+  Level 5 (`ISO_Level5_Shift`) to. The text comes from the level the
+  modifiers and locks select, as xkb's standard types have it: AltGr picks
+  levels 3 and 4 (AltGr+Q is `@` on a German layout), Level 5 levels 5 to
+  8, Shift the second of each pair, Caps Lock inverts Shift on letters as
+  the key's type says (a semi-alphabetic key such as German's Q only at
+  levels 1 and 2), and Num Lock picks the keypad's digit. A key with no
+  type named gets the one xkb would give it from its symbols. The logical
+  key and `text_ignoring_modifiers` come from the level without AltGr or
+  Level 5, as on X11. Sides are tracked from the modifier keys' own
+  events.
 - **Windows.** The physical key comes from the scan code and the extended-key
   flag. Sides come from `GetKeyState(VK_LSHIFT…)`. The text comes from
   `ToUnicode` with flag 4, which leaves a pending dead key alone (Windows 10
@@ -287,13 +297,22 @@ Unit tests cover:
   elsewhere a page down moving the caret with its line scrolled into view;
 - Home/End both ways (the line's ends against scrolling to the text's,
   Shift selecting to there), with each modifier;
+- a page key that moves a text area's caret (PageUp/PageDown off an Apple
+  host, Option with them on one, Shift selecting) scrolling its lines by as
+  much, the caret keeping its place on screen, to the text's end;
 - an open select's list paging its highlight with PageUp/PageDown, the
-  form behind it staying, searchable or not, on either host;
+  form behind it staying, searchable or not, on either host, and an open
+  combo box's suggestions likewise, from the typed text and back to it,
+  Home and End staying the field's;
 - the keypad with Num Lock off on each backend: the keypad's keysyms and
   X11's level choice by Num Lock, Wayland's keymap with Num Lock on Mod2 or
   elsewhere, by value and without a keymap, Windows' virtual keys beside
   the keypad's physical key, Android's `KEYCODE_NUMPAD_*` by meta state,
-  and the web's `key` with a `Numpad` code.
+  and the web's `key` with a `Numpad` code;
+- Wayland's levels in a German keymap as xkbcommon serializes it: AltGr+Q
+  `@`, Shift+AltGr+Q `Ω`, AltGr+E `€`, Caps Lock on semi-alphabetic,
+  alphabetic and `TWO_LEVEL` keys, a key of eight levels under Level 5,
+  and the raw key's logical key and text for AltGr+Q and AltGr+E.
 
 In CI, on X11, `xdotool` types F-keys, Ctrl+letters, Tab, Shift+Tab, Escape
 and Page Up into `examples/rawkeys`, and holds a key. The job checks what
@@ -370,8 +389,9 @@ on Linux.
   used, because the window procedure runs before the app answers.
 - On macOS, with Option as Meta set but the raw handler passing the key on,
   the usual path still types the composed character.
-- Stipple reads only the first two levels (plain and Shift) of the Wayland
-  xkb keymap, so AltGr characters aren't typed there yet, raw or not.
+- Stipple reads only the first group of the Wayland xkb keymap (a second
+  layout switched to by the compositor's group isn't typed), and the
+  standard key types by name: a custom type's own level map isn't read.
 - On X11 and Wayland, Stipple's dead keys and Compose sequences take their
   keys before the raw handler, as an IME would.
 - Modifiers pressed while another window had focus are only known by side

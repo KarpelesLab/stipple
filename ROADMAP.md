@@ -67,8 +67,10 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   keyboard if the capability toggles (calling `get_keyboard` unconditionally is
   a protocol error on a device-less headless seat). Keys decode through the
   compositor's **xkb keymap** — captured as an fd via `recvmsg`/`SCM_RIGHTS`,
-  `mmap`-ed, and parsed (keycode → keysym) — so text works for any layout, with
-  a layout-independent evdev table as fallback. `wl_pointer` motion/buttons
+  `mmap`-ed, and parsed (keycode → keysym at the level Shift, Caps Lock, Num
+  Lock, AltGr and Level 5 select, by each key's type, without libxkbcommon) —
+  so text works for any layout, AltGr's characters included, with a
+  layout-independent evdev table as fallback. `wl_pointer` motion/buttons
   decode `wl_fixed` coordinates and BTN_LEFT/RIGHT/MIDDLE. Mappings are
   unit-tested; **CI-verified end to end** under headless `sway` — `wtype` types
   "stipple wl" into a focused field (`docs/screenshots/stipple-wayland-input.png`).
@@ -199,9 +201,11 @@ the buffer onto the screen, and the declarative UI toolkit itself.
   ends, Home/End to the line's, PageUp/PageDown move the caret a page. A
   text area scrolls its own lines (the wheel, a finger, its bar, the caret
   kept in view), which the scrolling keys move first, then the form around
-  it. In an element that edits no text (a list, a table, a tree, a log, a
-  button in a form) PageUp/PageDown scroll a page on every host; in an open
-  select they page its list's highlight. The keypad with Num Lock off gives
+  it, and which a page key moving the caret scrolls by as much, the caret
+  keeping its place on screen. In an element that edits no text (a list, a
+  table, a tree, a log, a button in a form) PageUp/PageDown scroll a page
+  on every host; in an open select or combo box they page its list's
+  highlight. The keypad with Num Lock off gives
   the navigation keys on X11, Wayland, Windows, Android and the web (its 5
   `KeyCode::Clear`). Unit-tested both ways through the App; in a Mac's
   browser on CI (`web-wheel-keys.py`, the paragraph and Ctrl+V page keys,
@@ -2689,7 +2693,8 @@ Most input only works on X11 today.
   now children of its text node. App-tested; `visual-table` scrolls
   `tabledemo`'s table sideways (non-blocking).*
 - ✅ Combo box and searchable select (#85, #97): `combo_box` + `ComboBox`
-  (free text with the matching suggestions below, Up/Down/Enter/Tab/Escape, a
+  (free text with the matching suggestions below, Up/Down, PageUp/PageDown
+  by a page, Enter/Tab/Escape, a
   ▾ listing them all), `ComboBox::inline_completion` (the first
   suggestion's rest typed ahead, selected: typing replaces it, Backspace
   removes it, Tab/End/Right take it; none while an IME composes; read as the
