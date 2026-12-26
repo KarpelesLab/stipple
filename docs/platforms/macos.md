@@ -229,11 +229,25 @@ Stipple's table is the only one that runs. With the menus drawn in the
 window, Option alone doesn't reach for the menu bar as Alt does elsewhere:
 Option types characters.
 
+The media keys (Play/Pause, Next, Previous, and the ⏪ and ⏩ keys Apple's
+keyboards send as Rewind and Fast) aren't key events on macOS: AppKit hands
+the active app `NSEventTypeSystemDefined` events of subtype 8, the key in
+`data1`. While the app has no [media session](../media-session.md) the
+event loop reads them as keys, `KeyCode::MediaPlayPause`,
+`MediaTrackNext` and `MediaTrackPrevious`, raw first, then `Event::Key`;
+with one it leaves them to macOS, which hands them to the session through
+Now Playing as commands. An app in the background doesn't get them, and
+macOS's own media-key routing still sees them: a key the app gets may also
+act on whatever app is Now Playing (or start Music when none is). See
+[keyboard.md](../keyboard.md#media-keys).
+
 CI posts real `CGEvent`s (required): a wheel's lines, a trackpad's pixels and
 gesture phases, and keys with Command, Control, Shift and Option held, into
 the X11 jobs' examples with their checks. See
 [keyboard.md](../keyboard.md#testing) and
-[pointer-events.md](../pointer-events.md#testing).
+[pointer-events.md](../pointer-events.md#testing). The media keys are
+checked on trial with system-defined events the app posts into its own
+queue (`STIPPLE_COCOA_MEDIA_KEYS`), not a real keyboard's.
 
 ## Known gaps
 

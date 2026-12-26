@@ -199,6 +199,7 @@ HID's Consumer page rather than the keyboard page: their `PhysicalKey` is
 |---|---|
 | X11, Wayland | the keysyms `XF86AudioPlay` (Play/Pause), `XF86AudioPause`, `XF86AudioStop`, `XF86AudioNext`, `XF86AudioPrev`; the evdev codes `KEY_PLAYPAUSE`, `KEY_NEXTSONG`, `KEY_PREVIOUSSONG`, `KEY_STOPCD`, `KEY_PLAYCD`, `KEY_PAUSECD` |
 | Windows | `VK_MEDIA_PLAY_PAUSE`, `VK_MEDIA_NEXT_TRACK`, `VK_MEDIA_PREV_TRACK`, `VK_MEDIA_STOP`, and their extended scan codes |
+| macOS | `NSEventTypeSystemDefined` events of subtype 8 (`NX_SUBTYPE_AUX_CONTROL_BUTTONS`), the key in `data1`: `NX_KEYTYPE_PLAY` (`MediaPlayPause`), `NX_KEYTYPE_NEXT` and `NX_KEYTYPE_FAST` (`MediaTrackNext`), `NX_KEYTYPE_PREVIOUS` and `NX_KEYTYPE_REWIND` (`MediaTrackPrevious`); Apple's keyboards send Fast and Rewind for their ⏩ and ⏪ keys. `scancode` is the `NX_KEYTYPE_*` value |
 | Android | `KEYCODE_MEDIA_PLAY_PAUSE`, `_PLAY`, `_PAUSE`, `_STOP`, `_NEXT`, `_PREVIOUS` |
 | Web | `KeyboardEvent.key` and `code` `MediaPlayPause`, `MediaPlay`, `MediaPause`, `MediaStop`, `MediaTrackNext`, `MediaTrackPrevious` |
 
@@ -209,8 +210,12 @@ and Android a media key goes on to the system after the window sees it
 (`DefWindowProc`, an unhandled key), so a player in the background still
 hears it, and while the app has a session the window doesn't see it at all.
 On Linux the desktop's media-key daemon usually grabs the keys before any
-window; macOS and iOS hand them to the Now Playing app rather than the
-focused one.
+window. On macOS AppKit hands them to the active app only, which gets them
+as keys while it has no session; macOS also routes them to the Now Playing
+app on its own, so a key the app sees may act on another app that is Now
+Playing too (or start Music when none is). With a session the window
+doesn't see them, and macOS hands them to the session. iOS hands them to the
+Now Playing app rather than the focused one.
 
 ## Below the App
 
@@ -223,7 +228,10 @@ translating that key any further.
 
 Unit tests cover:
 
-- the HID tables (evdev, Windows scan codes, macOS key codes, W3C names);
+- the HID tables (evdev, Windows scan codes, macOS key codes, W3C names),
+  and the media keys on each platform (on macOS, read from a
+  system-defined event's `data1`: down, up, repeats, the keys that aren't
+  media keys);
 - keysym levels and text;
 - side tracking and the repeat timer;
 - the X11 XKB requests and repeat detection;

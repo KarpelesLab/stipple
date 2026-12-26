@@ -749,6 +749,65 @@ STIPPLE_APK_MANIFEST=examples/audiodemo/AndroidManifest.xml
 examples/androiddemo/build-apk.sh x86_64 audiodemo.apk`. It passed on an API
 34 emulator; the request form below Android 8 wasn't run.
 
+## Media session
+
+`platform::MediaSession` is an `android.media.session.MediaSession` (made
+with the application context, active while it lives), its callback
+`org.stipple.android.MediaCallback`, a `MediaSession.Callback` from a dex of
+its own whose `onPlay`, `onPause`, `onSkipToNext` and the rest are native
+and run on the main looper. The media keys and Bluetooth's commands reach
+it, focused or not. See [media-session.md](../media-session.md).
+
+It also posts a `Notification.MediaStyle` with the session's token, which
+shows it in the notification shade and on the lock screen: the title,
+artist, album and artwork, and a button for each command offered. It's on
+a channel of its own (`stipple-media`, "Media playback", low importance),
+public on the lock screen, ongoing while it plays, and cancelled when the
+session is dropped. From Android 13 the system draws the controls from the
+session (its metadata, `PlaybackState` and actions) and calls its callback;
+before, the notification's buttons broadcast `org.stipple.media.PLAY`,
+`.PAUSE`, `.NEXT` and the rest to the run-time `Receiver`, registered (not
+exported) for them. A media session's notification needs no
+`POST_NOTIFICATIONS`.
+
+While it plays, the session can keep the app in the foreground with
+Stipple's `org.stipple.android.MediaPlayback` service, of type
+`mediaPlayback`, when the manifest declares it:
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  ...
+    <service android:name="org.stipple.android.MediaPlayback" android:exported="false"
+        android:foregroundServiceType="mediaPlayback"/>
+```
+
+The class is in the APK's `classes.dex` (below; `android:hasCode="true"`),
+and `cargo-stipple` writes all of it with `media-playback = true`. Without
+it, Android may freeze or end the app once it's in the background, and its
+session with it; see
+[media-session.md](../media-session.md#android-in-the-background).
+
+`adb logcat -s stipple` shows `media session active`, `media playback
+service: declared` (or why not), `media playback service in the
+foreground` and `stopping`, `media command Next`, and `media notification
+removed` / `media session released` at the end; `adb shell dumpsys
+media_session`, `dumpsys notification --noredact` and `dumpsys activity
+services <package>` show the rest. `examples/mediasession` builds for
+Android as `mediasession_android`:
+
+```sh
+STIPPLE_APK_EXAMPLE=mediasession_android \
+  STIPPLE_APK_MANIFEST=examples/mediasession/AndroidManifest.xml \
+  bash examples/androiddemo/build-apk.sh x86_64 mediasession.apk
+adb shell setprop debug.stipple.mediasession play   # its flags: --play
+```
+
+CI runs `.github/scripts/media-session-android.sh` on it, on trial, on API
+34 and 30 emulators: the session and the notification read back, the media
+keys dispatched to it (`cmd media_session dispatch play-pause`) in the
+foreground and the background, the service in and out of the foreground.
+
 ## Video
 
 `stipple::video` decodes H.264 and HEVC with `MediaCodec` through the NDK
@@ -1086,9 +1145,9 @@ mkdir -p lib/arm64-v8a
 cp target/aarch64-linux-android/release/libstipple_android.so lib/arm64-v8a/
 aapt package -f -M AndroidManifest.xml -I "$ANDROID_HOME/platforms/android-34/android.jar" -F base.apk
 aapt add base.apk lib/arm64-v8a/libstipple_android.so
-# optional, for scheduled notifications and their taps (see above) and for
-# files dragged out of the app: classes.dex from
-# stipple::platform::android_receiver_dex("stipple_android")
+# optional, for scheduled notifications and their taps (see above), for
+# files dragged out of the app and for the media playback service:
+# classes.dex from stipple::platform::android_receiver_dex("stipple_android")
 aapt add base.apk classes.dex
 zipalign -f -p 4 base.apk aligned.apk
 apksigner sign --ks your.keystore --out yourapp.apk aligned.apk

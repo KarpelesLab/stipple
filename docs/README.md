@@ -1069,14 +1069,18 @@ others while there's no session. Linux: an MPRIS player served by Stipple's
 D-Bus client. Windows: `SystemMediaTransportControls` for the main window,
 by COM vtable. macOS and iOS: `MPNowPlayingInfoCenter` and
 `MPRemoteCommandCenter` (iOS shows the app only while its audio session
-plays). Android: `android.media.session.MediaSession`, without a
-`MediaStyle` notification yet (so not in the shade). Web:
+plays). Android: `android.media.session.MediaSession` and its
+`MediaStyle` notification, in the shade and on the lock screen, with a
+`mediaPlayback` foreground service while it plays where the manifest
+declares it. macOS's media keys are keys while there's no session. Web:
 `navigator.mediaSession` through `stipple.js`. Build-checked on every
-target, the bookkeeping and the MPRIS marshalling unit-tested; CI's checks
-(MPRIS with `gdbus` and `playerctl`, `navigator.mediaSession` in headless
-Chrome, WinRT's session manager on Windows, MediaRemote on macOS) are on
-trial, not yet seen passing; iOS and Android haven't been run. See
-[media-session.md](media-session.md).
+target, the bookkeeping, the MPRIS marshalling, the Android notification's
+buttons and macOS's media keys unit-tested; CI checks the web (headless
+Chrome) and Windows (WinRT's session manager); its checks of MPRIS
+(`gdbus`, `playerctl`), Now Playing on macOS (MediaRemote, and the media
+keys posted into the app's own queue) and the Android emulator (`dumpsys`,
+`cmd media_session dispatch`) are on trial, not yet seen passing; iOS
+hasn't been run. See [media-session.md](media-session.md).
 
 Where the clipboard isn't wired up, copy and paste still work inside the app.
 Where file dialogs aren't, `open_file` and friends return `None`, as if cancelled;
@@ -1093,7 +1097,7 @@ they: use `open_file_contents` and `save_file_contents` there.
   password field and color picker
 - [Menus](menus.md): the menu bar, shortcuts and context menus (long press on touch screens)
 - [Tray icons, notifications and opening URLs](os-integration.md): `App::tray`, `notify`, `open_url`, `App::single_instance`, `App::dock_menu`
-- [System media controls and media keys](media-session.md): `platform::MediaSession`, what plays in MPRIS, the System Media Transport Controls, Now Playing, Android's media session and the browser's, and `App::on_media_command`
+- [System media controls and media keys](media-session.md): `platform::MediaSession`, what plays in MPRIS, the System Media Transport Controls, Now Playing, Android's media session (its notification and foreground service) and the browser's, `App::on_media_command`, and the media keys
 - [Network status](network.md): online or offline, Wi-Fi, cellular or a cable, metered and Low Data Mode, and hearing the default network change
 - [In-app purchases](purchases.md): StoreKit and Google Play Billing, products, purchases, restoring, the mock store, and checking purchases on a server
 - [Secure storage](secure-storage.md): `platform::secure_store`: secrets in the Keychain, the Android Keystore, Credential Manager and the Secret Service, sharing them with an app extension, and what each platform protects

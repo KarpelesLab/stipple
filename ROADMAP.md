@@ -2138,16 +2138,24 @@ Most input only works on X11 today.
   `$XDG_RUNTIME_DIR`), `SystemMediaTransportControls` for the main window by
   COM vtable on Windows, `MPNowPlayingInfoCenter` and
   `MPRemoteCommandCenter` on macOS and iOS, a `MediaSession` with a
-  dex-built `Callback` on Android, `navigator.mediaSession` through
-  `stipple.js` on the web. The media keys have names (`KeyCode::MediaPlayPause`
-  and the others, W3C `code`s on the Consumer page) on every backend, and go
-  to the system while there's a session. `examples/mediasession` is a pretend
-  player. Build-checked on every target; CI checks it on the web (headless
-  Chrome) and Windows (WinRT's session manager), and, on trial, on Linux
-  (`gdbus`, `playerctl`) and macOS (MediaRemote). Left: a
-  `MediaStyle` notification on Android (the shade), runs on iOS and Android,
-  and macOS's media keys as raw keys when no session takes them
-  (`NSSystemDefined`). See [docs/media-session.md](docs/media-session.md)._
+  dex-built `Callback` on Android, with a `MediaStyle` notification (the
+  shade and the lock screen, its own silent channel, exempt from
+  `POST_NOTIFICATIONS`, its buttons broadcasts before Android 13) and, where
+  the manifest declares it (`cargo-stipple`'s `media-playback`), a
+  `mediaPlayback` foreground service while it plays, `navigator.mediaSession`
+  through `stipple.js` on the web. The media keys have names
+  (`KeyCode::MediaPlayPause` and the others, W3C `code`s on the Consumer
+  page) on every backend, macOS's from `NSSystemDefined` events, and go to
+  the system while there's a session. `examples/mediasession` is a pretend
+  player, on Android too. Build-checked on every target; CI checks it on the
+  web (headless Chrome) and Windows (WinRT's session manager), and, on
+  trial, on Linux (`gdbus`, `playerctl`), macOS (MediaRemote, and the media
+  keys posted into the app's own queue) and the Android emulator (API 34 and
+  30: `dumpsys media_session` and `notification`, `cmd media_session
+  dispatch` in the foreground and the background, the service in the
+  foreground while it plays). Left: the on-trial checks seen passing, a run
+  on iOS, and a real keyboard's media keys on macOS. See
+  [docs/media-session.md](docs/media-session.md)._
 - ✅ Secure storage (`platform::secure_store`, #70): _small secrets by key
   under the app's id. Keychain generic passwords through Security.framework
   with hand-built CFDictionaries (`AfterFirstUnlockThisDeviceOnly`, an

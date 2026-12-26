@@ -22,7 +22,7 @@
 //! | Linux | MPRIS: `org.mpris.MediaPlayer2.<app>` on the session bus, the artwork as a file under the app's runtime directory |
 //! | Windows | `SystemMediaTransportControls`, for the app's main window |
 //! | macOS, iOS | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` |
-//! | Android | `android.media.session.MediaSession` |
+//! | Android | `android.media.session.MediaSession`, its `MediaStyle` notification, and a `mediaPlayback` foreground service while it plays where the manifest declares one |
 //! | Web | the Media Session API (`navigator.mediaSession`) |
 //!
 //! Changes are handed to the system between events, on the UI thread, so a

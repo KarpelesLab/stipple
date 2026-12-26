@@ -124,7 +124,13 @@ window gets goes on to the system (so a player in the background hears it),
 and while the app has a session the window doesn't get it at all, so it
 isn't heard twice. On Linux the desktop's media-key daemon (GNOME's, KDE's)
 grabs the keys and calls the MPRIS player it picks; without such a daemon
-the focused window gets them.
+the focused window gets them. On macOS the active app gets the keyboard's
+Play/Pause, Next and Previous keys (and its ⏪ and ⏩ keys, as previous and
+next) as `NSEventTypeSystemDefined` events, and without a session they
+come to its window as keys; macOS routes the keys to the Now Playing app on
+its own too, so such a key may also act on another app that is Now Playing
+(or start Music when none is). With a session they go to the system, which
+hands them to the session.
 
 ## On each platform
 
@@ -133,7 +139,7 @@ the focused window gets them.
 | Linux | MPRIS: `org.mpris.MediaPlayer2.<app id>` (`.instance<pid>` after it when another instance has the name) on the session bus, served by Stipple's own D-Bus client: the root and `Player` interfaces, `PropertiesChanged` and `Seeked`. The artwork is a PNG file under `$XDG_RUNTIME_DIR`, given as its `file://` URL (`mpris:artUrl`). | GNOME's and KDE's media widgets and lock screens, `playerctl`, the media-key daemons |
 | Windows | `SystemMediaTransportControls` for the app's main window (`ISystemMediaTransportControlsInterop::GetForWindow`, WinRT by COM vtable, `combase.dll` loaded at run time): the display updater (music: title, artist, album, the artwork as a PNG in a memory stream), the playback status and rate, the timeline, and the buttons. | the volume flyout, the lock screen, the media keys |
 | macOS, iOS | `MPNowPlayingInfoCenter` (title, artist, album, duration, elapsed time, rate, artwork; on macOS its `playbackState`) and `MPRemoteCommandCenter` (a target for each command offered), MediaPlayer.framework loaded at run time | Control Center, the lock screen, the Touch Bar, AirPods and other headsets |
-| Android | `android.media.session.MediaSession` (its `Callback` a class Stipple assembles at run time, run on the main looper), its metadata (the artwork as a `Bitmap`) and `PlaybackState` (the actions offered) | the media keys, Bluetooth headsets and cars, `dumpsys media_session` |
+| Android | `android.media.session.MediaSession` (its `Callback` a class Stipple assembles at run time, run on the main looper), its metadata (the artwork as a `Bitmap`) and `PlaybackState` (the actions offered); a `Notification.MediaStyle` with the session's token, on a channel of its own; and, where the manifest declares it, a foreground service of type `mediaPlayback` while it plays | the notification shade and the lock screen, the media keys, Bluetooth headsets and cars, `dumpsys media_session` |
 | Web | the Media Session API: `navigator.mediaSession`'s `metadata` (the artwork a Blob URL of a PNG), `playbackState`, `setPositionState` and an action handler per command, through `web/stipple.js` | the browser's media hub, the hardware media keys |
 
 Notes:
@@ -146,29 +152,106 @@ Notes:
 - **iOS** shows an app as Now Playing only while its audio session plays
   (the `playback` category): a session in an app that plays nothing shows
   nowhere.
-- **Android**: the session gets the media keys and Bluetooth's commands.
-  Showing it in the notification shade (Android 13 and later) needs a
-  `MediaStyle` notification, which Stipple doesn't post yet.
+- **Android**: the session gets the media keys and Bluetooth's commands,
+  and its `MediaStyle` notification puts it in the notification shade and on
+  the lock screen: the title, artist, album and artwork, and play or pause,
+  previous and next (then the skips and stop, five buttons at most, three in
+  the compact view) acting on the session. From Android 13 the system draws
+  those controls from the session itself (its metadata, state and actions)
+  and sends the session the commands; before, it shows the notification's
+  own buttons, whose broadcasts reach the app through a receiver Stipple
+  registers at run time (not exported). The notification is on a channel of
+  its own (`stipple-media`, "Media playback", low importance: silent, no
+  badge), public on the lock screen, ongoing while it plays, and removed when
+  the session is dropped. It needs no `POST_NOTIFICATIONS`: a media
+  session's notification is exempt from that permission, and posts even with
+  the app's other notifications turned off. Tapping it, or the system's
+  controls, opens the app (the session's `setSessionActivity`). See
+  [Android in the background](#android-in-the-background) for what keeps a
+  playing app going once it leaves the screen.
 - **The web**: browsers show a page's session only while it plays media;
   the API needs a secure context (`https:` or `localhost`).
 
 `STIPPLE_DEBUG_MEDIA=1` logs what each platform's side does (on stderr; on
 Android in logcat).
 
+### Android in the background
+
+A session's commands reach the app only while its process runs. Once the
+app leaves the screen with nothing in the foreground, Android treats its
+process as a cached one: recent releases freeze it a few seconds later (it
+runs nothing, and hears nothing, until it's thawed), and any release may end
+it to reclaim memory. Android's answer for a player is a foreground service
+of type `mediaPlayback` (from Android 14 the type is required), which keeps
+the process in the foreground, playing and listening, while its
+notification shows.
+
+Stipple has that service: `org.stipple.android.MediaPlayback`, in the
+APK's `classes.dex` (from `stipple::platform::android_receiver_dex`). Where
+the manifest declares it, the session puts it in the foreground while it
+plays (`startForegroundService`, then `startForeground` with the session's
+notification); when playback pauses or stops it leaves the foreground, the
+notification left in place (and no longer ongoing, so it can be swiped
+away), and stops; when the session is dropped, the notification goes too.
+`cargo-stipple` declares it with `media-playback = true` under
+`[package.metadata.stipple.android]` (see [packaging.md](packaging.md));
+by hand, with `android:hasCode="true"` and that `classes.dex`:
+
+```xml
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+<application ...>
+  <service android:name="org.stipple.android.MediaPlayback" android:exported="false"
+      android:foregroundServiceType="mediaPlayback"/>
+</application>
+```
+
+It's the app's choice, not a default: Google Play asks an app that declares
+a foreground service type to say what it's for, and an app that shows what
+plays but plays nothing in the background (a video player that pauses when
+it's hidden) doesn't need it. Without it, the session and its notification
+work the same, for as long as Android lets the process run.
+
+What holds, and what doesn't:
+
+- Starting it needs the app in the foreground, or a reason Android accepts:
+  from Android 12, a start from the background may be refused
+  (`ForegroundServiceStartNotAllowedException`, logged as `the media
+  playback service didn't start`), and playback goes on without it. Android
+  lets an app start one in answer to its session's commands from the
+  system's controls and the media keys (CI checks a Play dispatched to the
+  app in the background); a timer starting playback in the background may
+  be refused.
+- Paused in the background, the app is a cached one again: Play from the
+  shade or the lock screen reaches it while its process runs, not once
+  Android has ended it (the system then drops the session, and the
+  notification may stay behind until it's swiped away).
+- `adb logcat -s stipple` shows `media playback service: declared` (or why
+  not: no service in the manifest, no `mediaPlayback` type, a missing
+  permission) once, then `media playback service in the foreground` and
+  `stopping` as playback starts and pauses; `adb shell dumpsys activity
+  services <package>` shows `isForeground=true` while it plays.
+
 ## Testing it
 
 - Unit tests cover the session's bookkeeping (what changed, a position on
   its course, a new session taking over, a platform that can't take it yet),
-  the App's hook, the MPRIS marshalling and method mapping (on Linux), and
-  the media keys' tables (`cargo test media`).
+  the App's hook, the MPRIS marshalling and method mapping (on Linux), the
+  Android notification's buttons (which show for the commands offered, the
+  compact view's, the command each button's broadcast stands for), macOS's
+  media keys read from `NSEventTypeSystemDefined` events, and the media
+  keys' tables (`cargo test media`).
 - `examples/mediasession` is a pretend player: three tracks with artwork, a
   position that moves while it "plays", and each command it hears listed
   and printed (`mediasession: command Toggle`). `--seconds N` quits after N
   seconds, `--drop N` drops the session N seconds in, `--play` starts
-  playing. It runs on the site too.
-- CI (the Linux and macOS steps are on trial: they report failures as
-  `::error::` lines without failing the job until they have passed on the
-  runner):
+  playing. It runs on the site too, and on Android as `mediasession_android`
+  (`examples/mediasession/android.rs`, with a manifest that declares the
+  media playback service), its flags from the `debug.stipple.mediasession`
+  property (`adb shell setprop debug.stipple.mediasession play,drop,60`).
+- CI (the Linux, macOS and Android steps are on trial: they report
+  failures as `::error::` lines without failing the job until they have
+  passed on the runner):
   - Linux: `.github/scripts/media-session-linux.sh` runs the example on a
     private session bus, reads the player with `gdbus`, calls `PlayPause`,
     `Next`, `Seek` and `SetPosition`, drives it with `playerctl`, watches the
@@ -185,6 +268,24 @@ Android in logcat).
   - macOS: `.github/scripts/media-session-macos.sh` reads Now Playing and
     sends commands through the private MediaRemote framework, which since
     macOS 15.4 answers only entitled processes: a runner may see nothing.
+    Then the media keys: `STIPPLE_COCOA_MEDIA_KEYS=2,6` has the app post
+    Play/Pause into its own event queue as the keyboard's system-defined
+    events 2 and 6 seconds in (nothing outside the app sees them), and print
+    where each went; with `--drop 4`, the first goes to the session, the
+    second to the app as a key.
+  - Android (on trial, API 34 and 30, an emulator of its own):
+    `.github/scripts/media-session-android.sh` installs the example's APK and
+    reads the session back from `dumpsys media_session` (active, its title,
+    artist and album, playing), the notification from `dumpsys notification`
+    (MediaStyle, its channel, public, its title, posted without
+    `POST_NOTIFICATIONS`) and the shade (uiautomator), and the service from
+    `dumpsys activity services` (in the foreground while it plays, not when
+    paused); it sends Play/Pause and Next with `cmd media_session dispatch`,
+    in the foreground and from the background, and before Android 13 a
+    notification button's broadcast, and finds each command in logcat; and
+    it checks the session, the notification and the service are gone once
+    the app drops the session.
 - Not run on CI: iOS (no audio session to make the app Now Playing in a
-  test) and Android (`dumpsys media_session`, and `cmd media_session
-  monitor` to send commands, would need the example packaged as an APK).
+  test), the media keys of a real keyboard on macOS, and the system's own
+  buttons in Android's shade and lock screen (tapped by a person, not
+  `uiautomator`).

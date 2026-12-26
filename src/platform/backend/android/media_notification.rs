@@ -541,7 +541,14 @@ fn start_service(jni: &Jni, context: JObject, sdk: i32) -> bool {
 /// Take `service` out of the foreground (`how`: keep the notification or
 /// remove it) and stop it.
 fn leave(jni: &Jni, service: JObject, how: i32) {
-    jni.call_void(service, c"stopForeground", c"(I)V", &[JValue { i: how }]);
+    if super::alarm::sdk(jni) >= 24 {
+        jni.call_void(service, c"stopForeground", c"(I)V", &[JValue { i: how }]);
+    } else {
+        // Before Android 7: whether to remove the notification. Kept, it
+        // stays as the app posted it last.
+        let remove = u8::from(how == STOP_FOREGROUND_REMOVE);
+        jni.call_void(service, c"stopForeground", c"(Z)V", &[JValue { z: remove }]);
+    }
     jni.call_void(service, c"stopSelf", c"()V", &[]);
     log("stipple: media playback service stopping");
 }
