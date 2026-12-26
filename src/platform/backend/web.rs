@@ -66,6 +66,7 @@
 //! | `video_stream_open(id, autoplay, looping, muted, duration, separate, behind)` | a stream (`Video::open_stream`): a hidden `<video>` whose source is a `MediaSource` (`ManagedMediaSource` where that's all there is); 0 without either. Its duration is set once it opens (negative: unknown); with `separate` its `SourceBuffer`s (video, sound) are made once both init segments are in. Reports as `video_open` does, plus `stipple_video_waiting(id)` and what each `SourceBuffer` (track 0, 1) and the `<video>` (track 2) hold, `stipple_video_buffered(id, track, seconds, ptr, len)` (pairs of `f64` seconds, and where the `<video>` is); what ended more than `behind` seconds ago is removed |
 //! | `video_stream_init(id, track, mime, mime_len, ptr, len)`, `video_stream_append(id, track, offset, ptr, len)`, `video_stream_end(id)` | an init segment of type `mime` (0 if `MediaSource.isTypeSupported` says no; another codec than the last goes through `changeType`), a media segment appended at `timestampOffset` `offset` seconds, each queued while the buffer is updating; `endOfStream()` once all are in |
 //! | `video_mute(id, on)`, `video_volume(id, volume)` | `muted`, `volume` (0 to 1). A playing video the browser pauses for being unmuted without the user's doing goes back to muted and plays on (`stipple_video_muted(id, 1)`) |
+//! | `video_rate(id, rate)` | `playbackRate` and `defaultPlaybackRate` (which a reload keeps), the pitch kept (`preservesPitch`) |
 //! | `video_close(id)` | lets go of the `<video>` and its URL |
 //! | `media_session`, `media_metadata`, `media_playback`, `media_actions` | `navigator.mediaSession` for a [`MediaSession`](crate::platform::MediaSession) (see `src/platform/media/web.rs`); its action handlers call `stipple_media_command(kind, seconds)` |
 //!
@@ -173,6 +174,7 @@ mod js {
         );
         pub fn video_mute(id: u32, on: u32);
         pub fn video_volume(id: u32, volume: f64);
+        pub fn video_rate(id: u32, rate: f64);
         pub fn video_play(id: u32, on: u32);
         pub fn video_seek(id: u32, seconds: f64);
         pub fn video_loop(id: u32, on: u32);
@@ -1280,6 +1282,10 @@ pub(crate) fn video_mute(id: u32, on: bool) {
 
 pub(crate) fn video_volume(id: u32, volume: f64) {
     unsafe { js::video_volume(id, volume) }
+}
+
+pub(crate) fn video_rate(id: u32, rate: f64) {
+    unsafe { js::video_rate(id, rate) }
 }
 
 pub(crate) fn video_play(id: u32, on: bool) {

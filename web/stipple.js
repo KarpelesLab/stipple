@@ -1414,6 +1414,21 @@ export async function start(canvas, wasmUrl, options = {}) {
         const v = videos.get(id);
         if (v) v.video.volume = Math.min(1, Math.max(0, volume));
       },
+      // The playback rate, its sound at its pitch (the default, said
+      // anyway; older WebKit and Gecko had it prefixed). The default rate
+      // too, which a reload (a new src) goes back to.
+      video_rate(id, rate) {
+        const v = videos.get(id);
+        if (!v) return;
+        const video = v.video;
+        video.preservesPitch = true;
+        if ("webkitPreservesPitch" in video) video.webkitPreservesPitch = true;
+        if ("mozPreservesPitch" in video) video.mozPreservesPitch = true;
+        try {
+          video.defaultPlaybackRate = rate;
+          video.playbackRate = rate;
+        } catch (err) { console.warn("stipple: video: playback rate", rate, err); }
+      },
       video_seek(id, seconds) {
         const v = videos.get(id);
         if (v) v.video.currentTime = seconds;

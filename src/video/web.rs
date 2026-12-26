@@ -60,6 +60,9 @@ pub(super) fn open(bytes: &[u8], shared: Arc<Shared>, options: &VideoOptions) ->
         .get_or_insert_with(HashMap::new)
         .insert(id, shared);
     js::video_open(id, bytes, options.autoplay, options.looping, options.muted);
+    if options.rate.0 != 1.0 {
+        js::video_rate(id, f64::from(options.rate.0));
+    }
     id
 }
 
@@ -105,6 +108,10 @@ pub(super) fn set_muted(id: u32, on: bool) {
 
 pub(super) fn set_volume(id: u32, volume: f32) {
     js::video_volume(id, f64::from(volume.clamp(0.0, 1.0)));
+}
+
+pub(super) fn set_rate(id: u32, rate: f32) {
+    js::video_rate(id, f64::from(rate));
 }
 
 /// The page muted video `id` (the browser wouldn't play its sound without
@@ -421,6 +428,9 @@ pub(super) fn open_stream(
         return Err(VideoError::Unsupported(
             "this browser has no Media Source Extensions".into(),
         ));
+    }
+    if options.rate.0 != 1.0 {
+        js::video_rate(id, f64::from(options.rate.0));
     }
     OPEN.lock()
         .unwrap_or_else(|e| e.into_inner())

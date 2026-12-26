@@ -278,6 +278,8 @@ pub(super) trait SoundOut: Send {
     fn set_running(&mut self, running: bool);
     /// The voice's volume (the video's, zero while muted).
     fn set_gain(&mut self, gain: f32);
+    /// The playback rate: the voice's tempo.
+    fn set_rate(&mut self, rate: f32);
     /// The media time being heard, while a voice plays; `None` without one
     /// (the player keeps time by the clock).
     fn now(&self) -> Option<Duration>;
@@ -303,6 +305,9 @@ impl SoundOut for Sound {
     }
     fn set_gain(&mut self, gain: f32) {
         Sound::set_gain(self, gain);
+    }
+    fn set_rate(&mut self, rate: f32) {
+        Sound::set_rate(self, rate);
     }
     fn now(&self) -> Option<Duration> {
         Sound::now(self)
@@ -542,6 +547,62 @@ impl Drop for Exited {
 /// been shown for a while.
 const LATE: Duration = Duration::from_millis(60);
 
+/// A picture this far behind (in real time) is caught up with: the frames
+/// are sought to where the sound (or the clock) is, plus [`CATCH_UP_LEAD`],
+/// rather than decoded one by one to there. A decoder slower than the
+/// video's frame rate (at the playback rate) gets there.
+const CATCH_UP: Duration = Duration::from_secs(1);
+
+/// How far ahead of the clock a catch-up seeks (in real time): about what
+/// the seek's decoding takes.
+const CATCH_UP_LEAD: Duration = Duration::from_millis(500);
+
+/// The player's own clock, while there's no sound to follow: media time
+/// `media` is due at `at`, and it moves on at `rate` times real time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Anchor {
+    at: Instant,
+    media: Duration,
+    rate: f64,
+}
+
+impl Anchor {
+    pub(super) fn new(at: Instant, media: Duration, rate: f32) -> Self {
+        Self {
+            at,
+            media,
+            rate: f64::from(rate).max(1e-3),
+        }
+    }
+
+    /// The media time at `now`.
+    pub(super) fn media_at(&self, now: Instant) -> Duration {
+        match now.checked_duration_since(self.at) {
+            Some(d) => self.media + d.mul_f64(self.rate),
+            None => self
+                .media
+                .saturating_sub((self.at - now).mul_f64(self.rate)),
+        }
+    }
+
+    /// When media time `media` is due.
+    pub(super) fn due(&self, media: Duration) -> Instant {
+        match media.checked_sub(self.media) {
+            Some(d) => self.at + d.div_f64(self.rate),
+            None => self
+                .at
+                .checked_sub((self.media - media).div_f64(self.rate))
+                .unwrap_or(self.at),
+        }
+    }
+
+    /// The same clock moving on at `rate` from `now`: where it is doesn't
+    /// jump.
+    pub(super) fn with_rate(&self, now: Instant, rate: f32) -> Self {
+        Self::new(now, self.media_at(now), rate)
+    }
+}
+
 /// How long the player sleeps between two looks at the sound's clock while
 /// a frame isn't due: the clock stops with the sound (a pause of its group,
 /// an interruption, an underrun), so the frame's time can't just be slept to.
@@ -556,7 +617,9 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
     let mut pending: Option<Decoded> = None;
     // The wall-clock instant a media time is due at, while playing without
     // sound.
-    let mut anchor: Option<(Instant, Duration)> = None;
+    let mut anchor: Option<Anchor> = None;
+    // The playback rate the clock moves on at.
+    let mut rate = 1.0f32;
     // The sound's clock when last read: where the wall clock takes over if
     // the audio track ends before the picture.
     let mut heard: Option<Duration> = None;
@@ -579,17 +642,34 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
     // once what's needed is fed.
     let mut buffering = false;
     loop {
-        let (playing, looping, seek, generation, gain) = {
+        let (playing, looping, seek, generation, gain, new_rate) = {
             let mut st = shared.lock();
             if st.quit {
                 return;
             }
             let gain = if st.muted { 0.0 } else { st.volume };
-            (st.playing, st.looping, st.seek.take(), st.generation, gain)
+            let r = st.rate;
+            (
+                st.playing,
+                st.looping,
+                st.seek.take(),
+                st.generation,
+                gain,
+                r,
+            )
         };
         if let Some(s) = &mut sound {
             s.set_gain(gain);
+            s.set_rate(new_rate);
         }
+        if new_rate != rate {
+            // The clock goes on from where it is, at the new rate.
+            let now = Instant::now();
+            anchor = anchor.map(|a| a.with_rate(now, new_rate));
+            rate = new_rate;
+        }
+        // A media duration in real time, at the rate.
+        let real = |media: Duration| media.div_f64(f64::from(rate));
         let wait = |timeout: Option<Duration>| {
             let st = shared.lock();
             let still = |st: &mut super::State| st.generation == generation && !st.quit;
@@ -654,7 +734,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                     && t < end
                 {
                     heard = Some(t);
-                    wait(Some((end - t).clamp(SOUND_POLL.0, SOUND_POLL.1)));
+                    wait(Some(real(end - t).clamp(SOUND_POLL.0, SOUND_POLL.1)));
                     continue;
                 }
                 ended = false;
@@ -684,7 +764,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 heard = None;
                 anchor = pending
                     .as_ref()
-                    .map(|f| (last_shown + stream.frame_time(), f.time));
+                    .map(|f| Anchor::new(last_shown + real(stream.frame_time()), f.time, rate));
                 continue;
             }
             if shared.lock().status != VideoStatus::Ended {
@@ -792,29 +872,65 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
             if shared.lock().status == VideoStatus::Paused {
                 shared.set_status(VideoStatus::Playing);
             }
-            let late = match sound.as_ref().and_then(|s| s.now()) {
+            // How late the frame is, in real time, and where the clock is.
+            let (late, clock) = match sound.as_ref().and_then(|s| s.now()) {
                 Some(t) => {
                     anchor = None;
                     heard = Some(t);
                     if t < frame.time {
-                        wait(Some((frame.time - t).clamp(SOUND_POLL.0, SOUND_POLL.1)));
+                        wait(Some(real(frame.time - t).clamp(SOUND_POLL.0, SOUND_POLL.1)));
                         continue;
                     }
-                    t > frame.time + LATE
+                    (real(t - frame.time), t)
                 }
                 None => {
                     // (Where the sound stopped, if it just did.)
                     let from = heard.take().unwrap_or(frame.time).min(frame.time);
-                    let (at, media) = *anchor.get_or_insert((now, from));
-                    let due = at + frame.time.saturating_sub(media);
+                    let a = *anchor.get_or_insert(Anchor::new(now, from, rate));
+                    let due = a.due(frame.time);
                     if now < due {
                         wait(Some(due - now));
                         continue;
                     }
-                    now > due + LATE
+                    (now - due, a.media_at(now))
                 }
             };
-            if late && now - last_shown < Duration::from_millis(250) {
+            if late > CATCH_UP {
+                // The decoder can't keep up (at this rate): skip ahead to
+                // where the clock will be once the seek has decoded its way
+                // there, rather than decode every frame between. The sound
+                // plays on.
+                let to = clock + CATCH_UP_LEAD.mul_f64(f64::from(rate));
+                if stream.ready(to) {
+                    match stream.seek(to) {
+                        Ok(Next::Frame(f)) => {
+                            pending = Some(f);
+                            continue;
+                        }
+                        Ok(Next::End) => {
+                            pending = None;
+                            ended = true;
+                            continue;
+                        }
+                        Ok(Next::Wait) => {
+                            // (Not fed after all: a seek there, as the app's.)
+                            pending = None;
+                            if let Some(s) = &mut sound {
+                                s.stop();
+                            }
+                            anchor = None;
+                            heard = None;
+                            seeking = Some(to);
+                            continue;
+                        }
+                        Err(e) => {
+                            shared.set_status(VideoStatus::Failed(e));
+                            return;
+                        }
+                    }
+                }
+            }
+            if late > LATE && now - last_shown < Duration::from_millis(250) {
                 // Behind: skip this one for the next, unless it is the last
                 // (playback ends on the last frame however late it is) or
                 // the next isn't fed yet.
@@ -832,7 +948,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 }
             }
         } else if playing {
-            anchor = Some((now, frame.time));
+            anchor = Some(Anchor::new(now, frame.time, rate));
         }
         show_now = false;
         let frame = pending.take().expect("a pending frame");
@@ -856,5 +972,37 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
         if shared.lock().status != status {
             shared.set_status(status);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Anchor;
+    use std::time::{Duration, Instant};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// The player's own clock (no sound) at a rate: frames are due by
+    /// their time over the rate, and a change of rate goes on from where
+    /// the clock is.
+    #[test]
+    fn the_clock_moves_on_at_the_rate() {
+        let start = Instant::now();
+        let a = Anchor::new(start, ms(1000), 2.0);
+        assert_eq!(a.due(ms(1000)), start);
+        assert_eq!(a.due(ms(1200)), start + ms(100));
+        assert_eq!(a.media_at(start + ms(100)), ms(1200));
+        // A frame before where the clock started was due before.
+        assert_eq!(a.due(ms(800)), start.checked_sub(ms(100)).unwrap_or(start));
+        // Half the speed from 0.1 s on: still at 1.2 s there, then slower.
+        let b = a.with_rate(start + ms(100), 0.5);
+        assert_eq!(b.media_at(start + ms(100)), ms(1200));
+        assert_eq!(b.media_at(start + ms(300)), ms(1300));
+        assert_eq!(b.due(ms(1300)), start + ms(300));
+        // At 1 it's the wall clock.
+        let c = Anchor::new(start, Duration::ZERO, 1.0);
+        assert_eq!(c.due(ms(40)), start + ms(40));
     }
 }

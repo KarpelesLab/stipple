@@ -593,3 +593,87 @@ fn plays_with_the_picture(clip: &'static [u8], codec: &str) {
     rig.wait_position(ms(700));
     rig.assert_never_ahead();
 }
+
+/// At a playback rate the sound plays at it, at its pitch, and the picture
+/// follows it; a change of rate goes on from where it is.
+#[test]
+fn the_picture_follows_the_sound_at_a_playback_rate() {
+    let rig = Rig::new(PCM, VideoOptions::new().autoplay(true).playback_rate(2.0));
+    let video = &rig.video;
+    assert_eq!(video.playback_rate(), 2.0);
+    rig.wait_status(VideoStatus::Playing);
+    // Render `time` heard: `time` times the rate of the clip, which the
+    // frames are checked against (set first: it's the most the render
+    // gets to).
+    let render_at = |time: Duration, rate: f64| -> Vec<f32> {
+        let clip = time.mul_f64(rate).as_micros() as u64;
+        rig.limit.fetch_add(clip, Ordering::SeqCst);
+        let frames = (time.as_secs_f64() * f64::from(RATE)).round() as usize;
+        let mut out = vec![0.0; frames * 2];
+        assert!(rig.audio.render(&mut out));
+        out.chunks(2).map(|f| f[0]).collect()
+    };
+    // 0.15 s heard is 0.3 s of the clip, at 440 Hz still.
+    let out = render_at(ms(150), 2.0);
+    assert_pitch(part(&out, 0.03, 0.14), RATE, 440.0, "at 2");
+    rig.wait_position(ms(300));
+    // On to 0.56 s, across the change of pitch at 0.5 s.
+    let out = render_at(ms(130), 2.0);
+    assert_pitch(part(&out, 0.11, 0.13), RATE, 880.0, "at 2, later");
+    rig.wait_position(ms(500));
+    rig.assert_never_ahead();
+
+    // Slower, around a pause (so the player has it before the next
+    // render): from where it was, at half the speed.
+    video.pause();
+    rig.wait_status(VideoStatus::Paused);
+    video.set_playback_rate(0.5);
+    assert_eq!(video.playback_rate(), 0.5);
+    video.play();
+    rig.wait_status(VideoStatus::Playing);
+    // The 40 ms sequence playing when the rate changed ends at 2 (at most
+    // 30 ms heard: 45 ms more of the clip than at 0.5).
+    rig.limit.fetch_add(45_000, Ordering::SeqCst);
+    // 0.16 s heard: 0.08 to 0.125 s of the clip, 0.64 s to 0.685 s.
+    let _ = render_at(ms(160), 0.5);
+    rig.wait_position(ms(600));
+    // 0.16 s more: 0.08 s of the clip, to between 0.72 s and 0.765 s.
+    let out = render_at(ms(160), 0.5);
+    assert_pitch(part(&out, 0.02, 0.16), RATE, 880.0, "at 0.5");
+    rig.wait_position(ms(700));
+    rig.assert_never_ahead();
+}
+
+/// Right after a change of rate, what the output's latency holds was
+/// handed over at the old rate: the time heard goes on from where it was.
+#[test]
+fn the_latency_is_counted_at_the_rate_it_was_played_at() {
+    use super::sound::Tempo;
+    let start = Instant::now();
+    let latency = ms(100);
+    let mut t = Tempo::new(1.0);
+    assert_eq!(t.latency(latency, start), ms(100));
+    assert!(t.set_at(2.0, start));
+    assert!(!t.set_at(2.0, start), "the same rate: no change");
+    // At the change, all of it at 1; halfway, half at each; then at 2.
+    assert_eq!(t.latency(latency, start), ms(100));
+    assert_eq!(t.latency(latency, start + ms(50)), ms(150));
+    assert_eq!(t.latency(latency, start + ms(100)), ms(200));
+    assert_eq!(t.latency(latency, start + ms(500)), ms(200));
+    // The clock behind it moves on at 2: what's heard, at the rate, all
+    // along.
+    // (The clock was at 1 s at the change.)
+    let played = |at: Duration| ms(1000) + at.mul_f64(2.0);
+    let heard = |at: Duration| played(at).saturating_sub(t.latency(latency, start + at));
+    let mut last = heard(Duration::ZERO);
+    for i in 1..=40 {
+        let now = heard(ms(5 * i));
+        let step = now.as_secs_f64() - last.as_secs_f64();
+        assert!(
+            (step - 0.005).abs() < 1e-6 || (step - 0.01).abs() < 1e-6,
+            "a step of {step} s at {} ms",
+            5 * i
+        );
+        last = now;
+    }
+}

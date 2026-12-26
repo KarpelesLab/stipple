@@ -15,13 +15,13 @@
 
 use super::fed::{Pull, Reader, Segment, Store};
 use super::player::SoundOut;
-use super::sound::{AudioDec, Chunk};
+use super::sound::{AudioDec, Chunk, Tempo};
 use super::stream::{StreamTrack, ns};
 use crate::audio::{Audio, Group, PlayParams, StreamClock, StreamWriter, Voice};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the thread waits for a segment before looking again (it is
 /// woken when one is fed).
@@ -37,6 +37,11 @@ const MAX_LEAD: i64 = 60_000_000_000;
 /// Less written than this ahead of what the output has taken, with nothing
 /// more fed: the sound has run out.
 const DRY: i64 = 20_000_000;
+
+/// How far the voice reads ahead of what is heard while it plays at a
+/// tempo other than 1 (its stretcher's window and sequence, 55 ms of the
+/// sound, and some): what's written that far ahead is read already.
+const STRETCH_AHEAD: i64 = 60_000_000;
 
 /// The player's end and the thread's.
 struct Link {
@@ -63,6 +68,7 @@ pub(super) struct FedSound {
     store: Arc<Store>,
     group: Option<Group>,
     gain: f32,
+    tempo: Tempo,
     run: Option<Run>,
     /// The last start found nothing fed at its time: playback waits for it.
     missing: bool,
@@ -76,6 +82,7 @@ impl FedSound {
             store,
             group,
             gain: 1.0,
+            tempo: Tempo::new(1.0),
             run: None,
             missing: false,
             dead: false,
@@ -120,6 +127,7 @@ impl SoundOut for FedSound {
         let params = PlayParams::default()
             .volume(self.gain)
             .group(group)
+            .tempo(self.tempo.rate())
             .paused(!running);
         let (voice, mut writer) = audio.play_stream(feeder.rate, 2, params);
         let clock = writer.clock();
@@ -189,12 +197,22 @@ impl SoundOut for FedSound {
         }
     }
 
+    fn set_rate(&mut self, rate: f32) {
+        if self.tempo.set(rate)
+            && let Some(run) = &self.run
+        {
+            run.voice.set_tempo(rate);
+        }
+    }
+
     fn now(&self) -> Option<Duration> {
         let run = self.run.as_ref()?;
         if !run.voice.is_playing() {
             return None;
         }
-        let latency = run.audio.output_latency();
+        let latency = self
+            .tempo
+            .latency(run.audio.output_latency(), Instant::now());
         Some(run.base + run.clock.played().saturating_sub(latency))
     }
 
@@ -209,7 +227,12 @@ impl SoundOut for FedSound {
             return false;
         }
         let taken = ns(run.base + run.clock.played());
-        run.link.written.load(Ordering::Acquire) - taken < DRY
+        let ahead = if self.tempo.rate() == 1.0 {
+            0
+        } else {
+            STRETCH_AHEAD
+        };
+        run.link.written.load(Ordering::Acquire) - taken < DRY + ahead
     }
 }
 

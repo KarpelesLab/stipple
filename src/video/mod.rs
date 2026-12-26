@@ -163,6 +163,8 @@ pub struct VideoOptions {
     /// when the first video with sound opens. Not on the web, where the
     /// browser plays the sound.
     pub group: Option<Group>,
+    /// The playback rate it starts at ([`playback_rate`](Self::playback_rate)).
+    rate: PlaybackRate,
 }
 
 impl Default for VideoOptions {
@@ -173,9 +175,32 @@ impl Default for VideoOptions {
             hardware: true,
             muted: false,
             group: None,
+            rate: PlaybackRate(1.0),
         }
     }
 }
+
+/// The slowest playback rate ([`Video::set_playback_rate`]).
+const MIN_RATE: f32 = 0.25;
+/// The fastest.
+const MAX_RATE: f32 = 4.0;
+
+/// A playback rate as it plays: from [`MIN_RATE`] to [`MAX_RATE`], 1 for
+/// anything not a number.
+fn sanitize_rate(rate: f32) -> f32 {
+    if rate.is_finite() {
+        rate.clamp(MIN_RATE, MAX_RATE)
+    } else {
+        1.0
+    }
+}
+
+/// A playback rate as [`VideoOptions`] keeps it: sanitized, so never NaN
+/// and comparable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlaybackRate(f32);
+
+impl Eq for PlaybackRate {}
 
 impl VideoOptions {
     /// Paused at the first frame, not looping, hardware decoding.
@@ -210,6 +235,13 @@ impl VideoOptions {
     /// Play the sound in `group`.
     pub fn group(mut self, group: Group) -> Self {
         self.group = Some(group);
+        self
+    }
+
+    /// Start at playback rate `rate` (1 by default, from 0.25 to 4): see
+    /// [`Video::set_playback_rate`].
+    pub fn playback_rate(mut self, rate: f32) -> Self {
+        self.rate = PlaybackRate(sanitize_rate(rate));
         self
     }
 }
@@ -328,6 +360,8 @@ pub(crate) struct State {
     /// The sound's volume (linear) and whether it's muted.
     pub(crate) volume: f32,
     pub(crate) muted: bool,
+    /// The playback rate (1: as recorded).
+    pub(crate) rate: f32,
     /// A stream the app feeds ([`Video::open_stream`]).
     pub(crate) stream: bool,
     /// A stream's spans fed, picture and sound.
@@ -364,6 +398,7 @@ impl Shared {
                 sound: VideoSound::None,
                 volume: 1.0,
                 muted: options.muted,
+                rate: options.rate.0,
                 stream: false,
                 buffered: Vec::new(),
                 target: None,
@@ -828,6 +863,32 @@ impl Video {
     /// Whether the sound is off.
     pub fn is_muted(&self) -> bool {
         self.inner.shared.lock().muted
+    }
+
+    /// Play at `rate` times the speed it was recorded at, from where it is:
+    /// 1 as recorded, 2 twice as fast, 0.5 half as fast; from 0.25 to 4
+    /// (1.25 to 2 are a video client's usual choices). Its frames are shown
+    /// by their time in the video, a clock that now moves on at `rate`
+    /// times real time; its sound plays at the rate too, at its own pitch
+    /// (time-stretched, see `docs/audio.md`), and the picture follows it as
+    /// at 1. Frames the decoder can't deliver in time are dropped; one that
+    /// can't keep up at all is caught up with: the picture skips ahead to
+    /// where the sound is.
+    ///
+    /// On the web, the `<video>`'s `playbackRate`, its pitch kept
+    /// (`preservesPitch`).
+    pub fn set_playback_rate(&self, rate: f32) {
+        let rate = sanitize_rate(rate);
+        self.inner.shared.update(|st| st.rate = rate);
+        #[cfg(target_arch = "wasm32")]
+        if let Backend::Web(id) = self.inner.backend {
+            web::set_rate(id, rate);
+        }
+    }
+
+    /// The playback rate (1 as recorded).
+    pub fn playback_rate(&self) -> f32 {
+        self.inner.shared.lock().rate
     }
 
     /// What the video has for sound: whether its audio track plays, and if

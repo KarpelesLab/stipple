@@ -18,7 +18,7 @@ use super::player::{open_demuxer, to_ticks};
 use super::{Source, VideoSound};
 use crate::audio::{Audio, AudioError, Group, PcmStream, PlayParams, StreamClock, Voice};
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Frames of silence in one chunk, before a track that starts late.
 const SILENCE_CHUNK: u64 = 4096;
@@ -592,6 +592,58 @@ impl PcmStream for TrackStream {
     }
 }
 
+/// The tempo a video's sound plays at (its playback rate), and when that
+/// last changed: how much of the sound the output's latency holds.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Tempo {
+    rate: f32,
+    before: f32,
+    since: Option<Instant>,
+}
+
+impl Tempo {
+    pub(super) fn new(rate: f32) -> Self {
+        Self {
+            rate,
+            before: rate,
+            since: None,
+        }
+    }
+
+    pub(super) fn rate(&self) -> f32 {
+        self.rate
+    }
+
+    /// Play at `rate` from now on; whether that's a change.
+    pub(super) fn set(&mut self, rate: f32) -> bool {
+        self.set_at(rate, Instant::now())
+    }
+
+    pub(super) fn set_at(&mut self, rate: f32, now: Instant) -> bool {
+        if rate == self.rate {
+            return false;
+        }
+        self.before = self.rate;
+        self.rate = rate;
+        self.since = Some(now);
+        true
+    }
+
+    /// The sound's own time the output's `latency` holds at `now`: what
+    /// was handed to the output over the last `latency`, at the tempo it
+    /// played at then. Right after a change of tempo the sound heard was
+    /// handed over at the old one, so the time being heard doesn't jump.
+    pub(super) fn latency(&self, latency: Duration, now: Instant) -> Duration {
+        let rate = f64::from(self.rate);
+        match self.since.map(|s| now.saturating_duration_since(s)) {
+            Some(e) if e < latency => {
+                e.mul_f64(rate) + (latency - e).mul_f64(f64::from(self.before))
+            }
+            _ => latency.mul_f64(rate),
+        }
+    }
+}
+
 /// A voice playing the track from `base`.
 struct Live {
     voice: Voice,
@@ -614,6 +666,7 @@ pub(super) struct Sound {
     audio: Audio,
     group: Group,
     gain: f32,
+    tempo: Tempo,
     playing: Playing,
 }
 
@@ -624,6 +677,7 @@ impl Sound {
             audio,
             group,
             gain: 1.0,
+            tempo: Tempo::new(1.0),
             playing: Playing::Stopped,
         }
     }
@@ -638,7 +692,10 @@ impl Sound {
         self.stop();
         self.playing = match TrackStream::open(&self.source, at) {
             Ok(stream) => {
-                let params = PlayParams::default().volume(self.gain).group(self.group);
+                let params = PlayParams::default()
+                    .volume(self.gain)
+                    .group(self.group)
+                    .tempo(self.tempo.rate());
                 let (voice, clock) = self.audio.play_decoded(Box::new(stream), params, !running);
                 Playing::Live(Live {
                     voice,
@@ -687,15 +744,26 @@ impl Sound {
         }
     }
 
+    /// The playback rate: the voice's tempo.
+    pub(super) fn set_rate(&mut self, rate: f32) {
+        if self.tempo.set(rate)
+            && let Playing::Live(live) = &self.playing
+        {
+            live.voice.set_tempo(rate);
+        }
+    }
+
     /// The media time being heard, while a voice plays the track: where it
-    /// started plus what the output played of it, less the output's
-    /// latency. `None` without a voice, or once the track has played out
-    /// (the player then keeps time by the clock).
+    /// started plus what the output played of it, less what the output's
+    /// latency holds (at the tempo). `None` without a voice, or once the
+    /// track has played out (the player then keeps time by the clock).
     pub(super) fn now(&self) -> Option<Duration> {
         match &self.playing {
             Playing::Live(live) if live.voice.is_playing() => {
                 // (Asked each time: the output measures it as it plays.)
-                let latency = self.audio.output_latency();
+                let latency = self
+                    .tempo
+                    .latency(self.audio.output_latency(), Instant::now());
                 Some(live.base + live.clock.played().saturating_sub(latency))
             }
             _ => None,
