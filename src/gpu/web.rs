@@ -12,7 +12,9 @@
 //! Each glyph atlas page is a texture too, updated with only what changed
 //! in it (`gpu_texture_sub`). A YUV picture ([`YuvImage`]) is a texture
 //! per plane (`gpu_plane`: `r8unorm` / `R8`, `rg8unorm` / `RG8` for NV12's
-//! chroma), each uploaded again in place when its version moves.
+//! chroma; `gpu_plane16`: `r16float` / `R16F`, `rg16float` / `RG16F`
+//! holding a 10-bit picture's codes), each uploaded again in place when
+//! its version moves.
 //!
 //! The buffer is a run of 32-bit words (`f32` bits where a value is a float):
 //!
@@ -29,14 +31,17 @@
 //! 11 external quads   source nearest n verts[n*20]
 //! 12 blend mode
 //! 13 clip   set[16]                     (rounded clips in force, see below)
-//! 14 yuv quads  y cb cr nearest m[12] n verts[n*20]
+//! 14 yuv quads  y cb cr nearest m[12] hdr[2] n verts[n*20]
 //! ```
 //!
 //! YUV quads (14) sample a picture's planes, the textures `y`, `cb` and
 //! `cr` (NV12's `cr` is its `cb`, Cb and Cr in its two channels, and a
 //! quad's mode says which: `batch::MODE_TEX_PLANAR` for three planes),
 //! turned into RGB by the matrix `m`, three rows taking `[y, cb, cr, 1]`
-//! to r, g and b (`YuvColorSpace::rows`).
+//! as the textures hold them to r, g and b (`YuvColor::rows`); then a PQ
+//! or HLG picture, or one in BT.2020's primaries, is tone mapped and
+//! mapped to BT.709 by `hdr`, the transfer (0 SDR, 1 PQ, 2 HLG) and the
+//! gamut flag (`YuvColor::hdr`; both 0: drawn as the matrix gives it).
 //!
 //! A resampled layer (`Scene::draw_offscreen`, a game's low-resolution
 //! frame) draws what follows, up to its pop, in its own pixels (`w`×`h` at
@@ -74,6 +79,7 @@ use super::ops::{Clip, Op, Plan};
 use super::renderer::{Api, Executor, GpuError, KeptFrame};
 use crate::geometry::ScaleFactor;
 use crate::platform::GpuLayer;
+use crate::platform::external::HALF_CODE_SCALE;
 use crate::render::{Pixmap, YuvImage};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -96,6 +102,10 @@ mod js {
         /// (1: R8, 2: RG8) holding the packed rows at `ptr`, or put them in
         /// it if it is one of that size and kind already; 0 if it can't.
         pub fn gpu_plane(id: u32, ptr: *const u8, w: u32, h: u32, channels: u32) -> u32;
+        /// [`gpu_plane`] with `channels` half floats a texel (1: R16F, 2:
+        /// RG16F), two bytes each, little-endian: a 10-bit YUV picture's
+        /// codes.
+        pub fn gpu_plane16(id: u32, ptr: *const u8, w: u32, h: u32, channels: u32) -> u32;
         /// Free texture `id` (0: all of them).
         pub fn gpu_free(id: u32);
         /// Draw a frame: 0 shown, 1 the device was lost, 2 not now (the page
@@ -120,6 +130,9 @@ mod js {
         1
     }
     pub unsafe fn gpu_plane(_: u32, _: *const u8, _: u32, _: u32, _: u32) -> u32 {
+        1
+    }
+    pub unsafe fn gpu_plane16(_: u32, _: *const u8, _: u32, _: u32, _: u32) -> u32 {
         1
     }
     pub unsafe fn gpu_free(_: u32) {}
@@ -149,7 +162,8 @@ const OP_BLEND: u32 = 12;
 /// Followed by the rounded clips in force (`ops::RoundSet`), 16 floats.
 const OP_CLIP_ROUND: u32 = 13;
 /// A batch of a YUV picture's quads: its planes' textures, nearest, its
-/// matrix's rows (12 floats), then the vertices.
+/// matrix's rows (12 floats), its HDR parameters (2 floats), then the
+/// vertices.
 const OP_QUADS_YUV: u32 = 14;
 
 /// Header flag: a partial frame, drawn over the last one.
@@ -291,7 +305,11 @@ impl WebExecutor {
         }
         if !self.yuvs.contains_key(&key) {
             let ids = planes.iter().map(|_| self.new_id()).collect();
-            let bytes = planes.iter().map(|&(w, h, c)| (w * h * c) as usize).sum();
+            let per = if image.deep() { 2 } else { 1 };
+            let bytes = planes
+                .iter()
+                .map(|&(w, h, c)| (w * h * c) as usize * per)
+                .sum();
             self.yuvs.insert(
                 key,
                 YuvTex {
@@ -306,13 +324,22 @@ impl WebExecutor {
         let t = self.yuvs.get_mut(&key).unwrap();
         t.used = self.count;
         let read = image.read();
+        // A 10-bit picture's samples go up as half floats of their codes
+        // (`r16float` and `R16F` are filterable on WebGPU and WebGL2 alike).
+        let half = image.deep();
         for (i, &(w, h, channels)) in planes.iter().enumerate() {
             let v = read.version(i);
             if t.versions[i] == v {
                 continue;
             }
-            let rows = read.packed8(i);
-            if unsafe { js::gpu_plane(t.ids[i], rows.as_ptr(), w, h, channels) } == 0 {
+            let done = if half {
+                let rows = read.packed_half(i);
+                unsafe { js::gpu_plane16(t.ids[i], rows.as_ptr(), w, h, channels) }
+            } else {
+                let rows = read.packed8(i);
+                unsafe { js::gpu_plane(t.ids[i], rows.as_ptr(), w, h, channels) }
+            };
+            if done == 0 {
                 // Uploaded again whole the next time.
                 t.versions[i] = u64::MAX;
                 return None;
@@ -455,7 +482,10 @@ impl WebExecutor {
                         buf.push(OP_QUADS_YUV);
                         buf.extend([ids[0], ids[1], *ids.get(2).unwrap_or(&ids[1])]);
                         buf.push(u32::from(q.nearest));
-                        push_f(&mut buf, &y.yuv_color_space().rows());
+                        let scale = if y.deep() { HALF_CODE_SCALE } else { 1.0 };
+                        let convert = y.yuv_color().convert(scale);
+                        push_f(&mut buf, &convert.rows);
+                        push_f(&mut buf, &convert.hdr);
                         buf.push(q.count);
                         push_f(&mut buf, verts);
                         continue;
@@ -689,7 +719,7 @@ mod tests {
                 OP_RESAMPLED => (7, 0),
                 OP_CLIP_ROUND => (16, 0),
                 OP_QUADS | OP_QUADS_EXTERNAL => (2, QUAD_FLOATS),
-                OP_QUADS_YUV => (16, QUAD_FLOATS),
+                OP_QUADS_YUV => (18, QUAD_FLOATS),
                 _ => panic!("unknown op {op} at {}", p - 1),
             };
             p += fixed;
@@ -799,6 +829,8 @@ mod tests {
             assert_eq!(ids[1] == ids[2], planes == 2, "NV12's Cr is in its chroma");
             let m: Vec<f32> = ex.buf[12..24].iter().map(|&w| f32::from_bits(w)).collect();
             assert_eq!(m, YuvColorSpace::Bt709Limited.rows());
+            let hdr: Vec<f32> = ex.buf[24..26].iter().map(|&w| f32::from_bits(w)).collect();
+            assert_eq!(hdr, [0.0, 0.0], "SDR, BT.709: drawn as the matrix gives it");
             ex.sweep();
             ex.encode(&plan);
             assert_eq!(ex.uploads(), 0, "unchanged: nothing uploaded");
@@ -816,6 +848,45 @@ mod tests {
                 "the picture is gone: so are its textures"
             );
         }
+    }
+
+    /// A 10-bit HDR picture's planes go up as half floats, its matrix in
+    /// the op at their scale (a code over 1020), then its transfer and
+    /// gamut flag: PQ, BT.2020.
+    #[test]
+    fn a_ten_bit_hdr_picture_carries_its_scale_and_tone_mapping() {
+        use crate::platform::external::YuvColor;
+        use crate::render::external::{YuvColorSpace, YuvPrimaries, YuvTransfer};
+        use crate::render::{YuvFormat, YuvImage};
+        let mut ex = executor();
+        let mut rasters = super::super::ops::RasterCache::default();
+        let bg = crate::render::Color::rgb(1, 2, 3);
+        let image = Arc::new(
+            YuvImage::new(YuvFormat::P010, crate::geometry::PhysicalSize::new(9, 7))
+                .color_space(YuvColorSpace::Bt2020Limited)
+                .transfer(YuvTransfer::Pq)
+                .primaries(YuvPrimaries::Bt2020),
+        );
+        let mut scene = crate::render::Scene::new(crate::geometry::Size::new(64.0, 48.0));
+        scene.draw_yuv_image(
+            crate::geometry::Rect::from_xywh(4.0, 4.0, 36.0, 28.0),
+            &image,
+        );
+        let size = crate::geometry::PhysicalSize::new(64, 48);
+        let plan = super::super::ops::plan(&scene, bg, size, &mut rasters);
+        ex.encode(&plan);
+        assert_eq!(walk(&ex.buf), [OP_QUADS_YUV]);
+        assert_eq!(ex.uploads(), 2);
+        assert_eq!(
+            ex.yuvs.values().next().unwrap().bytes,
+            (9 * 7 + 5 * 4 * 2) * 2
+        );
+        let f = |r: std::ops::Range<usize>| -> Vec<f32> {
+            ex.buf[r].iter().map(|&w| f32::from_bits(w)).collect()
+        };
+        let want = YuvColor::from(YuvColorSpace::Bt2020Limited).rows(HALF_CODE_SCALE);
+        assert_eq!(f(12..24), want);
+        assert_eq!(f(24..26), [1.0, 1.0], "PQ, BT.2020");
     }
 
     /// A frame drawn at a resolution of its own (a game's) is a resampled

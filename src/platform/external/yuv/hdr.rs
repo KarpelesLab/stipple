@@ -299,6 +299,78 @@ mod tests {
         }
     }
 
+    /// Every shader carries the constants the CPU uses, written the same.
+    #[test]
+    fn the_shaders_carry_these_constants() {
+        let constants: [(&str, f32); 27] = [
+            ("0.012683314", 1.0 / PQ_M2),
+            ("0.8359375", PQ_C1),
+            ("18.8515625", PQ_C2),
+            ("18.6875", PQ_C3),
+            ("6.2773946", 1.0 / PQ_M1),
+            ("49.261084", PQ_WHITES),
+            ("0.15930176", PQ_M1),
+            ("78.84375", PQ_M2),
+            ("0.55991073", HLG_C),
+            ("0.17883277", HLG_A),
+            ("0.28466892", HLG_B),
+            ("4.9261084", PEAK_NITS / WHITE_NITS),
+            ("0.43269097", KNEE),
+            ("0.7518271", PQ_PEAK),
+            ("0.65855537", KS),
+            ("0.34144463", 1.0 - KS),
+            ("0.77237025", MAX_LUM),
+            ("1.660491", TO_BT709[0][0]),
+            ("-0.5876411", TO_BT709[0][1]),
+            ("-0.0728499", TO_BT709[0][2]),
+            ("-0.1245505", TO_BT709[1][0]),
+            ("1.1328999", TO_BT709[1][1]),
+            ("-0.0083494", TO_BT709[1][2]),
+            ("-0.0181508", TO_BT709[2][0]),
+            ("-0.1005789", TO_BT709[2][1]),
+            ("1.1187297", TO_BT709[2][2]),
+            ("0.41666667", 1.0 / 2.4),
+        ];
+        for (text, value) in constants {
+            let parsed: f32 = text.parse().unwrap();
+            assert!(near(parsed, value, 2e-6), "{text} is {value}");
+        }
+        // The page's script isn't in the published crate: read where it is
+        // (the repository), else left out.
+        let js = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/web/gpu.js"));
+        let mut sources = vec![
+            (
+                "quad_yuv.frag",
+                include_str!("../../../gpu/shaders/quad_yuv.frag"),
+            ),
+            (
+                "scene.hlsl",
+                include_str!("../../../gpu/shaders/scene.hlsl"),
+            ),
+            (
+                "gl/external.rs",
+                include_str!("../../../gpu/gl/external.rs"),
+            ),
+            (
+                "metal_scene/external.rs",
+                include_str!("../../../gpu/metal_scene/external.rs"),
+            ),
+        ];
+        if let Ok(js) = &js {
+            sources.push(("web/gpu.js (WGSL and GLSL)", js.as_str()));
+            // The page has the steps twice: in WGSL and in GLSL ES.
+            assert_eq!(js.matches("0.43269097").count(), 2);
+        }
+        for (name, source) in sources {
+            for (text, _) in constants {
+                assert!(source.contains(text), "{name} lacks {text}");
+            }
+            for text in ["0.2627", "0.678", "0.0593", "0.2126", "0.7152", "0.0722"] {
+                assert!(source.contains(text), "{name} lacks {text}");
+            }
+        }
+    }
+
     /// The EETF leaves light below its knee alone, rises steadily, and
     /// brings the peak (and past it) to white; SDR white comes to about
     /// 78%, as BT.2390 compresses from the knee.

@@ -18,8 +18,11 @@
 // texture_external (importExternalTexture) and copies the others on the GPU
 // (copyExternalImageToTexture); WebGL2 hands them to texImage2D. A YUV
 // picture an app decodes itself (stipple's YuvImage) is a texture per plane
-// (r8unorm / R8, rg8unorm / RG8 for NV12's chroma), converted to RGB in the
-// shader by its color space's matrix. Everything is
+// (r8unorm / R8, rg8unorm / RG8 for NV12's chroma; r16float / R16F and
+// rg16float / RG16F holding a 10-bit picture's codes), converted to RGB in
+// the shader by its color space's matrix, then a PQ or HLG picture tone
+// mapped and BT.2020's primaries mapped to BT.709's (`to_sdr` / `toSdr`, the
+// steps of src/platform/external/yuv/hdr.rs). Everything is
 // blended in premultiplied alpha on the encoded sRGB values, as the software
 // renderer blends. No read-back: the canvas shows what was drawn.
 //
@@ -369,16 +372,19 @@ function record(u, rec, max, stride) {
         break;
       }
       case OP_QUADS_YUV: {
-        // The planes' textures, nearest, the matrix's rows, the vertices.
+        // The planes' textures, nearest, the matrix's rows, the transfer and
+        // the gamut flag, the vertices.
         const y = u[p], cb = u[p + 1], cr = u[p + 2], nearest = u[p + 3];
         const m = p + 4;
-        const n = u[p + 16];
-        const at = p + 17;
+        const hdr = [f[p + 16], f[p + 17]];
+        const n = u[p + 18];
+        const at = p + 19;
         p = at + n * QUAD_FLOATS;
         if (n === 0 || !bind(level)) break;
-        // uv, clampr, p0: the matrix's rows; p1.w: nearest.
+        // uv, clampr, p0: the matrix's rows; p1.xy: the transfer and the
+        // gamut flag; p1.w: nearest.
         const slot = rec.clip(rec.slot(xfFrame, null, null, f.slice(m, m + 4), f.slice(m + 4, m + 8),
-          f.slice(m + 8, m + 12), [0, 0, 0, nearest]), level.rounds);
+          f.slice(m + 8, m + 12), [hdr[0], hdr[1], 0, nearest]), level.rounds);
         draw(P_QUAD_YUV, slot, y, rec.copyQuads(f, at, n), n, level.scissor, level.depth, nearest,
           level.blend, cb, cr);
         break;
@@ -632,11 +638,67 @@ fn clipcov(p: vec2f) -> f32 {
   return c * min(cov, clipped);
 }
 
+// PQ's EOTF, to light in units of SDR white (203 cd/m2), and its inverse.
+fn pq_eotf(e: f32) -> f32 {
+  let p = pow(max(e, 0.0), 0.012683314);
+  return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 6.2773946) * 49.261084;
+}
+fn pq_inverse(l: f32) -> f32 {
+  let y = pow(max(l / 49.261084, 0.0), 0.15930176);
+  return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+// HLG's inverse OETF, to scene light.
+fn hlg_inverse(x: f32) -> f32 {
+  let e = clamp(x, 0.0, 1.0);
+  return select((exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0, e * e / 3.0, e <= 0.5);
+}
+fn srgb_decode(c: f32) -> f32 {
+  return select(pow((max(c, 0.0) + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
+}
+fn srgb_encode(c: f32) -> f32 {
+  return select(1.055 * pow(max(c, 0.0), 0.41666667) - 0.055, c * 12.92, c <= 0.0031308);
+}
+// R'G'B' (0..1) of a picture in transfer hdr.x (0 SDR, 1 PQ, 2 HLG) and
+// primaries hdr.y (1 BT.2020) as sRGB: linear light (HLG through its OOTF at
+// 1000 cd/m2), BT.2390's EETF on the brightest channel down to SDR white,
+// BT.2020 to BT.709, clipped, encoded.
+fn to_sdr(e: vec3f, hdr: vec2f) -> vec3f {
+  let wide = hdr.y > 0.5;
+  var l: vec3f;
+  if (hdr.x > 1.5) {
+    let s = vec3f(hlg_inverse(e.r), hlg_inverse(e.g), hlg_inverse(e.b));
+    let ys = dot(s, select(vec3f(0.2126, 0.7152, 0.0722), vec3f(0.2627, 0.678, 0.0593), wide));
+    l = s * (4.9261084 * pow(max(ys, 0.0), 0.2));
+  } else if (hdr.x > 0.5) {
+    l = vec3f(pq_eotf(e.r), pq_eotf(e.g), pq_eotf(e.b));
+  } else {
+    l = vec3f(srgb_decode(e.r), srgb_decode(e.g), srgb_decode(e.b));
+  }
+  let m = max(l.r, max(l.g, l.b));
+  if (hdr.x > 0.5 && m > 0.43269097) {
+    let e1 = min(pq_inverse(m) / 0.7518271, 1.0);
+    let k = (e1 - 0.65855537) / 0.34144463;
+    let k2 = k * k;
+    let k3 = k2 * k;
+    let e2 = (2.0 * k3 - 3.0 * k2 + 1.0) * 0.65855537 + (k3 - 2.0 * k2 + k) * 0.34144463
+      + (3.0 * k2 - 2.0 * k3) * 0.77237025;
+    l = l * (pq_eotf(e2 * 0.7518271) / m);
+  }
+  if (wide) {
+    l = vec3f(dot(l, vec3f(1.660491, -0.5876411, -0.0728499)),
+              dot(l, vec3f(-0.1245505, 1.1328999, -0.0083494)),
+              dot(l, vec3f(-0.0181508, -0.1005789, 1.1187297)));
+  }
+  l = clamp(l, vec3f(0.0), vec3f(1.0));
+  return vec3f(srgb_encode(l.r), srgb_encode(l.g), srgb_encode(l.b));
+}
+
 // Boxes and a YUV picture's quads: luma from t (.r), chroma from tcb (.rg:
 // Cb, Cr) or, where Cb and Cr are planes of their own (mode 3), Cb from
 // tcb and Cr from tcr, turned into RGB by the matrix rows in uv, clampr and
-// p0 (taking [y, cb, cr, 1] to r, g and b). Only the YUV pipeline's layout
-// binds tcb and tcr. p1.w: nearest.
+// p0 (taking [y, cb, cr, 1] to r, g and b), then by to_sdr where p1.xy (the
+// transfer and the gamut flag) say. Only the YUV pipeline's layout binds tcb
+// and tcr. p1.w: nearest.
 @group(0) @binding(4) var tcb: texture_2d<f32>;
 @group(0) @binding(5) var tcr: texture_2d<f32>;
 @fragment fn quad_yuv_fs(i: QOut) -> @location(0) vec4f {
@@ -648,7 +710,8 @@ fn clipcov(p: vec2f) -> f32 {
   let clipped = clipcov(i.pos.xy);
   if (i.mode < 0.5) { return quad_box(i, clipped); }
   let yuv = vec4f(y, c.x, select(c.y, v, i.mode > 2.5), 1.0);
-  let rgb = clamp(vec3f(dot(u.uv, yuv), dot(u.clampr, yuv), dot(u.p0, yuv)), vec3f(0.0), vec3f(1.0));
+  var rgb = clamp(vec3f(dot(u.uv, yuv), dot(u.clampr, yuv), dot(u.p0, yuv)), vec3f(0.0), vec3f(1.0));
+  if (u.p1.x > 0.5 || u.p1.y > 0.5) { rgb = to_sdr(rgb, u.p1.xy); }
   let col = vec4f(rgb, 1.0) * i.a3;
   let cov = clamp(min(i.a1.x, i.a1.z) + 0.5, 0.0, 1.0) * clamp(min(i.a1.y, i.a1.w) + 0.5, 0.0, 1.0);
   return col * min(cov, clipped);
@@ -888,18 +951,21 @@ class WebGpuRenderer {
   }
 
   // A YUV plane: texture `id` a w x h one of `ch` 8-bit channels holding
-  // `data` (rows packed), written into in place when it's one already.
-  plane(id, data, w, h, ch) {
+  // `data` (rows packed), or of half floats (`half`: a 10-bit picture's
+  // codes), written into in place when it's one already.
+  plane(id, data, w, h, ch, half) {
     if (w > this.max || h > this.max) return false;
     let t = this.textures.get(id);
-    if (!t || t.w !== w || t.h !== h || t.ch !== ch) {
-      const tex = this.device.createTexture({ size: [w, h], format: ch === 2 ? "rg8unorm" : "r8unorm",
+    if (!t || t.w !== w || t.h !== h || t.ch !== ch || t.half !== half) {
+      const format = half ? (ch === 2 ? "rg16float" : "r16float") : (ch === 2 ? "rg8unorm" : "r8unorm");
+      const tex = this.device.createTexture({ size: [w, h], format,
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       this.free(id);
-      t = { tex, view: tex.createView(), bg: null, gen: -1, w, h, ch };
+      t = { tex, view: tex.createView(), bg: null, gen: -1, w, h, ch, half };
       this.textures.set(id, t);
     }
-    this.device.queue.writeTexture({ texture: t.tex }, data, { bytesPerRow: w * ch }, [w, h]);
+    this.device.queue.writeTexture({ texture: t.tex }, data, { bytesPerRow: w * ch * (half ? 2 : 1) },
+      [w, h]);
     return true;
   }
 
@@ -1254,10 +1320,54 @@ void main() {
 void main() { o = v_mode < 0.5 ? quadBox(clipcov()) : vec4(0.0); }`,
   // A YUV picture's planes: luma from u_tex (.r), chroma from u_tex2 (.rg:
   // Cb, Cr) or, where Cb and Cr are planes of their own (mode 3), Cr from
-  // u_tex3; turned into RGB by the matrix rows in uv, clampr and p0.
+  // u_tex3; turned into RGB by the matrix rows in uv, clampr and p0, then by
+  // toSdr where p1.xy (the transfer and the gamut flag) say.
   quad_yuv: `
 uniform sampler2D u_tex2;
 uniform sampler2D u_tex3;
+float pqEotf(float e) {
+  float p = pow(max(e, 0.0), 0.012683314);
+  return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 6.2773946) * 49.261084;
+}
+float pqInverse(float l) {
+  float y = pow(max(l / 49.261084, 0.0), 0.15930176);
+  return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
+}
+float hlgInverse(float e) {
+  e = clamp(e, 0.0, 1.0);
+  return e <= 0.5 ? e * e / 3.0 : (exp((e - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+}
+float srgbDecode(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float srgbEncode(float c) { return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 0.41666667) - 0.055; }
+vec3 toSdr(vec3 e, vec2 hdr) {
+  bool wide = hdr.y > 0.5;
+  vec3 l;
+  if (hdr.x > 1.5) {
+    vec3 s = vec3(hlgInverse(e.r), hlgInverse(e.g), hlgInverse(e.b));
+    float ys = dot(s, wide ? vec3(0.2627, 0.678, 0.0593) : vec3(0.2126, 0.7152, 0.0722));
+    l = s * (4.9261084 * pow(max(ys, 0.0), 0.2));
+  } else if (hdr.x > 0.5) {
+    l = vec3(pqEotf(e.r), pqEotf(e.g), pqEotf(e.b));
+  } else {
+    l = vec3(srgbDecode(e.r), srgbDecode(e.g), srgbDecode(e.b));
+  }
+  float m = max(l.r, max(l.g, l.b));
+  if (hdr.x > 0.5 && m > 0.43269097) {
+    float e1 = min(pqInverse(m) / 0.7518271, 1.0);
+    float t = (e1 - 0.65855537) / 0.34144463;
+    float t2 = t * t, t3 = t2 * t;
+    float e2 = (2.0 * t3 - 3.0 * t2 + 1.0) * 0.65855537 + (t3 - 2.0 * t2 + t) * 0.34144463
+             + (3.0 * t2 - 2.0 * t3) * 0.77237025;
+    l *= pqEotf(e2 * 0.7518271) / m;
+  }
+  if (wide) {
+    l = vec3(dot(l, vec3(1.660491, -0.5876411, -0.0728499)),
+             dot(l, vec3(-0.1245505, 1.1328999, -0.0083494)),
+             dot(l, vec3(-0.0181508, -0.1005789, 1.1187297)));
+  }
+  l = clamp(l, 0.0, 1.0);
+  return vec3(srgbEncode(l.r), srgbEncode(l.g), srgbEncode(l.b));
+}
 void main() {
   float clipped = clipcov();
   if (v_mode < 0.5) { o = quadBox(clipped); return; }
@@ -1266,7 +1376,9 @@ void main() {
   float c3 = texture(u_tex3, st).r;
   float cr = v_mode > 2.5 ? c3 : c.y;
   vec4 yuv = vec4(texture(u_tex, st).r, c.x, cr, 1.0);
-  vec4 col = vec4(clamp(vec3(dot(uv, yuv), dot(clampr, yuv), dot(p0, yuv)), 0.0, 1.0), 1.0) * v_a3;
+  vec3 rgb = clamp(vec3(dot(uv, yuv), dot(clampr, yuv), dot(p0, yuv)), 0.0, 1.0);
+  if (p1.x > 0.5 || p1.y > 0.5) { rgb = toSdr(rgb, p1.xy); }
+  vec4 col = vec4(rgb, 1.0) * v_a3;
   float cov = clamp(min(v_a1.x, v_a1.z) + 0.5, 0.0, 1.0) * clamp(min(v_a1.y, v_a1.w) + 0.5, 0.0, 1.0);
   o = col * min(cov, clipped);
 }`,
@@ -1470,24 +1582,28 @@ class WebGl2Renderer {
   }
 
   // A YUV plane: texture `id` a w x h one of `ch` 8-bit channels holding
-  // `data` (rows packed), written into in place when it's one already.
-  plane(id, data, w, h, ch) {
+  // `data` (rows packed), or of half floats (`half`: a 10-bit picture's
+  // codes, `data` a Uint16Array), written into in place when it's one
+  // already.
+  plane(id, data, w, h, ch, half) {
     if (w > this.max || h > this.max || this.lost) return false;
     const gl = this.gl;
     const have = this.planes.get(id);
     let tex = this.textures.get(id);
-    if (!tex || !have || have[0] !== w || have[1] !== h || have[2] !== ch) {
+    if (!tex || !have || have[0] !== w || have[1] !== h || have[2] !== ch || have[3] !== half) {
       this.free(id);
-      tex = this.newTexture(ch === 2 ? gl.RG8 : gl.R8, w, h);
+      const format = half ? (ch === 2 ? gl.RG16F : gl.R16F) : (ch === 2 ? gl.RG8 : gl.R8);
+      tex = this.newTexture(format, w, h);
       this.textures.set(id, tex);
-      this.planes.set(id, [w, h, ch]);
+      this.planes.set(id, [w, h, ch, half]);
     }
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, ch === 2 ? gl.RG : gl.RED, gl.UNSIGNED_BYTE, data);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, ch === 2 ? gl.RG : gl.RED,
+      half ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, data);
     return true;
   }
 
@@ -1858,7 +1974,17 @@ export function gpuHost({ memory, claim, current, redraw, log = console.log, onF
     gpu_plane(id, ptr, w, h, ch) {
       if (!gpu) return 0;
       onUpload?.();
-      return gpu.plane(id, new Uint8Array(memory().buffer, ptr, w * h * ch), w, h, ch) ? 1 : 0;
+      return gpu.plane(id, new Uint8Array(memory().buffer, ptr, w * h * ch), w, h, ch, false) ? 1 : 0;
+    },
+    // A plane of half floats (a 10-bit YUV picture's codes), two bytes each:
+    // read as 16-bit words, copied first where they don't start on one.
+    gpu_plane16(id, ptr, w, h, ch) {
+      if (!gpu) return 0;
+      onUpload?.();
+      const n = w * h * ch;
+      const data = ptr % 2 === 0 ? new Uint16Array(memory().buffer, ptr, n)
+        : new Uint16Array(new Uint8Array(memory().buffer, ptr, n * 2).slice().buffer);
+      return gpu.plane(id, data, w, h, ch, true) ? 1 : 0;
     },
     gpu_free(id) {
       gpu?.free(id);
