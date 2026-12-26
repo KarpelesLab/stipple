@@ -46,6 +46,8 @@
 //! playback), and starts again afterwards: see [`session`]. See
 //! `docs/audio.md`.
 
+#[cfg(feature = "audio")]
+mod ac3;
 mod decode;
 mod downmix;
 mod feed;
@@ -69,11 +71,22 @@ pub use sound::Sound;
 pub use stream::StreamClock;
 pub use synth::{Tone, Waveform, note_frequency};
 
+#[cfg(feature = "audio")]
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(unused_imports)
+)]
+pub(crate) use ac3::Ac3Channels;
 #[cfg_attr(
     not(all(feature = "video", not(target_arch = "wasm32"))),
     allow(unused_imports)
 )]
 pub(crate) use decode::PcmStream;
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(unused_imports)
+)]
+pub(crate) use decode::cuts_priming;
 #[cfg(feature = "audio")]
 #[cfg_attr(
     not(all(feature = "video", not(target_arch = "wasm32"))),

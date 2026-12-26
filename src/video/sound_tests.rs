@@ -15,6 +15,15 @@
 //! entry rewritten to say what an implicitly signalled stream's say: AAC-LC
 //! at 16 kHz, one channel).
 //!
+//! The AC-3 ones, ffmpeg's encoders at 32 kHz (the lowest AC-3 has), the
+//! MPEG-2 picture with the one, the H.264 one with the other:
+//!
+//! ```text
+//! ffmpeg -i tones-pcm.mkv -c:v copy -c:a ac3 -ar 32000 -b:a 32k -bitexact tones-ac3.mkv
+//! ffmpeg -i tones-aac.mp4 -i tones-pcm.mkv -map 0:v -map 1:a -c:v copy \
+//!     -c:a eac3 -ar 32000 -b:a 32k -bitexact tones-eac3.mp4
+//! ```
+//!
 //! Nothing here plays through a device or waits for the clock: each video
 //! plays through an offline mixer the test renders, and the frames shown
 //! are checked against how much sound was rendered.
@@ -128,6 +137,8 @@ fn a_pcm_track_decodes_from_any_time() {
 #[cfg(feature = "audio")]
 #[test]
 fn compressed_tracks_decode_from_any_time() {
+    check_track(include_bytes!("testdata/tones-ac3.mkv"), "AC-3 in Matroska");
+    check_track(include_bytes!("testdata/tones-eac3.mp4"), "E-AC-3 in MP4");
     check_track(
         include_bytes!("testdata/tones-opus.mkv"),
         "Opus in Matroska",
@@ -157,9 +168,20 @@ fn compressed_tracks_decode_from_any_time() {
     );
 }
 
+/// A 5.1 clip: a sine in each channel (L R C LFE Ls Rs) at 0.1 to 0.6.
+struct FiveOne {
+    /// Its rate, and how long it lasts.
+    rate: u32,
+    secs: f64,
+    /// Each channel's pitch.
+    pitch: [f64; 6],
+    /// How far the peaks decoded may be from the sines'.
+    within: f32,
+}
+
 /// `surround-pcm.mkv` and `surround-flac.mkv`: a quarter of a second of
 /// 5.1 at 8 kHz alone in Matroska, a 440 Hz sine in each channel at 0.1
-/// to 0.6 (L R C LFE Ls Rs):
+/// to 0.6:
 ///
 /// ```text
 /// ffmpeg -f lavfi -i "aevalsrc=exprs=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)|\
@@ -167,14 +189,42 @@ fn compressed_tracks_decode_from_any_time() {
 ///   0.6*sin(2*PI*440*t):c=5.1:s=8000:d=0.25" -c:a pcm_s16le -bitexact surround-pcm.mkv
 /// ```
 ///
-/// (and `-c:a flac` for the other). The track keeps its six channels,
-/// where they stand; on a 5.1 output each plays on its own, and on a
-/// stereo one they fold down: L + C/√2 + Ls/√2 on the left, the LFE
-/// dropped, not scaled down.
-fn check_surround(clip: &'static [u8], name: &str) {
+/// (and `-c:a flac` for the other).
+const LOSSLESS: FiveOne = FiveOne {
+    rate: 8_000,
+    secs: 0.25,
+    pitch: [440.0; 6],
+    within: 0.002,
+};
+
+/// `surround-ac3.mkv` and `surround-eac3.mp4`: half a second of 5.1 at
+/// 48 kHz, AC-3 alone in Matroska and E-AC-3 in MP4, the LFE's sine at
+/// 110 Hz (AC-3 codes the LFE to about 120 Hz):
+///
+/// ```text
+/// ffmpeg -f lavfi -i "aevalsrc=exprs=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)|\
+///   0.3*sin(2*PI*440*t)|0.4*sin(2*PI*110*t)|0.5*sin(2*PI*440*t)|\
+///   0.6*sin(2*PI*440*t):c=5.1:s=48000:d=0.5" -c:a ac3 -b:a 256k -bitexact surround-ac3.mkv
+/// ```
+///
+/// (and `-c:a eac3` into `surround-eac3.mp4`). The decoder gives them in
+/// the bitstream's order (L C R Ls Rs LFE) and reorders them; they must
+/// come out where they stand.
+#[cfg(feature = "audio")]
+const DOLBY: FiveOne = FiveOne {
+    rate: 48_000,
+    secs: 0.5,
+    pitch: [440.0, 440.0, 440.0, 110.0, 440.0, 440.0],
+    within: 0.01,
+};
+
+/// The track keeps its six channels, where they stand; on a 5.1 output
+/// each plays on its own, and on a stereo one they fold down: L + C/√2 +
+/// Ls/√2 on the left, the LFE dropped, not scaled down.
+fn check_surround(clip: &'static [u8], name: &str, c: FiveOne) {
     let five_one = Speakers::new(&Order::Wave.positions(6)).unwrap();
     let mut s = TrackStream::open(&Source::Bytes(clip.into()), Duration::ZERO).unwrap();
-    assert_eq!((s.rate(), s.channels()), (8_000, 6), "{name}");
+    assert_eq!((s.rate(), s.channels()), (c.rate, 6), "{name}");
     assert_eq!(s.speakers(), five_one, "{name}");
     let mut out = Vec::new();
     while let Some(chunk) = s.next_chunk().unwrap() {
@@ -182,42 +232,51 @@ fn check_surround(clip: &'static [u8], name: &str) {
         out.extend(chunk);
     }
     let frames = out.len() / 6;
-    assert!((1_900..=2_100).contains(&frames), "{name}: {frames} frames");
-    let peaks = |out: &[f32], channels: usize, rate: u32| -> Vec<f32> {
+    let secs = frames as f64 / f64::from(c.rate);
+    assert!((secs - c.secs).abs() < c.secs / 20.0, "{name}: {secs} s");
+    let peaks = |out: &[f32], channels: usize, rate: u32, pitch: &[f64]| -> Vec<f32> {
         let frames = out.len() / channels;
         (0..channels)
             .map(|ch| {
                 let side: Vec<f32> = out.iter().skip(ch).step_by(channels).copied().collect();
                 let mid = &side[frames / 5..frames * 4 / 5];
-                assert_pitch(mid, rate, 440.0, name);
+                assert_pitch(mid, rate, pitch[ch], &format!("{name}, channel {ch}"));
                 mid.iter().fold(0.0f32, |m, x| m.max(x.abs()))
             })
             .collect()
     };
     let as_is = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6];
-    for (ch, (peak, want)) in peaks(&out, 6, 8_000).into_iter().zip(as_is).enumerate() {
+    for (ch, (peak, want)) in peaks(&out, 6, c.rate, &c.pitch)
+        .into_iter()
+        .zip(as_is)
+        .enumerate()
+    {
         assert!(
-            (peak - want).abs() < 0.002,
+            (peak - want).abs() < c.within,
             "{name}, channel {ch}: peak {peak}, not about {want}"
         );
     }
     // Played: on 5.1, as it is; on stereo, folded down.
     let h = std::f32::consts::FRAC_1_SQRT_2;
     let folded = [0.1 + h * 0.3 + h * 0.5, 0.2 + h * 0.3 + h * 0.6];
-    for (speakers, want) in [(five_one, &as_is[..]), (Speakers::STEREO, &folded[..])] {
+    let outputs = [
+        (five_one, &as_is[..], &c.pitch[..]),
+        (Speakers::STEREO, &folded[..], &[440.0; 2][..]),
+    ];
+    for (speakers, want, pitch) in outputs {
         let audio = Audio::offline_on(RATE, speakers);
         let mut sound = sound_of(clip, &audio);
         sound.start(Duration::ZERO, true);
         let channels = speakers.len();
         let mut mix = vec![0.0; channels * RATE as usize / 5];
         assert!(audio.render(&mut mix));
-        for (ch, (peak, want)) in peaks(&mix, channels, RATE)
+        for (ch, (peak, want)) in peaks(&mix, channels, RATE, pitch)
             .into_iter()
             .zip(want)
             .enumerate()
         {
             assert!(
-                (peak - want).abs() < 0.01,
+                (peak - want).abs() < c.within + 0.01,
                 "{name} on {channels} channels, channel {ch}: peak {peak}, not about {want}"
             );
         }
@@ -226,13 +285,36 @@ fn check_surround(clip: &'static [u8], name: &str) {
 
 #[test]
 fn a_surround_pcm_track_plays_on_its_own_channels_or_folded_down() {
-    check_surround(include_bytes!("testdata/surround-pcm.mkv"), "5.1 PCM");
+    check_surround(
+        include_bytes!("testdata/surround-pcm.mkv"),
+        "5.1 PCM",
+        LOSSLESS,
+    );
 }
 
 #[cfg(feature = "audio")]
 #[test]
 fn a_surround_flac_track_plays_on_its_own_channels_or_folded_down() {
-    check_surround(include_bytes!("testdata/surround-flac.mkv"), "5.1 FLAC");
+    check_surround(
+        include_bytes!("testdata/surround-flac.mkv"),
+        "5.1 FLAC",
+        LOSSLESS,
+    );
+}
+
+#[cfg(feature = "audio")]
+#[test]
+fn a_surround_ac3_track_plays_on_its_own_channels_or_folded_down() {
+    check_surround(
+        include_bytes!("testdata/surround-ac3.mkv"),
+        "5.1 AC-3",
+        DOLBY,
+    );
+    check_surround(
+        include_bytes!("testdata/surround-eac3.mp4"),
+        "5.1 E-AC-3",
+        DOLBY,
+    );
 }
 
 /// HE-AAC comes out at twice its core's rate (SBR), and parametric stereo
@@ -922,6 +1004,12 @@ fn an_opus_track_plays_with_the_picture() {
 #[test]
 fn an_aac_track_plays_with_the_picture() {
     plays_with_the_picture(AAC, "aac");
+}
+
+#[cfg(feature = "audio")]
+#[test]
+fn an_ac3_track_plays_with_the_picture() {
+    plays_with_the_picture(include_bytes!("testdata/tones-ac3.mkv"), "ac3");
 }
 
 #[cfg(feature = "audio")]

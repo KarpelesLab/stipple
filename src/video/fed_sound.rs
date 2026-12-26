@@ -244,7 +244,7 @@ impl Drop for FedSound {
 }
 
 enum Opened {
-    Ready(Feeder),
+    Ready(Box<Feeder>),
     /// Nothing fed where it starts (or not enough to decode a frame).
     Missing,
     Failed(String),
@@ -375,7 +375,7 @@ impl Feeder {
         }
         let rate = f.rate;
         f.push(chunks, rate);
-        Opened::Ready(f)
+        Opened::Ready(Box::new(f))
     }
 
     /// Decode `.packets[i]` of `seg` into `out`, opening its rendition's

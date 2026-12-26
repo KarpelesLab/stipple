@@ -37,8 +37,8 @@ mtl = ["gpu"] # Metal, macOS-only
 # output to the state. Not available on wasm32, where tokio has no threads.
 tokio = ["dep:tokio"]
 # `stipple::audio`'s decoders for compressed formats (Ogg Vorbis, MP3, FLAC,
-# Opus, AAC: plain, in ADTS, and in MP4 as `.m4a`), through oxideav; a
-# video's sound takes the same decoders. Off by default: they add compile
+# Opus, AAC: plain, in ADTS, and in MP4 as `.m4a`; AC-3 and E-AC-3), through
+# oxideav; a video's sound takes the same decoders. Off by default: they add compile
 # time. Audio output, the mixer and plain PCM/float WAV are always there.
 audio = [
     "dep:oxideav-basic",
@@ -48,6 +48,7 @@ audio = [
     "dep:oxideav-flac",
     "dep:oxideav-opus",
     "dep:oxideav-aac",
+    "dep:oxideav-ac3",
     "dep:oxideav-mp4",
 ]
 # `stipple::video`'s native playback: oxideav's MP4 and Matroska demuxers,
@@ -124,6 +125,10 @@ oxideav-opus = { version = "0.0.15", optional = true }
 # AAC-LC, HE-AAC (SBR) and HE-AAC v2 (parametric stereo): bare access units
 # as MP4 and Matroska carry them since 0.2, and the ADTS container.
 oxideav-aac = { version = "0.2.0", optional = true }
+# AC-3 and E-AC-3 (Dolby Digital and Digital Plus), their dependent
+# substreams' channels included, and their elementary streams (`.ac3`,
+# `.ec3`).
+oxideav-ac3 = { version = "0.0.14", optional = true }
 # The MP4 demuxer, for `.m4a` (the `audio` feature) and a video's file (the
 # `video` feature, with the Matroska one below); 0.1 reads a stream's movie
 # fragments as they are fed (`FragmentDemuxer`).

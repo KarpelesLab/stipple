@@ -4,10 +4,10 @@
 //! [`stipple::audio`](crate::audio)'s mixer as streamed music is. What the
 //! output has played of it is the clock the player shows its frames against.
 //!
-//! PCM is read here. Vorbis, Opus, MP3, FLAC and AAC go through the
-//! `audio` feature's decoders; without it (or for a codec there's no
-//! decoder for: AC-3, DTS) the track is left silent and
-//! [`Video::sound`](super::Video::sound) says why.
+//! PCM is read here. Vorbis, Opus, MP3, FLAC, AAC, AC-3 and E-AC-3 go
+//! through the `audio` feature's decoders; without it (or for a codec
+//! there's no decoder for: DTS, MPEG audio Layer II) the track is left
+//! silent and [`Video::sound`](super::Video::sound) says why.
 //!
 //! The rate and the channels are the decoder's, as its first frame has
 //! them, not the container's: HE-AAC's sample entry may state its core's
@@ -121,7 +121,23 @@ enum Dec {
         /// The order the codec gives its channels in, where the decoder
         /// states no layout.
         order: Order,
+        /// Where AC-3's channels stand, which its decoder doesn't say.
+        ac3: Option<crate::audio::Ac3Channels>,
     },
+}
+
+/// What [`Dec::Codec`]'s decoder is sent: `packet`. A packet that won't
+/// decode is skipped, as players do.
+#[cfg(feature = "audio")]
+fn send(
+    decoder: &mut dyn oxideav_core::Decoder,
+    ac3: &mut Option<crate::audio::Ac3Channels>,
+    packet: &Packet,
+) {
+    if let Some(ac3) = ac3 {
+        ac3.sent(&packet.data);
+    }
+    let _ = decoder.send_packet(packet);
 }
 
 /// The track's parameters as its decoder wants them.
@@ -183,19 +199,23 @@ fn decoder(params: &CodecParameters) -> Result<Dec, String> {
         return Ok(Dec::Pcm(pcm));
     }
     #[cfg(feature = "audio")]
-    if matches!(codec, "vorbis" | "opus" | "mp3" | "flac" | "aac") {
+    if matches!(
+        codec,
+        "vorbis" | "opus" | "mp3" | "flac" | "aac" | "ac3" | "eac3"
+    ) {
         return match crate::audio::decoder_for(params) {
             Ok(decoder) => Ok(Dec::Codec {
                 decoder,
                 format: crate::audio::emitted_format(params),
                 started: false,
                 order: Order::of_codec(codec),
+                ac3: crate::audio::Ac3Channels::of_codec(codec),
             }),
             Err(e) => Err(format!("{codec} audio: {e}")),
         };
     }
     Err(match codec {
-        "vorbis" | "opus" | "mp3" | "flac" => {
+        "vorbis" | "opus" | "mp3" | "flac" | "ac3" | "eac3" => {
             format!("{codec} audio needs stipple's `audio` feature")
         }
         "aac" => "AAC audio needs stipple's `audio` feature".into(),
@@ -394,9 +414,9 @@ struct Pass {
     /// The first samples, decoded at the open to learn the rate.
     ready: Option<Vec<f32>>,
     /// A first packet before zero (as an MP4 edit list puts it) holds the
-    /// encoder's priming, which is cut. Only AAC's: an Opus decoder drops
-    /// its header's pre-skip itself, and the others are taken from zero as
-    /// they were before.
+    /// encoder's priming, which is cut. Only AAC's and AC-3's: an Opus
+    /// decoder drops its header's pre-skip itself, and the others are
+    /// taken from zero as they were before.
     cut_priming: bool,
     /// Frames to drop (the packet at the seek point starts before `at`).
     skip: u64,
@@ -471,7 +491,7 @@ impl Pass {
             at,
             first: None,
             ready: None,
-            cut_priming: params.codec_id.as_str() == "aac",
+            cut_priming: crate::audio::cuts_priming(params.codec_id.as_str()),
             skip: 0,
             lead: 0,
             flushed: false,
@@ -542,6 +562,7 @@ impl Pass {
                 format,
                 started,
                 order,
+                ac3,
             } = &mut self.dec
             {
                 match decoder.receive_frame() {
@@ -557,6 +578,9 @@ impl Pass {
                                 }
                                 crate::audio::reshape_frames(&p, &mut self.mix, format, *order);
                             }
+                        }
+                        if let Some(ac3) = ac3 {
+                            ac3.fit(&a, *format, &mut self.mix);
                         }
                         let out = crate::audio::convert_frame(
                             *format,
@@ -595,10 +619,7 @@ impl Pass {
                 }
                 (Dec::Pcm(_), None) => return Ok(None),
                 #[cfg(feature = "audio")]
-                (Dec::Codec { decoder, .. }, Some(p)) => {
-                    // A packet that won't decode is skipped, as players do.
-                    let _ = decoder.send_packet(&p);
-                }
+                (Dec::Codec { decoder, ac3, .. }, Some(p)) => send(&mut **decoder, ac3, &p),
                 #[cfg(feature = "audio")]
                 (Dec::Codec { decoder, .. }, None) => {
                     self.flushed = true;
@@ -668,8 +689,8 @@ impl AudioDec {
                 }
             }
             #[cfg(feature = "audio")]
-            Dec::Codec { decoder, .. } => {
-                let _ = decoder.send_packet(packet);
+            Dec::Codec { decoder, ac3, .. } => {
+                send(&mut **decoder, ac3, packet);
                 self.receive(out);
             }
         }
@@ -693,6 +714,7 @@ impl AudioDec {
             format,
             started,
             order,
+            ac3,
         } = &mut self.dec
         else {
             return;
@@ -708,6 +730,9 @@ impl AudioDec {
                             }
                             crate::audio::reshape_frames(&p, &mut self.mix, format, *order);
                         }
+                    }
+                    if let Some(ac3) = ac3 {
+                        ac3.fit(&a, *format, &mut self.mix);
                     }
                     let samples = crate::audio::convert_frame(
                         *format,

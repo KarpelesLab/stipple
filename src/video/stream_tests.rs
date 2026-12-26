@@ -1942,12 +1942,77 @@ fn mpeg2_ts_segments_play_and_switch_rendition() {
     );
 }
 
-/// Natively nothing decodes AC-3 or E-AC-3: the picture of a segment with
-/// AC-3 plays by itself (the sound says why it's silent), and the sound's
-/// own segments of E-AC-3 are refused.
+/// AC-3 in MPEG-TS plays natively (oxideav-ac3, with the `audio`
+/// feature), the picture following it; and so does E-AC-3 as the sound's
+/// own segments, beside the MPEG-2 picture's.
+#[cfg(feature = "audio")]
 #[test]
 #[ignore = "on trial: CI's on-trial steps run it"]
-fn ac3_is_silent_natively_and_its_picture_plays() {
+fn ac3_ts_segments_play_with_their_sound() {
+    let rig = Rig::new(StreamOptions::new(), VideoOptions::new());
+    rig.feed.video().ts_segment(Duration::ZERO, TS_AC3).unwrap();
+    rig.feed.end();
+    assert_eq!(
+        rig.video.sound(),
+        VideoSound::Plays {
+            codec: "ac3".into()
+        }
+    );
+    reached(&rig.video, "the first frame", || {
+        rig.video.frame().is_some() && rig.video.status() == VideoStatus::Paused
+    });
+    rig.video.play();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    // From 0.1 s: the first tone, then the second from about 0.6 s.
+    let out = rig.render(ms(350));
+    assert_pitch(part(&out, 0.05, 0.3), 440.0, "the start");
+    let out = rig.render(ms(400));
+    assert_pitch(part(&out, 0.2, 0.35), 880.0, "the second half");
+    rig.assert_never_ahead();
+
+    // E-AC-3: 0.35 s of the first tone, from 0 on the picture's timeline.
+    let rig = Rig::new(
+        StreamOptions::new().separate_audio(true),
+        VideoOptions::new(),
+    );
+    for (i, ts) in TS_MPEG2.iter().enumerate() {
+        rig.feed
+            .video()
+            .ts_segment(ms(400 * i as u64), *ts)
+            .unwrap();
+    }
+    rig.feed
+        .audio()
+        .ts_segment(Duration::ZERO, TS_EAC3)
+        .unwrap();
+    rig.feed.end();
+    assert_eq!(
+        rig.video.sound(),
+        VideoSound::Plays {
+            codec: "eac3".into()
+        }
+    );
+    reached(&rig.video, "the first frame", || {
+        rig.video.frame().is_some() && rig.video.status() == VideoStatus::Paused
+    });
+    rig.video.play();
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    let out = rig.render(ms(200));
+    assert_pitch(part(&out, 0.03, 0.2), 440.0, "E-AC-3");
+    rig.assert_never_ahead();
+}
+
+/// Without the `audio` feature nothing decodes AC-3 or E-AC-3: the picture
+/// of a segment with AC-3 plays by itself (the sound says why it's
+/// silent), and the sound's own segments of E-AC-3 are refused.
+#[cfg(not(feature = "audio"))]
+#[test]
+#[ignore = "on trial: CI's on-trial steps run it"]
+fn ac3_is_silent_without_the_audio_feature_and_its_picture_plays() {
     let (video, feed) =
         Video::open_stream(StreamOptions::new(), VideoOptions::new().autoplay(true)).unwrap();
     let shown = record(&video);

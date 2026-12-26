@@ -499,8 +499,8 @@ impl Downmix {
     }
 
     /// For frames whose channels stand at `positions` (`None`: not
-    /// played).
-    fn at(positions: &[Option<ChannelPosition>]) -> Self {
+    /// played): a decoder's that says where they are its own way.
+    pub(crate) fn at(positions: &[Option<ChannelPosition>]) -> Self {
         let channels = positions.len().max(1);
         if let Some(out) = Speakers::new(positions) {
             return Self {

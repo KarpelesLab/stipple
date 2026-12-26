@@ -2,10 +2,12 @@
 //!
 //! Plain PCM and float WAV files are read here, always. With the `audio`
 //! feature everything else (Ogg Vorbis, MP3, FLAC, Opus, AAC in ADTS or
-//! MP4, and WAV in other encodings) goes through oxideav: a container
-//! demuxer finds the audio stream and the codec's decoder turns its packets
-//! into samples. The rate and channels are the decoder's, as its first
-//! frame has them (HE-AAC's are not what its container says).
+//! MP4, AC-3 and E-AC-3 in their elementary streams or MP4, and WAV in
+//! other encodings) goes through oxideav: a container demuxer finds the
+//! audio stream and the codec's decoder turns its packets into samples.
+//! The rate and channels are the decoder's, as its first frame has them
+//! (HE-AAC's are not what its container says; AC-3's are counted from
+//! the frame, where its syncframes' headers say they stand).
 //!
 //! A stream comes out as it was recorded, up to eight channels, each
 //! where the decoder or the file says it stands, else where the codec's
@@ -261,6 +263,18 @@ impl PcmStream for Wav {
     }
 }
 
+/// Whether `codec`'s encoders put a priming before the sound, which an MP4
+/// edit list (or Matroska's negative times) puts before zero and its
+/// decoder gives as it is: AAC's, AC-3's and E-AC-3's. (Opus drops its
+/// header's pre-skip itself.)
+#[cfg_attr(
+    not(any(feature = "audio", all(feature = "video", not(target_arch = "wasm32")))),
+    allow(dead_code)
+)]
+pub(crate) fn cuts_priming(codec: &str) -> bool {
+    matches!(codec, "aac" | "ac3" | "eac3")
+}
+
 /// Write `samples` (interleaved, `channels` of them per frame) as a 16-bit
 /// PCM WAV file.
 pub(crate) fn encode_wav(samples: &[f32], channels: u16, rate: u32) -> Vec<u8> {
@@ -289,7 +303,8 @@ pub(crate) fn encode_wav(samples: &[f32], channels: u16, rate: u32) -> Vec<u8> {
 pub(crate) mod oxide {
     //! Everything else, through oxideav's demuxers and decoders.
 
-    use super::{AudioError, Downmix, PcmStream, Speakers};
+    use super::{AudioError, Downmix, PcmStream, Speakers, cuts_priming};
+    use crate::audio::ac3::Ac3Channels;
     use crate::audio::downmix::Order;
     use oxideav_core::{
         CodecParameters, Decoder, Demuxer, Error, Frame, MediaType, Packet, RuntimeContext,
@@ -311,6 +326,9 @@ pub(crate) mod oxide {
             oxideav_opus::register(&mut ctx);
             // The decoder and the ADTS container (`.aac`).
             oxideav_aac::register(&mut ctx);
+            // AC-3 and E-AC-3, and their elementary streams (`.ac3`,
+            // `.ec3`).
+            oxideav_ac3::register(&mut ctx);
             // `.m4a`, and a video's file when its sound is decoded here.
             oxideav_mp4::register(&mut ctx);
             ctx
@@ -346,6 +364,8 @@ pub(crate) mod oxide {
         /// decoder states no layout.
         mix: Downmix,
         order: Order,
+        /// Where AC-3's channels stand, which its decoder doesn't say.
+        ac3: Option<Ac3Channels>,
         /// The decoder's rate (the container's until its first frame).
         rate: u32,
         flushed: bool,
@@ -353,8 +373,8 @@ pub(crate) mod oxide {
         first: Option<Packet>,
         /// The first samples, decoded at the open to learn the rate.
         ready: Option<Vec<f32>>,
-        /// Frames to drop at the start: an MP4 edit list puts an AAC
-        /// encoder's priming before zero.
+        /// Frames to drop at the start: an MP4 edit list puts an AAC or
+        /// AC-3 encoder's priming before zero.
         skip: u64,
         started: bool,
     }
@@ -404,6 +424,7 @@ pub(crate) mod oxide {
                 format,
                 mix,
                 order,
+                ac3: Ac3Channels::of_codec(&codec),
                 rate,
                 flushed: false,
                 first: None,
@@ -419,12 +440,13 @@ pub(crate) mod oxide {
                 (pts, tb)
             });
             me.ready = me.decode()?;
-            // An AAC decoder gives the encoder's priming as it is: what an
-            // edit list puts before zero is cut. (Opus drops its header's
-            // pre-skip itself; the others are left as they were read.)
+            // An AAC or AC-3 decoder gives the encoder's priming as it is:
+            // what an edit list puts before zero is cut. (Opus drops its
+            // header's pre-skip itself; the others are left as they were
+            // read.)
             if let Some((pts, tb)) = start
                 && pts < 0
-                && codec == "aac"
+                && cuts_priming(&codec)
                 && tb.num > 0
                 && tb.den > 0
             {
@@ -466,6 +488,9 @@ pub(crate) mod oxide {
                                 self.shape(&p);
                             }
                         }
+                        if let Some(ac3) = &mut self.ac3 {
+                            ac3.fit(&a, self.format, &mut self.mix);
+                        }
                         let out = convert(self.format, &self.mix, &a.data, a.samples as usize);
                         if out.is_empty() {
                             continue;
@@ -490,6 +515,9 @@ pub(crate) mod oxide {
                 match self.packet()? {
                     // A packet that won't decode is skipped, as players do.
                     Some(p) => {
+                        if let Some(ac3) = &mut self.ac3 {
+                            ac3.sent(&p.data);
+                        }
                         let _ = self.decoder.send_packet(&p);
                     }
                     None => {
@@ -509,6 +537,13 @@ pub(crate) mod oxide {
 
     /// The decoder for `params`, of those Stipple has.
     ///
+    /// AC-3 and E-AC-3 go to theirs without the container's channels, in
+    /// `f32`: given a count of six or fewer, `oxideav-ac3` mixes the program
+    /// down to it, and leaves out the dependent substreams (7.1's back
+    /// pair) as A/52 says a decoder that plays no more does. Without one,
+    /// it gives every channel of the program, which the mixer places
+    /// ([`Ac3Channels`]) and folds down where the device hasn't them.
+    ///
     /// An AAC track with its `AudioSpecificConfig` goes to the decoder
     /// without the container's rate and channels. Given a rate equal to
     /// the configuration's, `oxideav-aac` (0.2) takes an implicitly
@@ -520,6 +555,13 @@ pub(crate) mod oxide {
     /// band, at twice the core's rate. (Without a configuration, the rate
     /// and channels are what the decoder makes one of.)
     pub(crate) fn decoder_for(params: &CodecParameters) -> Result<Box<dyn Decoder>, AudioError> {
+        if matches!(params.codec_id.as_str(), "ac3" | "eac3") {
+            let mut bare = params.clone();
+            bare.channels = None;
+            bare.channel_layout = None;
+            bare.sample_format = Some(SampleFormat::F32);
+            return context().codecs.first_decoder(&bare).map_err(err);
+        }
         if params.codec_id.as_str() == "aac" && !params.extradata.is_empty() {
             let mut bare = params.clone();
             bare.sample_rate = None;
@@ -555,6 +597,7 @@ pub(crate) mod oxide {
             "vorbis" => SampleFormat::F32P,
             "mp3" => SampleFormat::S16P,
             "opus" | "aac" => SampleFormat::S16,
+            "ac3" | "eac3" => SampleFormat::F32,
             _ => params.sample_format.unwrap_or(SampleFormat::S16),
         }
     }
@@ -742,6 +785,108 @@ mod aac_tests {
             assert!(audio.render(&mut out));
             let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             assert!(peak > 0.2, "peak {peak}");
+        }
+    }
+}
+
+/// AC-3 and E-AC-3 in their elementary streams, through `Sound::decode` and
+/// `Audio::play_music`. `sine440.ac3` is ffmpeg's AC-3 of a 440 Hz sine at
+/// -9 dB, stereo, 44.1 kHz, a quarter of a second: eight frames of 1536
+/// samples, the encoder's 256 of priming among them (an elementary stream
+/// has nothing to say they're to be cut). `sine440-5.1.ec3` is its E-AC-3
+/// of 5.1 at 48 kHz, a sine in each channel (L R C LFE Ls Rs) at 0.1 to
+/// 0.6, the LFE's at 110 Hz (AC-3 codes the LFE to about 120 Hz):
+///
+/// ```text
+/// ffmpeg -f lavfi -i "aevalsrc=exprs=0.355*sin(2*PI*440*t)|0.355*sin(2*PI*440*t):c=stereo:\
+///   s=44100:d=0.25" -c:a ac3 -b:a 96k -bitexact -f ac3 sine440.ac3
+/// ffmpeg -f lavfi -i "aevalsrc=exprs=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*440*t)|\
+///   0.3*sin(2*PI*440*t)|0.4*sin(2*PI*110*t)|0.5*sin(2*PI*440*t)|0.6*sin(2*PI*440*t):c=5.1:\
+///   s=48000:d=0.25" -c:a eac3 -b:a 192k -bitexact -f eac3 sine440-5.1.ec3
+/// ```
+///
+/// The decoder gives the 5.1 in WAVE's order, L R C LFE Ls Rs, though it
+/// says nothing of where its channels stand (the frames' headers do), and
+/// the bitstream codes them L C R Ls Rs LFE.
+#[cfg(all(test, feature = "audio"))]
+mod ac3_tests {
+    use crate::audio::{Audio, MusicParams, Order, Sound, Speakers};
+
+    const STEREO: &[u8] = include_bytes!("testdata/sine440.ac3");
+    const FIVE_ONE: &[u8] = include_bytes!("testdata/sine440-5.1.ec3");
+
+    /// The peak of channel `ch` of `channels` in `samples`, in its middle
+    /// three fifths, and its pitch there at `rate`.
+    fn peak_and_pitch(samples: &[f32], ch: usize, channels: usize, rate: u32) -> (f32, f64) {
+        let side: Vec<f32> = samples.iter().skip(ch).step_by(channels).copied().collect();
+        let mid = &side[side.len() / 5..side.len() * 4 / 5];
+        let peak = mid.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        let ups = mid.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
+        (peak, ups as f64 / (mid.len() as f64 / f64::from(rate)))
+    }
+
+    #[test]
+    fn ac3_decodes_from_its_elementary_stream() {
+        let s = Sound::decode(STEREO).unwrap();
+        assert_eq!((s.rate(), s.channels()), (44_100, 2));
+        let d = s.duration().as_secs_f64();
+        assert!((d - 8.0 * 1536.0 / 44_100.0).abs() < 0.001, "{d} s");
+        for ch in 0..2 {
+            let (peak, hz) = peak_and_pitch(s.samples(), ch, 2, 44_100);
+            assert!((peak - 0.355).abs() < 0.02, "channel {ch}: peak {peak}");
+            assert!((hz - 440.0).abs() < 15.0, "channel {ch}: {hz} Hz");
+        }
+    }
+
+    /// A `Sound` is stereo: the 5.1 folds down by where its channels
+    /// stand, L + C/√2 + Ls/√2 on the left, the LFE dropped.
+    #[test]
+    fn eac3_five_one_folds_down_by_where_its_channels_stand() {
+        let s = Sound::decode(FIVE_ONE).unwrap();
+        assert_eq!((s.rate(), s.channels()), (48_000, 2));
+        let d = s.duration().as_secs_f64();
+        assert!((d - 8.0 * 1536.0 / 48_000.0).abs() < 0.001, "{d} s");
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let want = [0.1 + h * 0.3 + h * 0.5, 0.2 + h * 0.3 + h * 0.6];
+        for (ch, want) in want.into_iter().enumerate() {
+            let (peak, hz) = peak_and_pitch(s.samples(), ch, 2, 48_000);
+            assert!(
+                (peak - want).abs() < 0.015,
+                "channel {ch}: peak {peak}, not about {want}"
+            );
+            assert!((hz - 440.0).abs() < 15.0, "channel {ch}: {hz} Hz");
+        }
+    }
+
+    /// As music, the stereo plays, and the 5.1 on a 5.1 output plays each
+    /// channel on its own speaker.
+    #[test]
+    fn ac3_streams_as_music() {
+        let audio = Audio::offline(48_000);
+        let _voice = audio.play_music(STEREO, MusicParams::default()).unwrap();
+        let mut out = vec![0.0; 2 * 9_600];
+        assert!(audio.render(&mut out));
+        let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak > 0.2, "peak {peak}");
+
+        let five_one = Speakers::new(&Order::Wave.positions(6)).unwrap();
+        let audio = Audio::offline_on(48_000, five_one);
+        let _voice = audio.play_music(FIVE_ONE, MusicParams::default()).unwrap();
+        // (Long enough to count the LFE's pitch.)
+        let mut out = vec![0.0; 6 * 12_000];
+        assert!(audio.render(&mut out));
+        let pitch = [440.0, 440.0, 440.0, 110.0, 440.0, 440.0];
+        for (ch, want) in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6].into_iter().enumerate() {
+            let (peak, hz) = peak_and_pitch(&out, ch, 6, 48_000);
+            assert!(
+                (peak - want).abs() < 0.015,
+                "channel {ch}: peak {peak}, not about {want}"
+            );
+            assert!(
+                (hz - pitch[ch]).abs() < pitch[ch] * 0.06,
+                "channel {ch}: {hz} Hz, not about {}",
+                pitch[ch]
+            );
         }
     }
 }
