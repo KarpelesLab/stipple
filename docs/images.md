@@ -204,7 +204,9 @@ handlers and threads. Its threads end when its last clone is dropped.
 
 The bytes are decoded off the UI thread (on the web, on the page's), at
 the size the picture is shown at, in physical pixels: give the size in the
-spec (`width`, `height`), not on the element `view` returns. A JPEG is
+spec (`width`, `height`), not on the element `view` returns (with a
+width alone, the placeholder has no height until the picture comes: give
+the element an `aspect_ratio` if the pictures' is known). A JPEG is
 decoded at a half, a quarter or an eighth of its size when that's still
 enough, through its decoder's DCT scaling (the full-size picture is never
 made); then any format is averaged down to the size, weighted by alpha.

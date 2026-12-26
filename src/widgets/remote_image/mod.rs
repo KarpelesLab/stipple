@@ -89,8 +89,10 @@ impl<'a> RemoteImage<'a> {
     }
 
     /// Its width, in logical pixels; with no height, the height follows the
-    /// picture's aspect ratio once it's there. The picture is decoded no
-    /// wider than it's shown.
+    /// picture's aspect ratio once it's there (until then the placeholder
+    /// has none: give the element [`Element::aspect_ratio`] if the
+    /// pictures' is known). The picture is decoded no wider than it's
+    /// shown.
     pub fn width(mut self, width: f64) -> Self {
         self.width = Some(width);
         self
