@@ -353,7 +353,10 @@ pub struct VideoFrame {
     pub timestamp: Duration,
     /// The decoder's buffer (an `IOSurface` from VideoToolbox, a shared NV12
     /// texture from Media Foundation, an `AHardwareBuffer` from `MediaCodec`,
-    /// the page's `<video>`) or the decoded pixels: draw it with
+    /// the page's `<video>`), or the picture decoded into memory (by a
+    /// software decoder, or read back): its YUV planes where the renderers
+    /// take their layout ([`ExternalImage::yuv_image`]: 8- and 10-bit
+    /// 4:2:0), else its pixels. Draw it with
     /// [`Scene::draw_external`](crate::render::Scene::draw_external).
     pub image: Arc<ExternalImage>,
 }

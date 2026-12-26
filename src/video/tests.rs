@@ -656,14 +656,64 @@ fn metal_draws_videotoolbox_frames_without_a_copy() {
             / gpu.as_bytes().len() as f64;
         assert!(mean < 3.0, "Metal and the CPU differ by {mean} on average");
     }
-    // The same frame as pixels (a software decoder's) is an upload: the
-    // count above means something.
+    // The same frame as pixels (a frame in a layout the renderers don't
+    // take as YUV) is an upload: the count above means something.
     let pixels = Arc::new(ExternalImage::from_pixels(Arc::new(on_cpu(
         &video.frame().unwrap().image,
     ))));
     crate::gpu::render_scene_scaled(&scene_of(&pixels), Color::BLACK, ScaleFactor::IDENTITY)
         .unwrap();
     assert_eq!(crate::gpu::stats().uploads, 1);
+}
+
+/// A software decoder's frames go to the GPU as their YUV planes (no RGBA
+/// made on the CPU) and are converted in the shader: the picture as the
+/// software renderer draws it (chroma sampled smoothly there, by block
+/// here: the halves' border differs a little).
+#[cfg(any(feature = "mtl", feature = "vk", feature = "gl", feature = "d3d"))]
+#[test]
+fn software_decoded_frames_are_converted_on_the_gpu() {
+    use crate::platform::external::{NATIVE_TEST, note_native};
+    // (The renderer says what it imports: the tests that set it wait.)
+    let _lock = NATIVE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = Stream::open(Source::Bytes(MPEG2.into()), false).unwrap();
+    while let Some(f) = s.next().unwrap() {
+        if f.time.as_millis() % 600 != 0 {
+            continue;
+        }
+        assert!(f.image.yuv_image().is_some(), "{:?}", f.image);
+        let gpu = match crate::gpu::render_scene_scaled(
+            &scene_of(&f.image),
+            Color::BLACK,
+            ScaleFactor::IDENTITY,
+        ) {
+            Ok(p) => p,
+            Err(e) if std::env::var_os("STIPPLE_REQUIRE_GPU").is_none() => {
+                eprintln!("skipping: no GPU renderer here: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let (left, right) = if f.time < Duration::from_millis(500) {
+            (RED, BLUE)
+        } else {
+            (LIME, YELLOW)
+        };
+        assert_halves(&gpu, left, right, "the GPU's frame");
+        let cpu = on_cpu(&f.image);
+        let mean = gpu
+            .as_bytes()
+            .iter()
+            .zip(cpu.as_bytes())
+            .map(|(a, b)| a.abs_diff(*b) as f64)
+            .sum::<f64>()
+            / gpu.as_bytes().len() as f64;
+        assert!(
+            mean < 3.0,
+            "the GPU and the CPU differ by {mean} on average"
+        );
+    }
+    note_native(&[]);
 }
 
 /// The clips `.github/scripts/video-clips.sh` makes with ffmpeg (and

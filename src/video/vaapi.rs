@@ -3,8 +3,9 @@
 //! loaded at run time; its front ends fill the picture, matrix and slice
 //! parameters from `oxideav-bitstream`'s parsers).
 //!
-//! Each picture is read back from its surface once (`vaGetImage`, NV12, or
-//! P010 taken to 8 bits) and handed over as pixels. Exporting the surface
+//! Each picture is read back from its surface once (`vaGetImage`, NV12 or
+//! P010) and handed over as those planes, converted as they're drawn (by
+//! the GPU renderers in their shaders). Exporting the surface
 //! itself as a `dma-buf` (`vaExportSurfaceHandle`) would skip that copy,
 //! but the bridge reuses a picture's surface as soon as the next one is
 //! decoded unless the picture is a reference, while the player holds a few
@@ -229,16 +230,17 @@ impl VaDecoder {
                 _ => return Err(closed()),
             };
             read.map_err(va_err)?;
-            if pic.deep {
-                // P010: each sample's 10 bits at the top of 16; the high
-                // byte is its 8.
-                luma = luma.as_chunks::<2>().0.iter().map(|s| s[1]).collect();
-                chroma = chroma.as_chunks::<2>().0.iter().map(|s| s[1]).collect();
-            }
+            // The planes read back are the frame's (P010: each sample's 10
+            // bits at the top of 16), converted as it's drawn.
             let size = PhysicalSize::new(w as u32, h as u32);
             let color = nv12::default_color(size.height);
-            let (ls, cs) = (w, w.div_ceil(2) * 2);
-            if let Some(image) = nv12::image(size, (&luma, ls), (&chroma, cs), color) {
+            let format = if pic.deep {
+                crate::render::YuvFormat::P010
+            } else {
+                crate::render::YuvFormat::Nv12
+            };
+            let taken = vec![(luma, ls), (chroma, cs)];
+            if let Some(image) = nv12::from_planes(format, size, taken, color) {
                 self.out.push(Decoded { time, image });
             }
         }

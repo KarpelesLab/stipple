@@ -2,8 +2,11 @@
 //! (`oxideav-mpeg12video`, always), and H.264 (`oxideav-h264`), HEVC
 //! (`oxideav-h265`) and AV1 (`oxideav-av1`) with the features of those
 //! names. Their frames come out in presentation order as planar Y'CbCr
-//! (8 to 12 bits, 4:2:0, 4:2:2 or 4:4:4), converted here to RGBA and
-//! handed over as pixels.
+//! (8 to 12 bits, 4:2:0, 4:2:2 or 4:4:4). Those the renderers take as they
+//! are (8- and 10-bit 4:2:0 in BT.601, BT.709 or BT.2020) are handed over
+//! as YUV pictures, their planes moved out of the frame, and converted as
+//! they're drawn (by the GPU renderers in their shaders); the others are
+//! converted here to RGBA and handed over as pixels.
 //!
 //! H.264, HEVC and AV1 frames carry their packet's time and are described
 //! by the decoder (`Decoder::output_params`: the visible size, the layout,
@@ -11,9 +14,11 @@
 //! takes the smallest time of those fed and its planes say its layout.
 
 use super::VideoError;
+use super::nv12;
 use super::player::{Coded, Decoded, FrameDecoder, context, decode_err};
 use crate::geometry::PhysicalSize;
-use crate::render::{ExternalImage, Pixmap};
+use crate::render::external::YuvColorSpace;
+use crate::render::{ExternalImage, Pixmap, YuvFormat};
 use oxideav_core::{
     CodecParameters, ColorRange, ColorSignal, Decoder, Error, ExecutionContext, Frame, Packet,
     PixelFormat, TimeBase, VideoFrame, VideoPlane,
@@ -115,11 +120,8 @@ impl SoftDecoder {
                         self.shape = Some(Shape::of(p.as_ref(), self.signal));
                     }
                     let shape = self.shape.unwrap_or_else(|| Shape::of(None, self.signal));
-                    if let Some(image) = to_image(&v, &shape) {
-                        self.out.push(Decoded {
-                            time,
-                            image: Arc::new(image),
-                        });
+                    if let Some(image) = to_image(v, &shape) {
+                        self.out.push(Decoded { time, image });
                     }
                 }
                 // The frames after it are of a new shape (a new sequence).
@@ -274,6 +276,23 @@ impl Matrix {
     }
 }
 
+/// The color space the renderers convert H.273 matrix coefficients `code`
+/// (full range or not) in, as [`Matrix::of`] takes them: BT.709, BT.601,
+/// BT.2020, and unspecified and unknown ones by `height`. `None` for those
+/// only [`Matrix`] has: FCC, SMPTE 240M, and G, B, R coded as they are.
+pub(super) fn color_space(code: u8, full: bool, height: usize) -> Option<YuvColorSpace> {
+    use YuvColorSpace::*;
+    let (limited, full_range) = match code {
+        0 | 4 | 7 => return None,
+        1 => (Bt709Limited, Bt709Full),
+        5 | 6 => (Bt601Limited, Bt601Full),
+        9 | 10 => (Bt2020Limited, Bt2020Full),
+        _ if height > 576 => (Bt709Limited, Bt709Full),
+        _ => (Bt601Limited, Bt601Full),
+    };
+    Some(if full { full_range } else { limited })
+}
+
 /// The planar layouts converted here: bytes a sample, significant bits,
 /// chroma subsampling (as shifts), and whether there's chroma at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,10 +330,58 @@ impl Layout {
     }
 }
 
-/// A decoded frame as an image of its RGBA pixels: by what the decoder
-/// says it is where it says (any other layout through oxideav's
-/// conversion), else as 8-bit planar Y'CbCr whose planes say their size.
-fn to_image(v: &VideoFrame, shape: &Shape) -> Option<ExternalImage> {
+/// A decoded frame as an image: its planes as a YUV picture where the
+/// renderers take its layout and matrix ([`to_yuv`]), else its RGBA pixels,
+/// converted by what the decoder says it is where it says (any other layout
+/// through oxideav's conversion), else as 8-bit planar Y'CbCr whose planes
+/// say their size.
+fn to_image(mut v: VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
+    if let Some(image) = to_yuv(&mut v, shape) {
+        return Some(image);
+    }
+    to_pixels(&v, shape).map(Arc::new)
+}
+
+/// The frame's planes as a YUV picture the renderers convert, moved out of
+/// it (not copied): 8- and 10-bit 4:2:0, planar or NV12 (what
+/// [`YuvFormat::from_pixel_format`] takes; an undescribed frame's planes
+/// saying they're 8-bit 4:2:0), in a matrix [`color_space`] has. `None`,
+/// the frame as it was, for any other layout or matrix, or planes that
+/// don't hold the picture.
+fn to_yuv(v: &mut VideoFrame, shape: &Shape) -> Option<Arc<ExternalImage>> {
+    let planes = v.image_planes();
+    let format = match shape.format {
+        Some(format) => YuvFormat::from_pixel_format(format)?,
+        None if planes.len() >= 3 && guess_subsampling(planes)? == (1, 1) => YuvFormat::I420,
+        None => return None,
+    };
+    let (w, h) = match shape.size {
+        Some(s) => s,
+        None => {
+            let y = planes.first()?;
+            let w = y.stride / format.bytes_per_sample();
+            (w, y.data.len().checked_div(y.stride)?)
+        }
+    };
+    let color = color_space(shape.matrix, shape.full, h)?;
+    let size = PhysicalSize::new(u32::try_from(w).ok()?, u32::try_from(h).ok()?);
+    let lent: Vec<(&[u8], usize)> = planes
+        .iter()
+        .map(|p| (p.data.as_slice(), p.stride))
+        .collect();
+    if !nv12::fits(format, size, &lent) {
+        return None;
+    }
+    let taken = v
+        .planes
+        .drain(..format.planes())
+        .map(|p| (p.data, p.stride))
+        .collect();
+    nv12::from_planes(format, size, taken, color)
+}
+
+/// A decoded frame as an image of its RGBA pixels (see [`to_image`]).
+fn to_pixels(v: &VideoFrame, shape: &Shape) -> Option<ExternalImage> {
     let planes = v.image_planes();
     let (layout, size) = match shape.format {
         Some(format) => match Layout::of(format) {
@@ -497,5 +564,275 @@ mod tests {
         // Unspecified: BT.601 at standard definition, BT.709 above.
         assert_eq!(Matrix::of(2, false, Some(480)), Matrix::of(6, false, None));
         assert_eq!(Matrix::of(2, false, Some(1080)), Matrix::of(1, false, None));
+    }
+
+    /// A described frame: `format`, `w`×`h`, H.273 matrix `matrix`.
+    fn shape(format: PixelFormat, (w, h): (usize, usize), matrix: u8, full: bool) -> Shape {
+        Shape {
+            size: Some((w, h)),
+            format: Some(format),
+            matrix,
+            full,
+        }
+    }
+
+    fn frame(planes: Vec<VideoPlane>) -> VideoFrame {
+        VideoFrame { pts: None, planes }
+    }
+
+    /// The renderers convert in the matrix the CPU did: each color space
+    /// given for a matrix and range draws (on the software renderer) as
+    /// [`Matrix`] converted, within a step of rounding; the matrices only
+    /// [`Matrix`] has are left to it.
+    #[test]
+    fn the_color_spaces_convert_as_the_matrices_did() {
+        let samples = [
+            (16u8, 128u8, 128u8),
+            (235, 128, 128),
+            (81, 90, 240),
+            (63, 102, 240),
+            (145, 54, 34),
+            (200, 30, 90),
+            (0, 255, 0),
+        ];
+        for code in [1u8, 2, 3, 5, 6, 8, 9, 10, 14] {
+            for full in [false, true] {
+                for h in [480usize, 1080] {
+                    let color = color_space(code, full, h).expect("a color space");
+                    let m = Matrix::of(code, full, Some(h));
+                    for (y, cb, cr) in samples {
+                        let one = crate::render::YuvImage::from_planes(
+                            YuvFormat::I420,
+                            PhysicalSize::new(1, 1),
+                            vec![(vec![y], 1), (vec![cb], 1), (vec![cr], 1)],
+                        )
+                        .unwrap()
+                        .color_space(color);
+                        let got = one.to_pixmap().pixel(0, 0).unwrap();
+                        let want = m.rgb(i32::from(y), i32::from(cb), i32::from(cr));
+                        for c in 0..3 {
+                            assert!(
+                                got[c].abs_diff(want[c]) <= 1,
+                                "matrix {code} full {full} at {h} lines, {y} {cb} {cr}: \
+                                 {got:?} vs {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            color_space(1, false, 480),
+            Some(YuvColorSpace::Bt709Limited)
+        );
+        assert_eq!(color_space(6, true, 1080), Some(YuvColorSpace::Bt601Full));
+        assert_eq!(
+            color_space(9, false, 2160),
+            Some(YuvColorSpace::Bt2020Limited)
+        );
+        assert_eq!(
+            color_space(2, false, 1080),
+            Some(YuvColorSpace::Bt709Limited)
+        );
+        for code in [0, 4, 7] {
+            assert_eq!(color_space(code, false, 480), None, "matrix {code}");
+        }
+    }
+
+    /// 8- and 10-bit 4:2:0 frames, planar or NV12, described or not, are
+    /// handed over as their planes, moved out of the frame (the bytes the
+    /// decoder wrote are the picture's), in the stream's matrix and range.
+    #[test]
+    fn four_two_zero_frames_are_handed_over_as_their_planes() {
+        // 4×2: chroma 2×1.
+        let y = vec![235u8, 235, 16, 16, 235, 235, 16, 16];
+        let (cb, cr) = (vec![128u8, 128], vec![128u8, 128]);
+        let at = [y.as_ptr(), cb.as_ptr(), cr.as_ptr()];
+        let v = frame(vec![plane(4, y), plane(2, cb), plane(2, cr)]);
+        let image = to_image(v, &shape(PixelFormat::Yuv420P, (4, 2), 1, false)).unwrap();
+        let yuv = image.yuv_image().expect("a YUV picture");
+        assert_eq!(yuv.format(), YuvFormat::I420);
+        assert_eq!(yuv.size(), PhysicalSize::new(4, 2));
+        assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt709Limited);
+        let read = yuv.read();
+        let now = [0, 1, 2].map(|i| read.packed8(i).as_ptr());
+        assert_eq!(now, at, "the decoder's planes, not copies");
+        drop(read);
+        let px = image.pixmap().unwrap();
+        assert_eq!(px.pixel(0, 0), Some([255, 255, 255, 255]));
+        assert_eq!(px.pixel(3, 1), Some([0, 0, 0, 255]));
+
+        // JPEG's full range; luma rows padded to 3 bytes, kept so.
+        let v = frame(vec![
+            plane(3, vec![0, 0, 9, 0, 0]),
+            plane(1, vec![128]),
+            plane(1, vec![128]),
+        ]);
+        let image = to_image(v, &shape(PixelFormat::YuvJ420P, (2, 2), 2, false)).unwrap();
+        let yuv = image.yuv_image().unwrap();
+        assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt601Full);
+        assert_eq!(yuv.stride(0), 3, "the decoder's stride");
+        assert_eq!(&yuv.read().packed8(0)[..], &[0; 4]);
+
+        // 10 bits, BT.2020: white.
+        let ten = |v: u16, n: usize| v.to_le_bytes().repeat(n);
+        let v = frame(vec![
+            plane(4, ten(940, 4)),
+            plane(2, ten(512, 1)),
+            plane(2, ten(512, 1)),
+        ]);
+        let image = to_image(v, &shape(PixelFormat::Yuv420P10Le, (2, 2), 9, false)).unwrap();
+        let yuv = image.yuv_image().unwrap();
+        assert_eq!(yuv.format(), YuvFormat::I010);
+        assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt2020Limited);
+        assert_eq!(
+            image.pixmap().unwrap().pixel(1, 1),
+            Some([255, 255, 255, 255])
+        );
+
+        // NV12.
+        let (y, uv) = (vec![16u8; 4], vec![128u8, 128]);
+        let at = (y.as_ptr(), uv.as_ptr());
+        let v = frame(vec![plane(2, y), plane(2, uv)]);
+        let image = to_image(v, &shape(PixelFormat::Nv12, (2, 2), 6, false)).unwrap();
+        let yuv = image.yuv_image().unwrap();
+        assert_eq!(yuv.format(), YuvFormat::Nv12);
+        let read = yuv.read();
+        assert_eq!((read.packed8(0).as_ptr(), read.packed8(1).as_ptr()), at);
+        drop(read);
+
+        // Undescribed (MPEG-1/2): 8-bit 4:2:0 by its planes, its matrix
+        // by its height.
+        let v = frame(vec![
+            plane(4, vec![126; 8]),
+            plane(2, vec![128; 2]),
+            plane(2, vec![128; 2]),
+        ]);
+        let image = to_image(v, &Shape::of(None, ColorSignal::default())).unwrap();
+        let yuv = image.yuv_image().unwrap();
+        assert_eq!(yuv.format(), YuvFormat::I420);
+        assert_eq!(yuv.size(), PhysicalSize::new(4, 2));
+        assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt601Limited);
+    }
+
+    /// 4:2:2, 4:4:4, 12 bits, gray, the matrices the renderers don't have
+    /// and planes that don't hold a whole 4:2:0 picture are converted here
+    /// to RGBA, as before.
+    #[test]
+    fn other_layouts_and_matrices_are_converted_here() {
+        let gray = |n: usize| vec![126u8; n];
+        let cases: Vec<(Shape, Vec<VideoPlane>)> = vec![
+            (
+                shape(PixelFormat::Yuv422P, (2, 2), 1, false),
+                vec![plane(2, gray(4)), plane(1, gray(2)), plane(1, gray(2))],
+            ),
+            (
+                shape(PixelFormat::Yuv444P, (2, 2), 1, false),
+                vec![plane(2, gray(4)), plane(2, gray(4)), plane(2, gray(4))],
+            ),
+            (
+                shape(PixelFormat::Yuv420P12Le, (2, 2), 1, false),
+                vec![plane(4, gray(8)), plane(2, gray(2)), plane(2, gray(2))],
+            ),
+            (
+                shape(PixelFormat::Gray8, (2, 2), 1, false),
+                vec![plane(2, gray(4))],
+            ),
+            // FCC's matrix, SMPTE 240M's, G, B, R.
+            (
+                shape(PixelFormat::Yuv420P, (2, 2), 4, false),
+                vec![plane(2, gray(4)), plane(1, gray(1)), plane(1, gray(1))],
+            ),
+            (
+                shape(PixelFormat::Yuv420P, (2, 2), 7, false),
+                vec![plane(2, gray(4)), plane(1, gray(1)), plane(1, gray(1))],
+            ),
+            (
+                shape(PixelFormat::Yuv420P, (2, 2), 0, false),
+                vec![plane(2, gray(4)), plane(1, gray(1)), plane(1, gray(1))],
+            ),
+            // 3×3 with its chroma cropped to the even size (1×1, not 2×2):
+            // the column and row before stand in.
+            (
+                shape(PixelFormat::Yuv420P, (3, 3), 1, false),
+                vec![plane(3, gray(9)), plane(1, gray(1)), plane(1, gray(1))],
+            ),
+        ];
+        for (i, (shape, planes)) in cases.into_iter().enumerate() {
+            let image = to_image(frame(planes), &shape).unwrap_or_else(|| panic!("case {i}"));
+            assert!(image.yuv_image().is_none(), "case {i}: {shape:?}");
+            assert!(image.pixmap().is_some(), "case {i}");
+        }
+    }
+
+    fn on_cpu(image: &Arc<ExternalImage>) -> Pixmap {
+        use crate::geometry::{Rect, ScaleFactor, Size};
+        use crate::render::{Color, Scene, SoftwareRenderer};
+        let size = image.size();
+        let (w, h) = (size.width as f64, size.height as f64);
+        let mut scene = Scene::new(Size::new(w, h));
+        scene.draw_external(Rect::from_xywh(0.0, 0.0, w, h), image);
+        SoftwareRenderer::new()
+            .background(Color::BLACK)
+            .render(scene, ScaleFactor::IDENTITY)
+    }
+
+    /// The committed clips decoded here: every frame a YUV picture (I420
+    /// in BT.601's limited range: 160×120, nothing signaled), drawn by the
+    /// software renderer as the RGBA this module converted its planes to
+    /// before, within a step or two of rounding.
+    #[test]
+    fn the_committed_clips_arrive_as_yuv_and_look_as_before() {
+        use super::super::Source;
+        use super::super::player::Stream;
+        #[allow(unused_mut)]
+        let mut clips: Vec<(&str, &[u8])> =
+            vec![("MPEG-2", include_bytes!("testdata/bars-mpeg2.mkv"))];
+        #[cfg(feature = "h264")]
+        clips.push(("H.264", include_bytes!("testdata/bars-h264.mp4")));
+        #[cfg(feature = "hevc")]
+        clips.push(("HEVC", include_bytes!("testdata/bars-hevc.mp4")));
+        #[cfg(feature = "av1")]
+        clips.push(("AV1", include_bytes!("testdata/bars-av1.mp4")));
+        for (name, clip) in clips {
+            let mut s = Stream::open(Source::Bytes(clip.into()), false).unwrap();
+            assert_eq!(s.decoder_name(), "software", "{name}");
+            let mut frames = 0;
+            while let Some(f) = s.next().unwrap() {
+                let yuv = f
+                    .image
+                    .yuv_image()
+                    .unwrap_or_else(|| panic!("{name}: frame {frames} is {:?}, not YUV", f.image));
+                assert_eq!(yuv.format(), YuvFormat::I420, "{name}");
+                assert_eq!(yuv.yuv_color_space(), YuvColorSpace::Bt601Limited, "{name}");
+                let size = yuv.size();
+                assert_eq!(size, PhysicalSize::new(160, 120), "{name}");
+                let (w, h) = (size.width as usize, size.height as usize);
+                let read = yuv.read();
+                let planes: Vec<VideoPlane> = (0..3)
+                    .map(|i| {
+                        let pw = YuvFormat::I420.plane_size(i, size).width as usize;
+                        plane(pw, read.packed8(i).into_owned())
+                    })
+                    .collect();
+                drop(read);
+                let layout = Layout::of(PixelFormat::Yuv420P).unwrap();
+                let before =
+                    planar_to_rgba(&planes, (w, h), layout, Matrix::of(2, false, Some(h))).unwrap();
+                let before = Arc::new(ExternalImage::from_pixels(Arc::new(Pixmap::from_rgba8(
+                    size, before,
+                ))));
+                let (now, then) = (on_cpu(&f.image), on_cpu(&before));
+                let far = now
+                    .as_bytes()
+                    .iter()
+                    .zip(then.as_bytes())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                assert!(far <= Some(2), "{name}: frame {frames} is off by {far:?}");
+                frames += 1;
+            }
+            assert_eq!(frames, 10, "{name}");
+        }
     }
 }

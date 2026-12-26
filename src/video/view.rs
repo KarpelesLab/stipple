@@ -18,9 +18,11 @@ const CANVAS_BASE: u32 = 0x71DE_0000;
 /// ([`Video::set_subtitles`]) in the default [`SubtitleLook`]. It grows to
 /// fill its parent by default; size it like any element.
 ///
-/// It repaints by itself as frames come, without the view being rebuilt:
-/// on a GPU renderer a hardware decoder's buffer is drawn as it is (an
-/// `IOSurface` on Metal), elsewhere its pixels are read once per frame.
+/// It repaints by itself as frames come, without the view being rebuilt.
+/// On a GPU renderer a hardware decoder's buffer is drawn as it is (an
+/// `IOSurface` on Metal), and a picture decoded into memory (a software
+/// decoder's, one read back) goes up as its YUV planes, converted in the
+/// shader; the software renderer converts each frame once.
 /// [`VideoView`] draws the subtitles in another look.
 pub fn video_view<S: 'static>(cx: &Cx<S>, video: &Video) -> Element {
     VideoView::new(video).view(cx)
@@ -115,7 +117,10 @@ impl VideoView {
 }
 
 /// Draw `image` as large as fits `bounds`, centered, its aspect kept;
-/// where it went (`None` for an image of no size or no room).
+/// where it went (`None` for an image of no size or no room). A YUV
+/// picture in memory is drawn as one
+/// ([`Scene::draw_yuv_image_region`](crate::render::Scene::draw_yuv_image_region),
+/// which `draw_external_region` hands it to).
 pub(crate) fn draw_contained(
     scene: &mut Scene,
     bounds: Rect,
