@@ -324,6 +324,14 @@ pub(super) trait SoundOut: Send {
     fn start(&mut self, at: Duration, running: bool);
     /// Stop the voice (a seek, a loop, the video closing).
     fn stop(&mut self);
+    /// Whether the video loops.
+    fn set_looping(&mut self, _looping: bool) {}
+    /// The picture looped back to the start: a voice that goes on into
+    /// its next pass carries on (a file's, while the video loops), any
+    /// other stops, to start again with the first frame.
+    fn loop_back(&mut self) {
+        self.stop();
+    }
     /// Hold the voice where it is, or carry on.
     fn set_running(&mut self, running: bool);
     /// The voice's volume (the video's, zero while muted).
@@ -354,6 +362,12 @@ impl SoundOut for Sound {
     }
     fn stop(&mut self) {
         Sound::stop(self);
+    }
+    fn set_looping(&mut self, looping: bool) {
+        Sound::set_looping(self, looping);
+    }
+    fn loop_back(&mut self) {
+        Sound::loop_back(self);
     }
     fn set_running(&mut self, running: bool) {
         Sound::set_running(self, running);
@@ -743,6 +757,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
         if let Some(s) = &mut sound {
             s.set_gain(gain);
             s.set_rate(new_rate);
+            s.set_looping(looping);
             if let Some(index) = select {
                 match s.select(index) {
                     Selected::Done => {}
@@ -856,7 +871,7 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 }
                 sound_at = Some(pending.as_ref().map_or(Duration::ZERO, |f| f.time));
                 if let Some(s) = &mut sound {
-                    s.stop();
+                    s.loop_back();
                 }
                 // Without sound, the first frame comes a frame's time after
                 // the last.

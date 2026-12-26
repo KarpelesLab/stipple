@@ -19,9 +19,9 @@
 //! plays through an offline mixer the test renders, and the frames shown
 //! are checked against how much sound was rendered.
 
-use super::sound::TrackStream;
+use super::sound::{Sound, TrackStream};
 use super::*;
-use crate::audio::{Audio, PcmStream};
+use crate::audio::{Audio, Group, PcmStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -467,8 +467,21 @@ fn a_seek_while_paused_starts_the_sound_there() {
     rig.assert_never_ahead();
 }
 
+/// Milliseconds of `samples` (a render's left channel) with nothing heard
+/// in them.
+fn silent_ms(samples: &[f32]) -> usize {
+    samples
+        .chunks(RATE as usize / 1000)
+        .filter(|ms| ms.iter().all(|s| s.abs() < 0.01))
+        .count()
+}
+
+/// A looping video's sound goes on into its next pass in the same voice:
+/// no gap where the end joins the start, and the picture loops with it,
+/// its first frame as the join is heard and the next ones as the next
+/// pass's sound reaches them (not an output's latency later).
 #[test]
-fn a_looping_video_starts_its_sound_again() {
+fn a_looping_video_plays_its_sound_on_across_the_loop() {
     let rig = Rig::new(PCM, VideoOptions::new().autoplay(true).looping(true));
     let video = &rig.video;
     rig.wait_status(VideoStatus::Playing);
@@ -476,26 +489,184 @@ fn a_looping_video_starts_its_sound_again() {
     assert_pitch(part(&out, 0.6, 0.9), RATE, 880.0, "the first time through");
     rig.wait_position(ms(900));
     rig.assert_never_ahead();
-    // The track runs out; the picture goes back to the first frame and
-    // the sound starts with it.
-    let wrapped = Arc::new(Mutex::new(false));
-    let w = wrapped.clone();
-    video.on_frame(move |f| {
-        if f.timestamp == Duration::ZERO {
-            *w.lock().unwrap() = true;
-        }
+    let seen = rig.shown.lock().unwrap().len();
+    // Across the join, in one render: the end's tone, then the start's,
+    // and no silence between.
+    let join = rig.render(ms(100));
+    assert_eq!(silent_ms(&join), 0, "silent milliseconds at the join");
+    assert_pitch(part(&join, 0.0, 0.045), RATE, 880.0, "the end");
+    assert_pitch(part(&join, 0.055, 0.1), RATE, 440.0, "the start again");
+    // The picture went back to its first frame as the join was heard: 50 ms
+    // into the next pass.
+    wait_until("the loop", || {
+        rig.shown.lock().unwrap()[seen..]
+            .iter()
+            .any(|(time, _)| time.is_zero())
     });
-    let _ = rig.render(ms(120));
-    wait_until("the loop", || *wrapped.lock().unwrap());
+    rig.restart(ms(50));
     assert!(video.is_playing());
-    let out = rig.render(ms(350));
+    let out = rig.render(ms(300));
     assert_pitch(
-        part(&out, 0.05, 0.35),
+        part(&out, 0.02, 0.3),
         RATE,
         440.0,
         "the second time through",
     );
     rig.wait_position(ms(300));
+    rig.assert_never_ahead();
+    assert_eq!(rig.audio.stats().voices, 1, "one voice");
+}
+
+/// The clip's sound as a video's player has it, on `audio`.
+fn sound_of(clip: &'static [u8], audio: &Audio) -> Sound {
+    let source = Source::Bytes(clip.into());
+    let (demuxer, container) = super::player::open_demuxer(&source).unwrap();
+    let tracks = super::sound::audio_tracks(&source, &*demuxer, container)
+        .iter()
+        .map(|l| l.index)
+        .collect();
+    Sound::new(source, audio.clone(), Group::MUSIC, tracks, Some(0))
+}
+
+/// Render `time` of `audio`'s mix: its left channel.
+fn render_left(audio: &Audio, time: Duration) -> Vec<f32> {
+    let frames = (time.as_secs_f64() * f64::from(RATE)).round() as usize;
+    let mut out = vec![0.0; frames * 2];
+    assert!(audio.render(&mut out));
+    out.chunks(2).map(|f| f[0]).collect()
+}
+
+fn secs(t: Option<Duration>) -> f64 {
+    t.expect("a time heard").as_secs_f64()
+}
+
+/// While the video loops, one voice plays the track pass after pass (each
+/// the video's duration long): the sound goes on across the join, and the
+/// voice's position runs on. The time heard runs on past the pass's end
+/// until the picture loops, then from the next pass's start.
+#[test]
+fn a_looping_tracks_voice_goes_on_into_its_next_pass() {
+    let audio = Audio::offline(RATE);
+    let mut sound = sound_of(PCM, &audio);
+    sound.set_looping(true);
+    sound.start(Duration::ZERO, true);
+    let voice = sound.voice().expect("a voice");
+    let first = render_left(&audio, ms(950));
+    assert_pitch(part(&first, 0.6, 0.9), RATE, 880.0, "the first pass");
+    // Across the join, at 1 s: the end's tone, then the start's, no gap.
+    let join = render_left(&audio, ms(100));
+    assert_eq!(silent_ms(&join), 0, "silent milliseconds at the join");
+    assert_pitch(part(&join, 0.0, 0.045), RATE, 880.0, "before the join");
+    assert_pitch(part(&join, 0.055, 0.1), RATE, 440.0, "after the join");
+    assert!(voice.is_playing(), "the voice plays on");
+    let position = voice.position().as_secs_f64();
+    assert!(
+        (position - 1.05).abs() < 0.005,
+        "its position: {position} s"
+    );
+    assert_eq!(audio.stats().voices, 1);
+    // (The clock counts the few frames the mixer reads ahead too.)
+    let t = secs(sound.now());
+    assert!((t - 1.05).abs() < 0.005, "past the end: {t} s");
+    sound.loop_back();
+    let t = secs(sound.now());
+    assert!((t - 0.05).abs() < 0.005, "{t} s into the next pass");
+    let _ = render_left(&audio, ms(100));
+    let t = secs(sound.now());
+    assert!((t - 0.15).abs() < 0.005, "{t} s into the next pass");
+    assert!(voice.is_playing());
+}
+
+/// At a playback rate, the stretched sound goes on across the join too,
+/// and the time heard with it at the rate.
+#[test]
+fn a_loop_at_a_playback_rate_goes_on_without_a_gap() {
+    let audio = Audio::offline(RATE);
+    let mut sound = sound_of(PCM, &audio);
+    sound.set_looping(true);
+    sound.set_rate(2.0);
+    sound.start(Duration::ZERO, true);
+    let voice = sound.voice().expect("a voice");
+    // 0.45 s heard: about 0.9 s of the clip.
+    let _ = render_left(&audio, ms(450));
+    let before = secs(sound.now());
+    // 0.1 s heard across the join: 0.2 s more of the clip, no silence.
+    let join = render_left(&audio, ms(100));
+    assert_eq!(silent_ms(&join), 0, "silent milliseconds at the join");
+    let after = secs(sound.now());
+    assert!(
+        (after - before - 0.2).abs() < 0.02,
+        "from {before} s to {after} s"
+    );
+    assert!(after > 1.0, "past the end: {after} s");
+    assert!(voice.is_playing(), "the voice plays on");
+    sound.loop_back();
+    let t = secs(sound.now());
+    assert!(
+        (t - (after - 1.0)).abs() < 0.005,
+        "{t} s into the next pass"
+    );
+}
+
+/// Turned off while the decoder is in the next pass already, the voice
+/// starts again where it is and ends with the track; turned off before,
+/// the voice goes on and ends with the track.
+#[test]
+fn a_loop_turned_off_ends_with_the_track() {
+    let audio = Audio::offline(RATE);
+    let mut sound = sound_of(PCM, &audio);
+    sound.set_looping(true);
+    sound.start(Duration::ZERO, true);
+    // (The decoder is seconds ahead of a 4 kHz track: in its next pass.)
+    let _ = render_left(&audio, ms(500));
+    sound.set_looping(false);
+    let t = secs(sound.now());
+    assert!((t - 0.5).abs() < 0.01, "from where it was: {t} s");
+    let out = render_left(&audio, ms(700));
+    assert_pitch(part(&out, 0.1, 0.45), RATE, 880.0, "the rest of the pass");
+    assert!(silent(part(&out, 0.55, 0.7)), "sound after the track's end");
+    assert_eq!(sound.now(), None, "the voice ended");
+}
+
+/// The pass the picture loops into: the one whose start was heard last,
+/// else the next to start (which it waits for), so a picture a little
+/// longer or shorter than its sound never drifts from it.
+#[test]
+fn the_picture_loops_into_the_pass_heard_last_or_the_next() {
+    use super::sound::Passes;
+    // (At 1000 frames a second: a frame a millisecond.)
+    let rate = 1000;
+    let mut p = Passes::default();
+    assert_eq!(p.media(ms(950), rate), ms(950));
+    // The decoder starts the next pass at 1 s, and the one after at 2 s.
+    p.started(1000);
+    p.started(2000);
+    assert!(!p.beyond(999) && p.beyond(1000));
+    // Past the end, the time runs on until the picture loops.
+    assert_eq!(p.media(ms(1030), rate), ms(1030));
+    p.picture_looped(1030);
+    assert_eq!(p.media(ms(1030), rate), ms(30));
+    assert!(!p.beyond(1999));
+    // A picture a little shorter than its sound loops before the next
+    // start is heard: it waits for it.
+    p.picture_looped(1990);
+    assert_eq!(p.media(ms(1990), rate), Duration::ZERO);
+    assert_eq!(p.media(ms(2010), rate), ms(10));
+    // One that loops before the decoder started the pass (a sound much
+    // longer than the picture) waits for it to start, then to be heard.
+    p.picture_looped(2500);
+    assert!(p.beyond(2500));
+    assert_eq!(p.media(ms(2600), rate), Duration::ZERO);
+    p.started(3000);
+    assert_eq!(p.media(ms(2600), rate), Duration::ZERO);
+    assert_eq!(p.media(ms(3100), rate), ms(100));
+    // One far longer than the passes loops into the last one heard.
+    p.started(4000);
+    p.started(5000);
+    p.started(6000);
+    p.picture_looped(5500);
+    assert_eq!(p.media(ms(5500), rate), ms(500));
+    assert!(!p.beyond(5999) && p.beyond(6000));
 }
 
 #[test]

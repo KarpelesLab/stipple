@@ -16,13 +16,16 @@
 //! stereo ([`Downmix`]), by the layout the decoder states, else the
 //! codec's order.
 
-use super::player::{open_demuxer, open_input, to_ticks};
+use super::player::{open_demuxer, open_input, to_duration, to_ticks};
 use super::tracks::{self, AudioTrack};
 use super::{Source, VideoSound, mp4box};
 use crate::audio::{
     Audio, AudioError, Downmix, Group, Order, PcmStream, PlayParams, StreamClock, Voice,
 };
 use oxideav_core::{CodecParameters, Demuxer, Error, MediaType, Packet, StreamInfo, TimeBase};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Frames of silence in one chunk, before a track that starts late.
@@ -366,8 +369,8 @@ pub(super) fn probe_params(params: &CodecParameters) -> VideoSound {
     }
 }
 
-/// The audio track from a time on, as the mixer's streams are read.
-pub(super) struct TrackStream {
+/// One pass through the audio track: from a time on to its end.
+struct Pass {
     demuxer: Box<dyn Demuxer>,
     index: u32,
     dec: Dec,
@@ -392,6 +395,9 @@ pub(super) struct TrackStream {
     /// Frames of silence to play first (the track starts after `at`).
     lead: u64,
     flushed: bool,
+    /// The video's duration, as the player says it: where a pass ends
+    /// while the video loops.
+    duration: Option<Duration>,
 }
 
 /// `ticks` of `tb` in nanoseconds, negative ones too (an MP4 edit list
@@ -404,22 +410,30 @@ fn signed_nanos(ticks: i64, tb: TimeBase) -> i128 {
     ticks as i128 * num * 1_000_000_000 / den
 }
 
-impl TrackStream {
-    /// Open `source` again for its first audio track, at `at`.
-    #[cfg(test)]
-    pub(super) fn open(source: &Source, at: Duration) -> Result<Self, String> {
-        Self::open_track(source, None, at)
-    }
+/// The video's duration as the player says it: the container's, else the
+/// picture track's.
+fn video_duration(demuxer: &dyn Demuxer) -> Option<Duration> {
+    demuxer
+        .duration_micros()
+        .filter(|&d| d > 0)
+        .map(|d| Duration::from_micros(d as u64))
+        .or_else(|| {
+            let video = demuxer
+                .streams()
+                .iter()
+                .find(|s| s.params.media_type == MediaType::Video)?;
+            video.duration.map(|d| to_duration(d, video.time_base))
+        })
+        .filter(|d| !d.is_zero())
+}
 
+impl Pass {
     /// Open `source` again for its audio track `track` (by its stream
     /// index; the first without), at `at`: its first packet read and
     /// decoded, which says the rate and the channels.
-    pub(super) fn open_track(
-        source: &Source,
-        track: Option<u32>,
-        at: Duration,
-    ) -> Result<Self, String> {
+    fn open(source: &Source, track: Option<u32>, at: Duration) -> Result<Self, String> {
         let (mut demuxer, _) = open_demuxer(source).map_err(|e| e.to_string())?;
+        let duration = video_duration(&*demuxer);
         let info = audio_stream(&*demuxer, track)
             .ok_or_else(|| "no audio track".to_owned())?
             .clone();
@@ -453,6 +467,7 @@ impl TrackStream {
             skip: 0,
             lead: 0,
             flushed: false,
+            duration,
         };
         me.align().map_err(|e| e.to_string())?;
         Ok(me)
@@ -460,7 +475,7 @@ impl TrackStream {
 
     /// Start `by` later than it was opened at: what's between is dropped
     /// (or the silence before the track shortened).
-    pub(super) fn start_later(&mut self, by: Duration) {
+    fn start_later(&mut self, by: Duration) {
         let mut frames = (by.as_secs_f64() * f64::from(self.rate)).round() as u64;
         let lead = self.lead.min(frames);
         self.lead -= lead;
@@ -714,15 +729,9 @@ fn mix_of(params: &CodecParameters) -> Downmix {
     )
 }
 
-impl PcmStream for TrackStream {
-    fn rate(&self) -> u32 {
-        self.rate
-    }
-
-    fn channels(&self) -> u16 {
-        self.mix.out_channels() as u16
-    }
-
+impl Pass {
+    /// The next samples, interleaved, one or two channels; `None` at the
+    /// track's end.
     fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
         let out_ch = self.mix.out_channels();
         if self.lead > 0 {
@@ -751,11 +760,279 @@ impl PcmStream for TrackStream {
             return Ok(Some(chunk));
         }
     }
+}
 
-    /// It plays once, from `at` to the end: the player starts another for
-    /// a seek or a loop.
+/// The audio track from a time on, as the mixer's streams are read: to its
+/// end, or while the video loops, pass after pass, each as long as the
+/// video (the track cut there, or padded with silence to it) and the next
+/// from the top, so one voice plays across the loop without a gap.
+pub(super) struct TrackStream {
+    pass: Pass,
+    source: Source,
+    /// Shared with the player, for a voice of a video that may loop.
+    looping: Option<Arc<Looping>>,
+    /// Frames given out: since the stream opened, and in this pass.
+    written: u64,
+    in_pass: u64,
+    /// Passes started after the first.
+    wraps: u64,
+    /// The track ran out in this pass.
+    drained: bool,
+}
+
+impl TrackStream {
+    /// Open `source` again for its first audio track, at `at`.
+    #[cfg(test)]
+    pub(super) fn open(source: &Source, at: Duration) -> Result<Self, String> {
+        Self::open_track(source, None, at)
+    }
+
+    /// Open `source` again for its audio track `track` (by its stream
+    /// index; the first without), at `at`: its first packet read and
+    /// decoded, which says the rate and the channels. It plays to the
+    /// track's end unless given a loop to follow.
+    pub(super) fn open_track(
+        source: &Source,
+        track: Option<u32>,
+        at: Duration,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            pass: Pass::open(source, track, at)?,
+            source: source.clone(),
+            looping: None,
+            written: 0,
+            in_pass: 0,
+            wraps: 0,
+            drained: false,
+        })
+    }
+
+    /// Go on into a next pass at a pass's end while `looping` says so.
+    fn with_loop(mut self, looping: Arc<Looping>) -> Self {
+        self.looping = Some(looping);
+        self
+    }
+
+    /// Start `by` later than it was opened at: what's between is dropped
+    /// (or the silence before the track shortened).
+    pub(super) fn start_later(&mut self, by: Duration) {
+        self.pass.start_later(by);
+    }
+
+    /// The frames this pass plays while looping: from where it starts to
+    /// the video's end. `None` where the video's duration isn't known (the
+    /// track's end ends it).
+    fn pass_frames(&self) -> Option<u64> {
+        let end = self.pass.duration?;
+        let frames = |t: Duration| (t.as_secs_f64() * f64::from(self.pass.rate)).round() as u64;
+        Some(frames(end).saturating_sub(frames(self.pass.at)))
+    }
+
+    /// Start the next pass, from the top; whether it could. It can't for
+    /// a stream that doesn't loop, a track that won't open again (or opens
+    /// at another rate than the voice's), or after a pass with nothing in
+    /// it (which would go round without end).
+    fn wrap(&mut self) -> bool {
+        let Some(looping) = &self.looping else {
+            return false;
+        };
+        if self.in_pass == 0 && self.wraps > 0 {
+            return false;
+        }
+        let Ok(pass) = Pass::open(&self.source, Some(self.pass.index), Duration::ZERO) else {
+            return false;
+        };
+        if pass.rate != self.pass.rate {
+            return false;
+        }
+        self.pass = pass;
+        self.in_pass = 0;
+        self.wraps += 1;
+        self.drained = false;
+        lock(&looping.passes).starts.push_back(self.written);
+        true
+    }
+
+    fn next(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+        loop {
+            let looping = self
+                .looping
+                .as_ref()
+                .is_some_and(|l| l.on.load(Ordering::Acquire));
+            // While looping, what's left of the pass (where its end is
+            // known).
+            let room = if looping {
+                self.pass_frames().map(|f| f.saturating_sub(self.in_pass))
+            } else {
+                None
+            };
+            if room == Some(0) {
+                if self.wrap() {
+                    continue;
+                }
+                return Ok(None);
+            }
+            let chunk = if self.drained {
+                None
+            } else {
+                self.pass.next_chunk()?
+            };
+            // (The channels the chunk was decoded with.)
+            let ch = self.pass.mix.out_channels();
+            let mut chunk = match chunk {
+                Some(chunk) => chunk,
+                None => {
+                    self.drained = true;
+                    match room {
+                        // Silence to the end of the pass.
+                        Some(room) => vec![0.0; room.min(SILENCE_CHUNK) as usize * ch],
+                        None if looping && self.wrap() => continue,
+                        None => return Ok(None),
+                    }
+                }
+            };
+            if let Some(room) = room {
+                chunk.truncate((room as usize).saturating_mul(ch));
+            }
+            let n = (chunk.len() / ch) as u64;
+            self.in_pass += n;
+            self.written += n;
+            return Ok(Some(chunk));
+        }
+    }
+}
+
+impl PcmStream for TrackStream {
+    fn rate(&self) -> u32 {
+        self.pass.rate
+    }
+
+    fn channels(&self) -> u16 {
+        self.pass.mix.out_channels() as u16
+    }
+
+    fn next_chunk(&mut self) -> Result<Option<Vec<f32>>, AudioError> {
+        let next = self.next();
+        if !matches!(next, Ok(Some(_)))
+            && let Some(looping) = &self.looping
+        {
+            // No more passes come.
+            looping.ended.store(true, Ordering::Release);
+        }
+        next
+    }
+
+    /// It plays once, from `at` to the end of the track or of the passes
+    /// it loops: the player starts another for a seek.
     fn rewind(&mut self) -> Result<(), AudioError> {
         Ok(())
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A looping voice's passes through the track, shared by the thread
+/// decoding it (which starts them) and the player (whose picture loops
+/// with them).
+struct Looping {
+    /// Go on into a next pass at the end of one: the video's looping,
+    /// which the app may change as it plays.
+    on: AtomicBool,
+    /// The stream ended: no more passes come.
+    ended: AtomicBool,
+    passes: Mutex<Passes>,
+}
+
+impl Looping {
+    /// For a voice starting at media time `at`.
+    fn new(on: bool, at: Duration) -> Self {
+        Self {
+            on: AtomicBool::new(on),
+            ended: AtomicBool::new(false),
+            passes: Mutex::new(Passes {
+                base: at,
+                ..Passes::default()
+            }),
+        }
+    }
+}
+
+/// Where a looping stream's passes start, and which of them the picture
+/// is in.
+#[derive(Debug, Default)]
+pub(super) struct Passes {
+    /// The stream's frames before each pass the decoder started that the
+    /// picture hasn't looped into, in order.
+    starts: VecDeque<u64>,
+    /// The pass the picture is in: the media time it starts at, and the
+    /// stream's frames before it.
+    base: Duration,
+    before: u64,
+    /// Loops the picture made before the decoder started their passes (a
+    /// picture shorter than its sound): the passes started next are
+    /// theirs.
+    owed: u32,
+}
+
+impl Passes {
+    /// The picture looped back to the start with `heard` of the stream's
+    /// frames heard: it is in the pass whose start was heard last, else in
+    /// the next one to start (which it waits for). A picture a little
+    /// longer or shorter than the pass so loops with the sound, never
+    /// drifting from it.
+    pub(super) fn picture_looped(&mut self, heard: u64) {
+        let mut last = None;
+        while self.starts.front().is_some_and(|&s| s <= heard) {
+            last = self.starts.pop_front();
+        }
+        match last.or_else(|| self.starts.pop_front()) {
+            Some(start) => self.enter(start),
+            None => self.owed += 1,
+        }
+    }
+
+    /// The picture is in the pass that starts at the stream's frame
+    /// `start`, from the top.
+    fn enter(&mut self, start: u64) {
+        self.base = Duration::ZERO;
+        self.before = start;
+    }
+
+    /// The media time of `t` into the stream (at `rate`), in the pass the
+    /// picture is in: past the pass's end where the stream has gone on
+    /// into the next and the picture hasn't, the next pass's start while
+    /// the picture waits for it.
+    pub(super) fn media(&mut self, t: Duration, rate: u32) -> Duration {
+        while self.owed > 0
+            && let Some(start) = self.starts.pop_front()
+        {
+            self.owed -= 1;
+            self.enter(start);
+        }
+        if self.owed > 0 {
+            return Duration::ZERO;
+        }
+        let before = Duration::from_secs_f64(self.before as f64 / f64::from(rate.max(1)));
+        self.base + t.saturating_sub(before)
+    }
+
+    /// Whether the stream, played to its frame `played`, has gone on past
+    /// the pass the picture is in.
+    pub(super) fn beyond(&self, played: u64) -> bool {
+        self.owed > 0 || self.starts.front().is_some_and(|&s| s <= played)
+    }
+
+    /// Whether the decoder has gone on into a pass the picture hasn't.
+    fn ahead(&self) -> bool {
+        self.owed > 0 || !self.starts.is_empty()
+    }
+
+    /// The decoder started a pass at the stream's frame `start`.
+    #[cfg(test)]
+    pub(super) fn started(&mut self, start: u64) {
+        self.starts.push_back(start);
     }
 }
 
@@ -811,19 +1088,44 @@ impl Tempo {
     }
 }
 
-/// A voice playing the track from `base`.
+/// A voice playing the track.
 struct Live {
     voice: Voice,
+    /// What the output played of the stream, which runs on across passes.
     clock: StreamClock,
-    base: Duration,
+    /// The stream's rate.
+    rate: u32,
+    /// Its passes, and the video's looping.
+    looping: Arc<Looping>,
     running: bool,
 }
 
+impl Live {
+    /// The stream's frames in `t` of it.
+    fn frames(&self, t: Duration) -> u64 {
+        (t.as_secs_f64() * f64::from(self.rate)).round() as u64
+    }
+
+    /// The media time of `t` into the stream (what its clock counts), in
+    /// the pass the picture is in.
+    fn media(&self, t: Duration) -> Duration {
+        lock(&self.looping.passes).media(t, self.rate)
+    }
+
+    /// Whether the stream played to `t` has gone on past the pass the
+    /// picture is in.
+    fn beyond(&self, t: Duration) -> bool {
+        lock(&self.looping.passes).beyond(self.frames(t))
+    }
+}
+
 enum Playing {
-    /// No voice: none started yet, or stopped for a seek or a loop.
+    /// No voice: none started yet, or stopped for a seek, or for a loop
+    /// of a voice that doesn't go on into the next pass.
     Stopped,
     Live(Live),
-    /// The track couldn't be opened again: silent until the next seek.
+    /// Silent until the next seek: the track couldn't be opened again, or
+    /// had gone on past the end when the video stopped looping.
     Dead,
 }
 
@@ -837,7 +1139,8 @@ pub(super) enum Selected {
     /// Switched (or will play the track when it starts).
     Done,
     /// The sound had stopped for good (its last track couldn't be
-    /// opened): it plays again once started, where the picture is.
+    /// opened), or had gone on into a loop's next pass the picture hasn't
+    /// reached: it plays again once started, where the picture is.
     Start,
     /// The track couldn't be opened: silent, for this reason.
     Failed(String),
@@ -855,6 +1158,9 @@ pub(super) struct Sound {
     tracks: Vec<u32>,
     track: Option<u32>,
     playing: Playing,
+    /// Whether the video loops: a voice then goes on into the track's next
+    /// pass at the end of one.
+    looping: bool,
 }
 
 impl Sound {
@@ -881,6 +1187,7 @@ impl Sound {
             } else {
                 Playing::Dead
             },
+            looping: false,
         }
     }
 
@@ -889,6 +1196,30 @@ impl Sound {
             .volume(self.gain)
             .group(self.group)
             .tempo(self.tempo.rate())
+    }
+
+    /// How much of the sound the output's latency holds now, at the tempo.
+    fn latency(&self) -> Duration {
+        // (Asked each time: the output measures it as it plays.)
+        self.tempo
+            .latency(self.audio.output_latency(), Instant::now())
+    }
+
+    /// A voice playing `stream`, opened at media time `at`: held unless
+    /// `running`, rising from silence over `fade`.
+    fn play(&self, stream: TrackStream, at: Duration, running: bool, fade: Duration) -> Live {
+        let looping = Arc::new(Looping::new(self.looping, at));
+        let stream = stream.with_loop(looping.clone());
+        let rate = stream.rate();
+        let params = self.params().fade_in(fade);
+        let (voice, clock) = self.audio.play_decoded(Box::new(stream), params, !running);
+        Live {
+            voice,
+            clock,
+            rate,
+            looping,
+            running,
+        }
     }
 
     /// Play the track at `index` of the list from where the sound is:
@@ -910,34 +1241,34 @@ impl Sound {
         };
         // Where the output has got to in the last track (what's being
         // played, not yet heard: the new one goes on from there).
-        let played = |l: &Live| l.base + l.clock.played();
-        if !(live.running && live.voice.is_playing()) {
-            // Held (or played out): the new one held where it was.
-            let at = played(&live);
+        let played = live.clock.played();
+        if live.beyond(played) {
+            // Around a loop, it went on into the pass the picture hasn't
+            // reached: the new one starts where the picture shows next.
             live.voice.stop();
             live.clock.close();
-            self.start(at, live.running);
+            return Selected::Start;
+        }
+        let from = live.media(played);
+        if !(live.running && live.voice.is_playing()) {
+            // Held (or played out): the new one held where it was.
+            live.voice.stop();
+            live.clock.close();
+            self.start(from, live.running);
             return match self.playing {
                 Playing::Dead => Selected::Failed("its audio track couldn't be opened".into()),
                 _ => Selected::Done,
             };
         }
-        let from = played(&live);
         match TrackStream::open_track(&self.source, Some(track), from) {
             Ok(mut stream) => {
                 // The last one played on while this one opened.
-                let now = played(&live).max(from);
+                let now = live.media(live.clock.played()).max(from);
                 stream.start_later(now - from);
-                let params = self.params().fade_in(SWITCH_FADE);
-                let (voice, clock) = self.audio.play_decoded(Box::new(stream), params, false);
+                let next = self.play(stream, now, true, SWITCH_FADE);
                 live.voice.fade_out(SWITCH_FADE);
                 live.clock.close();
-                self.playing = Playing::Live(Live {
-                    voice,
-                    clock,
-                    base: now,
-                    running: true,
-                });
+                self.playing = Playing::Live(next);
                 Selected::Done
             }
             Err(e) => {
@@ -962,16 +1293,7 @@ impl Sound {
             return;
         };
         self.playing = match TrackStream::open_track(&self.source, Some(track), at) {
-            Ok(stream) => {
-                let params = self.params();
-                let (voice, clock) = self.audio.play_decoded(Box::new(stream), params, !running);
-                Playing::Live(Live {
-                    voice,
-                    clock,
-                    base: at,
-                    running,
-                })
-            }
+            Ok(stream) => Playing::Live(self.play(stream, at, running, Duration::ZERO)),
             Err(e) => {
                 eprintln!("stipple: video: its sound stopped: {e}");
                 Playing::Dead
@@ -979,7 +1301,7 @@ impl Sound {
         };
     }
 
-    /// Stop the voice (a seek, a loop, the video closing).
+    /// Stop the voice (a seek, the video closing).
     pub(super) fn stop(&mut self) {
         if let Playing::Live(live) = std::mem::replace(&mut self.playing, Playing::Stopped) {
             live.voice.stop();
@@ -1021,19 +1343,73 @@ impl Sound {
         }
     }
 
+    /// Whether the video loops: a voice goes on into the track's next pass
+    /// at the end of one (from now on, for the one playing). Turned off
+    /// once the voice's decoder has started the next pass, the voice starts
+    /// again where it is, to end with the track; or, if that pass is being
+    /// played already, stops until the next seek.
+    pub(super) fn set_looping(&mut self, looping: bool) {
+        if self.looping == looping {
+            return;
+        }
+        self.looping = looping;
+        let Playing::Live(live) = &self.playing else {
+            return;
+        };
+        live.looping.on.store(looping, Ordering::Release);
+        if looping || !lock(&live.looping.passes).ahead() {
+            return;
+        }
+        let played = live.clock.played();
+        let (beyond, at, running) = (live.beyond(played), live.media(played), live.running);
+        if beyond {
+            self.stop();
+            self.playing = Playing::Dead;
+        } else {
+            self.start(at, running);
+        }
+    }
+
+    /// The picture looped back to the start. A voice that loops goes on
+    /// into the track's next pass, without a gap, the time heard going on
+    /// from that pass's start; any other stops (the next start plays the
+    /// track from the top).
+    pub(super) fn loop_back(&mut self) {
+        if let Playing::Live(live) = &self.playing
+            && self.looping
+            && live.voice.is_playing()
+        {
+            let heard = live.frames(live.clock.played().saturating_sub(self.latency()));
+            let mut passes = lock(&live.looping.passes);
+            // (A stream that ended has no next pass to go on into.)
+            if !live.looping.ended.load(Ordering::Acquire) || passes.ahead() {
+                passes.picture_looped(heard);
+                return;
+            }
+        }
+        self.stop();
+    }
+
     /// The media time being heard, while a voice plays the track: where it
     /// started plus what the output played of it, less what the output's
-    /// latency holds (at the tempo). `None` without a voice, or once the
-    /// track has played out (the player then keeps time by the clock).
+    /// latency holds (at the tempo), in the pass the picture is in (past
+    /// its end until the picture loops into the next). `None` without a
+    /// voice, or once the track has played out (the player then keeps time
+    /// by the clock).
     pub(super) fn now(&self) -> Option<Duration> {
         match &self.playing {
             Playing::Live(live) if live.voice.is_playing() => {
-                // (Asked each time: the output measures it as it plays.)
-                let latency = self
-                    .tempo
-                    .latency(self.audio.output_latency(), Instant::now());
-                Some(live.base + live.clock.played().saturating_sub(latency))
+                Some(live.media(live.clock.played().saturating_sub(self.latency())))
             }
+            _ => None,
+        }
+    }
+
+    /// The voice playing, if any.
+    #[cfg(test)]
+    pub(super) fn voice(&self) -> Option<Voice> {
+        match &self.playing {
+            Playing::Live(live) => Some(live.voice.clone()),
             _ => None,
         }
     }
