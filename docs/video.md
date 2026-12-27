@@ -734,9 +734,10 @@ again; with no cue showing there's no node.
 
 **A video file's own tracks.** `Video::subtitle_tracks()` lists the text
 subtitle tracks in the video's file (a `SubtitleTrack`: its `codec`, its
-`language` and its `name` where the file gives them), and
-`Video::set_subtitle_track(Some(i))` shows one (`None`: none), in place
-of subtitles set otherwise; `subtitle_track()` is the one shown.
+`language` and its `name` where the file gives them, and whether it can
+be `typeset`), and `Video::set_subtitle_track(Some(i))` shows one
+(`None`: none), in place of subtitles set otherwise; `subtitle_track()`
+is the one shown.
 
 | Container | Track | Read as |
 |---|---|---|
@@ -744,7 +745,7 @@ of subtitles set otherwise; `subtitle_track()` is the one shown.
 | MP4 | `wvtt` (WebVTT in ISO BMFF): `"webvtt"` | each `vttc`'s `payl` and `sttg`, as a WebVTT cue |
 | Matroska | `S_TEXT/UTF8`: `"subrip"` | an SRT cue's text, its tags |
 | Matroska | `S_TEXT/WEBVTT`: `"webvtt"` | a WebVTT cue's text (its settings, in block additions, aren't read) |
-| Matroska | `S_TEXT/ASS`, `S_TEXT/SSA`: `"ass"`, `"ssa"` | each block's event as `parse_ass` reads a line, in the styles of the track's `CodecPrivate` (its script header); lines typeset onto the picture left out |
+| Matroska | `S_TEXT/ASS`, `S_TEXT/SSA`: `"ass"`, `"ssa"` | with the `ass` feature, typeset over the picture (see [below](#ass-typeset-over-the-picture)); else, or with `set_typeset_tracks(false)`, each block's event as `parse_ass` reads a line, in the styles of the track's `CodecPrivate` (its script header), lines typeset onto the picture left out |
 
 oxideav-mp4 0.1 and oxideav-mkv 0.0.12 list these tracks (their
 language from MP4's `mdhd` and Matroska's `Language` or
@@ -792,10 +793,12 @@ and `\1c`, an empty one back to the style's, tags that start like them),
 order, a `Format` line in another order, UTF-16 both ways, a byte order
 mark and CRLF, typeset lines left out and kept, SSA v4 (decimal colors,
 legacy alignment, `Marked`), and Matroska blocks in the styles of a
-`CodecPrivate` (and with none). They run with the rest of `video::`
-(`cargo test --features video video::`); not run yet when this was
-written. A real file with a subtitle track hasn't been played: there
-is none among the committed clips.
+`CodecPrivate` (and with none). `bars-mpeg2-ass.mkv`, the MPEG-2 clip
+with an ASS track (see the typeset tests below), lists its track and
+reads it as cues: the line of dialogue, its two signs placed with `\pos`
+left out (with the `ass` feature, after `set_typeset_tracks(false)`).
+They run with the rest of `video::` (`cargo test --features video
+video::`); not run yet when this was written.
 
 ### ASS, typeset over the picture
 
@@ -895,12 +898,72 @@ moved apart by the events showing together at the frame (libass
 also keeps where earlier frames put them). The script's aspect is
 stretched to the picture's, as VSFilter does. Not done: `Effect`
 (`Banner`, `Scroll up`, `Scroll down`), vertical fonts (an `@` name is
-drawn horizontally), `\fe`, `\kt`, and the `[Fonts]` a script embeds. A
-Matroska file's `S_TEXT/ASS` track is still read as cues
-(`set_subtitle_track`); drawing it this way would take its
-`CodecPrivate` and blocks joined into a script, and the file's font
-attachments (oxideav-mkv 0.0.12 lists them, `MkvDemuxer::attachments`,
-and reads their bytes).
+drawn horizontally), `\fe`, `\kt`, and the `[Fonts]` a script embeds.
+
+**A Matroska file's ASS track.** With the `ass` feature a Matroska
+file's `S_TEXT/ASS` or `S_TEXT/SSA` track is typeset the same way when
+it's chosen:
+
+```rust,no_run
+use stipple::video::{Video, VideoOptions};
+
+let video = Video::open_file("episode.mkv", VideoOptions::new().autoplay(true)).unwrap();
+// The English track, typeset in the fonts attached to the file.
+let english = video
+    .subtitle_tracks()
+    .iter()
+    .position(|t| t.language.as_deref() == Some("eng"));
+video.set_subtitle_track(english).unwrap();
+// A font the script names that the file doesn't carry, given by the app.
+video.set_subtitle_fonts([std::fs::read("arial.ttf").unwrap()]);
+```
+
+- `subtitle_tracks()` says which tracks can be typeset
+  (`SubtitleTrack::typeset`: an ASS or SSA track, with the `ass`
+  feature). `set_subtitle_track(Some(i))` typesets one by default;
+  `Video::set_typeset_tracks(false)` reads such tracks as cues instead
+  (as above, in their header's styles, the lines placed on the picture
+  left out), `true` typesets them again, and a track shown is chosen again
+  the other way at once; `typesets_tracks()` is the setting. Without the
+  `ass` feature the tracks are read as cues, as before.
+- The script is the track's `CodecPrivate` (its header: `[Script Info]`
+  and the styles, as `AssSubtitles::parse` reads them; the defaults where
+  there's none) and its blocks: each block (`ReadOrder, Layer, Style,
+  Name, MarginL, MarginR, MarginV, Effect, Text`) is an event from the
+  block's time to its end (its duration, else the next block's start, 5
+  seconds at most), drawn in the order of its `ReadOrder` among those of
+  its layer. The blocks are read on the subtitles' thread, from the start
+  of the file as for cues (a Matroska file's blocks are spread through
+  its clusters, and a seek doesn't move where they're read), and the
+  events read are shown every quarter of a second: each time a script of
+  its own, made on that thread, which shares the events of the one before.
+  The views' images are kept by event, so those drawn before are drawn
+  again only where they change (an event read later moves a line it
+  would cover), and a view's paint waits only for the script to be
+  swapped. A track read whole is kept, and shows at once when chosen
+  again.
+- `ass_subtitles()` is the track's script while it's shown, as far as
+  it's read (none until its reading starts: its header first, then its
+  events as they come); `subtitles()` is `None` then (no cues), and
+  `subtitle_track()` is the track. `set_subtitles`, `set_ass_subtitles`,
+  `set_subtitle_track` and the last handle's drop stop its reading, as
+  they do a track read as cues.
+- **Its fonts**, in this order: the files attached to the Matroska file
+  that are fonts, by their MIME type (`application/x-truetype-font`,
+  `application/x-font-ttf`, `application/vnd.ms-opentype`,
+  `application/font-sfnt`, `font/ttf`, `font/otf`, `font/sfnt`,
+  `font/collection`) or else their name's extension (`.ttf`, `.otf`,
+  `.ttc`), every one of them, as players take them (not only those a
+  track's `AttachmentLink` names; those over 64 MB left out); then those
+  the app gives with `Video::set_subtitle_fonts` (in place of those given
+  before; a track shown is drawn in them from the next frame); then the
+  system's family of the name, then the default font, as for a script
+  given with `set_ass_subtitles`. The attachments are read once per file,
+  by the first of its tracks typeset, on its reading thread
+  (oxideav-mkv 0.0.12's `MkvDemuxer::attachments` and
+  `attachment_data`); a file whose tracks are read as cues never reads
+  them.
+- Screen readers hear its events' text as they hear any script's.
 
 **Not oxideav-ass's renderer.** Its `AnimatedRenderedDecoder` draws one
 cue at a time into a canvas of a size it's given, in the script's
@@ -929,7 +992,26 @@ aren't drawn again and a moving one is; the font order (given, case
 aside, then the system's, then the default); the text for screen readers;
 and the MPEG-2 clip in a `video_view` with a script as large as its
 frame: a square drawn in the picture's top left, the alert named by it,
-cues replacing the script and the script replacing cues. They run on CI
+cues replacing the script and the script replacing cues. For Matroska
+tracks: a block read as an event in the styles of a `CodecPrivate`
+(its `ReadOrder`, layer, style, margins and text with its commas; one
+without a `ReadOrder`, with a style the header hasn't, too few fields,
+or no time; no `CodecPrivate`); blocks read later, one starting before
+those read already, drawn while the images of those drawn before are
+kept (the same `Pixmap`s) and each where its `\pos` puts it; a track's
+script shown as its reader grows it, the views' images kept, a reader
+not the track's or stopped refused, and a track read whole shown at once
+when chosen again; attachments told to be fonts by their MIME types and
+extensions; and the file's fonts before the app's, read once. A clip,
+`bars-mpeg2-ass.mkv` (the MPEG-2 clip with an ASS track of two signs and
+a line of dialogue, and the tests' font attached as "Typeset Clip"; how
+it was made is in the tests), is listed with its track typeset, read
+whole on its thread, its header, styles and attached font found, its
+signs drawn in that font where their `\pos` puts them at 0.25 and 0.75 s,
+their text given to screen readers and shown by a `video_view`, the
+app's fonts put after the file's, and read as cues (the dialogue alone)
+and typeset again with `set_typeset_tracks`; with the `video` feature
+alone, `src/video/subtitles/tests.rs` reads it as cues. They run on CI
 (`cargo test --lib --features video,ass video::typeset`, on trial); not
 run yet when this was written. No real script or font of a release has
 been drawn yet.
