@@ -229,7 +229,8 @@ fn select_typeset(shared: &Arc<Shared>, track: FileTrack, index: usize) -> Resul
     let source = {
         let mut slot = shared.subtitles.lock();
         // No cues: the script in their place. This stops the reading of
-        // the track shown before, which the typeset one checks.
+        // the track shown before, read as cues or typeset (the typeset
+        // slot holds the same flag).
         slot.show(None, Some((index, stop.clone())));
         slot.source.clone()
     };
@@ -487,7 +488,8 @@ fn load_typeset(
         Some(s) => s.typeset.attach(|| attached_fonts(&mut demuxer)),
         None => return Ok(()),
     }
-    // Shown with no events yet: the track's script while it's read.
+    // The script read so far shown (`whole`: all of it), unless the track
+    // isn't shown any more.
     let show = |script: &mut TrackScript, whole: bool| {
         let Some(shared) = shared.upgrade() else {
             return false;
@@ -498,6 +500,7 @@ fn load_typeset(
         repaint(&shared);
         true
     };
+    // Its header, no events yet: the track's script while it's read.
     if !show(&mut script, false) {
         return Ok(());
     }
