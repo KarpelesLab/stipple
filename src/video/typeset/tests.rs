@@ -3,9 +3,13 @@
 //! `\move` put them and scaled from `PlayRes` to the picture, a fade's
 //! opacity at its start, middle and end, a border, a shadow and a turn,
 //! lines moved apart, an event drawn again only while it changes, the
-//! fonts looked for in order, the text given to screen readers; and, with
-//! a video, a view drawing the script over its picture and the two kinds of
-//! subtitles replacing each other.
+//! fonts looked for in order, the text given to screen readers; a
+//! Matroska track's script made of its header and its blocks, the events
+//! read later drawn while those drawn before are kept, the fonts attached
+//! to a file told by their type or name and put before the app's; and,
+//! with a video, a view drawing the script over its picture, the two kinds
+//! of subtitles replacing each other, and a Matroska file's ASS track
+//! typeset in the font attached to it, or read as cues.
 //!
 //! The text is drawn in a font built here: 'X' a square from a tenth to
 //! seven tenths of its size across, and from the baseline up to seven
@@ -34,12 +38,13 @@ fn font_file(family: &str) -> Vec<u8> {
     ttf_with(family, ['X', 'Y'], vec![(b"tyst", vec![0; 3000 + n])])
 }
 
-/// A script `w`×`h` (`PlayRes`), its style `Default` in the font "Typeset
-/// Test" at size 100, white (`\3c` red, `\4c` blue), no border or shadow,
-/// at the top left (`\an7`) with no margins, and `events` (`Dialogue`
-/// lines' fields after the layer: start, end, then the text).
-fn script(w: u32, h: u32, events: &[(&str, &str, &str)]) -> AssSubtitles {
-    let mut s = format!(
+/// The header of a script `w`×`h` (`PlayRes`): its style `Default` in the
+/// font "Typeset Test" at size 100, white (`\3c` red, `\4c` blue), no
+/// border or shadow, at the top left (`\an7`) with no margins; and its
+/// `[Events]`' `Format` line. A Matroska track's `CodecPrivate`, as
+/// muxers write it.
+fn header_text(w: u32, h: u32) -> String {
+    format!(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: {w}\nPlayResY: {h}\n\
          ScaledBorderAndShadow: yes\n\n[V4+ Styles]\n\
          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, \
@@ -48,7 +53,13 @@ fn script(w: u32, h: u32, events: &[(&str, &str, &str)]) -> AssSubtitles {
          Style: Default,Typeset Test,100,&H00FFFFFF,&H000000FF,&H000000FF,&H00FF0000,\
          0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1\n\n[Events]\n\
          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-    );
+    )
+}
+
+/// A script of [`header_text`] and `events` (`Dialogue` lines' fields
+/// after the layer: start, end, then the text).
+fn script(w: u32, h: u32, events: &[(&str, &str, &str)]) -> AssSubtitles {
+    let mut s = header_text(w, h);
     for (start, end, text) in events {
         s.push_str(&format!(
             "Dialogue: 0,{start},{end},Default,,0,0,0,,{text}\n"
@@ -418,6 +429,223 @@ fn the_events_text_is_given_to_screen_readers() {
     assert_eq!(subs.spoken_at(ms(5000)), "");
 }
 
+#[test]
+fn a_matroska_block_is_an_event_in_its_tracks_styles() {
+    use super::script::Header;
+    // A second style, centred (`\an5`), its margins 10, 20 and 30.
+    let private = header_text(400, 300).replace(
+        "\n\n[Events]",
+        "\nStyle: Sign,Typeset Test,50,&H00FFFFFF,&H000000FF,&H000000FF,&H00FF0000,\
+         0,0,0,0,100,100,0,0,1,0,0,5,10,20,30,1\n\n[Events]",
+    );
+    let header = Header::parse(private.as_bytes());
+    assert_eq!(header.play_res, (400.0, 300.0));
+    assert_eq!(header.styles.len(), 2);
+    assert_eq!(header.styles[1].name, "Sign");
+
+    let (a, b) = (ms(1000), ms(2500));
+    // `ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect,
+    // Text`: the text keeps its commas.
+    let ev = header
+        .block(
+            r"7,2,Sign,Someone,0,15,0,,{\pos(10,20)}Hello, there\Nyou",
+            a,
+            b,
+            99,
+        )
+        .unwrap();
+    assert_eq!((ev.start, ev.end), (a, b));
+    assert_eq!(ev.layer, 2);
+    assert_eq!(ev.order, 7, "its ReadOrder");
+    assert_eq!(ev.style, 1);
+    assert_eq!(
+        ev.margins,
+        [10.0, 15.0, 30.0],
+        "its own MarginR, its style's others"
+    );
+    assert_eq!(ev.text, "Hello, there\nyou");
+    assert!(!ev.animated);
+
+    // No ReadOrder: the order given. A style the header hasn't: `Default`.
+    let ev = header.block("x,0,Nowhere,,0,0,0,,Hi", a, b, 99).unwrap();
+    assert_eq!((ev.order, ev.style), (99, 0));
+    // A fade animates it.
+    let ev = header
+        .block(r"8,0,Sign,,0,0,0,,{\fad(100,0)}Hi", a, b, 0)
+        .unwrap();
+    assert!(ev.animated);
+    // Too few fields, or ending at its start: none.
+    assert!(header.block("9,0,Sign,Hi", a, b, 0).is_none());
+    assert!(header.block("9,0,Sign,,0,0,0,,Hi", b, b, 0).is_none());
+    assert!(header.block("9,0,Sign,,0,0,0,,Hi", b, a, 0).is_none());
+
+    // No `CodecPrivate`: the defaults, VSFilter's 384×288 and one style.
+    let bare = Header::parse(b"");
+    assert_eq!(bare.play_res, (384.0, 288.0));
+    assert_eq!(bare.styles.len(), 1);
+    assert!(bare.block("0,0,Default,,0,0,0,,Hi", a, b, 0).is_some());
+}
+
+/// The test font as given for a track's script.
+fn track_fonts() -> Arc<fonts::Fonts> {
+    let given = fonts::Given::new(font_file("Typeset Test")).unwrap();
+    Arc::new(fonts::Fonts::new(vec![given]))
+}
+
+#[test]
+fn blocks_read_later_are_drawn_and_those_drawn_before_kept() {
+    let mut track = super::track::TrackScript::new(header_text(400, 300).as_bytes());
+    let fonts = track_fonts();
+    let target = Target {
+        size: PhysicalSize::new(400, 300),
+        video: None,
+    };
+    let mut cache = Cache::default();
+
+    assert!(!track.has_added());
+    track.block(br"1,0,Default,,0,0,0,,{\pos(100,50)}X", ms(1000), ms(3000));
+    assert!(track.has_added());
+    let first = track.script();
+    assert!(!track.has_added());
+    assert_eq!(first.events.len(), 1);
+    let one = overlay(&first, &fonts, ms(1500), target, &mut cache);
+    assert_eq!(one.len(), 1);
+    assert_eq!(cache.drawn, 1);
+
+    // One starting before it but read after it, and one starting later.
+    track.block(br"0,0,Default,,0,0,0,,{\pos(300,50)}X", ms(500), ms(3000));
+    track.block(br"2,0,Default,,0,0,0,,{\pos(100,150)}X", ms(2000), ms(3000));
+    let second = track.script();
+    assert_eq!(second.events.len(), 3);
+    assert_eq!(first.events.len(), 1, "the script shown before, as it was");
+    assert!(
+        Arc::ptr_eq(&first.events[0], &second.events[1]),
+        "the event shared, second by its start"
+    );
+    assert_eq!(second.events[0].start, ms(500));
+    assert_eq!(second.active(ms(1500)), [0, 1]);
+
+    // The new one drawn, the other's image kept (drawn in the order of
+    // their ReadOrder: the new one first).
+    let two = overlay(&second, &fonts, ms(1500), target, &mut cache);
+    assert_eq!(two.len(), 2);
+    assert_eq!(cache.drawn, 2, "only the new one drawn");
+    assert!(Arc::ptr_eq(&one[0].pixmap, &two[1].pixmap));
+    let three = overlay(&second, &fonts, ms(2500), target, &mut cache);
+    assert_eq!(three.len(), 3);
+    assert_eq!(cache.drawn, 3);
+
+    // Each where its `\pos` puts it.
+    let subs = AssSubtitles {
+        script: second,
+        fonts,
+    };
+    let p = picture(&subs, &mut cache, 2500, 400, 300);
+    drawn_at_100_50(&p);
+    assert_eq!(px(&p, 340, 95), WHITE, "the one at (300, 50)");
+    assert_eq!(px(&p, 140, 195), WHITE, "the one at (100, 150)");
+    assert_eq!(px(&p, 240, 195)[3], 0);
+}
+
+#[test]
+fn a_tracks_script_is_shown_as_its_reader_grows_it() {
+    let slot = Slot::default();
+    slot.attach(|| vec![font_file("Typeset Test")]);
+    let stop = Arc::new(AtomicBool::new(false));
+    assert!(!slot.feed(3, stop.clone()), "not read yet: to be read");
+    assert!(slot.lock().shown.is_none());
+
+    let mut track = super::track::TrackScript::new(header_text(400, 300).as_bytes());
+    track.block(br"0,0,Default,,0,0,0,,{\pos(100,50)}X", ms(0), ms(2000));
+    assert!(slot.grow(&stop, 3, &mut track, false));
+    let target = Target {
+        size: PhysicalSize::new(400, 300),
+        video: None,
+    };
+    let draw = |at| {
+        let mut slot = slot.lock();
+        let shown = slot.shown.clone().unwrap();
+        overlay(&shown.script, &shown.fonts, ms(at), target, &mut slot.cache)
+    };
+    let one = draw(500);
+    assert_eq!(one.len(), 1);
+
+    // More read: the images the views drew kept.
+    track.block(br"1,0,Default,,0,0,0,,{\pos(300,50)}X", ms(0), ms(2000));
+    assert!(slot.grow(&stop, 3, &mut track, true));
+    assert_eq!(slot.lock().shown.as_ref().map(AssSubtitles::len), Some(2));
+    let two = draw(500);
+    assert_eq!(two.len(), 2);
+    assert_eq!(slot.lock().cache.drawn, 2);
+    assert!(Arc::ptr_eq(&one[0].pixmap, &two[0].pixmap));
+
+    // Another reader's (one stopped) isn't shown.
+    assert!(!slot.grow(&AtomicBool::new(false), 3, &mut track, false));
+    // Something else shown: the reading stops.
+    slot.show(None);
+    assert!(stop.load(Ordering::Relaxed));
+    assert!(!slot.grow(&stop, 3, &mut track, false));
+    assert!(slot.lock().shown.is_none());
+
+    // Chosen again: read whole before, shown at once.
+    let again = Arc::new(AtomicBool::new(false));
+    assert!(slot.feed(3, again.clone()));
+    assert_eq!(slot.lock().shown.as_ref().map(AssSubtitles::len), Some(2));
+    // Another track: not read yet.
+    assert!(!slot.feed(4, Arc::new(AtomicBool::new(false))));
+    assert!(again.load(Ordering::Relaxed), "the one before stopped");
+}
+
+#[test]
+fn fonts_attached_to_a_file_are_told_by_type_or_name() {
+    use super::fonts::attached_font;
+    for mime in [
+        "application/x-truetype-font",
+        "application/x-font-ttf",
+        "application/vnd.ms-opentype",
+        "application/font-sfnt",
+        "font/ttf",
+        "font/otf",
+        "font/sfnt",
+        "font/collection",
+        "Font/TTF; name=x",
+    ] {
+        assert!(attached_font(mime, "a.bin"), "{mime}");
+    }
+    for name in ["Roboto-Medium.ttf", "arial.OTF", "msgothic.ttc"] {
+        assert!(attached_font("application/octet-stream", name), "{name}");
+        assert!(attached_font("", name), "{name}");
+    }
+    assert!(!attached_font("image/png", "cover.png"));
+    assert!(!attached_font("application/octet-stream", "notes.txt"));
+    assert!(!attached_font("text/plain", "ttf"), "no extension");
+}
+
+#[test]
+fn a_files_fonts_come_before_the_apps_and_are_read_once() {
+    let slot = Slot::default();
+    let attached = font_file("Typeset Shared");
+    slot.attach(|| {
+        vec![
+            attached.clone(),
+            b"not a font".to_vec(),
+            font_file("Typeset Attached"),
+        ]
+    });
+    slot.attach(|| -> Vec<Vec<u8>> { unreachable!("read once per file") });
+    slot.lock().fonts = vec![fonts::Given::new(font_file("Typeset Shared")).unwrap()];
+    let fonts = slot.track_fonts(&mut slot.lock());
+    let names: Vec<Vec<String>> = fonts.given().iter().map(|g| g.names.clone()).collect();
+    assert_eq!(
+        names,
+        [["typeset shared"], ["typeset attached"], ["typeset shared"]]
+    );
+    // The file's first (a family's first file is the one drawn with).
+    assert_eq!(&fonts.given()[0].bytes[..], &attached[..]);
+    // Kept, until the app gives others.
+    assert!(Arc::ptr_eq(&fonts, &slot.track_fonts(&mut slot.lock())));
+}
+
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod with_a_video {
     use super::*;
@@ -428,6 +656,56 @@ mod with_a_video {
     use std::time::Instant;
 
     const MPEG2: &[u8] = include_bytes!("../testdata/bars-mpeg2.mkv");
+
+    /// `bars-mpeg2-ass.mkv`: the MPEG-2 clip (a second, 160×120) with an
+    /// ASS track and the font it's typeset in attached: the tests' font
+    /// (`ttf_with`, no other table) named "Typeset Clip", 628 bytes, as
+    /// `application/x-truetype-font`. Its script, as large as the picture:
+    ///
+    /// ```text
+    /// [Script Info]
+    /// ScriptType: v4.00+
+    /// PlayResX: 160
+    /// PlayResY: 120
+    /// ScaledBorderAndShadow: yes
+    ///
+    /// [V4+ Styles]
+    /// Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+    /// Style: Default,Typeset Clip,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,2,10,10,10,1
+    /// Style: Sign,Typeset Clip,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+    ///
+    /// [Events]
+    /// Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+    /// Dialogue: 0,0:00:00.00,0:00:00.50,Sign,,0,0,0,,{\pos(10,10)}X
+    /// Dialogue: 0,0:00:00.50,0:00:01.00,Sign,,0,0,0,,{\pos(90,50)}X
+    /// Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello
+    /// ```
+    ///
+    /// muxed with ffmpeg 9.0.1 (its blocks in order of their start, each
+    /// with its duration):
+    ///
+    /// ```text
+    /// ffmpeg -i bars-mpeg2.mkv -i typeset.ass -map 0:v -map 1:s -c copy \
+    ///   -attach typeset-clip.ttf -metadata:s:t mimetype=application/x-truetype-font \
+    ///   -bitexact bars-mpeg2-ass.mkv
+    /// ```
+    ///
+    /// `ffmpeg -dump_attachment:t typeset-clip.ttf -i bars-mpeg2-ass.mkv`
+    /// gives the font back, and `ffmpeg -i bars-mpeg2-ass.mkv -map 0:s -c
+    /// copy typeset.ass` the script.
+    const SIGNS: &[u8] = include_bytes!("../testdata/bars-mpeg2-ass.mkv");
+
+    /// Wait (up to two minutes) for `f` to give something.
+    fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(t) = f() {
+                return t;
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     /// Wait (up to two minutes) for `video`'s first frame.
     fn first_frame(video: &Video) {
@@ -527,5 +805,90 @@ mod with_a_video {
         let (hidden, alerts) = render(&video);
         assert!(alerts.is_empty());
         assert_eq!(hidden.pixel(x, y), bare.pixel(x, y));
+    }
+
+    #[test]
+    fn a_matroska_files_ass_track_is_typeset_in_the_font_attached() {
+        let video = Video::open(SIGNS, VideoOptions::new()).unwrap();
+        let tracks = video.subtitle_tracks();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].codec, "ass");
+        assert!(tracks[0].typeset);
+        assert!(video.typesets_tracks(), "by default");
+
+        video.set_subtitle_track(Some(0)).unwrap();
+        assert_eq!(video.subtitle_track(), Some(0));
+        // Read on a thread of its own: its three events, once read.
+        let subs = wait_for(|| video.ass_subtitles().filter(|s| s.len() == 3));
+        assert!(video.subtitles().is_none(), "no cues");
+        let header = &subs.script.header;
+        assert_eq!(header.play_res, (160.0, 120.0));
+        let styles: Vec<&str> = header.styles.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(styles, ["Default", "Sign"]);
+        let fonts: Vec<Vec<String>> = subs.fonts.given().iter().map(|g| g.names.clone()).collect();
+        assert_eq!(fonts, [["typeset clip"]], "the font attached");
+
+        // Drawn at twice the script's size: the first sign, `\pos(10,10)`
+        // at size 40, its square 28..76 across and 28..84 down, until
+        // 0.5 s; then the second, `\pos(90,50)`, 188..236 and 108..164.
+        // Near the square's left and top edges, a real font's X has no ink.
+        let first = picture(&subs, &mut Cache::default(), 250, 320, 240);
+        assert_eq!(px(&first, 52, 56), WHITE, "the square's middle");
+        assert_eq!(px(&first, 32, 56), WHITE, "near its left edge");
+        assert_eq!(px(&first, 52, 32), WHITE, "near its top");
+        assert_eq!(px(&first, 22, 56)[3], 0, "left of it");
+        assert_eq!(px(&first, 52, 92)[3], 0, "below it");
+        assert_eq!(px(&first, 212, 136)[3], 0, "the second not yet");
+        let second = picture(&subs, &mut Cache::default(), 750, 320, 240);
+        assert_eq!(px(&second, 212, 136), WHITE);
+        assert_eq!(px(&second, 192, 136), WHITE, "near its left edge");
+        assert_eq!(px(&second, 52, 56)[3], 0, "the first gone");
+
+        // Screen readers hear the events' text in order of their start.
+        assert_eq!(subs.spoken_at(ms(250)), "X\nHello");
+        assert_eq!(subs.spoken_at(ms(750)), "Hello\nX");
+        // A view of the video at its first frame: the first sign over the
+        // picture, and its text.
+        first_frame(&video);
+        let (shown, alerts) = render(&video);
+        assert_eq!(alerts, ["X\nHello"]);
+        let (vw, vh) = (
+            f64::from(shown.size().width),
+            f64::from(shown.size().height),
+        );
+        let s = (vw / 160.0).min(vh / 120.0);
+        let (left, top) = ((vw - 160.0 * s) / 2.0, (vh - 120.0 * s) / 2.0);
+        let (x, y) = ((left + 26.0 * s) as u32, (top + 28.0 * s) as u32);
+        assert_eq!(shown.pixel(x, y), Some(WHITE), "the sign over the frame");
+
+        // The app's fonts, after the file's.
+        video.set_subtitle_fonts([font_file("Typeset App")]);
+        let fonts: Vec<Vec<String>> = video
+            .ass_subtitles()
+            .unwrap()
+            .fonts
+            .given()
+            .iter()
+            .map(|g| g.names.clone())
+            .collect();
+        assert_eq!(fonts, [["typeset clip"], ["typeset app"]]);
+
+        // Read as cues instead: the signs, placed with `\pos`, left out.
+        video.set_typeset_tracks(false);
+        assert!(!video.typesets_tracks());
+        assert!(video.ass_subtitles().is_none());
+        assert_eq!(video.subtitle_track(), Some(0));
+        let cues = wait_for(|| video.subtitles().filter(|s| !s.is_empty()));
+        let texts: Vec<&str> = cues.cues().iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Hello"]);
+
+        // And typeset again.
+        video.set_typeset_tracks(true);
+        assert!(video.subtitles().is_none());
+        let subs = wait_for(|| video.ass_subtitles().filter(|s| s.len() == 3));
+        assert_eq!(subs.fonts.given().len(), 2);
+        video.set_subtitle_track(None).unwrap();
+        assert_eq!(video.subtitle_track(), None);
+        assert!(video.ass_subtitles().is_none());
     }
 }

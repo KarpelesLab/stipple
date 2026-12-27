@@ -407,6 +407,44 @@ mod in_files {
         assert!(for_paint(shared, ms(2000)).1, "they went");
     }
 
+    /// `bars-mpeg2-ass.mkv`: the MPEG-2 clip with an ASS track of two
+    /// signs placed with `\pos` and a line of dialogue, "Hello", from 0 to
+    /// 1 s (see `video::typeset`'s tests, which typeset it).
+    const SIGNS: &[u8] = include_bytes!("../testdata/bars-mpeg2-ass.mkv");
+
+    #[test]
+    fn a_matroska_files_ass_track_reads_as_cues() {
+        let video = Video::open(SIGNS, VideoOptions::new()).unwrap();
+        let tracks = video.subtitle_tracks();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].codec, "ass");
+        assert_eq!(tracks[0].typeset, cfg!(feature = "ass"));
+        // Typeset by default with the `ass` feature: read as cues here.
+        #[cfg(feature = "ass")]
+        video.set_typeset_tracks(false);
+        video.set_subtitle_track(Some(0)).unwrap();
+        assert_eq!(video.subtitle_track(), Some(0));
+        // Read on a thread of its own.
+        let start = Instant::now();
+        let subs = loop {
+            if let Some(subs) = video.subtitles().filter(|s| !s.is_empty()) {
+                break subs;
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "no cue");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // The signs, placed on the picture, left out.
+        let texts: Vec<&str> = subs.cues().iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Hello"]);
+        assert_eq!(
+            (subs.cues()[0].start, subs.cues()[0].end),
+            (ms(0), ms(1000))
+        );
+        video.set_subtitle_track(None).unwrap();
+        assert_eq!(video.subtitle_track(), None);
+        assert_eq!(video.subtitles(), None);
+    }
+
     #[test]
     fn a_file_without_subtitle_tracks_lists_none() {
         let video = Video::open(MPEG2, VideoOptions::new()).unwrap();
