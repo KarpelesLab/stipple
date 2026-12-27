@@ -1,5 +1,6 @@
 //! The fonts a script's styles and `\fn` tags name, found in this order:
-//! the font files the app gives ([`AssSubtitles::font`](super::AssSubtitles::font)),
+//! the font files given ([`AssSubtitles::font`](super::AssSubtitles::font);
+//! for a video file's track, those attached to the file, then the app's),
 //! matched by any of their names (family, full or PostScript name, in any
 //! language the file has them in, case aside); then the system's family of
 //! that name ([`Font::from_family`]); then the default font. Each found
@@ -26,6 +27,40 @@ impl Given {
             bytes: bytes.into(),
         })
     }
+}
+
+/// The MIME types of the font files attached to a video's file (a
+/// Matroska attachment): those of TrueType, OpenType and their
+/// collections, as muxers and players write them.
+const FONT_TYPES: [&str; 8] = [
+    "application/x-truetype-font",
+    "application/x-font-ttf",
+    "application/vnd.ms-opentype",
+    "application/font-sfnt",
+    "font/ttf",
+    "font/otf",
+    "font/sfnt",
+    "font/collection",
+];
+
+/// Whether a file attached to a video's file (a Matroska attachment) is a
+/// font, by its MIME type (`mime`; case and parameters aside) or else its
+/// name's extension (`.ttf`, `.otf`, `.ttc`, case aside): muxers write
+/// fonts' types in several ways, some as `application/octet-stream`.
+#[cfg_attr(
+    not(all(feature = "video", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) fn attached_font(mime: &str, name: &str) -> bool {
+    let mime = mime.split(';').next().unwrap_or("").trim();
+    if FONT_TYPES.iter().any(|t| mime.eq_ignore_ascii_case(t)) {
+        return true;
+    }
+    name.trim().rsplit_once('.').is_some_and(|(_, ext)| {
+        ["ttf", "otf", "ttc"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 /// The fonts of a script: those given, and those found so far.

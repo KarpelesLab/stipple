@@ -10,14 +10,33 @@
 //! and a `\r` is followed by the prelude of the style it resets to.
 
 use super::super::SubtitleError;
-use oxideav_ass::{AnimatedTag, CueAnimation, KaraokeKind, Section, StyleDef, parse_overrides};
+use oxideav_ass::{
+    AnimatedTag, CueAnimation, KaraokeKind, Section, StyleDef, parse_layer_field,
+    parse_margin_field, parse_overrides,
+};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The resolution a script that gives none is in (VSFilter's and libass's).
 const DEFAULT_RES: (f64, f64) = (384.0, 288.0);
 
-/// A script, read.
+/// A script, read: its header, and its events.
 pub(crate) struct Script {
+    pub header: Arc<Header>,
+    /// Its dialogue events, in order of their start (those starting
+    /// together in the order they were read). Each is shared by the
+    /// scripts made from this one with more events
+    /// ([`with_events`](Self::with_events)), and is what the views' images
+    /// are kept by.
+    pub events: Vec<Arc<Event>>,
+    /// The latest end of the events up to each one: where looking back for
+    /// those still showing can stop.
+    ends: Vec<Duration>,
+}
+
+/// What a script's events are read and drawn in: its `[Script Info]` and
+/// its styles (a whole script's, or a Matroska track's `CodecPrivate`).
+pub(crate) struct Header {
     /// `PlayResX` × `PlayResY`: the space positions, sizes and margins
     /// are in, laid over the picture.
     pub play_res: (f64, f64),
@@ -29,12 +48,18 @@ pub(crate) struct Script {
     pub scaled_border: bool,
     /// Its styles; never empty (a default one when it has none).
     pub styles: Vec<Style>,
-    /// Its dialogue events, in order of their start (those starting
-    /// together in the file's order).
-    pub events: Vec<Event>,
-    /// The latest end of the events up to each one: where looking back for
-    /// those still showing can stop.
-    ends: Vec<Duration>,
+    /// Each style's values as override tags (`Style::prelude`).
+    preludes: Vec<Vec<AnimatedTag>>,
+}
+
+/// A dialogue line's columns, as a script's `Dialogue` line or a Matroska
+/// block gives them.
+struct Line<'a> {
+    layer: &'a str,
+    style: &'a str,
+    /// `MarginL`, `MarginR` and `MarginV`.
+    margins: [&'a str; 3],
+    text: &'a str,
 }
 
 /// A color and its opacity (255 opaque), as a style gives it.
@@ -259,33 +284,12 @@ impl Script {
     pub(crate) fn parse(bytes: &[u8]) -> Result<Self, SubtitleError> {
         let utf16 = decode_utf16(bytes);
         let doc = oxideav_ass::parse_script(utf16.as_deref().map_or(bytes, str::as_bytes));
-        let info = doc.script_info();
-        let has_events = doc.event_table().is_some();
-        if info.is_none() && !has_events {
+        if doc.script_info().is_none() && doc.event_table().is_none() {
             return Err(SubtitleError::Invalid(
                 "not an ASS or SSA script: no [Script Info] or [Events] section".into(),
             ));
         }
-        let play_res = play_res(
-            info.and_then(|i| i.play_res_x()),
-            info.and_then(|i| i.play_res_y()),
-        );
-        let wrap_style = info.map_or(0, |i| i.wrap_style().as_code());
-        let scaled_border = info
-            .and_then(|i| i.get("ScaledBorderAndShadow"))
-            .is_none_or(|v| !v.trim().eq_ignore_ascii_case("no"));
-
-        let mut styles = Vec::new();
-        for section in &doc.sections {
-            if let Section::Styles(table) = section {
-                styles.extend(table.styles.iter().map(|d| Style::from_def(d, !table.ass)));
-            }
-        }
-        if styles.is_empty() {
-            styles.push(Style::default());
-        }
-        let preludes: Vec<Vec<AnimatedTag>> = styles.iter().map(Style::prelude).collect();
-
+        let header = Header::of(&doc);
         let mut events = Vec::new();
         for (order, ev) in doc.events().into_iter().enumerate() {
             if ev.kind != oxideav_ass::EventKind::Dialogue {
@@ -294,36 +298,47 @@ impl Script {
             let (Some(start), Some(end)) = (time(&ev.start), time(&ev.end)) else {
                 continue;
             };
-            if end <= start {
-                continue;
-            }
-            let style = style_index(&styles, &ev.style);
-            let s = &styles[style];
-            let (ml, mr, mv) = ev.margins_typed();
-            let margin =
-                |o: oxideav_ass::MarginOverride, of: f64| o.as_pixels().map_or(of, f64::from);
-            let margins = [
-                margin(ml, s.margins[0]),
-                margin(mr, s.margins[1]),
-                margin(mv, s.margins[2]),
-            ];
-            let (line, runs) = split(&ev.text, &styles, &preludes, style);
-            let animated = line.tags.iter().any(animates);
-            let text = spoken(&runs);
-            events.push(Event {
-                start,
-                end,
-                layer: ev.layer_typed().resolve(),
-                order,
-                style,
-                margins,
-                line,
-                runs,
-                animated,
-                text,
-            });
+            let line = Line {
+                layer: &ev.layer,
+                style: &ev.style,
+                margins: [ev.margin_l.as_str(), &ev.margin_r, &ev.margin_v],
+                text: &ev.text,
+            };
+            events.extend(header.event(line, start, end, order).map(Arc::new));
         }
         events.sort_by_key(|e| e.start);
+        Ok(Self::of(Arc::new(header), events))
+    }
+
+    /// A script of `header` and no events yet: a Matroska track's, its
+    /// events added as its blocks are read.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn empty(header: Arc<Header>) -> Self {
+        Self::of(header, Vec::new())
+    }
+
+    /// This script with `events` too, each after those starting before or
+    /// with it: a script of its own, which shares this one's header and
+    /// events.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn with_events(&self, events: impl IntoIterator<Item = Event>) -> Self {
+        let mut all = self.events.clone();
+        for ev in events {
+            // At the end, for events read in order of their start.
+            let at = all.partition_point(|e| e.start <= ev.start);
+            all.insert(at, Arc::new(ev));
+        }
+        Self::of(self.header.clone(), all)
+    }
+
+    /// `events` (in order of their start) in `header`'s styles.
+    fn of(header: Arc<Header>, events: Vec<Arc<Event>>) -> Self {
         let mut latest = Duration::ZERO;
         let ends = events
             .iter()
@@ -332,14 +347,11 @@ impl Script {
                 latest
             })
             .collect();
-        Ok(Script {
-            play_res,
-            wrap_style,
-            scaled_border,
-            styles,
+        Self {
+            header,
             events,
             ends,
-        })
+        }
     }
 
     /// The indices of the events showing at `at` (from their start, until
@@ -357,6 +369,115 @@ impl Script {
         }
         out.reverse();
         out
+    }
+}
+
+impl Header {
+    /// The header of a Matroska track's script, its `CodecPrivate`
+    /// (`[Script Info]` and the styles; UTF-8 with or without a byte order
+    /// mark, or UTF-16 with one): the defaults for what it doesn't give.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn parse(bytes: &[u8]) -> Self {
+        let utf16 = decode_utf16(bytes);
+        Self::of(&oxideav_ass::parse_script(
+            utf16.as_deref().map_or(bytes, str::as_bytes),
+        ))
+    }
+
+    fn of(doc: &oxideav_ass::AssScript) -> Self {
+        let info = doc.script_info();
+        let play_res = play_res(
+            info.and_then(|i| i.play_res_x()),
+            info.and_then(|i| i.play_res_y()),
+        );
+        let wrap_style = info.map_or(0, |i| i.wrap_style().as_code());
+        let scaled_border = info
+            .and_then(|i| i.get("ScaledBorderAndShadow"))
+            .is_none_or(|v| !v.trim().eq_ignore_ascii_case("no"));
+        let mut styles = Vec::new();
+        for section in &doc.sections {
+            if let Section::Styles(table) = section {
+                styles.extend(table.styles.iter().map(|d| Style::from_def(d, !table.ass)));
+            }
+        }
+        if styles.is_empty() {
+            styles.push(Style::default());
+        }
+        let preludes = styles.iter().map(Style::prelude).collect();
+        Self {
+            play_res,
+            wrap_style,
+            scaled_border,
+            styles,
+            preludes,
+        }
+    }
+
+    /// The event of a Matroska block of an `S_TEXT/ASS` or `S_TEXT/SSA`
+    /// track (`ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV,
+    /// Effect, Text`; SSA's `Marked` for its `Layer`) from `start` to
+    /// `end`, drawn in the order of its `ReadOrder` (`or_order` where it
+    /// has none). `None` for a block with fewer fields, or ending at or
+    /// before its start.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn block(
+        &self,
+        block: &str,
+        start: Duration,
+        end: Duration,
+        or_order: usize,
+    ) -> Option<Event> {
+        let fields: Vec<&str> = block.splitn(9, ',').collect();
+        let &[read_order, layer, style, _name, ml, mr, mv, _effect, text] = fields.as_slice()
+        else {
+            return None;
+        };
+        let order = read_order.trim().parse().unwrap_or(or_order);
+        let line = Line {
+            layer,
+            style,
+            margins: [ml, mr, mv],
+            text,
+        };
+        self.event(line, start, end, order)
+    }
+
+    /// The event of `line` from `start` to `end`, the `order`th of its
+    /// script; `None` when it ends at or before its start.
+    fn event(&self, line: Line<'_>, start: Duration, end: Duration, order: usize) -> Option<Event> {
+        if end <= start {
+            return None;
+        }
+        let style = style_index(&self.styles, line.style);
+        let s = &self.styles[style];
+        let margin =
+            |field: &str, of: f64| parse_margin_field(field).as_pixels().map_or(of, f64::from);
+        let margins = [
+            margin(line.margins[0], s.margins[0]),
+            margin(line.margins[1], s.margins[1]),
+            margin(line.margins[2], s.margins[2]),
+        ];
+        let (tags, runs) = split(line.text, &self.styles, &self.preludes, style);
+        let animated = tags.tags.iter().any(animates);
+        let text = spoken(&runs);
+        Some(Event {
+            start,
+            end,
+            layer: parse_layer_field(line.layer).resolve(),
+            order,
+            style,
+            margins,
+            line: tags,
+            runs,
+            animated,
+            text,
+        })
     }
 }
 

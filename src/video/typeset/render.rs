@@ -59,7 +59,9 @@ pub(crate) struct Cache {
 }
 
 struct Entry {
-    event: usize,
+    /// The event, as the script shares it: a script made from another
+    /// with more events finds its images here still.
+    event: Arc<Event>,
     target: Target,
     sample: Sample,
     layout: Layout,
@@ -131,7 +133,7 @@ pub(crate) fn overlay(
     if size.width == 0 || size.height == 0 {
         return Vec::new();
     }
-    let k = f64::from(size.height) / script.play_res.1;
+    let k = f64::from(size.height) / script.header.play_res.1;
 
     // Each event showing, sampled (unless it never changes) and laid out
     // again if it looks otherwise than when it was.
@@ -141,7 +143,7 @@ pub(crate) fn overlay(
         let found = cache
             .entries
             .iter()
-            .position(|e| e.event == i && e.target == target);
+            .position(|e| Arc::ptr_eq(&e.event, ev) && e.target == target);
         let at_entry = match found {
             Some(n) if !ev.animated => n,
             Some(n) => {
@@ -158,7 +160,7 @@ pub(crate) fn overlay(
                 let s = sample(ev, at);
                 let layout = layout(script, fonts, ev, &s, k);
                 cache.entries.push(Entry {
-                    event: i,
+                    event: ev.clone(),
                     target,
                     sample: s,
                     layout,
@@ -177,14 +179,14 @@ pub(crate) fn overlay(
         .iter()
         .map(|&n| {
             let e = &cache.entries[n];
-            (script.events[e.event].layer, &e.layout)
+            (e.event.layer, &e.layout)
         })
         .collect();
     let shifts = collisions(&placed);
 
     let mut order: Vec<usize> = (0..showing.len()).collect();
     order.sort_by_key(|&j| {
-        let ev = &script.events[cache.entries[showing[j]].event];
+        let ev = &cache.entries[showing[j]].event;
         (ev.layer, ev.order)
     });
     let mut out = Vec::new();
@@ -355,7 +357,7 @@ fn layout(script: &Script, fonts: &Fonts, ev: &Event, s: &Sample, k: f64) -> Lay
     if ev.runs.is_empty() {
         return Layout::default();
     }
-    let style = &script.styles[ev.style];
+    let style = &script.header.styles[ev.style];
     let looks: Vec<Look> = s.runs.iter().map(|rs| look(rs, style, fonts)).collect();
     let align = s
         .line
@@ -363,9 +365,9 @@ fn layout(script: &Script, fonts: &Fonts, ev: &Event, s: &Sample, k: f64) -> Lay
         .filter(|a| (1..=9).contains(a))
         .unwrap_or(style.alignment);
     let (col, row) = ((align - 1) % 3, (align - 1) / 3);
-    let wrap = s.line.wrap_style.unwrap_or(script.wrap_style);
+    let wrap = s.line.wrap_style.unwrap_or(script.header.wrap_style);
     let [ml, mr, mv] = ev.margins;
-    let (play_w, play_h) = script.play_res;
+    let (play_w, play_h) = script.header.play_res;
     let max_w = play_w - ml - mr;
 
     // The logical lines (`\N`, and `\n` where lines don't wrap), each its
@@ -845,7 +847,7 @@ fn draw(
     target: Target,
 ) -> Option<OverlayImage> {
     let (w, h) = (f64::from(target.size.width), f64::from(target.size.height));
-    let (play_w, play_h) = script.play_res;
+    let (play_w, play_h) = script.header.play_res;
     let (sx, sy) = (w / play_w, h / play_h);
     if !(sx > 0.0 && sy > 0.0) || lay.lines.iter().all(|l| l.frags.is_empty()) {
         return None;
@@ -855,7 +857,7 @@ fn draw(
         return None;
     }
     let unit = match target.video {
-        Some(v) if !script.scaled_border && v.height > 0 => play_h / f64::from(v.height),
+        Some(v) if !script.header.scaled_border && v.height > 0 => play_h / f64::from(v.height),
         _ => 1.0,
     };
     let to_device = Affine::scale(sx, sy);

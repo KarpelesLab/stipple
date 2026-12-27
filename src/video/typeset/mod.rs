@@ -1,5 +1,7 @@
 //! ASS and SSA scripts typeset over a video's picture: [`AssSubtitles`],
-//! shown with [`Video::set_ass_subtitles`] (the `ass` feature).
+//! shown with [`Video::set_ass_subtitles`] (the `ass` feature), and a
+//! video file's ASS and SSA tracks chosen with
+//! [`Video::set_subtitle_track`] (see `track`).
 //!
 //! Where [`Subtitles`](super::Subtitles) are cues drawn in a
 //! [`SubtitleLook`](super::SubtitleLook), a script is drawn as it's
@@ -14,13 +16,20 @@ mod render;
 mod script;
 #[cfg(test)]
 mod tests;
+mod track;
+
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+pub(crate) use fonts::attached_font;
+#[cfg(all(feature = "video", not(target_arch = "wasm32")))]
+pub(crate) use track::TrackScript;
 
 use super::overlay;
 use super::{Shared, SubtitleError, Video};
 use crate::geometry::{PhysicalSize, Rect, Size};
 use crate::render::Scene;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// An ASS or SSA script, typeset over a video's picture as it's written:
@@ -124,27 +133,76 @@ impl AssSubtitles {
     }
 }
 
-/// A video's script: the one shown, and what its views drew of it.
+/// A video's script: the one shown, what its views drew of it, and its
+/// file's tracks typeset.
 #[derive(Default)]
-pub(crate) struct Slot(Mutex<SlotState>);
+pub(crate) struct Slot {
+    state: Mutex<SlotState>,
+    /// The font files attached to the video's file: read once, by the
+    /// first of its tracks typeset.
+    attached: OnceLock<Vec<fonts::Given>>,
+}
 
-#[derive(Default)]
 struct SlotState {
     shown: Option<AssSubtitles>,
     /// What the views last built into the accessibility tree.
     spoken: String,
     /// The events' images the views drew.
     cache: render::Cache,
+    /// The flag that stops the reading of the file's track shown, when
+    /// the script is one.
+    feed: Option<Arc<AtomicBool>>,
+    /// Each of the file's tracks typeset and read whole: its index and its
+    /// script.
+    #[cfg_attr(
+        not(all(feature = "video", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    loaded: Vec<(usize, Arc<script::Script>)>,
+    /// Whether the file's ASS and SSA tracks are typeset (else read as
+    /// cues).
+    typeset_tracks: bool,
+    /// The font files the app gave for the file's tracks.
+    fonts: Vec<fonts::Given>,
+    /// The fonts the file's tracks are typeset in (those attached to it,
+    /// then the app's), once made.
+    track_fonts: Option<Arc<fonts::Fonts>>,
+}
+
+impl Default for SlotState {
+    fn default() -> Self {
+        Self {
+            shown: None,
+            spoken: String::new(),
+            cache: render::Cache::default(),
+            feed: None,
+            loaded: Vec::new(),
+            typeset_tracks: true,
+            fonts: Vec::new(),
+            track_fonts: None,
+        }
+    }
+}
+
+impl SlotState {
+    /// Stop the reading of the file's track shown, if one is.
+    fn stop_feed(&mut self) {
+        if let Some(stop) = self.feed.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Slot {
     fn lock(&self) -> MutexGuard<'_, SlotState> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Show `script` (`None`: none), the images of another let go.
+    /// Show `script` (`None`: none), the images of another let go, and
+    /// the reading of the file's track shown stopped.
     pub(crate) fn show(&self, script: Option<AssSubtitles>) {
         let mut slot = self.lock();
+        slot.stop_feed();
         slot.shown = script;
         slot.cache = render::Cache::default();
     }
@@ -213,7 +271,11 @@ impl Video {
         }
     }
 
-    /// The script shown with [`set_ass_subtitles`](Self::set_ass_subtitles).
+    /// The script shown: given to
+    /// [`set_ass_subtitles`](Self::set_ass_subtitles), or the file's ASS or
+    /// SSA track typeset ([`set_subtitle_track`](Self::set_subtitle_track)),
+    /// as far as it's read (its header and the events read so far; `None`
+    /// until its reading starts).
     pub fn ass_subtitles(&self) -> Option<AssSubtitles> {
         self.shared().typeset.lock().shown.clone()
     }

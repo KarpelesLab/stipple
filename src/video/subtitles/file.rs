@@ -4,7 +4,10 @@
 //! their own once one is chosen: an MP4's samples where its sample table
 //! says they are, a Matroska file's blocks as its clusters are read
 //! through (an ASS or SSA track's in the styles of its `CodecPrivate`),
-//! the cues shown as they come.
+//! the cues shown as they come. With the `ass` feature an ASS or SSA
+//! track is typeset instead (see `typeset::track`): its blocks made the
+//! events of a script whose header is its `CodecPrivate`, shown as they
+//! come, in the fonts attached to the file (read once).
 
 use super::super::player::{context, decode_err, open_demuxer, to_duration};
 use super::super::{Shared, Source, VideoError};
@@ -149,6 +152,7 @@ fn list(source: &Source) -> Result<Vec<FileTrack>, VideoError> {
                 codec: codec.to_owned(),
                 language,
                 name,
+                typeset: cfg!(feature = "ass") && kind == Kind::Ass,
             },
             stream: s.index,
             kind,
@@ -178,7 +182,8 @@ pub(super) fn tracks(shared: &Shared) -> Vec<FileTrack> {
     tracks
 }
 
-/// Show the file's track `index`: kept from before, or read on a thread.
+/// Show the file's track `index`, in place of the subtitles shown before
+/// (a script typeset too): kept from before, or read on a thread.
 pub(super) fn select(shared: &Arc<Shared>, index: usize) -> Result<(), VideoError> {
     let all = tracks(shared);
     let Some(track) = all.get(index).cloned() else {
@@ -187,11 +192,18 @@ pub(super) fn select(shared: &Arc<Shared>, index: usize) -> Result<(), VideoErro
             all.len()
         )));
     };
+    #[cfg(feature = "ass")]
+    if track.info.typeset && shared.typeset.typesets_tracks() {
+        return select_typeset(shared, track, index);
+    }
     let mut slot = shared.subtitles.lock();
     let stop = Arc::new(AtomicBool::new(false));
     if let Some((_, subs)) = slot.loaded.iter().find(|(i, _)| *i == index) {
         let subs = subs.clone();
         slot.show(Some(subs), Some((index, stop)));
+        drop(slot);
+        #[cfg(feature = "ass")]
+        shared.typeset.show(None);
         return Ok(());
     }
     let Some(source) = slot.source.clone() else {
@@ -199,10 +211,38 @@ pub(super) fn select(shared: &Arc<Shared>, index: usize) -> Result<(), VideoErro
     };
     slot.show(None, Some((index, stop.clone())));
     drop(slot);
+    #[cfg(feature = "ass")]
+    shared.typeset.show(None);
     let weak = Arc::downgrade(shared);
     std::thread::Builder::new()
         .name("stipple-subtitles".into())
         .spawn(move || read(source, track, index, weak, stop))
+        .map(drop)
+        .map_err(io)
+}
+
+/// Typeset the file's ASS or SSA track `index`, in place of the subtitles
+/// shown before: kept from before, or read on a thread.
+#[cfg(feature = "ass")]
+fn select_typeset(shared: &Arc<Shared>, track: FileTrack, index: usize) -> Result<(), VideoError> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let source = {
+        let mut slot = shared.subtitles.lock();
+        // No cues: the script in their place. This stops the reading of
+        // the track shown before, which the typeset one checks.
+        slot.show(None, Some((index, stop.clone())));
+        slot.source.clone()
+    };
+    if shared.typeset.feed(index, stop.clone()) {
+        return Ok(());
+    }
+    let Some(source) = source else {
+        return Err(VideoError::Unsupported("no file to read".into()));
+    };
+    let weak = Arc::downgrade(shared);
+    std::thread::Builder::new()
+        .name("stipple-subtitles".into())
+        .spawn(move || read_typeset(source, track, index, weak, stop))
         .map(drop)
         .map_err(io)
 }
@@ -341,35 +381,55 @@ fn load_mkv(
     demuxer.set_active_streams(&[track.stream]);
     // An ASS or SSA track's script header: its styles.
     let header = match track.kind {
-        Kind::Ass => demuxer
-            .streams()
-            .iter()
-            .find(|s| s.index == track.stream)
-            .map(|s| ass::Header::parse(&s.params.extradata))
-            .unwrap_or_default(),
+        Kind::Ass => ass::Header::parse(&codec_private(&*demuxer, track)),
         _ => ass::Header::default(),
     };
+    mkv_blocks(&mut *demuxer, track.stream, &mut |block| match block {
+        Some((start, end, data)) => {
+            block_cue(track.kind, &header, data, start, end).is_none_or(|cue| sink(Some(cue)))
+        }
+        None => sink(None),
+    })
+}
+
+/// `track`'s `CodecPrivate` (empty when it has none).
+fn codec_private(demuxer: &dyn Demuxer, track: &FileTrack) -> Vec<u8> {
+    demuxer
+        .streams()
+        .iter()
+        .find(|s| s.index == track.stream)
+        .map(|s| s.params.extradata.clone())
+        .unwrap_or_default()
+}
+
+/// A Matroska block: when it shows, when it goes, and its bytes.
+type Block<'a> = (Duration, Duration, &'a [u8]);
+
+/// Read the blocks of the file's track `stream` as the demuxer reads the
+/// file through, handing each to `sink` (ending as its duration says, else
+/// at the next one's start, [`NO_DURATION`] after its own at most), and
+/// `None` for a packet of another track; `sink` says `false` to stop.
+fn mkv_blocks(
+    demuxer: &mut dyn Demuxer,
+    stream: u32,
+    sink: &mut dyn FnMut(Option<Block<'_>>) -> bool,
+) -> Result<(), VideoError> {
     // A block without a duration, until the next one says when it ends.
     let mut open_block: Option<(Duration, Vec<u8>)> = None;
     loop {
         match demuxer.next_packet() {
-            Ok(p) if p.stream_index == track.stream => {
+            Ok(p) if p.stream_index == stream => {
                 let Some(pts) = p.pts else { continue };
                 let start = to_duration(pts, p.time_base);
-                if let Some((at, data)) = open_block.take() {
-                    let end = start.min(at + NO_DURATION);
-                    if let Some(cue) = block_cue(track.kind, &header, &data, at, end)
-                        && !sink(Some(cue))
-                    {
-                        return Ok(());
-                    }
+                if let Some((at, data)) = open_block.take()
+                    && !sink(Some((at, start.min(at + NO_DURATION), &data)))
+                {
+                    return Ok(());
                 }
                 match p.duration.filter(|d| *d > 0) {
                     Some(d) => {
                         let end = to_duration(pts.saturating_add(d), p.time_base);
-                        if let Some(cue) = block_cue(track.kind, &header, &p.data, start, end)
-                            && !sink(Some(cue))
-                        {
+                        if !sink(Some((start, end, &p.data))) {
                             return Ok(());
                         }
                     }
@@ -385,12 +445,109 @@ fn load_mkv(
             Err(e) => return Err(decode_err(e)),
         }
     }
-    if let Some((at, data)) = open_block
-        && let Some(cue) = block_cue(track.kind, &header, &data, at, at + NO_DURATION)
-    {
-        sink(Some(cue));
+    if let Some((at, data)) = open_block {
+        sink(Some((at, at + NO_DURATION, &data)));
     }
     Ok(())
+}
+
+/// The reading thread of an ASS or SSA track typeset: its blocks made the
+/// events of its script, shown as they come.
+#[cfg(feature = "ass")]
+fn read_typeset(
+    source: Source,
+    track: FileTrack,
+    index: usize,
+    shared: Weak<Shared>,
+    stop: Arc<AtomicBool>,
+) {
+    if let Err(e) = load_typeset(&source, &track, index, &shared, &stop) {
+        eprintln!("stipple: video: reading subtitle track {index}: {e}");
+    }
+}
+
+/// Read the ASS or SSA track `track` (the file's `index`th) typeset: its
+/// header, the fonts attached to the file (read once per file), then its
+/// blocks, the script read so far shown every [`BATCH`].
+#[cfg(feature = "ass")]
+fn load_typeset(
+    source: &Source,
+    track: &FileTrack,
+    index: usize,
+    shared: &Weak<Shared>,
+    stop: &AtomicBool,
+) -> Result<(), VideoError> {
+    use super::super::typeset::TrackScript;
+    let Opened::Mkv(mut demuxer) = open(source)? else {
+        return Err(VideoError::Decode("the file changed".into()));
+    };
+    demuxer.set_active_streams(&[track.stream]);
+    let mut script = TrackScript::new(&codec_private(&*demuxer, track));
+    match shared.upgrade() {
+        Some(s) => s.typeset.attach(|| attached_fonts(&mut demuxer)),
+        None => return Ok(()),
+    }
+    // Shown with no events yet: the track's script while it's read.
+    let show = |script: &mut TrackScript, whole: bool| {
+        let Some(shared) = shared.upgrade() else {
+            return false;
+        };
+        if shared.lock().quit || !shared.typeset.grow(stop, index, script, whole) {
+            return false;
+        }
+        repaint(&shared);
+        true
+    };
+    if !show(&mut script, false) {
+        return Ok(());
+    }
+    let mut since = Instant::now();
+    let mut calls = 0u32;
+    let result = mkv_blocks(&mut *demuxer, track.stream, &mut |block| {
+        calls = calls.wrapping_add(1);
+        if stop.load(Ordering::Relaxed) || (calls % 64 == 0 && !wanted(shared, stop)) {
+            return false;
+        }
+        if let Some((start, end, data)) = block {
+            script.block(data, start, end);
+        }
+        if script.has_added() && since.elapsed() >= BATCH {
+            if !show(&mut script, false) {
+                return false;
+            }
+            since = Instant::now();
+        }
+        true
+    });
+    show(&mut script, result.is_ok());
+    result
+}
+
+/// The fonts attached to a Matroska file (by their MIME type, or their
+/// name's extension), read.
+#[cfg(feature = "ass")]
+fn attached_fonts(demuxer: &mut oxideav_mkv::demux::MkvDemuxer) -> Vec<Vec<u8>> {
+    // A font is a few megabytes at most; a CJK one, some tens.
+    const LARGEST: u64 = 64 << 20;
+    let fonts: Vec<u32> = demuxer
+        .attachments()
+        .iter()
+        .filter(|a| {
+            a.data_size <= LARGEST
+                && super::super::typeset::attached_font(&a.mime_type, &a.filename)
+        })
+        .map(|a| a.index)
+        .collect();
+    fonts
+        .into_iter()
+        .filter_map(|i| match demuxer.attachment_data(i) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                eprintln!("stipple: video: reading the font attached as {i}: {e}");
+                None
+            }
+        })
+        .collect()
 }
 
 /// The cue of a Matroska block (an ASS or SSA one in the styles of its

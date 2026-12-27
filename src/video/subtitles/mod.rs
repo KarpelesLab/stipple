@@ -568,8 +568,9 @@ impl SubtitleLook {
 
 /// A subtitle track in a video's file ([`Video::subtitle_tracks`]): MP4's
 /// timed text (`tx3g`) and WebVTT (`wvtt`), Matroska's SRT
-/// (`S_TEXT/UTF8`), WebVTT (`S_TEXT/WEBVTT`) and ASS or SSA (in the styles
-/// its header gives, as [`Subtitles::parse_ass`] reads a file).
+/// (`S_TEXT/UTF8`), WebVTT (`S_TEXT/WEBVTT`) and ASS or SSA (typeset over
+/// the picture with the `ass` feature, else in the styles its header
+/// gives, as [`Subtitles::parse_ass`] reads a file).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubtitleTrack {
@@ -581,6 +582,11 @@ pub struct SubtitleTrack {
     pub language: Option<String>,
     /// Its name, where the file gives one (Matroska's track name).
     pub name: Option<String>,
+    /// Whether it can be typeset over the picture as its script is
+    /// written: an ASS or SSA track, with the `ass` feature. It is when
+    /// chosen, unless `Video::set_typeset_tracks(false)` has it read as
+    /// cues.
+    pub typeset: bool,
 }
 
 /// A video's subtitles: what it shows, and its file's tracks.
@@ -765,6 +771,13 @@ impl Video {
     /// last handle's drop stop the reading (that thread isn't waited for:
     /// it closes the file at the block it's at).
     ///
+    /// With the `ass` feature an ASS or SSA track ([`SubtitleTrack::typeset`])
+    /// is typeset over the picture as its script is written, in the fonts
+    /// attached to the file, as `set_ass_subtitles` draws a script: its
+    /// events added as they're read, the script so far given by
+    /// `ass_subtitles` (and no cues by [`subtitles`](Self::subtitles)).
+    /// `set_typeset_tracks(false)` reads it as cues instead.
+    ///
     /// [`VideoError::Unsupported`] for a track the file doesn't have.
     pub fn set_subtitle_track(&self, track: Option<usize>) -> Result<(), VideoError> {
         let Some(track) = track else {
@@ -773,10 +786,8 @@ impl Video {
         };
         #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
         {
+            // In place of a script typeset too, or as one.
             file::select(self.shared(), track)?;
-            // In place of a script typeset too.
-            #[cfg(feature = "ass")]
-            self.shared().typeset.show(None);
             repaint(self.shared());
             Ok(())
         }

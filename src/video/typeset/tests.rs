@@ -146,7 +146,7 @@ fn a_script_is_read_and_what_isnt_one_refused() {
     assert_eq!(subs.len(), 2);
     assert!(!subs.is_empty());
     let s = &subs.script;
-    assert_eq!(s.play_res, (400.0, 300.0));
+    assert_eq!(s.header.play_res, (400.0, 300.0));
     // In order of their start.
     assert_eq!(s.events[0].text, "Zero");
     assert_eq!(s.events[1].start, ms(1000));
@@ -162,7 +162,7 @@ fn a_script_is_read_and_what_isnt_one_refused() {
                 Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,line\n";
     let subs = AssSubtitles::parse(bare.as_bytes()).unwrap();
     assert_eq!(subs.len(), 1);
-    assert_eq!(subs.script.play_res, (384.0, 288.0));
+    assert_eq!(subs.script.header.play_res, (384.0, 288.0));
     // The same in UTF-16 with a byte order mark.
     let utf16: Vec<u8> = [0xFF, 0xFE]
         .into_iter()

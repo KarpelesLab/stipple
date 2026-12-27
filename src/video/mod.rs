@@ -59,7 +59,10 @@
 //!   [`Video::subtitle_tracks`] lists the file's own text tracks and
 //!   [`Video::set_subtitle_track`] shows one. The view draws the cues active
 //!   at the frame showing ([`VideoView`] sets their [`SubtitleLook`]) and
-//!   gives them to screen readers.
+//!   gives them to screen readers. With the `ass` feature an ASS or SSA
+//!   script (`AssSubtitles`), and a Matroska file's ASS or SSA track in
+//!   the fonts attached to it, are typeset over the picture as they're
+//!   written instead.
 //!
 //! | | Containers | Decoded by | Frames |
 //! |---|---|---|---|
