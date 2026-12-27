@@ -797,6 +797,143 @@ legacy alignment, `Marked`), and Matroska blocks in the styles of a
 written. A real file with a subtitle track hasn't been played: there
 is none among the committed clips.
 
+### ASS, typeset over the picture
+
+Read as cues, an ASS script loses what it's mostly used for beyond
+dialogue: signs set onto the picture, in the script's own fonts. With the
+**`ass` feature** (which turns on `subtitles`) a script can be drawn as
+it's written instead:
+
+```rust,no_run
+use stipple::video::{AssSubtitles, Video, VideoOptions};
+
+let video = Video::open_file("episode.mkv", VideoOptions::new().autoplay(true)).unwrap();
+let script = AssSubtitles::parse(&std::fs::read("episode.en.ass").unwrap())
+    .unwrap()
+    .font(std::fs::read("Roboto-Medium.ttf").unwrap())
+    .font(std::fs::read("arial.ttf").unwrap());
+video.set_ass_subtitles(Some(script));
+```
+
+- `AssSubtitles::parse(bytes)` reads the script (UTF-8 with or without a
+  byte order mark, UTF-16 with one): its `Dialogue` events, its styles,
+  and its `[Script Info]`'s `PlayResX` and `PlayResY` (384×288 when it
+  gives neither, the other derived when it gives one, as VSFilter and
+  libass do), `WrapStyle` and `ScaledBorderAndShadow` (`yes` when it's
+  missing). Bytes without a `[Script Info]` or `[Events]` section are
+  `SubtitleError::Invalid`. `len()` counts its events.
+- `.font(bytes)` gives it a font file (TrueType or OpenType, or a
+  collection), as a streaming service sends a script's fonts beside it;
+  give a family's bold or italic as files of their own. A file that isn't
+  a font is left out.
+- `Video::set_ass_subtitles(Some(script))` shows it over every view of
+  the video, `None` none; `ass_subtitles()` is the one shown. **A video
+  shows one kind of subtitles at a time**: `set_ass_subtitles` lets go of
+  cues set with `set_subtitles` and of a track chosen with
+  `set_subtitle_track`, and each of those lets go of a script (`None`
+  included: `set_subtitles(None)` turns every kind off).
+
+**Where and how.** Each view lays out the events showing at the frame it
+shows (as cues, so they follow a pause, a seek and the playback rate) in
+the script's `PlayResX` × `PlayResY`, stretched over the picture's box
+(the frame's area, its letterboxing left out), and draws each into an
+image at the screen's device pixels, so text is as sharp as any other.
+An event is placed by its style's alignment (as a numeric keypad's keys
+sit) and margins, or by the event's own margins, `\an` or `\a`, `\pos` or
+`\move`; its lines wrap within the margins as `WrapStyle` or `\q` says
+(smart, the top or the bottom line wider, at the end of the line, or
+only at `\N`), and broken where Stipple breaks text (UAX #14). Its text is
+drawn by Stipple's text stack (shaping, bidi, fallbacks) in its style's
+font, size (a font's ascent and descent together, as ASS measures it),
+colors and transparency, bold, italic, underline and strikeout, scale,
+spacing, angle, border (or `BorderStyle` 3's box) and shadow, as the
+override tags change them along the line: `\fn`, `\fs`, `\b`, `\i`,
+`\u`, `\s`, `\c` and `\1c` to `\4c`, `\alpha` and `\1a` to `\4a`,
+`\bord`, `\xbord`, `\ybord`, `\shad`, `\xshad`, `\yshad`, `\fscx`,
+`\fscy`, `\fsp` and `\r`. It's turned and sheared about its alignment
+point or `\org` (`\frz`, `\frx`, `\fry`, `\fax`, `\fay`), faded (`\fad`,
+`\fade`), animated (`\t`, with its acceleration), sung (`\k`, `\K`,
+`\kf`, `\ko`), clipped (`\clip` and `\iclip`, a rectangle or a drawing)
+and blurred (`\blur`, `\be`: the border and shadow when there's a border,
+the text when there's none). Drawings (`\p`) are filled, bordered and
+shadowed like text. The tags are read and sampled at the frame by
+oxideav-ass's reader and animation model, a run's tags starting from its
+style's values, so a `\t` ramps from the style's color, size or border.
+Events are drawn by their layer, then in the file's order; lines that
+aren't placed (no `\pos` or `\move`) and would cover one showing before
+them on their layer are moved up past it (down, at the top).
+
+**Fonts** are looked for in this order: the files given with `.font`,
+by any of their names (family, full or PostScript name, in any language
+the file has them in, case aside); then the system's family of that name
+(`Font::from_family`, see [fonts.md](fonts.md): on Linux, fontconfig's
+substitutes, Liberation Sans for Arial); then the default font. Each is
+found once per script, weight and slant, and keeps the system's
+fallbacks for the characters it lacks. The first look-up of a system
+family may read the system's font list, as any text's first draw does.
+
+**Drawn again only when it changes.** An event's image is kept while it
+shows: one without animation (no fade, move, `\t` or karaoke) is drawn
+once, and one with is drawn again only when its tags sampled at the frame
+differ from the last time (a fade's middle, or a syllable not yet reached,
+draws nothing new). A kept image is the same `Pixmap`, so a GPU renderer
+uploads it once; each is as small as what its event covers. The images
+are kept per picture size; a view's paint draws them over the frame, no
+repaint of its own needed: the frames wake the view, and the overlay is
+timed by them.
+
+**Screen readers** hear the events' text as they hear cues (an alert
+named by the text showing): an event's lines joined by spaces, a
+drawing's commands left out, and the same text twice (a sign drawn in
+layers) once.
+
+**Approximated, or not done.** `\frx` and `\fry` foreshorten the text
+rather than turn it in perspective. `\blur` and `\be` apply to the whole
+event (the strongest of its runs'). A line's first `\pos` or `\move`,
+`\an` or `\a`, `\org` and `\fad` or `\fade` count, as in libass. Lines are
+moved apart by the events showing together at the frame (libass
+also keeps where earlier frames put them). The script's aspect is
+stretched to the picture's, as VSFilter does. Not done: `Effect`
+(`Banner`, `Scroll up`, `Scroll down`), vertical fonts (an `@` name is
+drawn horizontally), `\fe`, `\kt`, and the `[Fonts]` a script embeds. A
+Matroska file's `S_TEXT/ASS` track is still read as cues
+(`set_subtitle_track`); drawing it this way would take its
+`CodecPrivate` and blocks joined into a script, and the file's font
+attachments (oxideav-mkv 0.0.12 lists them, `MkvDemuxer::attachments`,
+and reads their bytes).
+
+**Not oxideav-ass's renderer.** Its `AnimatedRenderedDecoder` draws one
+cue at a time into a canvas of a size it's given, in the script's
+coordinates, with one face for every line; drawing at the screen's pixels
+would mean rewriting every coordinate of every tag. The `ass` feature
+builds oxideav-ass without it (`default-features = false`, as
+`subtitles` does). With oxideav-ass, oxideav-subtitle's text renderer is
+built too (oxideav-ass asks for oxideav-subtitle's default features),
+and with it a second oxideav-scribe: oxideav-subtitle asks for
+`>=0.1.10, <0.3`, which resolves to 0.2, beside Stipple's 0.1.
+
+**On the web** it's the same: the view and the typesetting are Stipple's.
+Only the system's fonts are missing there (none on the web): give the
+script's fonts with `.font`, else the page's default font draws it.
+
+`src/video/typeset/tests.rs` checks a script read (time order, an end
+not shown, a `Comment` left out, the default resolution, UTF-16, an SRT
+file refused, ASS times), and, in a font built for the tests whose
+glyph is a square of known size, pixel by pixel: an event where `\pos`
+puts it, the same scaled from a `PlayRes` half the picture's, a `\move`
+at its start and halfway, a `\fad`'s opacity at its start, halfway in, in
+its middle and halfway out, a border and a shadow in their colors, `\frz`
+turning counterclockwise about its alignment point, and two lines moved
+apart and back; that a static event, and a faded one between its fades,
+aren't drawn again and a moving one is; the font order (given, case
+aside, then the system's, then the default); the text for screen readers;
+and the MPEG-2 clip in a `video_view` with a script as large as its
+frame: a square drawn in the picture's top left, the alert named by it,
+cues replacing the script and the script replacing cues. They run on CI
+(`cargo test --lib --features video,ass video::typeset`, on trial); not
+run yet when this was written. No real script or font of a release has
+been drawn yet.
+
 ## What plays where
 
 | | Containers | Codecs | Decoder | Frames |
