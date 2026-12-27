@@ -1559,6 +1559,14 @@ impl TextLayout<'_> {
         self.lines.get(line).map_or(0.0, |l| l.height)
     }
 
+    /// How far display line `line`'s baseline is below its top: the most
+    /// any of its runs (a fallback font's included) reaches above it (0
+    /// past the last).
+    #[cfg_attr(not(feature = "ass"), allow(dead_code))]
+    pub(crate) fn line_ascent(&self, line: usize) -> f64 {
+        self.lines.get(line).map_or(0.0, |l| l.ascent)
+    }
+
     /// Where the caret for byte `index` is drawn: the top of its line and its x
     /// position, relative to the text box.
     ///

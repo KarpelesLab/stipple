@@ -703,11 +703,14 @@ pub(crate) fn for_paint(shared: &Shared, at: Duration) -> (Option<(Subtitles, Ve
 
 impl Video {
     /// Show `subtitles` over the video's views (`None`: none), in place of
-    /// any shown before (a track of the file's too). Each view draws the
-    /// cues active at the frame it shows, so they follow a pause, a seek
-    /// and the playback rate, and gives them to screen readers.
+    /// any shown before (a track of the file's too, and an ASS script
+    /// typeset with `set_ass_subtitles`). Each view draws the cues active
+    /// at the frame it shows, so they follow a pause, a seek and the
+    /// playback rate, and gives them to screen readers.
     pub fn set_subtitles(&self, subtitles: Option<Subtitles>) {
         let shared = self.shared();
+        #[cfg(feature = "ass")]
+        shared.typeset.show(None);
         shared.subtitles.lock().show(subtitles, None);
         repaint(shared);
     }
@@ -753,7 +756,8 @@ impl Video {
     }
 
     /// Show the file's subtitle track `track` (an index into
-    /// [`subtitle_tracks`](Self::subtitle_tracks)), or none. It's read on a
+    /// [`subtitle_tracks`](Self::subtitle_tracks)), or none, in place of
+    /// the subtitles shown before (an ASS script typeset too). It's read on a
     /// thread of its own, its cues shown as they come (an MP4's at once;
     /// a Matroska file's are spread through it, read from the start); a
     /// track read whole once is kept, and shows at once when chosen again.
@@ -770,6 +774,9 @@ impl Video {
         #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
         {
             file::select(self.shared(), track)?;
+            // In place of a script typeset too.
+            #[cfg(feature = "ass")]
+            self.shared().typeset.show(None);
             repaint(self.shared());
             Ok(())
         }

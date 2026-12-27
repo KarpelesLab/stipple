@@ -90,6 +90,12 @@ mod subtitles;
 #[cfg_attr(not(any(feature = "video", target_arch = "wasm32")), allow(dead_code))]
 mod tracks;
 mod view;
+// Images over the picture: an ASS script's events (picture subtitles would
+// come the same way).
+#[cfg(feature = "ass")]
+mod overlay;
+#[cfg(feature = "ass")]
+mod typeset;
 
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod fed;
@@ -143,6 +149,8 @@ pub use subtitles::{
     Subtitles,
 };
 pub use tracks::AudioTrack;
+#[cfg(feature = "ass")]
+pub use typeset::AssSubtitles;
 pub use view::{VideoView, video_view};
 
 use crate::audio::Group;
@@ -422,6 +430,9 @@ pub(crate) struct Shared {
     pub(crate) changed: Condvar,
     /// The subtitles shown, and the file's tracks.
     pub(crate) subtitles: subtitles::Slot,
+    /// The ASS script typeset over the picture, and its views' images.
+    #[cfg(feature = "ass")]
+    pub(crate) typeset: typeset::Slot,
 }
 
 impl Shared {
@@ -455,6 +466,8 @@ impl Shared {
             }),
             changed: Condvar::new(),
             subtitles: subtitles::Slot::default(),
+            #[cfg(feature = "ass")]
+            typeset: typeset::Slot::default(),
         }
     }
 

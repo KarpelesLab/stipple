@@ -66,10 +66,12 @@ impl VideoView {
     ///
     /// The subtitles are drawn by the view, with the frame: the cues active
     /// at the frame showing (at the position a stream's seek waits at), so
-    /// they follow a pause, a seek and the playback rate. They're also in
-    /// the accessibility tree as an alert (a polite live region), named by
-    /// their text, which a screen reader announces as each cue comes: the
-    /// view asks for a rebuild when the cues showing change.
+    /// they follow a pause, a seek and the playback rate; or, for an ASS
+    /// script (`Video::set_ass_subtitles`, the `ass` feature), its events
+    /// showing then, typeset over the picture at the screen's pixels. They're
+    /// also in the accessibility tree as an alert (a polite live region),
+    /// named by their text, which a screen reader announces as each cue
+    /// comes: the view asks for a rebuild when the cues showing change.
     pub fn view<S: 'static>(self, cx: &Cx<S>) -> Element {
         let video = self.video;
         let look = self.look;
@@ -77,7 +79,18 @@ impl VideoView {
         let handle = cx.handle();
         video.set_wake(id.0, Box::new(move || handle.invalidate_canvas(id)));
         let shared = video.shared().clone();
-        let spoken = subtitles::for_tree(&shared, video.position());
+        #[allow(unused_mut)]
+        let mut spoken = subtitles::for_tree(&shared, video.position());
+        #[cfg(feature = "ass")]
+        {
+            let typeset = super::typeset::for_tree(&shared, video.position());
+            if !typeset.is_empty() {
+                if !spoken.is_empty() {
+                    spoken.push('\n');
+                }
+                spoken.push_str(&typeset);
+            }
+        }
         let rebuild = cx.handle();
         let canvas = Element::canvas(id, move |c| {
             let size = c.size();
@@ -91,6 +104,8 @@ impl VideoView {
                     .unwrap_or(Duration::ZERO);
                 (st.frame.clone(), at)
             };
+            #[cfg(feature = "ass")]
+            let video_size = frame.as_ref().map(|f| f.image.size());
             let picture = frame
                 .and_then(|frame| draw_contained(c, bounds, &frame.image))
                 .unwrap_or(bounds);
@@ -99,6 +114,8 @@ impl VideoView {
                 let cues: Vec<_> = active.iter().map(|&i| &subs.cues()[i]).collect();
                 subtitles::draw(c, picture, &cues, &look);
             }
+            #[cfg(feature = "ass")]
+            let stale = super::typeset::paint(c, &shared, picture, at, video_size) || stale;
             if stale {
                 rebuild.update(|_| {});
             }

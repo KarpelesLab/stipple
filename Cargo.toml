@@ -73,6 +73,12 @@ video = [
 # on. A feature of its own for the web, which plays video without `video`.
 # Drawing the cues needs nothing.
 subtitles = ["dep:oxideav-subtitle", "dep:oxideav-ass"]
+# ASS and SSA scripts typeset over the picture as they're written
+# (`AssSubtitles`: positions, turns, fades, karaoke, drawings, clips, the
+# script's fonts and styles), through oxideav-ass's reader and animation
+# model; Stipple lays the events out and draws them, so not oxideav-ass's
+# renderer. Turns on `subtitles`.
+ass = ["subtitles"]
 # oxideav's pure-Rust decoders for one codec each, used where the platform's
 # decoder is missing or refuses the stream (at the start or partway), and
 # for everything with `VideoOptions::hardware(false)`: on Linux without
