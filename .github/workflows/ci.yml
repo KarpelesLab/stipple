@@ -74,8 +74,8 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
-          cargo doc --no-deps --lib --features gpu,gl,vk,tokio,video,audio,h264,hevc,av1,vp9
-          cargo doc --no-deps --lib --features gpu,video,audio --target wasm32-unknown-unknown
+          cargo doc --no-deps --lib --features gpu,gl,vk,tokio,video,audio,h264,hevc,av1,vp9,ass
+          cargo doc --no-deps --lib --features gpu,video,audio,ass --target wasm32-unknown-unknown
       - name: test
         run: cargo test --features gpu
       - name: test (tokio feature)
@@ -119,6 +119,20 @@ jobs:
         run: "cargo test --features video video::"
       - name: videoplayer selftest (the MPEG-2 clip decoded in software, off-screen)
         run: cargo run --example videoplayer --features video -- --selftest
+      # An ASS script typeset over the picture (the ass feature,
+      # src/video/typeset/tests.rs): events drawn where their tags put
+      # them, in a font the tests build, scaled to the picture, faded,
+      # bordered, turned and moved apart, drawn again only while they
+      # change, the fonts looked for in order, their text for screen
+      # readers, and a video_view drawing one over the MPEG-2 clip. On
+      # trial: it doesn't fail the job.
+      - name: clippy (ass feature)
+        run: cargo clippy --all-targets --features video,ass -- -D warnings
+      - name: test (ASS typeset over the picture; on trial)
+        continue-on-error: true
+        run: |
+          cargo test --lib --features video,ass video::typeset \
+            || { echo "::error title=ASS typeset (on trial)::the typeset tests failed"; exit 1; }
       # The picture following the sound at a playback rate, across a pause
       # and a change of rate (src/video/sound_tests.rs). On trial: it
       # doesn't fail the job.
