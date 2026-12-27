@@ -487,22 +487,24 @@ mod with_a_video {
         let (shown, alerts) = render(&video);
         assert_eq!(alerts, ["X"]);
 
-        // Where the frame is in the view (letterboxed), and where the
-        // square's middle is in it: 0.4 of its size across, 0.45 down.
-        let s = (320.0 / f64::from(fw)).min(240.0 / f64::from(fh));
-        let (left, top) = (
-            (320.0 - f64::from(fw) * s) / 2.0,
-            (240.0 - f64::from(fh) * s) / 2.0,
+        // Where the frame is in the view (letterboxed), in the rendering's
+        // pixels, and where the square's middle is in it: 0.4 of its size
+        // across, 0.45 down.
+        let (vw, vh) = (
+            f64::from(shown.size().width),
+            f64::from(shown.size().height),
         );
-        let at = |fx: f64, fy: f64| {
-            (
-                (left + fx * f64::from(size) * s) as u32,
-                (top + fy * f64::from(size) * s) as u32,
-            )
-        };
-        let (x, y) = at(0.4, 0.45);
+        let s = (vw / f64::from(fw)).min(vh / f64::from(fh));
+        let (left, top) = (
+            (vw - f64::from(fw) * s) / 2.0,
+            (vh - f64::from(fh) * s) / 2.0,
+        );
+        let (x, y) = (
+            (left + 0.4 * f64::from(size) * s) as u32,
+            (top + 0.45 * f64::from(size) * s) as u32,
+        );
         assert_eq!(shown.pixel(x, y), Some(WHITE), "the square over the frame");
-        // Its bottom right corner is in the frame's (but past the square).
+        // Near the frame's bottom right corner: past the square.
         let (x, y) = (
             (left + f64::from(fw) * s * 0.9) as u32,
             (top + f64::from(fh) * s * 0.9) as u32,
