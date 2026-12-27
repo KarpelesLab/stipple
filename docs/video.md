@@ -642,11 +642,12 @@ video.set_subtitles(Some(Subtitles::parse(&srt).unwrap()));
 let app = App::new(State { video }, view);
 ```
 
-- `Subtitles::parse(bytes)` reads a WebVTT file (one that starts
-  `WEBVTT`) or else an SRT one; `parse_srt` and `parse_webvtt` read one
-  format. UTF-8 with or without a byte order mark, UTF-16 with one, lines
-  ending in LF, CRLF or CR. It needs the **`subtitles` feature**, which
-  `video` turns on (on the web, where video plays without `video`, add
+- `Subtitles::parse(bytes)` reads an ASS or SSA file (one that starts
+  `[Script Info]`), a WebVTT file (one that starts `WEBVTT`) or else an
+  SRT one; `parse_ass`, `parse_srt` and `parse_webvtt` read one format.
+  UTF-8 with or without a byte order mark, UTF-16 with one, lines ending
+  in LF, CRLF or CR. It needs the **`subtitles` feature**, which `video`
+  turns on (on the web, where video plays without `video`, add
   `subtitles` alone); without it, `SubtitleError::Unsupported`.
 - A `Cue` is its `start` and `end` (the end not shown), its `text` without
   markup (lines separated by `\n`), its `spans` (byte ranges of the text,
@@ -659,6 +660,40 @@ let app = App::new(State { video }, view);
   `{\an8}` (and the other ASS `\an` positions; other ASS override blocks
   are left out). Not read: WebVTT's `STYLE` and `REGION` blocks, its
   `vertical` text and the alignment suffixes of `line` and `position`.
+- An ASS or SSA file (Advanced SubStation Alpha, and SubStation Alpha v4
+  before it) is read as plain cues: its `[Events]`' `Dialogue` lines,
+  their columns as its `Format` line orders them (`Comment` lines left
+  out), in order of their start. oxideav-ass's script reader splits the
+  file (its renderer isn't built); Stipple reads each line's text:
+  - its style's bold, italic, underline, strikeout and primary color are
+    spans (`&HAABBGGRR`, or SSA's decimal numbers; alpha 00 is opaque;
+    opaque white, every script's usual color, is left to the
+    `SubtitleLook`'s), and so are the overrides `\b` (`\b1`, `\b0` or a
+    weight), `\i`, `\u`, `\s`, `\c` and `\1c` (`&HBBGGRR&`), each
+    back to the style's when left empty; `\r` goes back to the line's
+    style, `\rName` to the style `Name`;
+  - its style's `Alignment`, or the line's first `\an` (or SSA's `\a`),
+    is the placement: as a numeric keypad's keys sit (SSA's
+    `[V4 Styles]`: 1 to 3, plus 4 at the top, plus 8 in the middle), the
+    bottom, the middle or the top line, aligned left, centred or right,
+    as SRT's `{\an8}` is;
+  - `\N` breaks the line (`\n` too in a script whose `WrapStyle` is 2, a
+    space otherwise), `\h` is a no-break space, a comment in braces is
+    left out, and so are drawings (`\p1` and up, until `\p0`): a line
+    that's only a drawing gives no cue;
+  - a line typeset onto the picture gives none either: placed with
+    `\pos` or `\move`, turned (`\frz`, `\fr`, `\frx` or `\fry` other
+    than 0, in a `\t` too, or its style's `Angle`), or moved by its
+    `Effect` (`Banner`, `Scroll up`, `Scroll down`). A cue can't be drawn
+    where it goes, and at the bottom a sign's translation would cover the
+    line being spoken. `Subtitles::parse_ass_with(bytes,
+    AssOptions::new().keep_typeset(true))` keeps them as plain cues,
+    placed by their style. A `\org` alone only moves the centre of a
+    turn, so it doesn't make a line typeset.
+
+  Not read: fonts and sizes, outlines and shadows, fades, karaoke,
+  transparency overrides (`\alpha`, `\1a`), the margins, the script's
+  `PlayResX` and `PlayResY`, and the `[Fonts]` it embeds.
 - `Subtitles::from_cues` makes them from the app's own `Cue`s (in any
   order); `cues()` lists them, `active_at(t)` gives those showing at `t`.
   A stream's subtitles (HLS's WebVTT segments) are the app's to fetch and
@@ -709,7 +744,7 @@ of subtitles set otherwise; `subtitle_track()` is the one shown.
 | MP4 | `wvtt` (WebVTT in ISO BMFF): `"webvtt"` | each `vttc`'s `payl` and `sttg`, as a WebVTT cue |
 | Matroska | `S_TEXT/UTF8`: `"subrip"` | an SRT cue's text, its tags |
 | Matroska | `S_TEXT/WEBVTT`: `"webvtt"` | a WebVTT cue's text (its settings, in block additions, aren't read) |
-| Matroska | `S_TEXT/ASS`, `S_TEXT/SSA`: `"ass"`, `"ssa"` | the event's text alone, `\N` a line break, `\an` a position; no styles |
+| Matroska | `S_TEXT/ASS`, `S_TEXT/SSA`: `"ass"`, `"ssa"` | each block's event as `parse_ass` reads a line, in the styles of the track's `CodecPrivate` (its script header); lines typeset onto the picture left out |
 
 oxideav-mp4 0.1 and oxideav-mkv 0.0.12 list these tracks (their
 language from MP4's `mdhd` and Matroska's `Language` or
@@ -742,14 +777,24 @@ byte order mark, `align` left out), what isn't subtitles refused, the
 cues showing at times around their starts and ends (a long cue over short
 ones, given out of order), the cue bodies a file's tracks carry (an MP4
 `tx3g` sample with style records over a two-byte character, Matroska's
-SRT, WebVTT with settings and ASS with a drawing), and the MPEG-2 clip in
+SRT and WebVTT with settings), and the MPEG-2 clip in
 a `video_view` drawn in software at 320×240: a cue showing changes pixels
 in its lower third and none in its upper half, another look draws
 otherwise, the alert is named by the cue, and with the subtitles off the
 frame is the bare picture again with no alert; the paint asks for a
-rebuild once per change of the cues showing. They run with the rest of
-`video::` (`cargo test --features video video::`); not run yet when this
-was written. A real file with a subtitle track hasn't been played: there
+rebuild once per change of the cues showing. `ass_tests.rs` beside it
+checks ASS and SSA with small scripts: styles' italic, bold, underline,
+strikeout, colors (one half transparent) and alignments 1, 4, 5, 7 to 9,
+a style the script doesn't have, each override (`\b` with a weight, `\c`
+and `\1c`, an empty one back to the style's, tags that start like them),
+`\r` and `\rName`, `\an` and `\a` (the first one winning), `\N`, `\n`,
+`\h`, a comment in braces, drawings and `Comment` lines left out, time
+order, a `Format` line in another order, UTF-16 both ways, a byte order
+mark and CRLF, typeset lines left out and kept, SSA v4 (decimal colors,
+legacy alignment, `Marked`), and Matroska blocks in the styles of a
+`CodecPrivate` (and with none). They run with the rest of `video::`
+(`cargo test --features video video::`); not run yet when this was
+written. A real file with a subtitle track hasn't been played: there
 is none among the committed clips.
 
 ## What plays where
