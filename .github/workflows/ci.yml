@@ -124,15 +124,13 @@ jobs:
       # them, in a font the tests build, scaled to the picture, faded,
       # bordered, turned and moved apart, drawn again only while they
       # change, the fonts looked for in order, their text for screen
-      # readers, and a video_view drawing one over the MPEG-2 clip. On
-      # trial: it doesn't fail the job.
+      # readers, and a video_view drawing one over the MPEG-2 clip; a
+      # Matroska file's ASS track typeset in the font attached to it
+      # (src/video/subtitles/tests.rs too, as the feature reads the track).
       - name: clippy (ass feature)
         run: cargo clippy --all-targets --features video,ass -- -D warnings
-      - name: test (ASS typeset over the picture; on trial)
-        continue-on-error: true
-        run: |
-          cargo test --lib --features video,ass video::typeset \
-            || { echo "::error title=ASS typeset (on trial)::the typeset tests failed"; exit 1; }
+      - name: test (ASS typeset over the picture)
+        run: cargo test --lib --features video,ass -- video::typeset video::subtitles
       # The picture following the sound at a playback rate, across a pause
       # and a change of rate (src/video/sound_tests.rs). On trial: it
       # doesn't fail the job.
