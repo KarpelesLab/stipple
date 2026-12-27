@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.15...stipple-v0.0.16) - 2026-12-27
+
+### Added
+
+- *(video)* a Matroska file's ASS track is typeset over the picture in its attached fonts
+- *(video)* an ASS script is drawn over the picture as it's typeset
+- *(subtitles)* an ASS or SSA file is read as cues with its styles' italics, colors and placement
+
+### Fixed
+
+- *(video)* an ASS line's first position, alignment, origin and fade are the ones it keeps
+
+### Other
+
+- the ASS typeset tests fail the job, and run the subtitles tests with the ass feature too
+- *(video)* the typeset reader's comments say what's shown when, and which flag stops it
+- *(video)* a Matroska file's ASS track typeset, its fonts, the choice of cues, and its tests
+- *(video)* a Matroska ASS track's blocks are typeset as read, in the font attached to the clip
+- *(video)* ASS typeset over the picture, its fonts, when it's drawn again, and what isn't done
+- *(video)* the view drawing a script is read at the rendering's own pixels
+- *(video)* an ASS script's events are checked where they're drawn, how and when
+- *(video)* the Subtitles section says how an ASS or SSA file and a Matroska ASS track are read
+
 ## [0.0.15](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.14...stipple-v0.0.15) - 2026-12-26
 
 ### Other
