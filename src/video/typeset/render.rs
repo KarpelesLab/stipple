@@ -13,12 +13,11 @@
 //! time.
 //!
 //! What's approximated: `\frx` and `\fry` foreshorten the text (no
-//! perspective); per-character tags in the middle of a run of text apply
-//! to the runs that follow them, not to a single glyph; overlapping lines
-//! are moved apart by the events showing together at the frame (libass
-//! also remembers where earlier frames put them). Not done: `Effect`
-//! (banners and scrolling), vertical fonts (`@` names are drawn
-//! horizontally), `\fe` (encodings).
+//! perspective); `\blur` and `\be` soften the whole event (the strongest
+//! of its runs'); overlapping lines are moved apart by the events showing
+//! together at the frame (libass also remembers where earlier frames put
+//! them). Not done: `Effect` (banners and scrolling), vertical fonts (`@`
+//! names are drawn horizontally), `\fe` (encodings).
 
 use super::fonts::Fonts;
 use super::script::{Brk, Event, Kara, Karaoke, Script, Style};

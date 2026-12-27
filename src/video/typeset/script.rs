@@ -444,8 +444,8 @@ fn style_index(styles: &[Style], name: &str) -> usize {
 }
 
 /// Split an event's text into its runs: the line's tags (the style's
-/// prelude and every tag but `\r`, in order) and each run with the tags
-/// before it.
+/// prelude and every tag but `\r`, in order, the first of its position,
+/// alignment, origin and fade) and each run with the tags before it.
 fn split(
     text: &str,
     styles: &[Style],
@@ -456,6 +456,9 @@ fn split(
     // The line's: every tag but a reset (`\r` returns the text after it to
     // a style; the line keeps its position, fade and clip).
     let mut line = tags.clone();
+    // The line's position, alignment, origin and fade are its first (as
+    // libass and VSFilter take them).
+    let mut once: Vec<u8> = Vec::new();
     let mut runs = Vec::new();
     let mut buf = String::new();
     let mut karaoke: Option<Karaoke> = None;
@@ -493,7 +496,21 @@ fn split(
                         tags.extend(preludes[to].iter().cloned());
                     }
                     _ => {
-                        line.push(tag.clone());
+                        let kind = match tag {
+                            AnimatedTag::Pos { .. } | AnimatedTag::Move { .. } => Some(0),
+                            AnimatedTag::An(_) | AnimatedTag::A(_) => Some(1),
+                            AnimatedTag::Org { .. } => Some(2),
+                            AnimatedTag::Fad { .. } | AnimatedTag::Fade { .. } => Some(3),
+                            _ => None,
+                        };
+                        match kind {
+                            Some(k) if once.contains(&k) => {}
+                            Some(k) => {
+                                once.push(k);
+                                line.push(tag.clone());
+                            }
+                            None => line.push(tag.clone()),
+                        }
                         tags.push(tag);
                     }
                 }
