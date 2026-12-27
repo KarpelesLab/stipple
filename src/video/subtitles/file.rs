@@ -3,11 +3,12 @@
 //! `S_TEXT/WEBVTT`, `S_TEXT/ASS` and `S_TEXT/SSA`), and read on a thread of
 //! their own once one is chosen: an MP4's samples where its sample table
 //! says they are, a Matroska file's blocks as its clusters are read
-//! through, the cues shown as they come.
+//! through (an ASS or SSA track's in the styles of its `CodecPrivate`),
+//! the cues shown as they come.
 
 use super::super::player::{context, decode_err, open_demuxer, to_duration};
 use super::super::{Shared, Source, VideoError};
-use super::{Cue, SubtitleTrack, Subtitles, parse, repaint};
+use super::{Cue, SubtitleTrack, Subtitles, ass, parse, repaint};
 use crate::render::{SpanStyle, UnderlineStyle};
 use oxideav_core::{Demuxer, Error, MediaType, ReadSeek, TimeBase};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
@@ -27,7 +28,8 @@ enum Kind {
     Srt,
     /// Matroska WebVTT: a cue's text with WebVTT's tags.
     Vtt,
-    /// Matroska ASS or SSA: an event's fields, the text last.
+    /// Matroska ASS or SSA: an event's fields, the text last, in the
+    /// styles of the track's header (its `CodecPrivate`).
     Ass,
 }
 
@@ -337,6 +339,16 @@ fn load_mkv(
 ) -> Result<(), VideoError> {
     let (mut demuxer, _) = open_demuxer(source)?;
     demuxer.set_active_streams(&[track.stream]);
+    // An ASS or SSA track's script header: its styles.
+    let header = match track.kind {
+        Kind::Ass => demuxer
+            .streams()
+            .iter()
+            .find(|s| s.index == track.stream)
+            .map(|s| ass::Header::parse(&s.params.extradata))
+            .unwrap_or_default(),
+        _ => ass::Header::default(),
+    };
     // A block without a duration, until the next one says when it ends.
     let mut open_block: Option<(Duration, Vec<u8>)> = None;
     loop {
@@ -346,7 +358,7 @@ fn load_mkv(
                 let start = to_duration(pts, p.time_base);
                 if let Some((at, data)) = open_block.take() {
                     let end = start.min(at + NO_DURATION);
-                    if let Some(cue) = block_cue(track.kind, &data, at, end)
+                    if let Some(cue) = block_cue(track.kind, &header, &data, at, end)
                         && !sink(Some(cue))
                     {
                         return Ok(());
@@ -355,7 +367,7 @@ fn load_mkv(
                 match p.duration.filter(|d| *d > 0) {
                     Some(d) => {
                         let end = to_duration(pts.saturating_add(d), p.time_base);
-                        if let Some(cue) = block_cue(track.kind, &p.data, start, end)
+                        if let Some(cue) = block_cue(track.kind, &header, &p.data, start, end)
                             && !sink(Some(cue))
                         {
                             return Ok(());
@@ -374,15 +386,22 @@ fn load_mkv(
         }
     }
     if let Some((at, data)) = open_block
-        && let Some(cue) = block_cue(track.kind, &data, at, at + NO_DURATION)
+        && let Some(cue) = block_cue(track.kind, &header, &data, at, at + NO_DURATION)
     {
         sink(Some(cue));
     }
     Ok(())
 }
 
-/// The cue of a Matroska block.
-fn block_cue(kind: Kind, data: &[u8], start: Duration, end: Duration) -> Option<Cue> {
+/// The cue of a Matroska block (an ASS or SSA one in the styles of its
+/// track's `header`).
+fn block_cue(
+    kind: Kind,
+    header: &ass::Header,
+    data: &[u8],
+    start: Duration,
+    end: Duration,
+) -> Option<Cue> {
     if end <= start {
         return None;
     }
@@ -390,7 +409,7 @@ fn block_cue(kind: Kind, data: &[u8], start: Duration, end: Duration) -> Option<
     match kind {
         Kind::Srt => parse::srt_cue(&text, start, end),
         Kind::Vtt => parse::webvtt_cue(&text, "", start, end),
-        Kind::Ass => parse::ass_cue(&text, start, end),
+        Kind::Ass => ass::block_cue(header, &text, start, end),
         Kind::Tx3g | Kind::Wvtt => None,
     }
 }

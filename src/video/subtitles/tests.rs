@@ -1,7 +1,8 @@
 //! Subtitles: SRT and WebVTT read (tags, line breaks, settings, overlapping
 //! cues, a byte order mark, CRLF, UTF-16), the cues active at a time, the
 //! cue bodies a video file's tracks carry, and a `video_view` drawing the
-//! cue showing (in software) and naming it for screen readers.
+//! cue showing (in software) and naming it for screen readers. ASS and SSA
+//! are checked in `ass_tests.rs`.
 
 use super::*;
 
@@ -230,17 +231,6 @@ mod parsing {
         assert_eq!(c.spans, [(0..4, SpanStyle::new().bold())]);
         assert_eq!(c.placement.line, Some(CueLine::Number(0)));
         assert_eq!(c.placement.align, CueAlign::Left);
-        // ASS: the event's text alone, a drawing left out.
-        let c = parse::ass_cue(
-            "0,0,Default,,0,0,0,,{\\an7\\i1}Hello\\Nworld{\\p1}m 0 0 l 9 9{\\p0}!",
-            a,
-            b,
-        )
-        .unwrap();
-        assert_eq!(c.text, "Hello\nworld!");
-        assert_eq!(c.placement.line, Some(CueLine::Number(0)));
-        assert_eq!(c.placement.align, CueAlign::Left);
-        assert!(parse::ass_cue("0,0,Default,,0,0,0,,", a, b).is_none());
     }
 }
 

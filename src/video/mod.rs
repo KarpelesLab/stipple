@@ -139,7 +139,8 @@ mod tests;
 
 pub use stream::{StreamOptions, StreamTrack, TrackFeed, VideoFeed};
 pub use subtitles::{
-    Cue, CueAlign, CueLine, CuePlacement, SubtitleError, SubtitleLook, SubtitleTrack, Subtitles,
+    AssOptions, Cue, CueAlign, CueLine, CuePlacement, SubtitleError, SubtitleLook, SubtitleTrack,
+    Subtitles,
 };
 pub use tracks::AudioTrack;
 pub use view::{VideoView, video_view};

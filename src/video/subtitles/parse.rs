@@ -1,7 +1,8 @@
 //! SRT and WebVTT read by oxideav's parsers (`oxideav-subtitle`), their
 //! cues made [`Cue`]s: the text without markup, its tags as spans, its cue
 //! settings as a placement. The cue bodies a video file's tracks carry go
-//! through the same parsers.
+//! through the same parsers. ASS and SSA ([`super::ass`]) gather their
+//! cues' text with the same [`Body`].
 
 use super::{Cue, CueAlign, CueLine, CuePlacement, SubtitleError};
 use crate::render::{Color, Decoration, SpanStyle, UnderlineStyle};
@@ -67,25 +68,6 @@ pub(super) fn webvtt_cue(
     let at = Settings::of(&track, says_align_start(settings.as_bytes())).at(0);
     let c = cue(track.cues.first()?, Some(at))?;
     Some(Cue { start, end, ..c })
-}
-
-/// A cue from `start` to `end` of an ASS or SSA event as a Matroska block
-/// carries it (`ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV,
-/// Effect, Text`): its text alone, `\N` a line break, its override tags
-/// left out but for the position `\an` gives.
-#[cfg_attr(
-    not(all(feature = "video", not(target_arch = "wasm32"))),
-    allow(dead_code)
-)]
-pub(super) fn ass_cue(event: &str, start: Duration, end: Duration) -> Option<Cue> {
-    let text = event.splitn(9, ',').nth(8)?;
-    let text = text
-        .replace("\\N", "\n")
-        .replace("\\n", " ")
-        .replace("\\h", "\u{a0}");
-    let mut body = Body::default();
-    body.push(&text, &Look::default());
-    body.into_cue(start, end, None)
 }
 
 /// `body`'s lines that a cue's text can hold: no blank line (which would
@@ -204,13 +186,13 @@ fn placement(p: &CuePosition, s: CueSettings) -> CuePlacement {
 
 /// How a stretch of a cue's text looks, from the tags around it.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Look {
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    strike: bool,
-    color: Option<Color>,
-    background: Option<Color>,
+pub(super) struct Look {
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) underline: bool,
+    pub(super) strike: bool,
+    pub(super) color: Option<Color>,
+    pub(super) background: Option<Color>,
 }
 
 impl Look {
@@ -248,7 +230,7 @@ impl Look {
 
 /// A cue's text and spans as they're gathered.
 #[derive(Default)]
-struct Body {
+pub(super) struct Body {
     text: String,
     spans: Vec<(Range<usize>, SpanStyle)>,
     /// The position an ASS-style `{\anN}` asked for (SRT files carry them).
@@ -357,7 +339,8 @@ impl Body {
         }
     }
 
-    fn append(&mut self, text: &str, look: &Look) {
+    /// Add `text` as `look` says (nothing inside a drawing).
+    pub(super) fn append(&mut self, text: &str, look: &Look) {
         if text.is_empty() || self.drawing {
             return;
         }
@@ -372,9 +355,29 @@ impl Body {
         }
     }
 
+    /// Whether what's added next starts a line: nothing yet, or a line
+    /// break last.
+    pub(super) fn at_line_start(&self) -> bool {
+        self.text.is_empty() || self.text.ends_with('\n')
+    }
+
+    /// End the line, its trailing spaces left out; at the start of the
+    /// text, where it would make a blank line, nothing.
+    pub(super) fn line_break(&mut self) {
+        let len = self.text.trim_end_matches(' ').len();
+        self.text.truncate(len);
+        self.spans.retain_mut(|(r, _)| {
+            r.end = r.end.min(len);
+            r.start < r.end
+        });
+        if !self.text.is_empty() {
+            self.text.push('\n');
+        }
+    }
+
     /// The cue (none if its text is blank), placed where `placement` says,
     /// else where an `\an` asked.
-    fn into_cue(
+    pub(super) fn into_cue(
         mut self,
         start: Duration,
         end: Duration,
@@ -404,7 +407,7 @@ impl Body {
 
 /// Where ASS's `\anN` puts a line: as a numeric keypad's keys sit, 1 to 3
 /// at the bottom, 7 to 9 at the top, the left, middle and right column.
-fn an_placement(n: u8) -> CuePlacement {
+pub(super) fn an_placement(n: u8) -> CuePlacement {
     let align = match n % 3 {
         1 => CueAlign::Left,
         0 => CueAlign::Right,

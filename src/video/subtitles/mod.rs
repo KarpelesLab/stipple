@@ -1,5 +1,5 @@
-//! Subtitles: [`Subtitles`], the cues of an SRT or WebVTT file, of a video
-//! file's subtitle track, or made by the app, shown over a
+//! Subtitles: [`Subtitles`], the cues of an SRT, WebVTT, ASS or SSA file,
+//! of a video file's subtitle track, or made by the app, shown over a
 //! [`video_view`](super::video_view) at the video's position.
 //!
 //! A [`Video`] shows the subtitles it's given with
@@ -8,6 +8,10 @@
 //! the frame showing (in a [`SubtitleLook`]), and gives them to screen
 //! readers as a live region.
 
+#[cfg(feature = "subtitles")]
+mod ass;
+#[cfg(all(test, feature = "subtitles"))]
+mod ass_tests;
 mod draw;
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 mod file;
@@ -191,8 +195,8 @@ impl fmt::Display for SubtitleError {
 
 impl std::error::Error for SubtitleError {}
 
-/// A set of [`Cue`]s, in order of their start: an SRT or WebVTT file read
-/// with [`parse`](Self::parse), a video file's subtitle track
+/// A set of [`Cue`]s, in order of their start: an SRT, WebVTT, ASS or SSA
+/// file read with [`parse`](Self::parse), a video file's subtitle track
 /// ([`Video::set_subtitle_track`]), or the app's own
 /// ([`from_cues`](Self::from_cues)). A cheap handle: clones share the cues.
 ///
@@ -235,19 +239,24 @@ impl PartialEq for Subtitles {
 }
 
 impl Subtitles {
-    /// Read a WebVTT file (one that starts `WEBVTT`) or else an SRT one:
-    /// UTF-8 with or without a byte order mark, UTF-16 with one; lines
-    /// ending in LF, CRLF or CR.
+    /// Read an ASS or SSA file (one that starts `[Script Info]`, as
+    /// [`parse_ass`](Self::parse_ass) does), a WebVTT file (one that
+    /// starts `WEBVTT`) or else an SRT one: UTF-8 with or without a byte
+    /// order mark, UTF-16 with one; lines ending in LF, CRLF or CR.
     ///
-    /// The tags they share come through as [`Cue::spans`]: `<b>`, `<i>`,
-    /// `<u>`, SRT's `<s>` and `<font color>`, WebVTT's `<c.yellow>` and the
-    /// other color classes; WebVTT's `<v>` and `<lang>` keep their text.
-    /// WebVTT's `line`, `position`, `size` and `align` cue settings, and
-    /// SRT's `{\an8}` (and the other `\an` positions), are the
+    /// The tags SRT and WebVTT share come through as [`Cue::spans`]: `<b>`,
+    /// `<i>`, `<u>`, SRT's `<s>` and `<font color>`, WebVTT's `<c.yellow>`
+    /// and the other color classes; WebVTT's `<v>` and `<lang>` keep their
+    /// text. WebVTT's `line`, `position`, `size` and `align` cue settings,
+    /// and SRT's `{\an8}` (and the other `\an` positions), are the
     /// [`Cue::placement`]. WebVTT's `STYLE` and `REGION` blocks are not read.
     ///
     /// [`SubtitleError::Unsupported`] without the `subtitles` feature.
     pub fn parse(bytes: &[u8]) -> Result<Self, SubtitleError> {
+        #[cfg(feature = "subtitles")]
+        if ass::is_script(bytes) {
+            return Self::parse_ass(bytes);
+        }
         Self::parse_webvtt(bytes).or_else(|_| Self::parse_srt(bytes))
     }
 
@@ -273,6 +282,77 @@ impl Subtitles {
         #[cfg(not(feature = "subtitles"))]
         {
             let _ = bytes;
+            Err(unsupported())
+        }
+    }
+
+    /// Read an ASS or SSA file (Advanced SubStation Alpha, and SubStation
+    /// Alpha v4 before it) as plain cues, leaving out the lines typeset
+    /// onto the picture: [`parse_ass_with`](Self::parse_ass_with) with
+    /// [`AssOptions::new`].
+    ///
+    /// ```
+    /// # #[cfg(feature = "subtitles")] {
+    /// use stipple::render::SpanStyle;
+    /// use stipple::video::{CueLine, Subtitles};
+    ///
+    /// let ass = "[Script Info]\nScriptType: v4.00+\n\n\
+    ///     [V4+ Styles]\n\
+    ///     Format: Name, Fontname, Fontsize, PrimaryColour, Italic, Alignment\n\
+    ///     Style: Default,Arial,20,&H00FFFFFF,0,2\n\
+    ///     Style: Sign,Arial,20,&H00FFFFFF,-1,8\n\n\
+    ///     [Events]\n\
+    ///     Format: Layer, Start, End, Style, Text\n\
+    ///     Dialogue: 0,0:00:01.00,0:00:03.00,Sign,A {\\i0}sign\n\
+    ///     Dialogue: 0,0:00:02.00,0:00:04.00,Default,{\\pos(20,30)}Placed\n";
+    /// let subs = Subtitles::parse_ass(ass.as_bytes()).unwrap();
+    /// assert_eq!(subs.len(), 1, "the placed line is left out");
+    /// let cue = &subs.cues()[0];
+    /// assert_eq!(cue.text, "A sign");
+    /// assert_eq!(cue.spans, [(0..2, SpanStyle::new().italic())]);
+    /// assert_eq!(cue.placement.line, Some(CueLine::Number(0)));
+    /// # }
+    /// ```
+    pub fn parse_ass(bytes: &[u8]) -> Result<Self, SubtitleError> {
+        Self::parse_ass_with(bytes, AssOptions::new())
+    }
+
+    /// Read an ASS or SSA file as plain cues, as `options` say: UTF-8 with
+    /// or without a byte order mark, UTF-16 with one.
+    ///
+    /// The cues are its `[Events]`' `Dialogue` lines, their columns as its
+    /// `Format` line orders them (`Comment` lines left out), in order of
+    /// their start. Each line's style gives its text's bold, italic,
+    /// underline, strikeout and primary color, as [`Cue::spans`] (a color
+    /// other than opaque white, which is left to the [`SubtitleLook`]'s),
+    /// and its `Alignment` the [`Cue::placement`]: as a numeric keypad's
+    /// keys sit (SSA's `[V4 Styles]`: 1 to 3, plus 4 at the top, plus 8 in
+    /// the middle), the bottom, middle or top line, aligned left, centred
+    /// or right. In the text, `\N` breaks the line (`\n` too in a script
+    /// whose `WrapStyle` is 2, a space otherwise) and `\h` is a no-break
+    /// space; the override tags `\b`, `\i`, `\u`, `\s` and `\c` (`\1c`)
+    /// restyle what follows (left empty, back to the style's), `\r` goes
+    /// back to the line's style (`\rName` to the style `Name`), and the
+    /// line's first `\an` (or `\a`, SSA's numbering) places it. Drawings
+    /// (`\p1` and up, until `\p0`) are left out, and a line with nothing
+    /// else gives no cue. Not read: fonts and sizes, outlines, shadows,
+    /// fades, karaoke, transparency (`\alpha`), the margins, and the
+    /// script's `PlayResX` and `PlayResY`.
+    ///
+    /// Lines typeset onto the picture (see [`AssOptions::keep_typeset`])
+    /// are left out unless `options` keep them.
+    ///
+    /// [`SubtitleError::Invalid`] for a file with neither a `[Script
+    /// Info]` nor an `[Events]` section; [`SubtitleError::Unsupported`]
+    /// without the `subtitles` feature.
+    pub fn parse_ass_with(bytes: &[u8], options: AssOptions) -> Result<Self, SubtitleError> {
+        #[cfg(feature = "subtitles")]
+        {
+            ass::script(bytes, options).map(Self::from_cues)
+        }
+        #[cfg(not(feature = "subtitles"))]
+        {
+            let _ = (bytes, options);
             Err(unsupported())
         }
     }
@@ -335,6 +415,43 @@ impl Subtitles {
         }
         out.reverse();
         out
+    }
+}
+
+/// How [`Subtitles::parse_ass_with`] reads an ASS or SSA file.
+///
+/// ```
+/// use stipple::video::AssOptions;
+///
+/// // Signs and other lines placed on the picture, kept as plain cues.
+/// let options = AssOptions::new().keep_typeset(true);
+/// assert!(options.keep_typeset);
+/// ```
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssOptions {
+    /// Keep the lines typeset onto the picture, as plain cues placed by
+    /// their style's alignment: those placed with `\pos` or `\move`, those
+    /// turned (`\frz`, `\fr`, `\frx` or `\fry` other than 0, in a `\t`
+    /// too, or their style's `Angle`), and those an `Effect` of `Banner`,
+    /// `Scroll up` or `Scroll down` moves. `false` (the default) leaves
+    /// them out: a cue can't be drawn where they go, and a sign's
+    /// translation at the bottom would cover the line being spoken. (A
+    /// `\org` alone, which only moves the centre of a turn, doesn't make a
+    /// line typeset.)
+    pub keep_typeset: bool,
+}
+
+impl AssOptions {
+    /// Lines typeset onto the picture left out.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Keep the lines typeset onto the picture as plain cues, or not.
+    pub fn keep_typeset(mut self, keep: bool) -> Self {
+        self.keep_typeset = keep;
+        self
     }
 }
 
@@ -451,8 +568,8 @@ impl SubtitleLook {
 
 /// A subtitle track in a video's file ([`Video::subtitle_tracks`]): MP4's
 /// timed text (`tx3g`) and WebVTT (`wvtt`), Matroska's SRT
-/// (`S_TEXT/UTF8`), WebVTT (`S_TEXT/WEBVTT`) and ASS or SSA (their text
-/// alone).
+/// (`S_TEXT/UTF8`), WebVTT (`S_TEXT/WEBVTT`) and ASS or SSA (in the styles
+/// its header gives, as [`Subtitles::parse_ass`] reads a file).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubtitleTrack {

@@ -68,10 +68,11 @@ video = [
     "subtitles",
 ]
 # Reading subtitle files for `stipple::video` (`Subtitles::parse`: SRT and
-# WebVTT, with their tags and cue settings), and a video file's subtitle
-# tracks with `video`, which turns it on. A feature of its own for the web,
-# which plays video without `video`. Drawing the cues needs nothing.
-subtitles = ["dep:oxideav-subtitle"]
+# WebVTT, with their tags and cue settings, and ASS or SSA with their
+# styles), and a video file's subtitle tracks with `video`, which turns it
+# on. A feature of its own for the web, which plays video without `video`.
+# Drawing the cues needs nothing.
+subtitles = ["dep:oxideav-subtitle", "dep:oxideav-ass"]
 # oxideav's pure-Rust decoders for one codec each, used where the platform's
 # decoder is missing or refuses the stream (at the start or partway), and
 # for everything with `VideoOptions::hardware(false)`: on Linux without
@@ -141,6 +142,10 @@ oxideav-mpegts = { version = "0.0.5", optional = true }
 # feature): its parsers alone, not its text renderer (Stipple draws the
 # cues).
 oxideav-subtitle = { version = "0.2.1", optional = true, default-features = false }
+# ASS and SSA parsing for `Subtitles::parse_ass` (the `subtitles` feature):
+# its script reader (sections, styles, events by their `Format` line), not
+# its renderer.
+oxideav-ass = { version = "0.0.12", optional = true, default-features = false }
 
 # Run-time loading of the system libraries the backends use without linking
 # them (libasound, libvulkan, libxcb, Android's NDK libraries, MoltenVK...):
