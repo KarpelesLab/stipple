@@ -50,7 +50,7 @@ use oxideav_core::{Group, ImageRef, Node, Paint, PathNode, Transform2D};
 
 /// Rasterizes `nodes` (in device pixels) for the device rect `[x0, y0, x1,
 /// y1]` over `background`, into a pixmap of that rect's size.
-pub(crate) type RasterRun<'a> = &'a dyn Fn(&[Node], [i32; 4], Color) -> Pixmap;
+pub(crate) type RasterRun<'a> = &'a dyn Fn(Vec<Node>, [i32; 4], Color) -> Pixmap;
 
 pub(crate) struct Compositor<'a> {
     out: Pixmap,
@@ -358,7 +358,7 @@ impl<'a> Compositor<'a> {
             )],
             ..Group::new()
         });
-        let mask = (self.raster)(std::slice::from_ref(&shape), area, Color::TRANSPARENT);
+        let mask = (self.raster)(vec![shape], area, Color::TRANSPARENT);
         // Outside the clip: as it was.
         let (ss, ds) = (before.stride(), self.out.stride());
         let (old, m) = (before.as_bytes(), mask.as_bytes());
@@ -434,11 +434,19 @@ impl<'a> Compositor<'a> {
         if (0..4).any(|i| (d[i] - r[i] as f32).abs() > 1e-3) {
             return false;
         }
-        self.flush();
         let r = intersect(r, clip);
-        self.start();
         if empty(r) || c.a == 0 {
             return true;
+        }
+        // A solid background replaces every pixel, including pending
+        // paths. Skip both the raster pass and the initial clear.
+        if r == self.target && c.a == 255 && self.mode == BlendMode::Normal {
+            self.pending.clear();
+            self.pending_bounds = None;
+            self.fresh = false;
+        } else {
+            self.flush();
+            self.start();
         }
         let stride = self.out.stride();
         let px = [c.r, c.g, c.b, c.a];
@@ -580,7 +588,7 @@ impl<'a> Compositor<'a> {
         };
         if self.fresh && self.mode == BlendMode::Normal {
             self.fresh = false;
-            self.out = (self.raster)(&nodes, self.target, self.background);
+            self.out = (self.raster)(nodes, self.target, self.background);
             return;
         }
         self.start();
@@ -596,7 +604,7 @@ impl<'a> Compositor<'a> {
         if empty(r) {
             return;
         }
-        let run = (self.raster)(&nodes, r, Color::TRANSPARENT);
+        let run = (self.raster)(nodes, r, Color::TRANSPARENT);
         if self.mode == BlendMode::Normal {
             over(&mut self.out, &run, r[0] as usize, r[1] as usize);
         } else {

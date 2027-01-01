@@ -163,14 +163,15 @@ impl SoftwareRenderer {
         } else {
             return Pixmap::new(PhysicalSize::new(w, h));
         };
-        let raster = |nodes: &[Node], r: [i32; 4], bg: Color| self.raster_run(nodes, r, bg, heavy);
+        let raster =
+            |nodes: Vec<Node>, r: [i32; 4], bg: Color| self.raster_run(nodes, r, bg, heavy);
         Compositor::new(w, h, self.background, &sprites, &raster).run(&root, &base)
     }
 
     /// Rasterize `nodes` (in device pixels) for the device rect `r` over
     /// `bg`: band by band, each with only what crosses it, when `banded` and
     /// the rect is tall.
-    fn raster_run(&self, nodes: &[Node], r: [i32; 4], bg: Color, banded: bool) -> Pixmap {
+    fn raster_run(&self, nodes: Vec<Node>, r: [i32; 4], bg: Color, banded: bool) -> Pixmap {
         let (w, h) = ((r[2] - r[0]).max(1) as u32, (r[3] - r[1]).max(1) as u32);
         let frame = |nodes: Vec<Node>, y: u32, bh: u32| {
             let shift = Transform2D::translate(-r[0] as f32, -(r[1] + y as i32) as f32);
@@ -183,7 +184,7 @@ impl SoftwareRenderer {
         };
         let renderer = SoftwareRenderer::new().background(bg);
         if !banded || h <= BAND * 2 {
-            return renderer.rasterize_frame(frame(nodes.to_vec(), 0, h), PhysicalSize::new(w, h));
+            return renderer.rasterize_frame(frame(nodes, 0, h), PhysicalSize::new(w, h));
         }
         let mut out = Pixmap::new(PhysicalSize::new(w, h));
         let mut y = 0;
@@ -195,7 +196,7 @@ impl SoftwareRenderer {
                 view: Some(Lower::view_of(band)),
                 sprites: None,
             }
-            .nodes(nodes, &Transform2D::identity());
+            .nodes(&nodes, &Transform2D::identity());
             let part = renderer.rasterize_frame(frame(culled, y, bh), PhysicalSize::new(w, bh));
             out.blit(&part, 0, y);
             y += bh;
@@ -203,29 +204,24 @@ impl SoftwareRenderer {
         out
     }
 
-    /// Run a lowered frame through the rasterizer and copy the single packed
-    /// RGBA plane into a tightly-packed [`Pixmap`] of `physical` pixels.
+    /// Take ownership of the rasterizer's RGBA plane, packing it only
+    /// when the renderer has padded the rows.
     fn rasterize_frame(&self, frame: oxideav_core::VectorFrame, physical: PhysicalSize) -> Pixmap {
         let (w, h) = (physical.width.max(1), physical.height.max(1));
         let mut renderer = Renderer::new(w, h);
         renderer.background = self.background.to_oxideav();
-        let video = renderer.render(&frame);
-
-        // `render` always produces a single packed-RGBA plane with
-        // `stride == w * 4`; copy it into a tightly-packed Pixmap.
-        let plane = &video.planes[0];
-        let dst_stride = w as usize * 4;
-        let total = dst_stride * h as usize;
-        let mut data = vec![0u8; total];
-        if plane.stride == dst_stride {
-            data.copy_from_slice(&plane.data[..total]);
-        } else {
-            for y in 0..h as usize {
-                let src = &plane.data[y * plane.stride..y * plane.stride + dst_stride];
-                data[y * dst_stride..(y + 1) * dst_stride].copy_from_slice(src);
+        let mut video = renderer.render(&frame);
+        let plane = &mut video.planes[0];
+        let stride = w as usize * 4;
+        if plane.stride != stride {
+            // Compact from the top so a move never overwrites an unread row.
+            for y in 1..h as usize {
+                let start = y * plane.stride;
+                plane.data.copy_within(start..start + stride, y * stride);
             }
         }
-        Pixmap::from_rgba8(PhysicalSize::new(w, h), data)
+        plane.data.truncate(stride * h as usize);
+        Pixmap::from_rgba8(PhysicalSize::new(w, h), std::mem::take(&mut plane.data))
     }
 }
 
