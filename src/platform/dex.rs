@@ -601,6 +601,11 @@ pub(crate) const INPUT: Class = Class {
         native("getTextBeforeCursor", &["I", "I"], CHAR_SEQUENCE),
         native("getTextAfterCursor", &["I", "I"], CHAR_SEQUENCE),
         native("getSelectedText", &["I"], CHAR_SEQUENCE),
+        native(
+            "getExtractedText",
+            &["Landroid/view/inputmethod/ExtractedTextRequest;", "I"],
+            "Landroid/view/inputmethod/ExtractedText;",
+        ),
         native("getCursorCapsMode", &["I"], "I"),
         native("performEditorAction", &["I"], "Z"),
         native("performContextMenuAction", &["I"], "Z"),

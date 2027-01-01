@@ -31,6 +31,9 @@ static EDITOR: Mutex<Editor> = Mutex::new(Editor::EMPTY);
 thread_local! {
     // InputConnection callbacks and IMM notifications run on the main thread.
     static BATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+    // A monitoring keyboard supplies a token and an approximate window
+    // length. A new connection must not inherit a previous field's token.
+    static EXTRACT_MONITOR: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
 }
 
 /// Whether a text input has focus, so the keyboard should show and the view
@@ -138,13 +141,30 @@ pub(super) fn notify(jni: &Jni, what: Sync) -> bool {
             Sync::Unchanged => Some(()),
             // endBatchEdit will report the final selection and marked span.
             Sync::Selection if BATCH_DEPTH.get() > 0 => Some(()),
-            Sync::Restart => jni.call_void(
-                imm,
-                c"restartInput",
-                c"(Landroid/view/View;)V",
-                &[JValue { l: view }],
-            ),
+            Sync::Restart => {
+                EXTRACT_MONITOR.set(None);
+                jni.call_void(
+                    imm,
+                    c"restartInput",
+                    c"(Landroid/view/View;)V",
+                    &[JValue { l: view }],
+                )
+            }
             Sync::Selection => {
+                if let Some((token, hint)) = EXTRACT_MONITOR.get()
+                    && let Some(snapshot) = extracted_text(jni, hint)
+                {
+                    let _ = jni.call_void(
+                        imm,
+                        c"updateExtractedText",
+                        c"(Landroid/view/View;ILandroid/view/inputmethod/ExtractedText;)V",
+                        &[
+                            JValue { l: view },
+                            JValue { i: token },
+                            JValue { l: snapshot },
+                        ],
+                    );
+                }
                 let (s, e, cs, ce) = {
                     let ed = editor();
                     let (s, e) = ed.selection16();
@@ -274,6 +294,26 @@ pub(super) fn self_test(jni: &Jni) {
             )
         };
         if !select(mark_end, mark_end - 1)? {
+            return None;
+        }
+        let request = jni.new_named(
+            c"android/view/inputmethod/ExtractedTextRequest",
+            c"()V",
+            &[],
+        )?;
+        jni.set_int_field(request, c"hintMaxChars", 2)?;
+        let snapshot = jni.call_object(
+            ic,
+            c"getExtractedText",
+            c"(Landroid/view/inputmethod/ExtractedTextRequest;I)Landroid/view/inputmethod/ExtractedText;",
+            &[JValue { l: request }, JValue { i: 0 }],
+        )?;
+        if jni.char_sequence(jni.object_field(snapshot, c"text", c"Ljava/lang/CharSequence;")?)?
+            != "にほ"
+            || jni.int_field(snapshot, c"selectionStart")? != 2
+            || jni.int_field(snapshot, c"selectionEnd")? != 1
+            || jni.int_field(snapshot, c"startOffset")? != mark_end - 2
+        {
             return None;
         }
         let kana = jni.call_object(
@@ -446,6 +486,7 @@ pub(super) unsafe extern "C" fn on_create_input_connection(
                 &[JValue { l: this }, JValue { z: 0 }],
             )?;
             BATCH_DEPTH.set(0);
+            EXTRACT_MONITOR.set(None);
             log(&format!(
                 "stipple: input connection created (inputType 0x{input_type:x}, \
                  imeOptions 0x{ime_options:x}, selection {start}..{end})"
@@ -552,6 +593,49 @@ pub(super) unsafe extern "C" fn set_selection(
     };
     send(edits);
     1
+}
+
+/// A complete (non-incremental), plain-text window around the selection.
+fn extracted_text(jni: &Jni, hint: i32) -> Option<JObject> {
+    let hints = hints();
+    if hints.secure || !TEXT_INPUT.load(Ordering::Acquire) {
+        return None;
+    }
+    let snapshot = editor().extracted(hint)?;
+    let out = jni.new_named(c"android/view/inputmethod/ExtractedText", c"()V", &[])?;
+    jni.set_text_field(out, c"text", &snapshot.text)?;
+    jni.set_int_field(out, c"startOffset", snapshot.start)?;
+    jni.set_int_field(out, c"partialStartOffset", -1)?;
+    jni.set_int_field(out, c"partialEndOffset", -1)?;
+    jni.set_int_field(out, c"selectionStart", snapshot.anchor)?;
+    jni.set_int_field(out, c"selectionEnd", snapshot.caret)?;
+    // ExtractedText.FLAG_SINGLE_LINE
+    jni.set_int_field(out, c"flags", i32::from(!hints.multiline))?;
+    Some(out)
+}
+
+pub(super) unsafe extern "C" fn get_extracted_text(
+    env: Env,
+    _this: JObject,
+    request: JObject,
+    flags: i32,
+) -> JObject {
+    if request.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: Java invokes this method on the connection's thread with
+    // its live JNI environment and an ExtractedTextRequest.
+    unsafe {
+        jni::in_native_object(env, |jni| {
+            let hint = jni.int_field(request, c"hintMaxChars")?;
+            let result = extracted_text(jni, hint)?;
+            if flags & 1 != 0 {
+                // InputConnection.GET_EXTRACTED_TEXT_MONITOR
+                EXTRACT_MONITOR.set(Some((jni.int_field(request, c"token")?, hint)));
+            }
+            Some(result)
+        })
+    }
 }
 
 pub(super) unsafe extern "C" fn get_text_before_cursor(

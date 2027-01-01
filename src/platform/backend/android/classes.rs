@@ -104,6 +104,7 @@ fn function(class: &str, name: &str) -> Option<*const c_void> {
         ("Input", "setSelection") => ime::set_selection as *const c_void,
         ("Input", "getTextBeforeCursor") => ime::get_text_before_cursor as *const c_void,
         ("Input", "getTextAfterCursor") => ime::get_text_after_cursor as *const c_void,
+        ("Input", "getExtractedText") => ime::get_extracted_text as *const c_void,
         ("Input", "getSelectedText") => ime::get_selected_text as *const c_void,
         ("Input", "getCursorCapsMode") => ime::get_cursor_caps_mode as *const c_void,
         ("Input", "performEditorAction") => ime::perform_editor_action as *const c_void,

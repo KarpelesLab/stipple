@@ -61,6 +61,7 @@ const GET_INT_FIELD: usize = 100;
 const GET_STATIC_METHOD_ID: usize = 113;
 const CALL_STATIC_OBJECT_METHOD_A: usize = 116;
 const CALL_STATIC_BOOLEAN_METHOD_A: usize = 119;
+const SET_OBJECT_FIELD: usize = 104;
 const SET_INT_FIELD: usize = 109;
 const CALL_STATIC_FLOAT_METHOD_A: usize = 137;
 const CALL_STATIC_INT_METHOD_A: usize = 131;
@@ -877,6 +878,32 @@ impl Jni {
                 std::mem::transmute(self.f(DELETE_GLOBAL_REF));
             f(self.0, obj);
         }
+    }
+
+    /// Set a CharSequence field to a Java string made from UTF-16.
+    pub(super) fn set_text_field(&self, obj: JObject, name: &CStr, text: &str) -> Option<()> {
+        let class = self.class_of(obj)?;
+        let value = self.string16(text)?;
+        // SAFETY: the field is looked up with the concrete CharSequence
+        // signature, and String implements CharSequence.
+        unsafe {
+            let get_id: unsafe extern "C" fn(
+                Env,
+                JObject,
+                *const c_char,
+                *const c_char,
+            ) -> JMethod = std::mem::transmute(self.f(GET_FIELD_ID));
+            let id = self.ok(get_id(
+                self.0,
+                class,
+                name.as_ptr(),
+                c"Ljava/lang/CharSequence;".as_ptr(),
+            ))?;
+            let set: unsafe extern "C" fn(Env, JObject, JMethod, JObject) =
+                std::mem::transmute(self.f(SET_OBJECT_FIELD));
+            set(self.0, obj, id, value);
+        }
+        (!self.clear()).then_some(())
     }
 
     /// Set the `int` field `name` of `obj`.

@@ -415,6 +415,14 @@ suggestions and autocorrect work as in any Android app:
   run, and takes the field's word for it once the edits are in. Android
   gets the updated selection and composing span after a keyboard edit.
   Nested `beginBatchEdit` calls defer this until the last `endBatchEdit`.
+- `getExtractedText` returns a plain-text window around the selection.
+  `startOffset` locates the window in the document, with both selection
+  endpoints relative to it. A keyboard requesting monitoring gets
+  `updateExtractedText` after edits and selection changes. The window
+  includes the marked text, honors `hintMaxChars` where possible and is
+  capped at 65,536 UTF-16 units. Requests in a password field or for a
+  selection larger than that cap return no text. Stipple still requests
+  inline editing in landscape.
 - `EditorInfo.inputType` and `imeOptions` come from the focused field's
   [keyboard hints](../text-editing.md#keyboard-hints) (`InputKind::Number`
   is `TYPE_CLASS_NUMBER`, `EnterAction::Go` is `IME_ACTION_GO`, ...); a
@@ -1380,8 +1388,8 @@ examples/androiddemo/test-on-device.sh stipple.apk shots
   from their timestamps.
 - **CJK input on a phone remains unverified.** The demo drives Japanese
   composition through the Java connection. The Gboard test exercises English
-  word recomposition. There's no extracted-text or cursor-anchor
-  support (fullscreen landscape editing, the candidate bar's position). Hardware
+  word recomposition. The connection provides extracted text but
+  does not yet position the candidate bar with cursor-anchor updates. Hardware
   keyboards' dead keys compose (see [ime.md](../ime.md#dead-keys-on-mobile-hardware-keyboards)), checked with a
   `uinput` keyboard, not a person's.
 - **Drags between apps run against a probe app.** The drag into another

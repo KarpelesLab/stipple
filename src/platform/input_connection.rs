@@ -589,6 +589,54 @@ impl Editor {
     }
 }
 
+/// A bounded portion of the editable for Android's ExtractedText.
+/// All offsets are in UTF-16. The selection is relative to the window.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Extracted {
+    pub(crate) text: String,
+    pub(crate) start: i32,
+    pub(crate) anchor: i32,
+    pub(crate) caret: i32,
+}
+
+impl Editor {
+    /// Keep the selection and as much nearby text as fits. The IME's
+    /// length is a hint. Limit even an unrestricted request so a large
+    /// document cannot exhaust the Binder transaction buffer.
+    pub(crate) fn extracted(&self, hint: i32) -> Option<Extracted> {
+        const MAX: usize = 64 * 1024;
+        if !self.focused {
+            return None;
+        }
+        let (anchor, caret) = self.selection16();
+        let selected = anchor.abs_diff(caret) as usize;
+        if selected > MAX {
+            return None;
+        }
+        let limit = if hint <= 0 {
+            MAX
+        } else {
+            (hint as usize).clamp(selected, MAX)
+        };
+        let remaining = limit - selected;
+        let first = anchor.min(caret) as usize;
+        let right = self.text_after(remaining - first.min(remaining / 2));
+        let left = self.text_before(remaining - len16(&right));
+        let start = (first - len16(&left)) as i32;
+        let mut text = left;
+        if let Some(s) = self.selected() {
+            text.push_str(&s);
+        }
+        text.push_str(&right);
+        Some(Extracted {
+            text,
+            start,
+            anchor: anchor - start,
+            caret: caret - start,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,6 +1163,43 @@ mod tests {
         assert_eq!(e.text_after(10), "にz");
         e.commit("日");
         assert_eq!(e.editable(), "a日z");
+    }
+
+    #[test]
+    fn extracted_text_tracks_composition_and_reversed_selection() {
+        let mut e = editor("abcdXYZ", 4);
+        e.set_composing("に🎉");
+        e.set_selection(7, 5).unwrap();
+        assert_eq!(
+            e.extracted(6),
+            Some(Extracted {
+                text: "dに🎉XY".into(),
+                start: 3,
+                anchor: 4,
+                caret: 2,
+            })
+        );
+        assert_eq!(e.extracted(1).unwrap().text, "🎉");
+        assert_eq!(e.extracted(0).unwrap().text, "abcdに🎉XYZ");
+        e.finish_composing();
+        assert_eq!(e.extracted(6).unwrap().text, "dに🎉XY");
+    }
+
+    #[test]
+    fn extracted_text_is_bounded_and_requires_a_shared_field() {
+        assert_eq!(Editor::default().extracted(10), None);
+        let text = "a".repeat(100_000);
+        let mut e = editor(&text, 0);
+        assert_eq!(e.extracted(i32::MAX).unwrap().text.len(), 65536);
+        e.set_selection(100_000, 100_000).unwrap();
+        let last = e.extracted(8).unwrap();
+        assert_eq!(last.start, 99992);
+        assert_eq!(last.caret, 8);
+        assert_eq!(last.text, "aaaaaaaa");
+        e.set_selection(0, 100_000).unwrap();
+        assert_eq!(e.extracted(0), None);
+        e.sync(None);
+        assert_eq!(e.extracted(0), None);
     }
 
     #[test]
