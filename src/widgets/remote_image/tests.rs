@@ -688,3 +688,152 @@ fn a_memoized_picture_arrives_stays_visible_and_can_be_reloaded() {
     assert!(builds.get() > settled);
     assert_eq!(next_fetch(&asked).0, "thumb");
 }
+
+#[test]
+fn prefetch_runs_after_visible_work_and_shows_without_fading() {
+    motion(false);
+    let (loader, asked) = gated(1);
+    let mut screen = Screen::new(&loader);
+    screen.show(&["first"]);
+    let (_, first) = next_fetch(&asked);
+    let theme = Theme::light();
+    let cx = Cx::<()>::new(&theme);
+    let upcoming = || remote_image(&loader, "next").width(8.0).height(8.0);
+    assert!(upcoming().prefetch(&cx));
+    assert!(!upcoming().prefetch(&cx));
+    assert!(loader.is_loading("next"));
+    screen.show(&["now"]);
+    first.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    let (key, now) = next_fetch(&asked);
+    assert_eq!(key, "now");
+    now.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    let (key, next) = next_fetch(&asked);
+    assert_eq!(key, "next");
+    next.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    let ImageState::Ready(pixels) = landed(&loader, "next") else {
+        panic!()
+    };
+    assert_eq!(pixels.size(), PhysicalSize::new(8, 8));
+    assert!(!loader.is_loading("next"));
+    assert!(!upcoming().prefetch(&cx));
+    screen.want = Want::new(Some(8.0), Some(8.0), 1.0, ImageFit::Contain);
+    assert!(matches!(screen.show(&["next"])[..], [Look::Shown(_)]));
+    assert_eq!(loader.stats().queued, 0);
+    crate::anim::set_reduced_motion(None);
+}
+
+#[test]
+fn a_refresh_bypasses_cached_bytes_and_keeps_the_old_picture_until_success() {
+    let (loader, asked) = gated(1);
+    let loader = loader.encoded_cache_bytes(4096);
+    let mut screen = Screen::new(&loader);
+    assert!(!loader.refresh("a"));
+    screen.show(&["a"]);
+    next_fetch(&asked).1.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    let ImageState::Ready(first) = landed(&loader, "a") else {
+        panic!()
+    };
+    assert_eq!(loader.stats().encoded_bytes, GREEN_PNG.len());
+    assert!(loader.refresh("a"));
+    assert!(!loader.refresh("a"));
+    assert!(loader.is_loading("a"));
+    assert_eq!(loader.stats().encoded_bytes, 0);
+    let ImageState::Ready(still) = loader.state("a") else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&first, &still));
+    next_fetch(&asked).1.send(Err("offline".into())).unwrap();
+    wait_until("refresh failed", || !loader.is_loading("a"));
+    let ImageState::Ready(still) = loader.state("a") else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&first, &still));
+    assert!(loader.refresh("a"));
+    next_fetch(&asked).1.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    wait_until("refresh completed", || !loader.is_loading("a"));
+    let ImageState::Ready(last) = loader.state("a") else {
+        panic!()
+    };
+    assert!(!Arc::ptr_eq(&first, &last));
+    assert_eq!(loader.stats().decoded_bytes, 16 * 16 * 4);
+    screen.show(&[]);
+    assert!(!loader.refresh("a"));
+}
+
+#[test]
+fn trimming_drops_unseen_work_and_encoded_bytes_but_keeps_the_screen() {
+    let (loader, asked) = gated(1);
+    let loader = loader.encoded_cache_bytes(4096);
+    let mut screen = Screen::new(&loader);
+    screen.show(&["a", "b"]);
+    for _ in 0..2 {
+        let (key, reply) = next_fetch(&asked);
+        reply.send(Ok(GREEN_PNG.to_vec())).unwrap();
+        assert!(matches!(landed(&loader, &key), ImageState::Ready(_)));
+    }
+    screen.show(&["b"]);
+    let theme = Theme::light();
+    let cx = Cx::<()>::new(&theme);
+    assert!(remote_image(&loader, "c").prefetch(&cx));
+    let (_, reply) = next_fetch(&asked);
+    assert!(remote_image(&loader, "d").prefetch(&cx));
+    assert_eq!(loader.trim(), 16 * 16 * 4 + 2 * GREEN_PNG.len());
+    assert!(matches!(loader.state("b"), ImageState::Ready(_)));
+    assert_eq!(loader.stats().cancelled, 1);
+    assert_eq!(loader.stats().encoded_bytes, 0);
+    reply.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    wait_until("stale load", || loader.stats().loading == 0);
+    for key in ["a", "c", "d"] {
+        assert_eq!(loader.state(key), ImageState::NotLoaded);
+    }
+    assert_eq!(loader.trim(), 0);
+    screen.show(&[]);
+    assert_eq!(loader.trim(), 16 * 16 * 4);
+}
+
+#[test]
+fn an_explicit_prefetch_stays_wanted_until_removed_or_taken_over() {
+    let (tx, rx) = mpsc::channel();
+    let loader = ImageLoader::from_requests(move |request| tx.send(request).unwrap());
+    let theme = Theme::light();
+    let cx = Cx::<()>::new(&theme);
+    let mut screen = Screen::new(&loader);
+    assert!(remote_image(&loader, "a").prefetch(&cx));
+    let request = rx.recv_timeout(WAIT).unwrap();
+    screen.show(&[]);
+    assert!(!request.is_cancelled());
+    screen.show(&["a"]);
+    assert!(!request.is_cancelled());
+    screen.show(&[]);
+    assert!(request.is_cancelled());
+    drop(request);
+    assert!(remote_image(&loader, "b").prefetch(&cx));
+    let request = rx.recv_timeout(WAIT).unwrap();
+    loader.remove("b");
+    assert!(request.is_cancelled());
+}
+
+#[test]
+fn leaving_a_gallery_evicts_many_pictures_but_keeps_the_newest_and_visible() {
+    let one = 16 * 16 * 4;
+    let loader =
+        ImageLoader::new(|_: &str| Ok::<_, String>(GREEN_PNG.to_vec())).cache_bytes(2 * one);
+    let mut screen = Screen::new(&loader);
+    let keys = (0..48).map(|n| n.to_string()).collect::<Vec<_>>();
+    let keys = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    screen.show(&keys);
+    for key in &keys {
+        assert!(matches!(landed(&loader, key), ImageState::Ready(_)));
+    }
+    assert_eq!(loader.stats().images, keys.len());
+    // Make "8" more recent than the rest, and keep "0" on screen.
+    screen.show(&["0", "8"]);
+    screen.show(&["0"]);
+    assert_eq!(loader.stats().decoded_bytes, 2 * one);
+    for key in keys {
+        assert_eq!(
+            matches!(loader.state(key), ImageState::Ready(_)),
+            matches!(key, "0" | "8")
+        );
+    }
+}

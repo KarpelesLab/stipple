@@ -252,6 +252,79 @@ impl ImageLoader {
         }
     }
 
+    /// Whether a fetch or decode is queued or running, including a
+    /// [refresh](Self::refresh) that still has a picture to show.
+    pub fn is_loading(&self, key: &str) -> bool {
+        self.shared()
+            .lock()
+            .entries
+            .get(key)
+            .is_some_and(|e| e.job != Job::None)
+    }
+
+    /// Fetch a visible picture again, bypassing its encoded cache entry.
+    /// The current picture stays visible until the new one arrives, and
+    /// stays in place on failure. Returns whether a fetch was queued.
+    ///
+    /// For a changed avatar or thumbnail, call this once when notified
+    /// of a change. For a failed first load, use [`retry`](Self::retry).
+    pub fn refresh(&self, key: &str) -> bool {
+        let shared = self.shared();
+        let mut c = shared.lock();
+        let Cache {
+            entries,
+            builds,
+            seq,
+            ..
+        } = &mut *c;
+        let Some(entry) = entries.get_mut(key) else {
+            return false;
+        };
+        if entry.shown.is_none() || entry.job != Job::None || !entry.visible(builds) {
+            return false;
+        }
+        *seq += 1;
+        entry.job = Job::Queued(*seq);
+        entry.no_more = false;
+        if let Some(kept) = c.encoded.remove(key) {
+            c.encoded_bytes -= kept.bytes.len();
+        }
+        shared.kick(&mut c);
+        true
+    }
+
+    /// Release all cached file bytes and forget pictures, failures and
+    /// pending loads outside the visible windows. A load already running
+    /// can finish, but its result is discarded. Useful in response to
+    /// [`LowMemory`](crate::platform::Lifecycle::LowMemory).
+    ///
+    /// Returns the number of decoded and encoded bytes removed from the
+    /// cache. Other owners of a picture can still hold its pixels.
+    pub fn trim(&self) -> usize {
+        let mut c = self.shared().lock();
+        let before = c.decoded_bytes + c.encoded_bytes;
+        c.encoded.clear();
+        c.encoded_bytes = 0;
+        let Cache {
+            entries,
+            builds,
+            decoded_bytes,
+            cancelled,
+            ..
+        } = &mut *c;
+        entries.retain(|_, entry| {
+            if entry.visible(builds) {
+                return true;
+            }
+            if let Some(shown) = &entry.shown {
+                *decoded_bytes -= shown.bytes;
+            }
+            *cancelled += usize::from(matches!(entry.job, Job::Queued(_)));
+            false
+        });
+        before - c.decoded_bytes
+    }
+
     /// Load `key` again if its last load failed; its picture fades in when
     /// it comes. Returns whether it had failed.
     pub fn retry(&self, key: &str) -> bool {
@@ -572,6 +645,8 @@ struct Entry {
     /// Why the load failed (with nothing to show).
     failed: Option<String>,
     job: Job,
+    /// An explicit prefetch can wait in the queue before any view shows it.
+    prefetch: bool,
     /// The latest build of each window that showed it.
     seen: Vec<(WindowId, u64)>,
     /// The latest build of any window that showed it: how recent it is.
@@ -594,6 +669,7 @@ impl Entry {
             shown: None,
             failed: None,
             job,
+            prefetch: false,
             seen: Vec::new(),
             last_seen: 0,
             want,
@@ -604,6 +680,7 @@ impl Entry {
     }
 
     fn visit(&mut self, window: WindowId, build: u64) {
+        self.prefetch = false;
         match self.seen.iter_mut().find(|(w, _)| *w == window) {
             Some(seen) => seen.1 = build,
             None => self.seen.push((window, build)),
@@ -757,7 +834,7 @@ impl Cache {
             // Older builds of this window say nothing any more.
             e.seen
                 .retain(|(w, b)| *w != window || build.is_some_and(|last| *b >= last));
-            if !matches!(e.job, Job::Queued(_)) || e.visible(builds) {
+            if !matches!(e.job, Job::Queued(_)) || e.prefetch || e.visible(builds) {
                 return true;
             }
             // Queued and no longer shown: a picture waiting for a larger
@@ -776,8 +853,16 @@ impl Cache {
         if self.closed {
             return None;
         }
-        if let Some(work) = self.decodes.pop_front() {
-            return Some(work);
+        while let Some(work) = self.decodes.pop_front() {
+            if self
+                .entries
+                .get(&work.key)
+                .is_some_and(|e| e.job == Job::Running(work.generation))
+            {
+                return Some(work);
+            }
+            // The request was forgotten while waiting for a decoder.
+            self.running = self.running.saturating_sub(1);
         }
         if self.running >= self.config.loads {
             return None;
@@ -786,7 +871,7 @@ impl Cache {
             .entries
             .iter()
             .filter_map(|(k, e)| match e.job {
-                Job::Queued(seq) => Some((k, e.last_seen, seq)),
+                Job::Queued(seq) => Some((k, (!e.prefetch, e.last_seen), seq)),
                 _ => None,
             })
             .max_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)))
@@ -822,7 +907,7 @@ impl Cache {
     }
 
     /// A load of `key` (as `generation`) ended with `result`; `bytes` are
-    /// what it fetched, to keep. Returns whether its entry changed.
+    /// what it fetched, to keep. Returns whether a view needs a rebuild.
     fn land(
         &mut self,
         key: &Arc<str>,
@@ -843,6 +928,7 @@ impl Cache {
             return false;
         }
         entry.job = Job::None;
+        let prefetched = std::mem::take(&mut entry.prefetch);
         let ok = result.is_ok();
         match result {
             Ok(Decoded { pixmap, natural }) => {
@@ -872,7 +958,9 @@ impl Cache {
             self.keep_encoded(key, bytes);
         }
         self.evict();
-        true
+        // A prefetch with no consumers must not trigger a rebuild that
+        // queues it again immediately if it exceeded the cache budget.
+        !prefetched
     }
 
     /// Keep `bytes` as `key`'s, within the encoded budget, letting go of the
@@ -918,21 +1006,38 @@ impl Cache {
             config,
             ..
         } = self;
-        while *decoded_bytes > config.cache_bytes {
-            let Some(oldest) = entries
-                .iter()
-                .filter(|(_, e)| e.shown.is_some() && e.job == Job::None && !e.visible(builds))
-                .min_by_key(|(_, e)| e.last_seen)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
+        if *decoded_bytes > config.cache_bytes {
+            // One arrival usually displaces just one image. Closing a
+            // gallery can release thousands at once. In that case order
+            // candidates once instead of rescanning for every eviction.
+            let candidates = || {
+                entries
+                    .iter()
+                    .filter(|(_, e)| e.job == Job::None && !e.visible(builds))
+                    .filter_map(|(k, e)| Some((e.last_seen, k, e.shown.as_ref()?.bytes)))
             };
-            if let Some(Entry {
-                shown: Some(shown), ..
-            }) = entries.remove(&oldest)
-            {
-                *decoded_bytes -= shown.bytes;
+            if let Some((_, key, size)) = candidates().min_by_key(|(time, ..)| *time) {
+                if *decoded_bytes - size <= config.cache_bytes {
+                    let key = key.clone();
+                    entries.remove(&key);
+                    *decoded_bytes -= size;
+                } else {
+                    let mut old: Vec<_> = candidates()
+                        .map(|(time, key, size)| (time, key.clone(), size))
+                        .collect();
+                    old.sort_unstable_by_key(|(time, ..)| *time);
+                    for (_, key, size) in old {
+                        entries.remove(&key);
+                        *decoded_bytes -= size;
+                        if *decoded_bytes <= config.cache_bytes {
+                            break;
+                        }
+                    }
+                }
             }
+        }
+        if entries.len() <= MAX_FAILED {
+            return;
         }
         let failed = entries.values().filter(|e| e.failed.is_some()).count();
         if failed > MAX_FAILED {
@@ -991,6 +1096,25 @@ impl Shared {
 
     pub(super) fn window_closed(&self, window: WindowId) {
         self.lock().window_closed(window);
+    }
+
+    /// Warm the cache without pinning an image to a window or recording a
+    /// placeholder. Visible loads take precedence in the same queue.
+    pub(super) fn prefetch(self: &Arc<Self>, key: &str, want: Want) -> bool {
+        let mut c = self.lock();
+        if c.closed
+            || c.entries.contains_key(key)
+            || (c.config.cache_bytes == 0
+                && (c.config.encoded_bytes == 0 || c.encoded.contains_key(key)))
+        {
+            return false;
+        }
+        c.seq += 1;
+        let mut entry = Entry::new(want, Job::Queued(c.seq));
+        entry.prefetch = true;
+        c.entries.insert(Arc::from(key), entry);
+        self.kick(&mut c);
+        true
     }
 
     /// A build shows `key`: queue it if it's new (or shown larger than it
@@ -1209,9 +1333,9 @@ impl Shared {
     fn cancelled(&self, key: &str, generation: u64) -> bool {
         let c = self.lock();
         c.closed
-            || c.entries
-                .get(key)
-                .is_none_or(|e| e.job != Job::Running(generation) || !e.visible(&c.builds))
+            || c.entries.get(key).is_none_or(|e| {
+                e.job != Job::Running(generation) || (!e.prefetch && !e.visible(&c.builds))
+            })
     }
 
     /// The last handle went: stop, and let the threads end.

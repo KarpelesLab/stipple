@@ -135,10 +135,7 @@ impl<'a> RemoteImage<'a> {
         self
     }
 
-    /// The element for this build: the picture once it's there, the
-    /// placeholder until then (queuing its load if it's new), or the error
-    /// look. While the picture fades in, the view asks for frames.
-    pub fn view<S: 'static>(self, cx: &mut Cx<S>) -> Element {
+    fn attach<S: 'static>(&self, cx: &Cx<S>) -> &Arc<loader::Shared> {
         let shared = self.loader.shared();
         shared.attach(|| {
             let handle = cx.handle();
@@ -146,6 +143,27 @@ impl<'a> RemoteImage<'a> {
                 handle.update(move |_: &mut S| job());
             })
         });
+        shared
+    }
+
+    /// Load this picture ahead of showing it, at the same size and scale
+    /// as [`view`](Self::view). Returns whether a load was queued.
+    ///
+    /// Prefetch a few upcoming thumbnails. Visible pictures go first,
+    /// repeated requests share one load, and the prefetched picture counts
+    /// against the normal cache budget. A completed prefetch shows at once
+    /// without a placeholder or fade. Use [`ImageLoader::remove`] to
+    /// abandon one, or [`ImageLoader::trim`] to drop all unused pictures.
+    pub fn prefetch<S: 'static>(self, cx: &Cx<S>) -> bool {
+        let want = Want::new(self.width, self.height, cx.scale_hint(), self.fit);
+        self.attach(cx).prefetch(self.key, want)
+    }
+
+    /// The element for this build: the picture once it's there, the
+    /// placeholder until then (queuing its load if it's new), or the error
+    /// look. While the picture fades in, the view asks for frames.
+    pub fn view<S: 'static>(self, cx: &mut Cx<S>) -> Element {
+        let shared = self.attach(cx);
         let at = Showing {
             window: cx.window_id(),
             build: cx.build_id(),

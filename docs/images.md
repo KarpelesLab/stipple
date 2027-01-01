@@ -310,11 +310,38 @@ remembered rather than fetched again each frame; `remove(key)` and
 (`LoaderStats`: pictures and their bytes, loads queued, under way, failed
 and cancelled).
 
+### Loading ahead and refreshing
+
+A gallery can warm the next thumbnail without adding an element to the
+layout. Use the same dimensions and fit as the visible thumbnail. For
+example, in a view with the next photo's key available:
+
+```rust,no_run
+# use stipple::prelude::*;
+# use stipple::widgets::{ImageLoader, remote_image};
+# fn warm(cx: &Cx<()>, thumbs: &ImageLoader, key: &str) {
+remote_image(thumbs, key).width(96.0).height(64.0).prefetch(cx);
+# }
+```
+
+Visible loads go first. A repeated request for a key shares its load.
+Once fetched, a prefetched image uses the usual cache budget and can be
+evicted. Keep the lookahead small. When the image is already ready,
+`view(cx)` shows it immediately. Use `remove(key)` to cancel a prefetch.
+
+When the server tells you a visible photo changed, call
+`thumbs.refresh(key)` once. This bypasses the cached file and keeps the
+previous picture on screen, including if the new fetch fails.
+`thumbs.is_loading(key)` includes refreshes. On a low-memory warning,
+`thumbs.trim()` drops encoded bytes, unused pictures and offscreen work
+while keeping the visible pictures. It returns the byte count removed
+from the cache. See the [image feed example](../examples/imagefeed/main.rs).
+
 ### Scrolling
 
 Loads run a few at a time, the pictures shown most recently first: the
 rows on screen now before the ones a fling went past. When a build of the
-view ends, the queued loads of the pictures it didn't show are dropped (a
+view ends, queued loads it no longer shows are dropped, except explicit prefetches (a
 row that scrolled out of a `virtual_list` before its turn costs no fetch)
 and are queued again if they come back. A load under way isn't stopped: a
 blocking fetch runs to its end and its picture is kept, so scrolling back

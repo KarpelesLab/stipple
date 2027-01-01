@@ -190,6 +190,11 @@ fn app(server: Arc<Server>) -> App<Feed> {
         thumbs,
     };
     App::new(feed, view)
+        .on_lifecycle(|s, event| {
+            if matches!(event, stipple::platform::Lifecycle::LowMemory) {
+                s.thumbs.trim();
+            }
+        })
         .title("Image feed")
         .logical_size(Size::new(420.0, 640.0))
 }
