@@ -68,6 +68,27 @@ pub fn image_formats() -> &'static RuntimeContext {
     })
 }
 
+/// Row bytes and packed length. The final row needs no padding.
+fn rgba_layout(frame: &VideoFrame, size: PhysicalSize) -> Result<(usize, usize), ImageError> {
+    let [plane] = frame.image_planes() else {
+        return Err(ImageError::Decode("expected one RGBA plane".into()));
+    };
+    let invalid = || ImageError::Decode("invalid RGBA plane dimensions or stride".into());
+    let row = (size.width as usize).checked_mul(4).ok_or_else(invalid)?;
+    let rows = size.height as usize;
+    if row == 0 || rows == 0 {
+        return Ok((row, 0));
+    }
+    let need = (rows - 1)
+        .checked_mul(plane.stride)
+        .and_then(|offset| offset.checked_add(row))
+        .ok_or_else(invalid)?;
+    if plane.stride < row || plane.data.len() < need {
+        return Err(invalid());
+    }
+    Ok((row, row * rows))
+}
+
 impl Pixmap {
     /// Decode an image file held in memory into a straight-alpha RGBA pixmap,
     /// sniffing the format through the `oxideav` registry (see
@@ -101,31 +122,74 @@ impl Pixmap {
     }
 
     /// Convert an `oxideav` [`VideoFrame`] of `size` pixels in `format` to an
-    /// RGBA pixmap. Packed RGBA is copied row by row (dropping any stride
-    /// padding); every other layout goes through `oxideav`'s pixel-format
-    /// conversion (YUV, RGB, gray, palettes, 16-bit, …).
+    /// RGBA pixmap. Packed RGBA is copied directly, skipping any row
+    /// padding. Other layouts use `oxideav`'s pixel-format conversion
+    /// (YUV, RGB, gray, palettes, 16-bit, …). Use
+    /// [`Self::from_owned_video_frame`] to transfer the original buffer.
     pub fn from_video_frame(
         frame: &VideoFrame,
         size: PhysicalSize,
         format: PixelFormat,
     ) -> Result<Pixmap, ImageError> {
-        let (w, h) = (size.width, size.height);
-        if format == PixelFormat::Rgba
-            && let [plane] = frame.planes.as_slice()
-        {
-            let row = w as usize * 4;
-            let need = (h as usize).saturating_sub(1) * plane.stride + row;
-            if plane.stride < row || plane.data.len() < need {
-                return Err(ImageError::Decode("RGBA plane too small".into()));
+        if format == PixelFormat::Rgba {
+            let (row, len) = rgba_layout(frame, size)?;
+            let plane = &frame.planes[0];
+            if row == plane.stride || len == 0 {
+                return Ok(Self::from_rgba8(size, plane.data[..len].to_vec()));
             }
-            let mut data = Vec::with_capacity(row * h as usize);
-            for y in 0..h as usize {
-                data.extend_from_slice(&plane.data[y * plane.stride..y * plane.stride + row]);
+            let mut data = Vec::with_capacity(len);
+            for line in plane.data.chunks(plane.stride).take(size.height as usize) {
+                data.extend_from_slice(&line[..row]);
             }
-            return Ok(Pixmap::from_rgba8(size, data));
+            return Ok(Self::from_rgba8(size, data));
         }
-        let image = oxideav_image::Image::from_planes(w, h, format, frame.planes.clone())?;
+        let image = oxideav_image::Image::from_planes(
+            size.width,
+            size.height,
+            format,
+            frame.planes.clone(),
+        )?;
         Self::from_oxideav_image(&image)
+    }
+
+    /// Convert a frame you own. RGBA keeps its allocation, moving rows
+    /// together in place if the decoder padded them. Other formats pass
+    /// their planes to the converter without first cloning the buffers.
+    ///
+    /// Use [`Self::from_video_frame`] if the frame is still needed. Both
+    /// methods return pixels only, dropping timestamps and metadata.
+    pub fn from_owned_video_frame(
+        mut frame: VideoFrame,
+        size: PhysicalSize,
+        format: PixelFormat,
+    ) -> Result<Self, ImageError> {
+        if format == PixelFormat::Rgba {
+            let (row, len) = rgba_layout(&frame, size)?;
+            let VideoPlane { mut data, stride } = frame.planes.swap_remove(0);
+            if row != stride && len != 0 {
+                for y in 1..size.height as usize {
+                    data.copy_within(y * stride..y * stride + row, y * row);
+                }
+            }
+            data.truncate(len);
+            return Ok(Self::from_rgba8(size, data));
+        }
+        let image =
+            oxideav_image::Image::from_planes(size.width, size.height, format, frame.planes)?;
+        Self::from_oxideav_image(&image)
+    }
+
+    /// Move this pixmap's storage into a packed RGBA frame without
+    /// copying the pixels. As with [`Self::to_video_frame`], the returned
+    /// frame has no timestamp.
+    pub fn into_video_frame(self) -> VideoFrame {
+        VideoFrame {
+            pts: None,
+            planes: vec![VideoPlane {
+                stride: self.stride(),
+                data: self.into_rgba8(),
+            }],
+        }
     }
 
     /// This pixmap as a single-plane packed RGBA ([`PixelFormat::Rgba`])
@@ -559,8 +623,54 @@ mod tests {
         let pm =
             Pixmap::from_video_frame(&rgb, PhysicalSize::new(2, 1), PixelFormat::Rgb24).unwrap();
         assert_eq!(pm.as_bytes(), &[10, 20, 30, 255, 40, 50, 60, 255]);
+        assert_eq!(
+            pm,
+            Pixmap::from_owned_video_frame(rgb.clone(), pm.size(), PixelFormat::Rgb24).unwrap()
+        );
         let src = ImageSource::from_video_frame(&rgb, PhysicalSize::new(2, 1), PixelFormat::Rgb24);
         assert_eq!(src.unwrap().size(), Size::new(2.0, 1.0));
+    }
+
+    #[test]
+    fn owned_frames_keep_the_allocation_even_when_rows_overlap_on_repacking() {
+        let size = PhysicalSize::new(2, 3);
+        let mut frame = VideoFrame {
+            pts: Some(42),
+            planes: vec![VideoPlane {
+                stride: 9,
+                data: (0..26).collect(),
+            }],
+        };
+        frame.set_significant_bits(vec![8; 4]);
+        let storage = frame.planes[0].data.as_ptr();
+        let borrowed = Pixmap::from_video_frame(&frame, size, PixelFormat::Rgba).unwrap();
+        let pm = Pixmap::from_owned_video_frame(frame, size, PixelFormat::Rgba).unwrap();
+        assert_eq!(pm, borrowed);
+        assert_eq!(pm.pixel(0, 2), Some([18, 19, 20, 21]));
+        assert_eq!(pm.as_bytes().len(), 24);
+        let frame = pm.into_video_frame();
+        assert_eq!(frame.planes[0].data.as_ptr(), storage);
+        assert_eq!(frame.planes[0].stride, 8);
+        assert_eq!(frame.pts, None);
+        let pm = Pixmap::from_owned_video_frame(frame, size, PixelFormat::Rgba).unwrap();
+        let pixels = pm.into_rgba8();
+        assert_eq!(pixels.as_ptr(), storage);
+    }
+
+    #[test]
+    fn rgba_conversion_rejects_invalid_layouts_before_copying() {
+        let size = PhysicalSize::new(2, 3);
+        for stride in [0, 7, 9, usize::MAX] {
+            let frame = VideoFrame {
+                pts: None,
+                planes: vec![VideoPlane {
+                    stride,
+                    data: vec![0; 24],
+                }],
+            };
+            assert!(Pixmap::from_video_frame(&frame, size, PixelFormat::Rgba).is_err());
+            assert!(Pixmap::from_owned_video_frame(frame, size, PixelFormat::Rgba).is_err());
+        }
     }
 
     #[test]

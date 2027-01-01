@@ -51,6 +51,12 @@ impl Pixmap {
         &mut self.data
     }
 
+    /// Take the tightly packed, row-major RGBA8 bytes without a copy.
+    /// This is the inverse of [`Self::from_rgba8`].
+    pub fn into_rgba8(self) -> Vec<u8> {
+        self.data
+    }
+
     /// Copy `src` into this pixmap with its top-left at `(dst_x, dst_y)`,
     /// clipped to this pixmap's bounds. A straight row-by-row replace (no alpha
     /// blend) — used to composite an opaque area-repaint render (see

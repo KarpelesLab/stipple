@@ -73,9 +73,14 @@ come in as a `VideoFrame`:
 - `Pixmap::from_video_frame(&frame, size, format)` converts any pixel layout
   the stack converts from (YUV, RGB, gray, palettes, 16-bit) to RGBA. Packed
   RGBA is a row copy.
+- `Pixmap::from_owned_video_frame(frame, size, format)` takes ownership of
+  the frame. RGBA rows keep their allocation, even with padding. For
+  other formats the converter receives the original plane buffers.
 - `ImageSource::from_video_frame(...)` does the same and wraps the result for
   `image(...)`.
 - `Pixmap::to_video_frame()` goes the other way: a single packed-RGBA plane.
+  Use `into_video_frame()` to transfer the pixels without copying, or
+  `into_rgba8()` to take the byte vector alone. A pixmap carries no timestamp.
 - `Pixmap::from_oxideav_image(&img)` takes an `oxideav_image::Image`.
 
 The `oxideav` types are re-exported in `stipple::render::oxideav_bridge`.
