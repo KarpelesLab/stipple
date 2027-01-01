@@ -285,6 +285,7 @@ impl YuvColorSpace {
     }
 
     /// One pixel's 8-bit Y, Cb, Cr as RGB.
+    #[cfg(test)]
     pub(crate) fn to_rgb(self, y: u8, cb: u8, cr: u8) -> [u8; 3] {
         if self == YuvColorSpace::Bt601Full {
             // Exactly as the camera converts its frames.

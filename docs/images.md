@@ -82,6 +82,16 @@ The `oxideav` types are re-exported in `stipple::render::oxideav_bridge`.
 
 ## Frames an app decodes itself
 
+For a single SDR frame, `Pixmap::from_yuv_planes(format, size, planes, space)`
+reads borrowed 4:2:0 buffers directly into an opaque RGBA pixmap. Pass
+`&[(&y, y_stride), (&uv, uv_stride)]` for NV12 or P010, or separate Y, Cb
+and Cr buffers for I420 or I010. Each stride counts **bytes**, including
+padding, even for 10-bit formats. Odd sizes round chroma dimensions up.
+No padding is required after a plane's last row. Short buffers, missing
+planes and strides shorter than a row return an error.
+For another frame of the same dimensions, `pixmap.write_yuv_planes(format,
+planes, space)` reuses the pixel buffer and leaves it intact on error.
+
 A video an app decodes itself (its own decoder, a stream `stipple::video`
 doesn't play) hands over a YUV picture each frame. Converting each to an
 RGBA `Pixmap` costs a pass over every pixel on the CPU and, at 1080p, an

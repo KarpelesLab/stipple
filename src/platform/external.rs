@@ -1205,71 +1205,40 @@ pub(crate) fn to_rgba(
     if planes.len() < format.planes() {
         return None;
     }
-    let mut out = vec![0u8; w * h * 4];
-    match format {
-        ExternalFormat::Nv12 => {
-            let ((y, ys), (uv, uvs)) = (planes[0], planes[1]);
-            // An HDR or wide-gamut picture through its tone mapping; any
-            // other as its matrix gives it.
-            let mapper = (!color.plain()).then(|| color.mapper(1.0 / 255.0));
-            for row in 0..h {
-                let yr = y.get(row * ys..row * ys + w)?;
-                let cr = uv.get((row / 2) * uvs..(row / 2) * uvs + w.div_ceil(2) * 2)?;
-                for (x, px) in out[row * w * 4..(row + 1) * w * 4]
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let (l, cb, cr) = (yr[x], cr[(x / 2) * 2], cr[(x / 2) * 2 + 1]);
-                    let [r, g, b] = match &mapper {
-                        Some(m) => m.rgb(f32::from(l), f32::from(cb), f32::from(cr)),
-                        None => color.space.to_rgb(l, cb, cr),
-                    };
-                    *px = [r, g, b, 255];
-                }
-            }
-        }
-        ExternalFormat::P010 => {
-            // As a P010 picture is converted: at its full 10 bits, an HDR
-            // one tone mapped.
-            let lent: Vec<(Vec<u8>, usize)> = (0..2)
-                .map(|i| {
-                    let (_, rows, _) = format.plane_extent(i, size);
-                    let (data, stride) = planes[i];
-                    let row = YuvFormat::P010.row_bytes(i, size);
-                    let need = (rows as usize).checked_sub(1)? * stride + row;
-                    Some((data.get(..need)?.to_vec(), stride))
-                })
-                .collect::<Option<_>>()?;
-            let image = YuvImage::from_planes(YuvFormat::P010, size, lent)
-                .ok()?
-                .with_color(color);
-            let pixmap = image.to_pixmap();
-            return Some(Arc::unwrap_or_clone(pixmap));
-        }
-        // Read through its planes' own layout (`ahb::read`), never here.
-        ExternalFormat::Yuv420 => return None,
-        _ => {
-            let (src, stride) = planes[0];
-            let (bgr, opaque) = match format {
-                ExternalFormat::Rgba8 => (false, false),
-                ExternalFormat::Bgra8 => (true, false),
-                ExternalFormat::Rgbx8 => (false, true),
-                _ => (true, true),
+    let (bgr, opaque) = match format {
+        ExternalFormat::Nv12 | ExternalFormat::P010 => {
+            let layout = if format == ExternalFormat::Nv12 {
+                YuvFormat::Nv12
+            } else {
+                YuvFormat::P010
             };
-            for row in 0..h {
-                let s = src.get(row * stride..row * stride + w * 4)?;
-                let d = &mut out[row * w * 4..(row + 1) * w * 4];
-                d.copy_from_slice(s);
-                for px in d.as_chunks_mut::<4>().0 {
-                    if bgr {
-                        px.swap(0, 2);
-                    }
-                    if opaque {
-                        px[3] = 255;
-                    }
-                }
+            return Pixmap::from_external_yuv(layout, size, planes, color).ok();
+        }
+        ExternalFormat::Yuv420 => return None,
+        ExternalFormat::Rgba8 => (false, false),
+        ExternalFormat::Bgra8 => (true, false),
+        ExternalFormat::Rgbx8 => (false, true),
+        ExternalFormat::Bgrx8 => (true, true),
+    };
+    if w == 0 || h == 0 {
+        return Some(Pixmap::new(size));
+    }
+    let (src, stride) = planes[0];
+    let row = w.checked_mul(4)?;
+    if stride < row || (h - 1).checked_mul(stride)?.checked_add(row)? > src.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(row.checked_mul(h)?);
+    for r in 0..h {
+        out.extend_from_slice(&src[r * stride..][..row]);
+    }
+    if bgr || opaque {
+        for px in out.as_chunks_mut::<4>().0 {
+            if bgr {
+                px.swap(0, 2);
+            }
+            if opaque {
+                px[3] = 255;
             }
         }
     }
@@ -2103,6 +2072,36 @@ mod tests {
             plane_imports(&img),
             vec![(6, 4, fourcc::R8, 0, 8), (3, 2, fourcc::GR88, 32, 8)]
         );
+    }
+
+    #[test]
+    fn nv12_matches_camera_rounding_and_the_other_sdr_matrices() {
+        use YuvColorSpace::*;
+        let size = PhysicalSize::new(257, 1);
+        let y: Vec<_> = (0..257).map(|i| (i * 13) as u8).collect();
+        let uv: Vec<_> = (0..258).map(|i| (i * 43) as u8).collect();
+        for space in [
+            Bt601Full,
+            Bt601Limited,
+            Bt709Full,
+            Bt709Limited,
+            Bt2020Full,
+            Bt2020Limited,
+        ] {
+            let p = to_rgba(ExternalFormat::Nv12, size, &[(&y, 257), (&uv, 258)], space).unwrap();
+            for (x, px) in p.as_bytes().as_chunks::<4>().0.iter().enumerate() {
+                let i = x & !1;
+                let reference = space.to_rgb(y[x], uv[i], uv[i + 1]);
+                let tolerance = u8::from(space != Bt601Full);
+                for k in 0..3 {
+                    assert!(
+                        px[k].abs_diff(reference[k]) <= tolerance,
+                        "{space:?} at {x}"
+                    );
+                }
+                assert_eq!(px[3], 255);
+            }
+        }
     }
 
     #[test]

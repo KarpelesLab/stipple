@@ -241,17 +241,23 @@ fn check_plane(
     plane: usize,
     (data, stride): (&[u8], usize),
 ) -> Result<(), ImageError> {
-    let row = format.row_bytes(plane, size);
+    if size.pixel_count() > (isize::MAX / 4) as u64 {
+        return Err(ImageError::Decode("RGBA image is too large".into()));
+    }
     let rows = format.plane_size(plane, size).height as usize;
-    if rows == 0 || row == 0 {
+    if rows == 0 || size.width == 0 {
         return Ok(());
     }
+    let row = format.row_bytes(plane, size);
     if stride < row {
         return Err(ImageError::Decode(format!(
             "plane {plane}: a stride of {stride} bytes is under its rows' {row}"
         )));
     }
-    let need = (rows - 1) * stride + row;
+    let need = (rows - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(row))
+        .ok_or_else(|| ImageError::Decode(format!("plane {plane} is too large")))?;
     if data.len() < need {
         return Err(ImageError::Decode(format!(
             "plane {plane}: {} bytes, where its rows take {need}",
@@ -368,6 +374,7 @@ impl YuvImage {
     }
 
     /// Its whole color: the color space, transfer, primaries and peak.
+    #[cfg(any(test, all(feature = "video", not(target_arch = "wasm32"))))]
     pub(crate) fn with_color(mut self, color: YuvColor) -> YuvImage {
         self.color = color;
         self
@@ -450,16 +457,7 @@ impl YuvImage {
     /// nothing written, if a plane is missing or shorter than its rows need.
     pub fn write(&self, planes: &[(&[u8], usize)]) -> Result<(), ImageError> {
         let n = self.format.planes();
-        if planes.len() < n {
-            return Err(ImageError::Decode(format!(
-                "{:?} has {n} planes, {} given",
-                self.format,
-                planes.len()
-            )));
-        }
-        for (i, &plane) in planes.iter().take(n).enumerate() {
-            check_plane(self.format, self.size, i, plane)?;
-        }
+        check_planes(self.format, self.size, planes)?;
         let mut inner = self.lock();
         for (i, &plane) in planes.iter().take(n).enumerate() {
             self.copy_rows(&mut inner.planes[i], i, plane);
@@ -518,6 +516,9 @@ impl YuvImage {
     }
 
     fn copy_rows(&self, dst: &mut Plane, plane: usize, (src, stride): (&[u8], usize)) {
+        if self.size.pixel_count() == 0 {
+            return;
+        }
         let row = self.format.row_bytes(plane, self.size);
         let rows = self.format.plane_size(plane, self.size).height as usize;
         if dst.stride == stride && src.len() >= dst.data.len() {
@@ -542,7 +543,19 @@ impl YuvImage {
         {
             return pm.clone();
         }
-        let pm = Arc::new(convert(self.format, self.size, &inner.planes, self.color));
+        // When no renderer or snapshot holds the previous frame, reuse
+        // its pixel buffer. Weak references to that frame expire as usual.
+        let mut out = inner
+            .rgba
+            .take()
+            .and_then(|(_, pm)| Arc::try_unwrap(pm).ok())
+            .unwrap_or_else(|| Pixmap::new(self.size));
+        let mut planes = [(&[][..], 0); 3];
+        for (dst, src) in planes.iter_mut().zip(&inner.planes) {
+            *dst = (&src.data, src.stride);
+        }
+        convert(&mut out, self.format, &planes, self.color);
+        let pm = Arc::new(out);
         inner.rgba = Some((v, pm.clone()));
         pm
     }
@@ -719,128 +732,196 @@ impl Coefficients {
     }
 }
 
-/// One row of plane `plane` at 8 bits a sample.
-fn row8<'a>(format: YuvFormat, plane: &'a Plane, r: usize, row: usize) -> Cow<'a, [u8]> {
-    let src = &plane.data[r * plane.stride..r * plane.stride + row];
-    if format.bytes_per_sample() == 1 {
-        Cow::Borrowed(src)
-    } else {
-        Cow::Owned(
-            src.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|s| format.narrow(*s))
-                .collect(),
-        )
+impl Pixmap {
+    /// Convert borrowed 4:2:0 planes to an opaque RGBA image in one pass.
+    /// Supply (bytes, row stride in bytes) for each plane in `format` order.
+    /// Rows may be padded. The last row need only contain its samples.
+    ///
+    /// Use this for a single SDR frame. For repeated updates, GPU drawing
+    /// or tone mapping, use [`YuvImage`].
+    ///
+    /// ```
+    /// use stipple::geometry::PhysicalSize;
+    /// use stipple::render::{Pixmap, YuvFormat, external::YuvColorSpace};
+    ///
+    /// let y = [16, 235];
+    /// let uv = [128, 128];
+    /// let pixels = Pixmap::from_yuv_planes(
+    ///     YuvFormat::Nv12, PhysicalSize::new(2, 1),
+    ///     &[(&y, 2), (&uv, 2)], YuvColorSpace::Bt709Limited,
+    /// ).unwrap();
+    /// assert_eq!(pixels.pixel(1, 0), Some([255; 4]));
+    /// ```
+    pub fn from_yuv_planes(
+        format: YuvFormat,
+        size: PhysicalSize,
+        planes: &[(&[u8], usize)],
+        space: YuvColorSpace,
+    ) -> Result<Self, ImageError> {
+        check_planes(format, size, planes)?;
+        let mut out = Self::new(size);
+        convert(&mut out, format, planes, space.into());
+        Ok(out)
+    }
+
+    /// Replace this pixmap's pixels with a frame of the same size,
+    /// keeping its allocation. Plane order and strides are the same as
+    /// for [`Self::from_yuv_planes`]. An invalid plane returns an error
+    /// and leaves the entire pixmap unchanged.
+    pub fn write_yuv_planes(
+        &mut self,
+        format: YuvFormat,
+        planes: &[(&[u8], usize)],
+        space: YuvColorSpace,
+    ) -> Result<(), ImageError> {
+        check_planes(format, self.size(), planes)?;
+        convert(self, format, planes, space.into());
+        Ok(())
+    }
+
+    pub(crate) fn from_external_yuv(
+        format: YuvFormat,
+        size: PhysicalSize,
+        planes: &[(&[u8], usize)],
+        color: YuvColor,
+    ) -> Result<Self, ImageError> {
+        check_planes(format, size, planes)?;
+        let mut out = Self::new(size);
+        // External camera images have always rounded full-range BT.601
+        // exactly like camera previews. Keep that convention for NV12.
+        if format == YuvFormat::Nv12 && color.plain() && color.space == YuvColorSpace::Bt601Full {
+            draw_rows(&mut out, format, planes, |y, cb, cr| {
+                let [r, g, b] = crate::camera::yuv_to_rgb(y as u8, cb as u8, cr as u8);
+                [r, g, b, 255]
+            });
+        } else {
+            convert(&mut out, format, planes, color);
+        }
+        Ok(out)
     }
 }
 
-/// One row of plane `plane` of a 10-bit picture: its samples' codes.
-fn row10(format: YuvFormat, plane: &Plane, r: usize, row: usize) -> Vec<u16> {
-    let src = &plane.data[r * plane.stride..r * plane.stride + row];
-    src.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|s| format.code(*s))
-        .collect()
-}
-
-/// The picture in `planes` as RGBA, at its samples' own depth: each
-/// pixel's chroma that of the 2×2 block it is in, as the video decoders'
-/// frames are converted. An 8-bit SDR picture in BT.709's primaries is
-/// converted in fixed point as it always was; a 10-bit one in fixed point
-/// at 10 bits; an HDR or wide-gamut one through its
-/// [`Mapper`](crate::platform::external::Mapper).
-fn convert(format: YuvFormat, size: PhysicalSize, planes: &[Plane], color: YuvColor) -> Pixmap {
-    let ten_bit = format.bytes_per_sample() == 2;
-    match (ten_bit, color.plain()) {
-        (false, true) => {
-            let m = Coefficients::of(color.space, false);
-            each_pixel(
-                format,
-                size,
-                planes,
-                |p, r, n| row8(format, p, r, n),
-                |y, cb, cr| m.rgba(i32::from(y), i32::from(cb), i32::from(cr)),
-            )
-        }
-        (true, true) => {
-            let m = Coefficients::of(color.space, true);
-            each_pixel(
-                format,
-                size,
-                planes,
-                |p, r, n| row10(format, p, r, n),
-                |y, cb, cr| m.rgba(i32::from(y), i32::from(cb), i32::from(cr)),
-            )
-        }
-        (false, false) => {
-            let m = color.mapper(1.0 / 255.0);
-            each_pixel(
-                format,
-                size,
-                planes,
-                |p, r, n| row8(format, p, r, n),
-                |y, cb, cr| opaque(m.rgb(f32::from(y), f32::from(cb), f32::from(cr))),
-            )
-        }
-        (true, false) => {
-            let m = color.mapper(HALF_CODE_SCALE);
-            each_pixel(
-                format,
-                size,
-                planes,
-                |p, r, n| row10(format, p, r, n),
-                |y, cb, cr| opaque(m.rgb(f32::from(y), f32::from(cb), f32::from(cr))),
-            )
-        }
-    }
-}
-
-/// An RGB pixel, opaque.
-#[inline(always)]
-fn opaque([r, g, b]: [u8; 3]) -> [u8; 4] {
-    [r, g, b, 255]
-}
-
-/// `size` pixels of `planes` through `rgba`, each pixel's samples read by
-/// `read` (a plane, a row, the row's bytes) and its chroma that of the 2×2
-/// block it is in.
-fn each_pixel<'p, T: Copy, R: AsRef<[T]>>(
+fn check_planes(
     format: YuvFormat,
     size: PhysicalSize,
-    planes: &'p [Plane],
-    read: impl Fn(&'p Plane, usize, usize) -> R,
-    rgba: impl Fn(T, T, T) -> [u8; 4],
-) -> Pixmap {
-    let (w, h) = (size.width as usize, size.height as usize);
-    let mut out = vec![0u8; w * h * 4];
-    if w == 0 || h == 0 || planes.len() < format.planes() {
-        return Pixmap::from_rgba8(size, out);
+    planes: &[(&[u8], usize)],
+) -> Result<(), ImageError> {
+    if planes.len() < format.planes() {
+        return Err(ImageError::Decode(format!(
+            "{format:?} has {} planes, {} given",
+            format.planes(),
+            planes.len()
+        )));
     }
-    let luma = format.row_bytes(0, size);
-    let chroma = format.row_bytes(1, size);
-    for (y, line) in out.chunks_exact_mut(w * 4).enumerate() {
-        let lr = read(&planes[0], y, luma);
-        let lr = lr.as_ref();
-        let px = line.as_chunks_mut::<4>().0;
-        if format.planar() {
-            let cb = read(&planes[1], y / 2, chroma);
-            let cr = read(&planes[2], y / 2, chroma);
-            let (cb, cr) = (cb.as_ref(), cr.as_ref());
-            for (x, p) in px.iter_mut().enumerate() {
-                *p = rgba(lr[x], cb[x / 2], cr[x / 2]);
-            }
+    for (i, &plane) in planes.iter().take(format.planes()).enumerate() {
+        check_plane(format, size, i, plane)?;
+    }
+    Ok(())
+}
+
+/// Read codes directly from the decoder's rows. The plane strides and
+/// origins needn't be aligned, even for 16-bit storage.
+fn convert(out: &mut Pixmap, format: YuvFormat, planes: &[(&[u8], usize)], color: YuvColor) {
+    let ten_bit = format.bytes_per_sample() == 2;
+    if color.plain() {
+        let m = Coefficients::of(color.space, ten_bit);
+        draw_rows(out, format, planes, |y, cb, cr| {
+            m.rgba(i32::from(y), i32::from(cb), i32::from(cr))
+        });
+    } else {
+        let m = color.mapper(if ten_bit {
+            HALF_CODE_SCALE
         } else {
-            let c = read(&planes[1], y / 2, chroma);
-            let c = c.as_ref();
-            for (x, p) in px.iter_mut().enumerate() {
-                let i = (x / 2) * 2;
-                *p = rgba(lr[x], c[i], c[i + 1]);
+            1.0 / 255.0
+        });
+        draw_rows(out, format, planes, |y, cb, cr| {
+            let [r, g, b] = m.rgb(f32::from(y), f32::from(cb), f32::from(cr));
+            [r, g, b, 255]
+        });
+    }
+}
+
+fn draw_rows(
+    out: &mut Pixmap,
+    format: YuvFormat,
+    planes: &[(&[u8], usize)],
+    rgba: impl Fn(u16, u16, u16) -> [u8; 4],
+) {
+    let size = out.size();
+    if size.pixel_count() == 0 {
+        return;
+    }
+    let row = |plane: usize, r: usize| {
+        let (data, stride) = planes[plane];
+        &data[r * stride..][..format.row_bytes(plane, size)]
+    };
+    for (r, dst) in out
+        .as_bytes_mut()
+        .chunks_exact_mut(size.width as usize * 4)
+        .enumerate()
+    {
+        let luma = row(0, r);
+        let u = row(1, r / 2);
+        match format {
+            YuvFormat::I420 => {
+                let v = row(2, r / 2);
+                pairs(
+                    dst,
+                    |x| u16::from(luma[x]),
+                    |x| (u16::from(u[x]), u16::from(v[x])),
+                    &rgba,
+                );
+            }
+            YuvFormat::Nv12 => {
+                let uv = u.as_chunks::<2>().0;
+                pairs(
+                    dst,
+                    |x| u16::from(luma[x]),
+                    |x| (u16::from(uv[x][0]), u16::from(uv[x][1])),
+                    &rgba,
+                );
+            }
+            YuvFormat::I010 => {
+                let y = luma.as_chunks::<2>().0;
+                let cb = u.as_chunks::<2>().0;
+                let cr = row(2, r / 2).as_chunks::<2>().0;
+                let code = |s| YuvFormat::I010.code(s);
+                pairs(dst, |x| code(y[x]), |x| (code(cb[x]), code(cr[x])), &rgba);
+            }
+            YuvFormat::P010 => {
+                let y = luma.as_chunks::<2>().0;
+                let uv = u.as_chunks::<2>().0.as_chunks::<2>().0;
+                let code = |s| YuvFormat::P010.code(s);
+                pairs(
+                    dst,
+                    |x| code(y[x]),
+                    |x| (code(uv[x][0]), code(uv[x][1])),
+                    &rgba,
+                );
             }
         }
     }
-    Pixmap::from_rgba8(size, out)
+}
+
+/// One chroma pair for two adjacent luma samples. Only the last
+/// column needs a separate path when a picture is odd in width.
+#[inline(always)]
+fn pairs(
+    dst: &mut [u8],
+    luma: impl Fn(usize) -> u16,
+    chroma: impl Fn(usize) -> (u16, u16),
+    rgba: impl Fn(u16, u16, u16) -> [u8; 4],
+) {
+    let (pairs, tail) = dst.as_chunks_mut::<4>().0.as_chunks_mut::<2>();
+    for (x, px) in pairs.iter_mut().enumerate() {
+        let (u, v) = chroma(x);
+        px[0] = rgba(luma(2 * x), u, v);
+        px[1] = rgba(luma(2 * x + 1), u, v);
+    }
+    if let [last] = tail {
+        let (u, v) = chroma(pairs.len());
+        *last = rgba(luma(2 * pairs.len()), u, v);
+    }
 }
 
 #[cfg(test)]
@@ -1275,7 +1356,12 @@ mod tests {
     fn strides_odd_sizes_and_layouts_agree() {
         let want = quadrants(YuvFormat::I420).to_pixmap();
         assert_eq!(want.size(), PhysicalSize::new(5, 3));
-        for format in [YuvFormat::Nv12, YuvFormat::I010, YuvFormat::P010] {
+        for format in [
+            YuvFormat::I420,
+            YuvFormat::Nv12,
+            YuvFormat::I010,
+            YuvFormat::P010,
+        ] {
             let image = quadrants(format);
             assert_eq!(*image.to_pixmap(), *want, "{format:?}");
             // Written into packed planes, the same picture.
@@ -1290,6 +1376,10 @@ mod tests {
             drop(read);
             let refs: Vec<(&[u8], usize)> =
                 planes.iter().map(|(d, s)| (d.as_slice(), *s)).collect();
+            let borrowed =
+                Pixmap::from_yuv_planes(format, image.size(), &refs, image.yuv_color_space())
+                    .unwrap();
+            assert_eq!(borrowed, *want, "{format:?} borrowed");
             copy.write(&refs).unwrap();
             assert_eq!(copy.stride(0), format.row_bytes(0, image.size()));
             assert_eq!(*copy.to_pixmap(), *want, "{format:?} written");
@@ -1299,6 +1389,75 @@ mod tests {
         assert_eq!(want.pixel(4, 0), Some(m.rgba(90, 240, 110)));
         assert_eq!(want.pixel(0, 2), Some(m.rgba(200, 90, 240)));
         assert_eq!(want.pixel(3, 1), Some(m.rgba(80, 128, 128)));
+    }
+
+    #[test]
+    fn borrowed_rows_need_no_alignment_or_padding_after_the_last_sample() {
+        // Three 10-bit luma samples per row, separated by one byte
+        // of padding. No padding at the end of either plane.
+        let y = [0, 16, 0, 235, 0, 16, 42, 0, 235, 0, 16, 0, 235];
+        let uv = [0, 128, 0, 128, 0, 128, 0, 128];
+        let size = PhysicalSize::new(3, 2);
+        let convert = |planes: &[(&[u8], usize)]| {
+            Pixmap::from_yuv_planes(YuvFormat::P010, size, planes, YuvColorSpace::Bt709Limited)
+        };
+        let pm = convert(&[(&y, 7), (&uv, 9)]).unwrap();
+        for i in 0..6 {
+            let l = if i % 2 == 0 { 0 } else { 255 };
+            assert_eq!(pm.pixel(i % 3, i / 3), Some([l, l, l, 255]));
+        }
+        assert!(convert(&[(&y, 7)]).is_err());
+        assert!(convert(&[(&y, 7), (&uv[..7], 9)]).is_err());
+        assert!(convert(&[(&y, 5), (&uv, 9)]).is_err());
+        assert!(convert(&[(&y, usize::MAX), (&uv, 9)]).is_err());
+    }
+
+    #[test]
+    fn empty_and_oversized_yuv_images_are_checked_before_reading_rows() {
+        let format = YuvFormat::Nv12;
+        let space = YuvColorSpace::Bt601Full;
+        let planes: &[(&[u8], usize)] = &[(&[], usize::MAX), (&[], usize::MAX)];
+        for size in [PhysicalSize::new(0, 3), PhysicalSize::new(4, 0)] {
+            let pm = Pixmap::from_yuv_planes(format, size, planes, space).unwrap();
+            assert_eq!(pm.size(), size);
+            assert!(pm.as_bytes().is_empty());
+            let image = YuvImage::new(format, size);
+            image.write(planes).unwrap();
+            assert_eq!(pm, *image.to_pixmap());
+        }
+        let huge = PhysicalSize::new(u32::MAX, u32::MAX);
+        assert!(Pixmap::from_yuv_planes(format, huge, planes, space).is_err());
+    }
+
+    #[test]
+    fn pixmap_updates_reuse_storage_and_preserve_snapshots() {
+        let size = PhysicalSize::new(2, 1);
+        let format = YuvFormat::Nv12;
+        let space = YuvColorSpace::Bt709Limited;
+        let mut pm = Pixmap::new(size);
+        let storage = pm.as_bytes().as_ptr();
+        pm.write_yuv_planes(format, &[(&[16, 235], 2), (&[128; 2], 2)], space)
+            .unwrap();
+        assert_eq!(pm.as_bytes().as_ptr(), storage);
+        let prev = pm.clone();
+        assert!(
+            pm.write_yuv_planes(format, &[(&[235; 2], 2), (&[128], 2)], space)
+                .is_err()
+        );
+        assert_eq!(pm, prev);
+
+        let image = YuvImage::new(format, size).color_space(space);
+        let original = image.to_pixmap();
+        image.write_plane(0, &[16, 235], 2).unwrap();
+        let next = image.to_pixmap();
+        assert_eq!(*next, prev);
+        assert_eq!(original.pixel(1, 0), Some([0, 0, 0, 255]));
+        let storage = next.as_bytes().as_ptr();
+        drop(next);
+        image.write_plane(0, &[235; 2], 2).unwrap();
+        let updated = image.to_pixmap();
+        assert_eq!(updated.as_bytes().as_ptr(), storage);
+        assert_eq!(updated.pixel(0, 0), Some([255; 4]));
     }
 
     #[test]
