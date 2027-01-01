@@ -394,18 +394,37 @@ impl DBus {
         title: &str,
         directory: bool,
     ) -> Result<Option<PathBuf>, String> {
+        self.portal_paths(member, title, "", directory, false, "")
+            .map(|paths| paths.into_iter().next())
+    }
+
+    pub(crate) fn portal_paths(
+        &mut self,
+        member: &str,
+        title: &str,
+        parent: &str,
+        directory: bool,
+        multiple: bool,
+        accept: &str,
+    ) -> Result<Vec<PathBuf>, String> {
         // Subscribe before calling so we can't miss the Response signal.
         self.add_match(
             "type='signal',interface='org.freedesktop.portal.Request',member='Response'",
         )?;
 
-        // Body: parent_window (s) "", title (s), options (a{sv}).
         let mut body = Vec::new();
-        put_string(&mut body, ""); // no parent window
+        put_string(&mut body, parent);
         put_string(&mut body, title);
         let mut opts: Vec<(&str, Dv)> = vec![("handle_token", Dv::Str("forma1"))];
         if directory {
             opts.push(("directory", Dv::Bool(true)));
+        }
+        if multiple {
+            opts.push(("multiple", Dv::Bool(true)));
+        }
+        let filters = portal_filters(accept);
+        if !filters.is_empty() {
+            opts.push(("filters", Dv::Filters(&filters)));
         }
         put_dict_sv(&mut body, &opts);
 
@@ -965,6 +984,36 @@ fn put_variant_object_ref(buf: &mut Vec<u8>, bus: &str, path: &str) {
 enum Dv<'a> {
     Str(&'a str),
     Bool(bool),
+    Filters(&'a [(u32, String)]),
+}
+
+/// The portal uses 0 for a glob and 1 for a MIME type.
+fn portal_filters(accept: &str) -> Vec<(u32, String)> {
+    use crate::platform::dialog::mobile::{Accept, parse_accept};
+    let mut out = Vec::new();
+    for item in parse_accept(accept) {
+        let pattern = match item {
+            Accept::Mime(m) if m == "*/*" => return Vec::new(),
+            Accept::Extension(e) if e == "*" => return Vec::new(),
+            Accept::Extension(e) => (0, format!("*.{e}")),
+            Accept::Mime(m) => (1, m),
+        };
+        if !out.contains(&pattern) {
+            out.push(pattern);
+        }
+    }
+    out
+}
+
+fn put_struct_array(buf: &mut Vec<u8>, fill: impl FnOnce(&mut Vec<u8>)) {
+    align(buf, 4);
+    let pos = buf.len();
+    buf.extend_from_slice(&[0; 4]);
+    align(buf, 8);
+    let start = buf.len();
+    fill(buf);
+    let len = (buf.len() - start) as u32;
+    buf[pos..pos + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 /// Append an `a{sv}` dictionary of `(key, variant)` entries.
@@ -979,6 +1028,23 @@ fn put_dict_sv(buf: &mut Vec<u8>, entries: &[(&str, Dv)]) {
         put_string(buf, key);
         match val {
             Dv::Str(s) => put_variant_string(buf, s),
+            Dv::Filters(entries) => {
+                let signature = b"a(sa(us))";
+                buf.push(signature.len() as u8);
+                buf.extend_from_slice(signature);
+                buf.push(0);
+                // Each array's length excludes its initial alignment padding.
+                put_struct_array(buf, |buf| {
+                    put_string(buf, "Supported files");
+                    put_struct_array(buf, |buf| {
+                        for (kind, pattern) in *entries {
+                            align(buf, 8);
+                            buf.extend_from_slice(&kind.to_le_bytes());
+                            put_string(buf, pattern);
+                        }
+                    });
+                });
+            }
             Dv::Bool(b) => {
                 buf.push(1);
                 buf.push(b'b');
@@ -1020,26 +1086,22 @@ fn put_response_body(buf: &mut Vec<u8>, response: u32, uri: &str) {
     buf[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
 }
 
-/// Parse a portal `Response` body (`ua{sv}`): if the response code is 0
-/// (success) and the results carry a non-empty `uris`, return the first as a
-/// path. A non-zero code (cancelled / other) maps to `None`.
-fn parse_portal_response(body: &[u8]) -> Result<Option<PathBuf>, String> {
+/// A cancelled request has no paths. The portal can include non-file
+/// URIs, which are not filesystem paths.
+fn parse_portal_response(body: &[u8]) -> Result<Vec<PathBuf>, String> {
     let mut off = 0;
-    let response = read_u32(body, &mut off)?;
-    if response != 0 {
-        return Ok(None);
+    if read_u32(body, &mut off)? != 0 {
+        return Ok(Vec::new());
     }
-    Ok(read_results_uris(body, &mut off)?.map(|u| uri_to_path(&u)))
+    read_results_uris(body, &mut off)
 }
 
-/// Walk an `a{sv}` dict at `*off`, returning the first string of the `uris`
-/// entry (skipping any other keys by their variant signature).
-fn read_results_uris(buf: &[u8], off: &mut usize) -> Result<Option<String>, String> {
+fn read_results_uris(buf: &[u8], off: &mut usize) -> Result<Vec<PathBuf>, String> {
     align_to(off, 4);
     let arr_len = read_u32(buf, off)? as usize;
     align_to(off, 8);
     let end = (*off + arr_len).min(buf.len());
-    let mut found = None;
+    let mut found = Vec::new();
     while *off < end {
         align_to(off, 8);
         if *off >= end {
@@ -1057,11 +1119,16 @@ fn read_results_uris(buf: &[u8], off: &mut usize) -> Result<Option<String>, Stri
         if key == "uris" && sig == b"as" {
             align_to(off, 4);
             let as_len = read_u32(buf, off)? as usize;
-            let as_end = (*off + as_len).min(buf.len());
-            if found.is_none() && *off < as_end {
-                found = Some(read_string(buf, off)?);
+            let as_end = off
+                .checked_add(as_len)
+                .filter(|n| *n <= end)
+                .ok_or("truncated uris")?;
+            while *off < as_end {
+                let uri = read_string(&buf[..as_end], off)?;
+                if let Some(path) = uri_to_path(&uri) {
+                    found.push(path);
+                }
             }
-            *off = as_end;
         } else {
             let mut si = 0;
             skip_value(buf, off, &sig, &mut si)?;
@@ -1178,14 +1245,13 @@ fn skip_type_sig(sig: &[u8], si: &mut usize) -> Result<(), String> {
 }
 
 /// Convert a `file://` URI to a filesystem path (percent-decoding the path).
-fn uri_to_path(uri: &str) -> PathBuf {
-    let rest = uri.strip_prefix("file://").unwrap_or(uri);
-    // A local file URI has an empty host, so `rest` begins with the path's '/'.
-    PathBuf::from(percent_decode(rest))
-}
-
-/// Decode `%XX` escapes in a URI path into raw bytes, then UTF-8.
-fn percent_decode(s: &str) -> String {
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = uri.strip_prefix("file://")?;
+    let s = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !s.starts_with('/') {
+        return None;
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1201,7 +1267,7 @@ fn percent_decode(s: &str) -> String {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
 }
 
 fn hex_digit(b: u8) -> Option<u8> {
@@ -1456,7 +1522,7 @@ mod tests {
         let mut body = Vec::new();
         put_response_body(&mut body, 0, "file:///tmp/stipple%20pick.txt");
         let path = parse_portal_response(&body).unwrap();
-        assert_eq!(path, Some(PathBuf::from("/tmp/stipple pick.txt")));
+        assert_eq!(path, [PathBuf::from("/tmp/stipple pick.txt")]);
     }
 
     #[test]
@@ -1464,7 +1530,7 @@ mod tests {
         // A non-zero response code (1 = user cancelled) yields no path.
         let mut body = Vec::new();
         put_response_body(&mut body, 1, "file:///tmp/x.txt");
-        assert_eq!(parse_portal_response(&body).unwrap(), None);
+        assert!(parse_portal_response(&body).unwrap().is_empty());
     }
 
     #[test]
@@ -1505,6 +1571,6 @@ mod tests {
         body[len_pos..len_pos + 4].copy_from_slice(&len.to_le_bytes());
 
         let path = parse_portal_response(&body).unwrap();
-        assert_eq!(path, Some(PathBuf::from("/tmp/y.txt")));
+        assert_eq!(path, [PathBuf::from("/tmp/y.txt")]);
     }
 }

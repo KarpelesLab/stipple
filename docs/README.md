@@ -1106,9 +1106,12 @@ achievement or review card has been seen. Rewarded ads aren't wrapped. See
 [game-services.md](game-services.md).
 
 Where the clipboard isn't wired up, copy and paste still work inside the app.
-Where file dialogs aren't, `open_file` and friends return `None`, as if cancelled;
-on iOS, Android and the web, which hand out contents rather than paths, so do
-they: use `open_file_contents` and `save_file_contents` there.
+Desktop file pickers return paths. For a responsive app, call
+`dialog::open_file_then` or `dialog::open_files_then` from a handler. For
+example, `FileDialog::new().accept("video/*,.mkv")` offers video files.
+The callback receives `None` or an empty vector on cancellation. Use
+`open_file_contents` and `save_file_contents` on iOS, Android and the web,
+where the picker provides content without a local path.
 
 ## Topics
 

@@ -56,6 +56,7 @@ pub(super) struct Globals {
     pub icon_manager: Option<u32>,
     /// The `zxdg_decoration_manager_v1`, and the seat window moves cite.
     pub decoration_manager: Option<u32>,
+    pub exporter: Option<u32>,
     pub seat: Option<u32>,
     /// The `wl_subcompositor` (GPU frames under Stipple's decorations).
     pub subcompositor: Option<u32>,
@@ -66,6 +67,7 @@ pub(super) struct Globals {
 pub(super) struct Objects {
     pub surface: u32,
     pub xdg_surface: u32,
+    pub exported: Option<u32>,
     pub toplevel: u32,
 }
 
@@ -170,6 +172,19 @@ pub(super) fn create(
     super::fractional::watch(conn, surface)?;
     super::backdrop::add(conn, surface, attrs.is_transparent(), attrs.blur);
 
+    // zxdg_exporter_v2.export_toplevel(new_id, wl_surface). Its handle
+    // lets the desktop portal attach a picker to this particular window.
+    let exported = if let Some(exporter) = globals.exporter {
+        let id = conn.new_id();
+        let mut args = Vec::new();
+        arg_u32(&mut args, id);
+        arg_u32(&mut args, surface);
+        conn.send(exporter, 1, &args)?;
+        Some(id)
+    } else {
+        None
+    };
+
     // Initial commit: the compositor responds with an xdg_surface.configure.
     conn.send(surface, WL_SURFACE_COMMIT, &[])?;
     conn.stream.flush()?;
@@ -178,6 +193,7 @@ pub(super) fn create(
     crate::platform::atspi::set_title(id, &attrs.title);
     Ok((
         Objects {
+            exported,
             surface,
             xdg_surface,
             toplevel,
@@ -225,6 +241,9 @@ pub(super) fn destroy(conn: &mut WlConn, objects: Objects) {
     super::fractional::forget(conn, objects.surface);
     super::backdrop::forget(conn, objects.surface);
     super::dialog::forget(conn, objects.toplevel);
+    if let Some(id) = objects.exported {
+        let _ = conn.send(id, 0, &[]); // zxdg_exported_v2.destroy
+    }
     let _ = conn.send(objects.toplevel, XDG_TOPLEVEL_DESTROY, &[]);
     let _ = conn.send(objects.xdg_surface, XDG_SURFACE_DESTROY, &[]);
     let _ = conn.send(objects.surface, WL_SURFACE_DESTROY, &[]);

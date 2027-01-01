@@ -74,11 +74,52 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("wav", "audio/x-wav"),
     ("flac", "audio/flac"),
     ("mp4", "video/mp4"),
+    ("mkv", "video/x-matroska"),
+    ("avi", "video/x-msvideo"),
+    ("m4v", "video/mp4"),
+    ("mpg", "video/mpeg"),
+    ("mpeg", "video/mpeg"),
+    ("ts", "video/mp2t"),
     ("webm", "video/webm"),
     ("mov", "video/quicktime"),
     ("ttf", "font/ttf"),
     ("otf", "font/otf"),
 ];
+
+/// File patterns understood by the Windows shell. MIME families expand
+/// to the known extensions. Unknown explicit extensions are usable too.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn shell_filter(accept: &str) -> String {
+    let mut patterns = Vec::new();
+    let mut add = |ext: &str| {
+        let pattern = format!("*.{ext}");
+        if !ext.is_empty()
+            && !ext.contains(['*', '?', ';', '/', '\\', '\0'])
+            && !patterns.contains(&pattern)
+        {
+            patterns.push(pattern);
+        }
+    };
+    for item in parse_accept(accept) {
+        match item {
+            Accept::Extension(e) if e == "*" => return String::new(),
+            Accept::Extension(e) => add(&e),
+            Accept::Mime(m) if m == "*/*" => return String::new(),
+            Accept::Mime(m) => {
+                for &(ext, mime) in EXTENSIONS {
+                    if m == mime
+                        || m.strip_suffix("/*").is_some_and(|family| {
+                            mime.split_once('/').is_some_and(|(f, _)| f == family)
+                        })
+                    {
+                        add(ext);
+                    }
+                }
+            }
+        }
+    }
+    patterns.join(";")
+}
 
 /// The MIME type of file name extension `ext` (lowercase, no dot), if it's a
 /// common one.
@@ -244,6 +285,17 @@ mod tests {
             ]
         );
         assert!(parse_accept("").is_empty());
+    }
+
+    #[test]
+    fn desktop_filters_include_both_extensions_and_mime_groups() {
+        let filter = shell_filter("video/*, .MKV, image/jpeg,.custom");
+        let globs: Vec<_> = filter.split(';').collect();
+        for pattern in ["*.mp4", "*.mkv", "*.mov", "*.jpg", "*.jpeg", "*.custom"] {
+            assert_eq!(globs.iter().filter(|&&g| g == pattern).count(), 1);
+        }
+        assert!(!globs.contains(&"*.png"));
+        assert!(shell_filter("image/*,*/*").is_empty());
     }
 
     #[test]

@@ -5855,8 +5855,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install D-Bus
-        run: bash .github/scripts/apt-update.sh && sudo apt-get install -y dbus
+      - name: Install D-Bus and Xvfb
+        run: bash .github/scripts/apt-update.sh && sudo apt-get install -y dbus python3-dbus python3-gi xvfb xauth
 
       - name: Build the file-dialog demo
         run: cargo build --release --example filedialog
@@ -5876,6 +5876,10 @@ jobs:
             [ "$out" = "PICKED: /tmp/stipple-pick.txt" ]
             kill $SRV 2>/dev/null || true
           '
+
+      - name: Pick several paths while the app keeps running
+        run: |
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 .github/scripts/filedialog-portal.py target/release/examples/filedialog
 
   # Tray icon, notifications and opening URLs (ROADMAP 7d) on Linux. A mock
   # desktop on a private session bus (.github/scripts/mock-desktop.py) owns

@@ -4281,6 +4281,8 @@ impl<S: 'static> App<S> {
         crate::platform::dialog::set_event_loop_running(true);
         Self::allow_frames();
         backend::run(attrs, handler);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::platform::dialog::set_event_loop_running(false);
     }
 
     /// What [`run`](Self::run) starts with: frames allowed. The frame clock
@@ -4473,6 +4475,7 @@ impl<S: 'static> App<S> {
         };
 
         let handler = move |event: Event, window: &dyn crate::platform::Window| {
+            crate::platform::dialog::on_event(window, &event);
             let wid = window.id();
             // On the first event we learn the primary window's id; register it
             // and ask the backend to open the remaining panes as OS windows.

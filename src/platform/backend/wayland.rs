@@ -2029,6 +2029,8 @@ fn make_shm(
 type Shared = Arc<Mutex<WlConn>>;
 
 struct WaylandWindow {
+    exported: Option<u32>,
+    portal_parent: std::cell::OnceCell<String>,
     conn: Shared,
     surface: u32,
     xdg_surface: u32,
@@ -2092,6 +2094,8 @@ impl WaylandWindow {
             conn,
             surface: objects.surface,
             xdg_surface: objects.xdg_surface,
+            exported: objects.exported,
+            portal_parent: std::cell::OnceCell::new(),
             shm: globals.shm,
             toplevel: objects.toplevel,
             icon_manager: globals.icon_manager,
@@ -2170,6 +2174,7 @@ impl WaylandWindow {
         toplevel::Objects {
             surface: self.surface,
             xdg_surface: self.xdg_surface,
+            exported: self.exported,
             toplevel: self.toplevel,
         }
     }
@@ -2261,6 +2266,9 @@ impl std::fmt::Debug for WaylandWindow {
 }
 
 impl Window for WaylandWindow {
+    fn portal_parent(&self) -> &str {
+        self.portal_parent.get().map_or("", String::as_str)
+    }
     fn id(&self) -> crate::platform::WindowId {
         crate::platform::WindowId(self.surface as u64)
     }
@@ -2798,6 +2806,7 @@ where
     let mut icon_manager_name = None;
     let mut text_input_name = None;
     let mut decoration_name = None;
+    let mut exporter_name = None;
     let mut activation_name = None;
     let mut bell_name = None;
     let mut primary_name = None;
@@ -2842,6 +2851,7 @@ where
                     "xdg_toplevel_icon_manager_v1" => icon_manager_name = Some(name),
                     text_input::MANAGER => text_input_name = Some(name),
                     decor::MANAGER => decoration_name = Some(name),
+                    "zxdg_exporter_v2" => exporter_name = Some(name),
                     attention::ACTIVATION => activation_name = Some(name),
                     attention::SYSTEM_BELL => bell_name = Some(name),
                     clipboard::primary::MANAGER => primary_name = Some(name),
@@ -2974,6 +2984,7 @@ where
         shm,
         icon_manager,
         decoration_manager,
+        exporter: exporter_name.map(|name| bind(&mut conn, name, "zxdg_exporter_v2", 1)),
         seat,
         subcompositor,
     };
@@ -3465,6 +3476,12 @@ where
                 && handler(Event::Scroll { delta }, win) == ControlFlow::Exit
             {
                 break;
+            }
+        } else if opcode == 0
+            && let Some(win) = windows.iter().find(|w| w.exported == Some(object))
+        {
+            if let Some((handle, _)) = read_str(&args, 0) {
+                let _ = win.portal_parent.set(format!("wayland:{handle}"));
             }
         } else if object == wm_base && opcode == XDG_WM_BASE_PING {
             let serial = u32::from_le_bytes([args[0], args[1], args[2], args[3]]);

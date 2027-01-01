@@ -20,6 +20,9 @@
 //! All three return `None` when the user cancels (or no backend is available).
 //! These calls block until the user dismisses the dialog.
 //!
+//! For several paths, use [`open_files`]. Use [`open_file_then`] or
+//! [`open_files_then`] from a running app to keep the window responsive.
+//!
 //! ## Contents: the web and mobile
 //!
 //! A browser can't block for a dialog, and gives a page a file's contents, not
@@ -71,11 +74,22 @@ pub(crate) mod mobile;
 #[allow(unsafe_code)]
 pub(crate) mod picker_ios;
 pub use folder::{Folder, FolderEntry};
+pub(crate) use message::native_allowed;
 pub use message::{
     MessageBox, MessageDone, MessageInput, MessageKind, MessageResponse, message,
     press_native_button,
 };
-pub(crate) use message::{native_allowed, set_event_loop_running};
+
+pub(crate) fn set_event_loop_running(running: bool) {
+    message::set_event_loop_running(running);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "fullrust",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    paths::set_running(running);
+}
 
 /// How a file dialog should be presented.
 #[non_exhaustive]
@@ -88,12 +102,14 @@ pub struct FileDialog {
     /// (where it's the name, as no field lets the user change it). The
     /// desktop dialogs don't pre-fill it yet.
     pub file_name: String,
-    /// Which files [`open_file_contents`] offers on the web, iOS and Android,
-    /// as an `<input accept>` list (`".txt,.md"`, `"image/*"`); empty for
-    /// any. Android filters by MIME type, so an extension stands for its
-    /// type (common ones are known; others for `application/octet-stream`);
-    /// iOS asks `UTType` for each. The desktop dialogs don't filter yet.
+    /// File types offered by the picker, as an `<input accept>` list
+    /// (`".txt,.md"`, `"video/*,.mkv"`). Empty for any. The filter is a hint.
+    /// Windows maps common MIME types to extensions. Android maps common
+    /// extensions to MIME types. Apple platforms use uniform types.
     pub accept: String,
+    /// Override whether [`open_files`] and [`open_files_then`] allow several
+    /// files (default yes). Single-file calls always request one file.
+    pub multiple: Option<bool>,
 }
 
 impl FileDialog {
@@ -108,6 +124,12 @@ impl FileDialog {
 
     pub fn file_name(mut self, name: impl Into<String>) -> Self {
         self.file_name = name.into();
+        self
+    }
+
+    /// Allow or restrict multiple selection for [`open_files`] and [`open_files_then`].
+    pub fn multiple(mut self, multiple: bool) -> Self {
+        self.multiple = Some(multiple);
         self
     }
 
@@ -292,20 +314,84 @@ pub(crate) use web::picked as web_picked;
 
 /// Prompt the user to choose an existing file to open.
 pub fn open_file(opts: &FileDialog) -> Option<PathBuf> {
-    let title = title_or(opts, "Open File");
-    backend::file_chooser(Op::Open, &title)
+    choose(opts, Op::Open, false).into_iter().next()
+}
+
+/// Choose one or more files on a desktop. Returns their paths in dialog
+/// order, or an empty vector on cancellation or platforms without paths.
+/// No file contents are read. See [`open_files_then`] for a running app.
+pub fn open_files(opts: &FileDialog) -> Vec<PathBuf> {
+    choose(opts, Op::Open, opts.multiple.unwrap_or(true))
+}
+
+/// Like [`open_file`], delivering the result on the UI thread.
+/// See [`open_files_then`] for timing and platform support.
+pub fn open_file_then(opts: &FileDialog, done: impl FnOnce(Option<PathBuf>) + 'static) {
+    open_then(opts, false, move |paths| done(paths.into_iter().next()));
+}
+
+/// Open a desktop file picker without blocking the app. Call on the UI
+/// thread from a running [`App`](crate::App). The event loop delivers
+/// `done` once with the selected paths, or an empty vector on cancellation.
+/// Closing the app while a pick is pending also counts as cancellation.
+/// Outside the app loop this falls back to a blocking pick. On mobile and
+/// the web it returns no paths. Use [`open_file_contents`] there.
+///
+/// ```no_run
+/// use stipple::platform::dialog::{self, FileDialog};
+/// let opts = FileDialog::new().title("Choose videos").accept("video/*,.mkv");
+/// dialog::open_files_then(&opts, |paths| {
+///     for path in paths { println!("{}", path.display()); }
+/// });
+/// ```
+pub fn open_files_then(opts: &FileDialog, done: impl FnOnce(Vec<PathBuf>) + 'static) {
+    open_then(opts, opts.multiple.unwrap_or(true), done);
+}
+
+fn open_then(opts: &FileDialog, multiple: bool, done: impl FnOnce(Vec<PathBuf>) + 'static) {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "fullrust",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    if paths::RUNNING.get() {
+        paths::start(opts, multiple, done);
+        return;
+    }
+    done(choose(opts, Op::Open, multiple));
 }
 
 /// Prompt the user to choose a destination to save a file.
 pub fn save_file(opts: &FileDialog) -> Option<PathBuf> {
-    let title = title_or(opts, "Save File");
-    backend::file_chooser(Op::Save, &title)
+    choose(opts, Op::Save, false).into_iter().next()
 }
 
 /// Prompt the user to choose a directory.
 pub fn pick_folder(opts: &FileDialog) -> Option<PathBuf> {
-    let title = title_or(opts, "Select Folder");
-    backend::file_chooser(Op::Folder, &title)
+    choose(opts, Op::Folder, false).into_iter().next()
+}
+
+fn choose(opts: &FileDialog, op: Op, multiple: bool) -> Vec<PathBuf> {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "fullrust",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    {
+        backend::file_chooser(&paths::Request::new(opts, op, multiple))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "fullrust",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
+    {
+        let _ = (opts, op, multiple);
+        Vec::new()
+    }
 }
 
 /// Let the user choose a folder, and pass it to `done` (or `None` if they
@@ -365,14 +451,6 @@ pub fn pick_color(initial: crate::render::Color) -> Option<crate::render::Color>
     }
 }
 
-fn title_or(opts: &FileDialog, default: &str) -> String {
-    if opts.title.is_empty() {
-        default.to_string()
-    } else {
-        opts.title.clone()
-    }
-}
-
 /// Which dialog flavour to present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -381,20 +459,46 @@ pub(crate) enum Op {
     Folder,
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "fullrust",
+    target_os = "macos",
+    target_os = "windows"
+))]
+mod paths;
+
+pub(crate) fn on_event(_window: &dyn crate::platform::Window, _event: &crate::platform::Event) {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "fullrust",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    paths::on_event(_window, _event);
+}
+
 #[cfg(any(target_os = "linux", target_os = "fullrust"))]
 mod backend {
-    use super::{Op, PathBuf};
+    use super::{Op, PathBuf, paths::Request};
 
-    pub(super) fn file_chooser(op: Op, title: &str) -> Option<PathBuf> {
-        let (member, directory) = match op {
-            Op::Open => ("OpenFile", false),
-            Op::Save => ("SaveFile", false),
-            Op::Folder => ("OpenFile", true),
+    pub(super) fn file_chooser(request: &Request) -> Vec<PathBuf> {
+        let member = if request.op == Op::Save {
+            "SaveFile"
+        } else {
+            "OpenFile"
         };
-        let mut bus = crate::platform::a11y::DBus::connect_session().ok()?;
-        bus.portal_file_chooser(member, title, directory)
-            .ok()
-            .flatten()
+        crate::platform::a11y::DBus::connect_session()
+            .and_then(|mut bus| {
+                bus.portal_paths(
+                    member,
+                    &request.title,
+                    &request.parent,
+                    request.op == Op::Folder,
+                    request.multiple,
+                    &request.accept,
+                )
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -407,19 +511,3 @@ mod backend;
 #[allow(unsafe_code)]
 #[path = "macos.rs"]
 mod backend;
-
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "fullrust",
-    target_os = "windows",
-    target_os = "macos"
-)))]
-mod backend {
-    use super::{Op, PathBuf};
-
-    // The pickers of iOS, Android and the web don't hand out paths (see
-    // `open_file_contents`); report "cancelled".
-    pub(super) fn file_chooser(_op: Op, _title: &str) -> Option<PathBuf> {
-        None
-    }
-}

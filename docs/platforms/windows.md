@@ -171,6 +171,13 @@ aren't wrapped). See [game-services.md](../game-services.md).
 (`IFileOpenDialog` / `IFileSaveDialog`, with `FOS_PICKFOLDERS` for a
 folder), modal to the active window, and block until it closes.
 
+`open_files` uses `FOS_ALLOWMULTISELECT` and returns all selected paths.
+`FileDialog::accept` supplies extension patterns to `SetFileTypes`,
+expanding common MIME types and groups such as `video/*`. From an app
+handler use `open_file_then` or `open_files_then` to keep processing events.
+The dialog runs on its own thread with the active window as its owner.
+The callback runs on the app's UI thread.
+
 CI drives the open, save and folder dialogs from another process
 (`os-integration-windows`, *File dialogs*,
 `.github/scripts/filedialog-windows.ps1`): `filedialog <open|save|folder>

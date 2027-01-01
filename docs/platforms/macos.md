@@ -211,7 +211,10 @@ which shows only in an app from the Mac App Store. Build-checked only. See
 
 `open_file`, `save_file` and `pick_folder` run `NSOpenPanel` / `NSSavePanel`
 modally (`runModal`), and block until the panel closes; call them from the
-main thread (the event handler runs there).
+main thread (the event handler runs there). `open_files` allows multiple
+selection. The panels use `FileDialog::accept` to set allowed content types
+on macOS 11 and later. Use `open_file_then` or `open_files_then` to present
+a sheet on the key window and receive the paths later on the main thread.
 
 CI drives the open and save panels from another process
 (`os-integration-macos`, *File dialogs*,

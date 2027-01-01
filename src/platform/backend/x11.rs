@@ -1082,6 +1082,7 @@ type Registry = Rc<RefCell<WindowReg>>;
 
 #[derive(Debug)]
 struct X11Window {
+    portal_parent: String,
     conn: SharedConn,
     window: u32,
     gc: u32,
@@ -1121,6 +1122,9 @@ impl std::fmt::Debug for Conn {
 }
 
 impl Window for X11Window {
+    fn portal_parent(&self) -> &str {
+        &self.portal_parent
+    }
     fn id(&self) -> WindowId {
         WindowId(self.window as u64)
     }
@@ -1840,6 +1844,7 @@ fn create_window(
     ));
 
     Ok(X11Window {
+        portal_parent: format!("x11:{window:x}"),
         conn: shared,
         window,
         gc,

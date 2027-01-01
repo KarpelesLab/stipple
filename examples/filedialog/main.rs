@@ -4,10 +4,12 @@
 //! `IFileSaveDialog` on Windows, `NSOpenPanel` / `NSSavePanel` on macOS.
 //!
 //! ```text
-//! filedialog [open|save|folder] [--window]
+//! filedialog [open|many|save|folder] [--window]
 //! filedialog serve                 (Linux: the mock portal)
 //! ```
 //!
+//! - `many`: choose several videos. With `--window`, use the asynchronous
+//!   picker so timers and redraws continue while it is open.
 //! - `open` (the default), `save`, `folder`: open that dialog and print
 //!   `PICKED: <path>`, or `NONE: ...` (and exit 1) when nothing was chosen.
 //!   `save` then writes [`SAVED`] to the path and prints `WROTE: <n> bytes`;
@@ -53,9 +55,19 @@ fn main() {
     }
     if args.iter().any(|a| a == "--window") {
         in_window(mode);
+    } else if mode == "many" {
+        for path in dialog::open_files(&videos()) {
+            report(&mode, Some(path));
+        }
     } else if !report(&mode, pick(&mode)) {
         std::process::exit(1);
     }
+}
+
+fn videos() -> FileDialog {
+    FileDialog::new()
+        .title("Choose videos")
+        .accept("video/*,.mkv")
 }
 
 /// Open the dialog `mode` names.
@@ -116,8 +128,22 @@ fn in_window(mode: String) {
     app.handle()
         .after(Duration::from_millis(500), move |_: &mut ()| {
             println!("filedialog: window up, opening the {mode} dialog");
-            report(&mode, pick(&mode));
-            handle.exit();
+            if mode == "many" {
+                let ui = std::thread::current().id();
+                handle.after(Duration::from_millis(60), |_| println!("timer fired"));
+                dialog::open_files_then(&videos(), move |paths| {
+                    assert_eq!(ui, std::thread::current().id());
+                    println!("selected {} files", paths.len());
+                    for path in paths {
+                        report(&mode, Some(path));
+                    }
+                    handle.exit();
+                });
+                println!("picker returned");
+            } else {
+                report(&mode, pick(&mode));
+                handle.exit();
+            }
         });
     app.run();
     println!("filedialog: event loop exited");

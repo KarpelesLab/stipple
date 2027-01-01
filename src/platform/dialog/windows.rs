@@ -54,6 +54,7 @@ const RPC_E_CHANGED_MODE: Hresult = 0x8001_0106_u32 as i32;
 const FOS_OVERWRITEPROMPT: u32 = 0x2;
 const FOS_PICKFOLDERS: u32 = 0x20;
 const FOS_FORCEFILESYSTEM: u32 = 0x40;
+const FOS_ALLOWMULTISELECT: u32 = 0x200;
 const FOS_PATHMUSTEXIST: u32 = 0x800;
 const FOS_FILEMUSTEXIST: u32 = 0x1000;
 
@@ -100,7 +101,7 @@ struct FileDialogVtbl {
     add_ref: usize,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
     show: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hresult,
-    set_file_types: usize,
+    set_file_types: unsafe extern "system" fn(*mut c_void, u32, *const FilterSpec) -> Hresult,
     set_file_type_index: usize,
     get_file_type_index: usize,
     advise: usize,
@@ -117,6 +118,30 @@ struct FileDialogVtbl {
     set_ok_button_label: usize,
     set_file_name_label: usize,
     get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
+}
+
+#[repr(C)]
+struct FilterSpec {
+    name: *const u16,
+    pattern: *const u16,
+}
+
+// IFileOpenDialog extends IFileDialog. Only query GetResults (slot 27)
+// through the open interface, never through IFileSaveDialog.
+#[repr(C)]
+struct OpenDialogVtbl {
+    base: FileDialogVtbl,
+    remaining: [usize; 6],
+    get_results: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hresult,
+}
+
+// IShellItemArray: IUnknown, BindToHandler, GetPropertyStore,
+// GetPropertyDescriptionList, GetAttributes, GetCount, GetItemAt.
+#[repr(C)]
+struct ItemArrayVtbl {
+    leading: [usize; 7],
+    count: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hresult,
+    item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult,
 }
 
 /// `IShellItem`'s leading slots: 0 QueryInterface, 1 AddRef, 2 Release,
@@ -170,7 +195,16 @@ fn wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
-pub(super) fn file_chooser(op: Op, title: &str) -> Option<PathBuf> {
+pub(super) fn active_window() -> isize {
+    unsafe { GetActiveWindow() as isize }
+}
+
+pub(super) fn file_chooser(request: &super::paths::Request) -> Vec<PathBuf> {
+    choose(request).unwrap_or_default()
+}
+
+fn choose(request: &super::paths::Request) -> Option<Vec<PathBuf>> {
+    let op = request.op;
     // S_OK / S_FALSE (already initialised on this thread, as an STA) must be
     // balanced; RPC_E_CHANGED_MODE means an MTA, where the dialog still works.
     let hr = unsafe {
@@ -215,21 +249,65 @@ pub(super) fn file_chooser(op: Op, title: &str) -> Option<PathBuf> {
             Op::Save => FOS_OVERWRITEPROMPT,
             Op::Folder => FOS_PICKFOLDERS,
         };
-        (vt.set_options)(dialog.0, options);
-        let title = wide(title);
+        if request.multiple {
+            options |= FOS_ALLOWMULTISELECT;
+        }
+        if (vt.set_options)(dialog.0, options) < 0 {
+            return None;
+        }
+        let filter = super::mobile::shell_filter(&request.accept);
+        let name = wide("Supported files");
+        let pattern = wide(&filter);
+        if !filter.is_empty() {
+            let spec = FilterSpec {
+                name: name.as_ptr(),
+                pattern: pattern.as_ptr(),
+            };
+            (vt.set_file_types)(dialog.0, 1, &spec);
+        }
+        let title = wide(&request.title);
         (vt.set_title)(dialog.0, title.as_ptr());
 
         // Modal to our window when it's active. Cancelling returns
         // HRESULT_FROM_WIN32(ERROR_CANCELLED), a failure like any other here.
-        if (vt.show)(dialog.0, GetActiveWindow()) < 0 {
+        if (vt.show)(dialog.0, request.parent as *mut c_void) < 0 {
             return None;
         }
 
+        if request.multiple && op == Op::Open {
+            let open: &OpenDialogVtbl = vtbl(dialog.0);
+            let mut items = std::ptr::null_mut();
+            if (open.get_results)(dialog.0, &mut items) < 0 || items.is_null() {
+                return None;
+            }
+            let items = Com(items);
+            let array: &ItemArrayVtbl = vtbl(items.0);
+            let mut count = 0;
+            if (array.count)(items.0, &mut count) < 0 {
+                return None;
+            }
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let mut item = std::ptr::null_mut();
+                if (array.item)(items.0, i, &mut item) >= 0
+                    && !item.is_null()
+                    && let Some(path) = item_path(Com(item))
+                {
+                    paths.push(path);
+                }
+            }
+            return Some(paths);
+        }
         let mut item: *mut c_void = std::ptr::null_mut();
         if (vt.get_result)(dialog.0, &mut item) < 0 || item.is_null() {
             return None;
         }
-        let item = Com(item);
+        item_path(Com(item)).map(|p| vec![p])
+    }
+}
+
+fn item_path(item: Com) -> Option<PathBuf> {
+    unsafe {
         let mut name: *mut u16 = std::ptr::null_mut();
         let hr =
             (vtbl::<ShellItemVtbl>(item.0).get_display_name)(item.0, SIGDN_FILESYSPATH, &mut name);

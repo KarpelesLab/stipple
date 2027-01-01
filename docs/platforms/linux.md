@@ -94,9 +94,16 @@ the click (see [text-editing.md](../text-editing.md#the-clipboard)).
 
 ## File dialogs
 
-`open_file`, `save_file` and `pick_folder` use the portal's `FileChooser`, so they
-work in Flatpak and Snap sandboxes and show the desktop's own picker. They need
+`open_file`, `open_files`, `save_file` and `pick_folder` use the portal's
+`FileChooser`, including in Flatpak and Snap sandboxes. They need
 `xdg-desktop-portal` and a backend such as `xdg-desktop-portal-gtk`.
+
+Use `open_file_then` or `open_files_then` in an app handler. The UI thread
+supplies the X11 window ID or the Wayland window's exported handle. On
+compositors without `zxdg_exporter_v2`, or before the handle arrives, the
+request has no parent. A worker waits for the portal, then wakes the UI
+thread to deliver the paths. `FileDialog::accept` supplies extension globs
+and MIME types. Only local file URIs become paths.
 
 ## Rendering on the GPU
 

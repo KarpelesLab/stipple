@@ -717,6 +717,13 @@ pub(crate) enum GpuLayer {
 pub trait Window {
     fn id(&self) -> WindowId;
 
+    /// The desktop portal's parent identifier for native file pickers.
+    #[doc(hidden)]
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
+    fn portal_parent(&self) -> &str {
+        ""
+    }
+
     /// Current drawable size in physical pixels.
     fn inner_size(&self) -> PhysicalSize;
 
