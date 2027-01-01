@@ -678,6 +678,14 @@ fn with_activity<R>(f: impl FnOnce(&ANativeActivity) -> Option<R>) -> Option<R> 
     f(unsafe { &*instance.activity })
 }
 
+/// The Android API level of the device running the current activity,
+/// such as 34 on Android 14. This is the system's version, independent
+/// of the minimum and target SDKs in the manifest. Returns `None` when
+/// there is no current activity. Safe to call from any thread.
+pub fn api_level() -> Option<i32> {
+    with_activity(|activity| Some(activity.sdk_version))
+}
+
 /// Start a Stipple app from `ANativeActivity_onCreate`: register the activity
 /// callbacks and run `main` on a new thread, the UI thread, where it builds an
 /// [`App`](crate::App) and calls [`App::run`](crate::App::run).

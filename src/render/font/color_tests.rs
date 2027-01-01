@@ -794,6 +794,11 @@ fn a_color_fallback_can_join_a_flag_the_first_face_draws_as_letters() {
     let mut tables = colr_v0();
     tables.extend(gsub_with(b"liga", [1, 2, 1], [2, 2, 2]));
     let joined = Font::from_bytes(ttf_with("Flags", chars, tables)).unwrap();
+    assert!(!letters.has_emoji(flag));
+    assert!(joined.has_emoji(flag));
+    for text in ["", "US", "x🇯🇵", "🇯🇵🇯🇵", "❤︎"] {
+        assert!(!joined.has_emoji(text), "{text:?}");
+    }
     let split = letters.shaped_run(flag, 40.0);
     assert!(split.missing_emoji && !split.missing);
     assert_eq!(split.glyphs.len(), 2);
@@ -802,6 +807,7 @@ fn a_color_fallback_can_join_a_flag_the_first_face_draws_as_letters() {
         (joined.with_fallback(&letters), 0),
     ] {
         let run = font.with_system_fallbacks();
+        assert!(run.has_emoji(flag));
         let flag = run.shaped_run(flag, 40.0);
         assert!(!flag.missing_emoji);
         assert_eq!(flag.glyphs.len(), 1);
@@ -831,6 +837,8 @@ fn a_family_uses_the_fallback_but_the_individual_people_keep_their_face() {
     let family = Font::from_bytes(ttf_with("Families", chars, tables)).unwrap();
     let font = people.with_fallback(&family);
     let together = "\u{1F468}\u{200D}\u{1F466}\u{200D}\u{1F466}";
+    assert!(!people.has_emoji(together));
+    assert!(font.has_emoji(together));
     let text = format!("{}{}{}", chars[0], together, chars[1]);
     let glyphs = font.shaped(&text, 40.0);
     let faces: Vec<_> = glyphs.iter().map(|g| g.face_idx).collect();
@@ -842,6 +850,8 @@ fn a_plain_black_flag_does_not_cover_a_tag_sequence() {
     let font = Font::from_bytes(ttf_with("Black flag", ['\u{1F3F4}', 'a'], colr_v0())).unwrap();
     let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
     assert!(!font.shaped_run("\u{1F3F4}", 40.0).missing_emoji);
+    assert!(font.has_emoji("🏴"));
+    assert!(!font.has_emoji(england));
     let run = font.shaped_run(england, 40.0);
     assert_eq!(run.glyphs.len(), 1);
     assert!(run.missing_emoji);

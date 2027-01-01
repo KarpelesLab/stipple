@@ -85,11 +85,11 @@ pub const SEQUENCES: &[(&str, &str, Appearance)] = &[
 ];
 
 /// How strictly the sequences are checked.
-pub struct Rules {
+pub struct Rules<'a> {
     /// Sequences whose width and color are reported only: they must still
     /// draw and take one caret step. (Windows' Segoe UI Emoji lacks
     /// country flags, and its family measures wider.)
-    pub report_only: &'static [&'static str],
+    pub report_only: &'a [&'static str],
     /// The tag flag must draw differently from a plain black flag, as a
     /// font with England's flag draws it.
     pub tag_flag: bool,
@@ -98,10 +98,10 @@ pub struct Rules {
     pub in_box: bool,
 }
 
-impl Rules {
+impl Rules<'static> {
     /// Every sequence as one colored emoji inside its box, England's flag
     /// its own.
-    pub const STRICT: Rules = Rules {
+    pub const STRICT: Self = Rules {
         report_only: &[],
         tag_flag: true,
         in_box: true,
@@ -199,7 +199,7 @@ const FILL: f64 = 0.5;
 
 /// Check every sequence through `font`, handing `line` a line for each
 /// (and one for the text heart, reported only).
-pub fn check(font: &Font, rules: &Rules, mut line: impl FnMut(&str)) -> Result<(), String> {
+pub fn check(font: &Font, rules: &Rules<'_>, mut line: impl FnMut(&str)) -> Result<(), String> {
     let one = font.measure("\u{1F600}", SIZE).width;
     let letter = font.measure("a", SIZE).width;
     let footprint =

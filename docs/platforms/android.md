@@ -11,6 +11,9 @@ The oldest release it's run on is Android 7.0 (API 24), `cargo-stipple`'s
 default `min-sdk` (see [Android 7](#android-7) for what was checked there).
 What needs a newer release says so where it's described. `min-sdk` can be
 set as low as 21, but no run below API 24 is recorded here.
+`stipple::platform::backend::android::api_level()` returns the running
+device's API level while there is a current activity. It can be read
+from any thread and returns `None` outside that lifetime.
 
 ## The entry point
 
@@ -262,6 +265,13 @@ Lorg/stipple/android/HostView;`). So there was no host view (input
 connection, accessibility), no network watch, and no results fragment: a
 permission request or an activity started for a result was answered at once,
 without asking.
+
+Android 7's original Noto Color Emoji predates several sequences in the
+demo, including England's flag and the technologist. On older systems
+the demo reports the appearance of known newer sequences when
+`Font::has_emoji` finds no joined form. It still checks that the sequence
+draws within its bounds and takes one caret step. API 30 and newer keep
+the strict appearance checks for the entire sample set.
 
 Checked on local API 24 and API 25 emulators (`default`, x86_64, December
 2026), where the old build fails as above and the new one logs `host view

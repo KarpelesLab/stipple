@@ -1074,6 +1074,13 @@ each sequence and tries it as a whole in the color fonts, in fallback
 order. The first font that joins the sequence wins. This keeps the digit,
 selector and enclosing mark of a keycap together in one font.
 
+`font.has_emoji("🇯🇵")` checks whether an available color font can draw
+the whole sequence. A font can have both letters but lack the flag.
+This also distinguishes a supported tag flag from a plain black flag.
+The check accepts one emoji at a time, including a single pictograph
+with default emoji presentation. Like `has_glyph`, it can return
+`false` while a system fallback loads.
+
 - Noto Color Emoji and Segoe UI Emoji list their sequences in `GSUB`
   (ligatures, and for Segoe UI Emoji's couples, chained substitutions into
   layers drawn over each other); the sequence is matched with and without

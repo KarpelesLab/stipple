@@ -831,6 +831,33 @@ impl Font {
         !shaped.glyphs.is_empty() && !shaped.missing
     }
 
+    /// Whether one emoji, such as a flag or a family, shapes as a whole
+    /// in a color font in this family or its fallbacks. A single emoji with
+    /// default emoji presentation counts too. A text presentation selector,
+    /// ordinary text, multiple emoji or a sequence shown as separate parts
+    /// returns `false`.
+    ///
+    /// Like [`Self::has_glyph`], this can return `false` while a system
+    /// fallback loads in the background. The check uses the shaper, so an
+    /// unsupported subdivision flag falling back to a single black flag
+    /// still returns `false`.
+    ///
+    /// ```
+    /// # use stipple::render::Font;
+    /// # if let Some(font) = Font::system_default() {
+    /// let country = if font.has_emoji("🇯🇵") { "🇯🇵" } else { "JP" };
+    /// # assert!(!country.is_empty());
+    /// # }
+    /// ```
+    pub fn has_emoji(&self, text: &str) -> bool {
+        let ranges = crate::render::emoji_seq::sequences(text);
+        if !matches!(ranges.as_slice(), [r] if r.start == 0 && r.end == text.len()) {
+            return false;
+        }
+        let run = self.shaped_run(text, 16.0);
+        !run.missing_emoji && !run.missing && !run.glyphs.is_empty()
+    }
+
     /// The fonts consulted, in order, for characters this one lacks.
     pub fn fallbacks(&self) -> &[Font] {
         &self.family.fallbacks

@@ -207,14 +207,30 @@ pub fn self_test(font: &Font) -> Vec<String> {
         format!("arabic: the mixed line's carets run {start:.0}, {l0:.0}..{l1:.0}, {end:.0}"),
     );
 
-    // Emoji: every sequence `fontdemo --emoji` checks (a skin tone, a
-    // flag, keycaps, ZWJ sequences, a tag flag) through Noto Color Emoji
-    // (and, from Android 13, its flags' own font), each one emoji wide, in
-    // color, inside its own box and one caret step; England's flag its
-    // own, not a black one. A line each in the log.
-    if let Err(e) = emoji_sequences::check(font, &emoji_sequences::Rules::STRICT, |line| {
-        println!("androiddemo: emoji {line}")
-    }) {
+    // Older Noto releases predate some of the sample sequences. Keep
+    // checking ink, bounds and caret stops for those even where they
+    // appear as parts. Require the joined form wherever it is available.
+    let api = stipple::platform::backend::android::api_level().unwrap_or(i32::MAX);
+    let mut parts = Vec::new();
+    for &(name, seq, _) in emoji_sequences::SEQUENCES {
+        let newer = match name {
+            "technologist" | "rainbow flag" | "England" => api < 26,
+            "pirate flag" => api < 28,
+            "people holding hands" | "firefighter" => api < 30,
+            _ => false,
+        };
+        if newer && !font.has_emoji(seq) {
+            println!("androiddemo: API {api} emoji font cannot join {name}");
+            parts.push(seq);
+        }
+    }
+    let rules = emoji_sequences::Rules {
+        report_only: &parts,
+        ..emoji_sequences::Rules::STRICT
+    };
+    if let Err(e) =
+        emoji_sequences::check(font, &rules, |line| println!("androiddemo: emoji {line}"))
+    {
         check(false, format!("emoji: {e}"));
     }
 
