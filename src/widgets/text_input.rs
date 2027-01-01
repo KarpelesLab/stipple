@@ -50,7 +50,8 @@ impl TextInput {
     /// The limit counts code points (`char`s), what a store that limits a
     /// column counts too, but the cut is never inside a grapheme cluster: an
     /// emoji sequence or an accented letter that doesn't wholly fit is left
-    /// out.
+    /// out. If none of a replacement fits, the selection stays intact,
+    /// including when an input method commits its composition.
     pub fn max_length(mut self, chars: usize) -> Self {
         self.max_length = Some(chars);
         self
@@ -142,15 +143,17 @@ impl TextInput {
         }
         match (input, self.max_length) {
             (KeyInput::Text(t), Some(_)) => {
-                let t = self.fit(t);
-                self.buffer.commit_text(&t);
-            }
-            (KeyInput::Paste, Some(_)) => {
-                let t = self.fit(&crate::core::clipboard_text());
-                if !t.is_empty() {
-                    self.buffer.insert_as(&t, EditKind::Other);
+                let fitted = self.fit(t);
+                if fitted.is_empty() && !t.is_empty() {
+                    self.buffer.clear_preedit();
+                } else {
+                    self.buffer.commit_text(fitted);
                 }
             }
+            (KeyInput::Preedit { text, cursor }, Some(_)) => {
+                self.buffer.preview_text(text, *cursor);
+            }
+            (KeyInput::Paste, Some(_)) => self.paste(&crate::core::clipboard_text()),
             (KeyInput::Enter, Some(_)) => {
                 if !self.fit("\n").is_empty() {
                     self.buffer.apply(input);
@@ -159,6 +162,23 @@ impl TextInput {
             _ => self.buffer.apply(input),
         }
         self.buffer.revision != revision
+    }
+
+    fn apply_line(&mut self, key: &KeyInput) -> bool {
+        if !self.read_only && matches!(key, KeyInput::Paste) {
+            let revision = self.buffer.revision;
+            self.paste(&line_clipboard());
+            self.buffer.revision != revision
+        } else {
+            self.apply(&single_line(key))
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        let text = self.fit(text);
+        if !text.is_empty() {
+            self.buffer.insert_as(text, EditKind::Other);
+        }
     }
 
     /// Type `rest` ahead at the caret (as much as fits in the length limit),
@@ -173,7 +193,7 @@ impl TextInput {
             return false;
         }
         let at = self.buffer.caret();
-        self.buffer.insert_as(&rest, EditKind::Other);
+        self.buffer.insert_as(rest, EditKind::Other);
         let end = at + rest.len();
         self.buffer.set_selection(at, end);
         true
@@ -181,9 +201,9 @@ impl TextInput {
 
     /// As much of `text` as fits in the length limit, in place of the
     /// selection.
-    fn fit(&self, text: &str) -> String {
+    fn fit<'t>(&self, text: &'t str) -> &'t str {
         let Some(max) = self.max_length else {
-            return text.to_string();
+            return text;
         };
         let b = &self.buffer;
         let selected = b
@@ -192,17 +212,19 @@ impl TextInput {
         let room = max.saturating_sub(b.text().chars().count() - selected);
         // The clusters that wholly fit: a cut inside one would leave half
         // an emoji sequence, or a letter without its accent.
+        if text.len() <= room {
+            return text;
+        }
         let mut end = 0;
         let mut used = 0;
-        while end < text.len() {
-            let next = crate::render::grapheme::next_boundary(text, end);
-            used += text[end..next].chars().count();
+        for cluster in intl::unicode::segment::graphemes(text) {
+            used += cluster.chars().count();
             if used > room {
                 break;
             }
-            end = next;
+            end += cluster.len();
         }
-        text[..end].to_string()
+        &text[..end]
     }
 }
 
@@ -441,7 +463,8 @@ fn field_pointer<S>(
 /// A single-line text field editing `input`, the [`TextInput`] that `field`
 /// returns from the app state: typing, the caret and selection (by keyboard
 /// and pointer), undo and redo, the clipboard, input methods and
-/// right-to-left text. Enter runs its [`on_submit`](Element::on_submit)
+/// right-to-left text. Line breaks in pasted or committed text become
+/// spaces before the length limit is applied. Enter runs its [`on_submit`](Element::on_submit)
 /// handlers, and an edit its [`on_change`](Element::on_change) ones; give it
 /// a hint with [`placeholder`](Element::placeholder). Default width 200
 /// logical px; override with `.width(..)`.
@@ -477,9 +500,41 @@ pub fn text_field<S: 'static>(
             field(s).buffer.select_all();
             false
         }
-        _ => field(s).apply(&single_line(k)),
+        _ => field(s).apply_line(k),
     });
     field_pointer(cx, el, field)
+}
+
+/// Turn each line break into a space, treating CRLF as one. Leave ordinary
+/// keystrokes alone, including the tab used for combo box completion.
+fn flatten_lines(text: &str) -> Option<String> {
+    let first = text.find(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])?;
+    let mut line = String::with_capacity(text.len());
+    line.push_str(&text[..first]);
+    let mut chars = text[first..].chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                line.push(' ');
+            }
+            '\n' | '\u{85}' | '\u{2028}' | '\u{2029}' => line.push(' '),
+            other => line.push(other),
+        }
+    }
+    Some(line)
+}
+
+fn line_clipboard() -> String {
+    let text = crate::core::clipboard_text();
+    flatten_lines(&text).unwrap_or(text)
+}
+
+pub(super) fn paste_line(buffer: &mut EditBuffer) {
+    let text = line_clipboard();
+    if !text.is_empty() {
+        buffer.insert_as(&text, EditKind::Other);
+    }
 }
 
 /// Key `k` as a single-line field takes it: its paragraph and its page are
@@ -490,6 +545,10 @@ pub fn text_field<S: 'static>(
 pub(crate) fn single_line(k: &KeyInput) -> std::borrow::Cow<'_, KeyInput> {
     use std::borrow::Cow;
     Cow::Owned(match k {
+        KeyInput::Text(t) => match flatten_lines(t) {
+            Some(line) => KeyInput::Text(line),
+            None => return Cow::Borrowed(k),
+        },
         KeyInput::ParagraphStart | KeyInput::PageUp => KeyInput::DocumentStart,
         KeyInput::ParagraphEnd | KeyInput::PageDown => KeyInput::DocumentEnd,
         KeyInput::SelectParagraphStart | KeyInput::SelectPageUp => KeyInput::SelectDocumentStart,
@@ -547,7 +606,7 @@ pub(crate) fn line_key(input: &mut TextInput, k: &KeyInput) -> FieldKey {
             FieldKey::Kept
         }
         KeyInput::Enter => FieldKey::Submit,
-        _ if input.apply(&single_line(k)) => FieldKey::Changed,
+        _ if input.apply_line(k) => FieldKey::Changed,
         _ => FieldKey::Kept,
     }
 }
@@ -724,6 +783,80 @@ mod tests {
         app.render_once();
         let b = bounds(&app);
         assert!(b.max_y() <= 150.0, "typing brings it back: {b:?}");
+    }
+
+    #[test]
+    fn a_rejected_cluster_keeps_the_selection_and_undo_history() {
+        for key in [KeyInput::Text("🇯🇵".into()), KeyInput::Paste] {
+            crate::core::set_clipboard_text("🇯🇵");
+            let mut t = TextInput::from_text("A").max_length(1);
+            t.apply(&KeyInput::SelectAll);
+            assert!(!t.apply(&key));
+            assert_eq!(t.text(), "A");
+            assert_eq!(t.buffer().selection(), Some((0, 1)));
+            assert!(!t.buffer().can_undo());
+        }
+    }
+
+    #[test]
+    fn a_limited_field_replaces_a_selection_only_on_a_successful_commit() {
+        let mut t = TextInput::from_text("aBc").max_length(3);
+        t.buffer_mut().set_selection(2, 1);
+        let compose = KeyInput::Preedit {
+            text: "に".into(),
+            cursor: None,
+        };
+        assert!(!t.apply(&compose));
+        assert_eq!(t.buffer().display().text, "aにc");
+        assert_eq!(t.buffer().display_to_text(4), 2);
+        assert_eq!(t.buffer().display_to_text(5), 3);
+        assert!(!t.apply(&KeyInput::Text("🇯🇵".into())));
+        assert_eq!(t.buffer().preedit(), None);
+        assert_eq!(t.text(), "aBc");
+        assert_eq!(t.buffer().selection(), Some((1, 2)));
+        assert!(!t.buffer().can_undo());
+        t.apply(&compose);
+        assert!(t.apply(&KeyInput::Text("日".into())));
+        assert_eq!(t.text(), "a日c");
+        assert!(t.apply(&KeyInput::Undo));
+        assert_eq!(t.text(), "aBc");
+        assert!(!t.buffer().can_undo());
+    }
+
+    #[test]
+    fn only_single_line_fields_flatten_breaks_before_checking_length() {
+        let mut app = App::new(
+            TextInput::new().max_length(12),
+            |s: &TextInput, cx: &mut Cx<TextInput>| text_field(cx, s, |s| s),
+        )
+        .no_font();
+        app.render_once();
+        assert!(app.focus_next());
+        let clipboard = "first\r\nsecond\nthird";
+        crate::core::set_clipboard_text(clipboard);
+        app.press_key(KeyInput::Paste);
+        assert_eq!(app.state().text(), "first second");
+        assert_eq!(crate::core::clipboard_text(), clipboard);
+        app.press_key(KeyInput::Undo);
+        assert!(app.state().is_empty());
+        app.press_key(KeyInput::Text("a\rb\nc\u{2028}d\u{2029}e".into()));
+        assert_eq!(app.state().text(), "a b c d e");
+        app.press_key(KeyInput::Paste);
+        assert_eq!(app.state().text(), "a b c d efir");
+        app.press_key(KeyInput::Undo);
+        assert_eq!(app.state().text(), "a b c d e");
+
+        let mut area = App::new(TextInput::new(), |s: &TextInput, cx: &mut Cx<TextInput>| {
+            text_area(cx, s, |s| s)
+        })
+        .no_font();
+        area.render_once();
+        assert!(area.focus_next());
+        area.press_key(KeyInput::Paste);
+        assert_eq!(area.state().text(), clipboard);
+        let mut locked = TextInput::from_text("hi").read_only(true);
+        assert!(!locked.apply_line(&KeyInput::Paste));
+        assert_eq!(locked.text(), "hi");
     }
 
     #[test]

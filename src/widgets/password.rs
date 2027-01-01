@@ -148,6 +148,7 @@ impl PasswordField {
                 }
                 b.delete();
             }
+            KeyInput::Paste => super::text_input::paste_line(b),
             other => b.apply(other),
         }
         b.clear_history();

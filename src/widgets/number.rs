@@ -188,6 +188,10 @@ impl NumberInput {
             KeyInput::Down => self.decrement(),
             KeyInput::Enter | KeyInput::Escape => self.commit(),
             KeyInput::SelectLine => self.buffer.select_all(),
+            KeyInput::Paste => {
+                super::text_input::paste_line(&mut self.buffer);
+                self.sync();
+            }
             KeyInput::Text(t) => {
                 let kept: String = t
                     .chars()

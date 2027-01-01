@@ -64,7 +64,10 @@ fn view(state: &Todo, cx: &mut Cx<Todo>) -> Element {
   `buffer_mut()`), and `TextInput::new().max_length(n).read_only(b)` limit
   it. On the field: `.placeholder(..)`, `.on_submit(cx, ..)` (Enter, single
   line only) and `.on_change(cx, ..)` (after each edit). `take()` empties it
-  and returns the text.
+  and returns the text. Single-line fields turn line breaks in pasted or
+  committed text into spaces before checking the length limit. CRLF counts
+  as one break. A replacement that cannot fit even one complete grapheme
+  leaves the selection intact.
 - **Rich text.** `rich_editor` edits a `RichEditor`: headings, lists,
   quotes and code blocks, bold, italic, underline, strikethrough, code,
   links and images, with Markdown and HTML export and import. See

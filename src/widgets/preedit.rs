@@ -46,12 +46,18 @@ impl EditBuffer {
     /// within it) highlighted. Empty `text` ends the composition. Starting one
     /// deletes the selection first, as typing would.
     pub fn set_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        if !text.is_empty() && self.preedit.is_none() {
+            self.delete_selection();
+        }
+        self.preview_text(text, cursor);
+    }
+
+    /// A length-limited field can still reject the commit. Show the
+    /// composition over the selection until the replacement is accepted.
+    pub(super) fn preview_text(&mut self, text: &str, cursor: Option<(usize, usize)>) {
         if text.is_empty() {
             self.preedit = None;
             return;
-        }
-        if self.preedit.is_none() {
-            self.delete_selection();
         }
         let cursor = cursor.map(|(s, e)| {
             let (s, e) = (floor_boundary(text, s), floor_boundary(text, e));
@@ -159,11 +165,11 @@ impl EditBuffer {
                 preedit: None,
             };
         };
-        let at = self.caret;
-        let mut text = String::with_capacity(self.text.len() + p.text.len());
+        let (at, end) = self.selection().unwrap_or((self.caret, self.caret));
+        let mut text = String::with_capacity(self.text.len() - (end - at) + p.text.len());
         text.push_str(&self.text[..at]);
         text.push_str(&p.text);
-        text.push_str(&self.text[at..]);
+        text.push_str(&self.text[end..]);
         let (caret, selection) = match p.cursor {
             Some((s, e)) if e > s => (at + e, Some((at + s, at + e))),
             Some((_, e)) => (at + e, None),
@@ -178,13 +184,14 @@ impl EditBuffer {
     }
 
     /// Map a byte index in [`display`](Self::display)'s text back to the
-    /// buffer's text: a point inside the composition maps to the caret, one
-    /// after it moves back by the composition's length.
+    /// buffer's text. A point inside the composition maps to its start.
     pub fn display_to_text(&self, i: usize) -> usize {
-        match &self.preedit {
-            Some(p) if i > self.caret + p.text.len() => i - p.text.len(),
-            Some(_) if i > self.caret => self.caret,
-            _ => i,
+        let Some(p) = &self.preedit else { return i };
+        let (at, end) = self.selection().unwrap_or((self.caret, self.caret));
+        if i >= at + p.text.len() {
+            i - p.text.len() + (end - at)
+        } else {
+            i.min(at)
         }
     }
 }

@@ -299,7 +299,14 @@ pub(crate) fn to_markdown(doc: &RichDocument) -> String {
             }
             BlockKind::Heading(n) => {
                 out.push_str(&"#".repeat(usize::from(n.clamp(1, 3))));
-                let body = line_markdown(&doc.pieces(line));
+                let mut body = line_markdown(&doc.pieces(line));
+                // An ATX reader would strip a space-separated closing
+                // run of hashes. Escape its first hash, leaving C# alone.
+                let prefix = body.trim_end_matches('#');
+                if prefix.len() < body.len() && (prefix.is_empty() || prefix.ends_with([' ', '\t']))
+                {
+                    body.insert(prefix.len(), '\\');
+                }
                 if !body.is_empty() {
                     out.push(' ');
                     out.push_str(&body);

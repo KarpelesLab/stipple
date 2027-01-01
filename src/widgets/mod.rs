@@ -824,6 +824,10 @@ impl EditBuffer {
         self.text.replace_range(range.clone(), s);
         self.revision += 1;
         self.caret = range.start + s.len();
+        // An edit can bring a CR and LF together across its boundary.
+        if self.text[self.caret..].starts_with('\n') && self.text[..self.caret].ends_with('\r') {
+            self.caret += 1;
+        }
         self.anchor = None;
         let edit = Edit {
             at: range.start,
@@ -1310,7 +1314,7 @@ impl EditBuffer {
     fn paragraph_forward(&self, i: usize) -> usize {
         match self.line_end(i) {
             // `i` is the line break ending this paragraph.
-            end if end == i && i < self.text.len() => self.line_end(i + 1),
+            end if end == i && i < self.text.len() => self.line_end(self.after_line_break(i)),
             end => end,
         }
     }
@@ -1359,13 +1363,21 @@ impl EditBuffer {
         self.text[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0)
     }
 
-    /// Byte index of the end of the line containing `byte` (before the next
-    /// `\n`, or the text end).
+    /// Before the next LF or CRLF, or at the end of the text.
     fn line_end(&self, byte: usize) -> usize {
-        self.text[byte..]
-            .find('\n')
-            .map(|i| byte + i)
-            .unwrap_or(self.text.len())
+        match self.text[byte..].find('\n') {
+            Some(i) => self.before_lf(byte + i).max(byte),
+            None => self.text.len(),
+        }
+    }
+
+    fn before_lf(&self, lf: usize) -> usize {
+        lf - usize::from(self.text[..lf].ends_with('\r'))
+    }
+
+    /// The next line's start, given the end of a non-final line.
+    fn after_line_break(&self, end: usize) -> usize {
+        end + 1 + usize::from(self.text.as_bytes()[end] == b'\r')
     }
 
     /// The caret position one line above `byte`, keeping the byte column.
@@ -1376,7 +1388,7 @@ impl EditBuffer {
         }
         let col = byte - start;
         let prev_start = self.line_start(start - 1);
-        let prev_end = start - 1; // the '\n' ending the previous line
+        let prev_end = self.before_lf(start - 1);
         self.snap((prev_start + col).min(prev_end))
     }
 
@@ -1387,7 +1399,7 @@ impl EditBuffer {
             return self.text.len(); // already on the last line
         }
         let col = byte - self.line_start(byte);
-        let next_start = end + 1;
+        let next_start = self.after_line_break(end);
         let next_end = self.line_end(next_start);
         self.snap((next_start + col).min(next_end))
     }
@@ -1475,7 +1487,8 @@ impl EditBuffer {
     }
 
     /// Apply a [`KeyInput`]: insert/replace text, delete, or move/extend the
-    /// caret. Enter/Escape are ignored (single-line).
+    /// caret. Enter inserts a newline as its own undo step. Single-line
+    /// widgets handle Enter themselves to submit. Escape is ignored.
     pub fn apply(&mut self, input: &KeyInput) {
         match input {
             KeyInput::Text(t) => self.commit_text(t),
@@ -2419,6 +2432,67 @@ mod tests {
         b.apply(&KeyInput::Cut);
         assert_eq!(b.text(), "");
         assert_eq!(crate::core::clipboard_text(), "ClipClip");
+    }
+
+    #[test]
+    fn crlf_is_one_break_for_line_moves_and_deletion() {
+        let mut b = EditBuffer::from_text("one\r\ntwo");
+        b.place_caret(0);
+        b.end();
+        assert_eq!(b.caret(), 3);
+        b.delete();
+        assert_eq!(b.text(), "onetwo");
+        b.undo();
+        b.move_right();
+        assert_eq!(b.caret(), 5);
+        b.backspace();
+        assert_eq!(b.text(), "onetwo");
+        b.undo();
+        b.move_left();
+        b.select_line();
+        assert_eq!(b.selected_text().as_deref(), Some("one"));
+        b.place_caret(3);
+        b.delete_to_line_end();
+        assert_eq!(b.text(), "onetwo");
+        b.undo();
+        b.place_caret(5);
+        b.delete_to_line_start();
+        assert_eq!(b.text(), "onetwo");
+    }
+
+    #[test]
+    fn insertion_can_complete_a_line_break_before_the_caret() {
+        let mut b = EditBuffer::from_text("a\nb");
+        b.place_caret(1);
+        b.insert("\r");
+        assert_eq!(b.caret(), 3);
+        b.undo();
+        assert_eq!(b.caret(), 1);
+        b.redo();
+        b.backspace();
+        assert_eq!(b.text(), "ab");
+    }
+
+    #[test]
+    fn paragraph_and_vertical_moves_cross_mixed_breaks() {
+        let mut b = EditBuffer::from_text("ab\r\n\r\nx\nlong");
+        b.up();
+        assert_eq!(b.caret(), 7);
+        b.up();
+        assert_eq!(b.caret(), 4);
+        b.down();
+        assert_eq!(b.caret(), 6);
+        b.place_caret(2);
+        b.apply(&KeyInput::SelectParagraphEnd);
+        assert_eq!(b.selected_text().as_deref(), Some("\r\n"));
+        b.apply(&KeyInput::SelectParagraphEnd);
+        assert_eq!(b.selected_text().as_deref(), Some("\r\n\r\nx"));
+        b.place_caret(6);
+        b.apply(&KeyInput::ParagraphStart);
+        assert_eq!(b.caret(), 4);
+        b.place_caret(1);
+        b.down();
+        assert_eq!(b.caret(), 4);
     }
 
     #[test]

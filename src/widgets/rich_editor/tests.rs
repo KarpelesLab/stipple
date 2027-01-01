@@ -1432,3 +1432,28 @@ fn moving_by_paragraph_and_by_page() {
     assert!(!ed.apply(&KeyInput::ScrollToStart));
     assert_eq!(ed.selection(), Some((9, 19)));
 }
+
+#[test]
+fn markdown_headings_keep_literal_closing_hashes() {
+    for title in [
+        "Issue #",
+        "Issue ###",
+        "#",
+        "###",
+        "C#",
+        "二 #",
+        "<b>Issue</b> ##",
+    ] {
+        let doc = RichDocument::from_html(&format!("<h2>{title}</h2>"));
+        let saved = doc.to_markdown();
+        assert_eq!(RichDocument::from_markdown(&saved), doc, "{saved:?}");
+    }
+    assert_eq!(
+        RichDocument::from_html("<h2>C#</h2>").to_markdown(),
+        "## C#\n"
+    );
+    assert_eq!(
+        RichDocument::from_markdown("## Issue ###").plain_text(),
+        "Issue"
+    );
+}
