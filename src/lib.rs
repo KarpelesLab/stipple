@@ -227,8 +227,8 @@ pub struct App<S> {
     base_theme: Theme,
     theme_fn: Option<ThemeFn<S>>,
     font: AppFont,
-    // One [`Pane`] per OS window. There is always at least one (the primary,
-    // index 0); additional windows are added via [`App::open_window`].
+    // One pane per open window, primary first. Empty while a running
+    // app with exit_on_last_window_closed(false) has only a hidden host.
     panes: Vec<Pane<S>>,
     // Externally-rendered content for embedded viewports, keyed by the
     // caller-chosen [`ViewportId`]. After a frame is rasterized, each viewport's
@@ -4468,7 +4468,10 @@ impl<S: 'static> App<S> {
             // `window_to` go to their window, on its next event.
             let mut retitled = false;
             let mut relocked = false;
-            for request in self.handle.take_window_requests(id) {
+            for request in self
+                .handle
+                .take_window_requests(id, self.panes[idx].primary)
+            {
                 retitled |= matches!(request, crate::platform::WindowRequest::Title(_));
                 match request {
                     // The app keeps the lock's state, and tells the view.
@@ -5187,6 +5190,7 @@ impl<S: 'static> App<S> {
                 .background
                 .get_or_insert(self.theme.palette.background);
             let mut pane = Pane::new(request.id, request.view, self.handle.clone());
+            pane.primary = self.panes.is_empty();
             pane.gpu.choice = self.renderer;
             pane.menu_bar = self.menu.clone();
             pane.attrs = attrs;
@@ -5237,6 +5241,9 @@ impl<S: 'static> App<S> {
         surfaces.remove(idx);
         if let Some(first) = self.panes.first_mut() {
             first.primary = true;
+            first.dirty = true;
+        } else {
+            self.reset_gamepad_nav();
         }
         self.closing.retain(|c| *c != id);
         // The windows left may all be hidden.

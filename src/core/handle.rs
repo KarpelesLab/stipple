@@ -111,8 +111,8 @@ struct Shared<S> {
     asked: Vec<Asked<S>>,
     drawn: Vec<Drawn<S>>,
     /// Window changes queued by [`AppHandle::window`] and
-    /// [`AppHandle::window_to`], with the window they are for.
-    window: Vec<(WindowId, WindowRequest)>,
+    /// [`AppHandle::window_to`]. None follows the current primary pane.
+    window: Vec<(Option<WindowId>, WindowRequest)>,
     /// Windows to open and close, queued by [`AppHandle::open_window`] and
     /// [`AppHandle::close_window`].
     opens: Vec<OpenRequest<S>>,
@@ -348,13 +348,14 @@ impl<S> AppHandle<S> {
     /// # }
     /// ```
     pub fn window(&self, request: WindowRequest) {
-        self.window_to(WindowId::PRIMARY, request);
+        self.with(|s| s.window.push((None, request)));
+        wake::wake();
     }
 
     /// Change window `id` while the app runs (see [`window`](Self::window)).
     /// Requests for a window that has closed are dropped.
     pub fn window_to(&self, id: WindowId, request: WindowRequest) {
-        self.with(|s| s.window.push((id, request)));
+        self.with(|s| s.window.push((Some(id), request)));
         wake::wake();
     }
 
@@ -858,11 +859,11 @@ impl<S> AppHandle<S> {
     }
 
     /// Take the window changes queued for window `id`.
-    pub(crate) fn take_window_requests(&self, id: WindowId) -> Vec<WindowRequest> {
+    pub(crate) fn take_window_requests(&self, id: WindowId, primary: bool) -> Vec<WindowRequest> {
         self.with(|s| {
             let (mine, rest) = std::mem::take(&mut s.window)
                 .into_iter()
-                .partition(|(to, _)| *to == id);
+                .partition(|(to, _)| to.map_or(primary, |target| target == id));
             s.window = rest;
             mine.into_iter().map(|(_, r)| r).collect()
         })
@@ -870,7 +871,10 @@ impl<S> AppHandle<S> {
 
     /// Drop queued changes for windows that aren't open (any more).
     pub(crate) fn drop_window_requests(&self, open: &[WindowId]) {
-        self.with(|s| s.window.retain(|(to, _)| open.contains(to)));
+        self.with(|s| {
+            s.window
+                .retain(|(to, _)| to.is_none_or(|id| open.contains(&id)))
+        });
     }
 
     /// A new window id, for a window the app opens itself.
@@ -1154,18 +1158,21 @@ mod tests {
         h.window_to(other, WindowRequest::Title("other".into()));
         h.window_to(WindowId(99), WindowRequest::Maximized(true));
         assert_eq!(
-            h.take_window_requests(other),
+            h.take_window_requests(other, false),
             [WindowRequest::Title("other".into())]
         );
         h.drop_window_requests(&[WindowId::PRIMARY]);
         assert_eq!(
-            h.take_window_requests(WindowId::PRIMARY),
+            h.take_window_requests(WindowId::PRIMARY, true),
             [WindowRequest::Title("main".into())]
         );
         let opens = h.take_opens();
         assert_eq!(opens.len(), 1);
         assert_eq!(opens[0].id, other);
-        assert!(h.take_window_requests(WindowId(99)).is_empty(), "dropped");
+        assert!(
+            h.take_window_requests(WindowId(99), false).is_empty(),
+            "dropped"
+        );
         // Ids keep counting up, from any thread.
         let remote = h.clone();
         let third = std::thread::spawn(move || {

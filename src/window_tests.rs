@@ -1257,3 +1257,87 @@ fn any_window_can_be_remembered_under_its_own_key() {
     assert!(!info.maximized);
     crate::app_placement::set_test_dir(None);
 }
+
+#[test]
+fn app_requests_survive_the_original_window_closing() {
+    let mut app = App::new(doc(), titled).no_font();
+    let other = app.open_window(WindowAttributes::new().title("Other"), titled);
+    let handle = app.handle();
+    let mut run = run(app);
+    run.send(100, Event::CloseRequested);
+    assert_eq!(handle.windows(), [other]);
+    run.desk.take_log();
+    handle.set_keep_awake(true);
+    handle.set_badge(Some("2"));
+    handle.window_to(
+        WindowId::PRIMARY,
+        WindowRequest::Badge(Some("explicit".into())),
+    );
+    run.wake();
+    let log = run.desk.take_log();
+    assert!(!log.iter().any(|entry| entry.contains("explicit")));
+    assert!(
+        log.contains(&"awake 101 true".to_owned())
+            && log.contains(&"badge 101 Some(\"2\")".to_owned()),
+        "{log:?}"
+    );
+}
+
+#[test]
+fn gamepad_repeats_are_safe_with_no_open_windows() {
+    use crate::platform::gamepad::{GamepadButton, GamepadEvent, GamepadId};
+    let app = App::new(doc(), titled)
+        .no_font()
+        .gamepad_navigation()
+        .exit_on_last_window_closed(false);
+    let mut run = run(app);
+    run.send(
+        100,
+        Event::Gamepad(GamepadEvent::Button {
+            id: GamepadId(7),
+            button: GamepadButton::DPadDown,
+            pressed: true,
+        }),
+    );
+    assert_eq!(run.send(100, Event::CloseRequested), ControlFlow::Wait);
+    crate::platform::time::test_clock::advance(std::time::Duration::from_secs(1));
+    assert_eq!(run.wake(), ControlFlow::Wait);
+}
+
+#[test]
+fn an_untargeted_alert_still_opens_in_the_first_reopened_window() {
+    let app = App::new(doc(), titled)
+        .no_font()
+        .exit_on_last_window_closed(false);
+    let handle = app.handle();
+    let mut run = run(app);
+    let answers = Arc::new(Mutex::new(0u32));
+    for native in [100, 101] {
+        if native == 101 {
+            handle.open_window(WindowAttributes::new().title("Again"), titled);
+            run.wake();
+            run.send(101, Event::RedrawRequested);
+        }
+        let received = answers.clone();
+        handle.message(
+            crate::platform::dialog::MessageBox::new("OK?").drawn(true),
+            move |_: &mut Doc, _| {
+                *received.lock().unwrap() += 1;
+            },
+        );
+        run.wake();
+        run.send(native, Event::RedrawRequested);
+        tap_key(
+            &mut run,
+            native,
+            crate::platform::KeyCode::Enter,
+            Default::default(),
+        );
+        assert_eq!(
+            *answers.lock().unwrap(),
+            if native == 100 { 1 } else { 2 },
+            "box in window {native}"
+        );
+        run.send(native, Event::CloseRequested);
+    }
+}

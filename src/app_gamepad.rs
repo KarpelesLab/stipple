@@ -121,9 +121,19 @@ impl<S: 'static> App<S> {
 
     /// Whether gamepad navigation is on now.
     fn nav_on(&self) -> bool {
-        self.gamepad_nav
-            .as_ref()
-            .is_some_and(|n| n.when.as_ref().is_none_or(|w| w(&self.state)))
+        !self.panes.is_empty()
+            && self
+                .gamepad_nav
+                .as_ref()
+                .is_some_and(|n| n.when.as_ref().is_none_or(|w| w(&self.state)))
+    }
+
+    /// A hidden host window may keep waking the app after the last
+    /// pane closes. A held stick must not move focus in a later window.
+    pub(crate) fn reset_gamepad_nav(&mut self) {
+        if let Some(nav) = &mut self.gamepad_nav {
+            nav.pad.reset();
+        }
     }
 
     /// The window a gamepad drives: the one with keyboard focus, else

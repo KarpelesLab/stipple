@@ -62,7 +62,12 @@ a whole (whichever window they're sent to) `KeepAwake(bool)` and
 `Orientations(..)`, which `handle.set_keep_awake(..)` and
 `handle.set_orientations(..)` send (see
 [below](#phones-orientation-and-keeping-awake)). `handle.window(..)`
-changes the primary window; `handle.window_to(id, ..)` any window. Code that
+changes the current primary window. When the first window closes, the
+oldest remaining window becomes primary. If the app stays open with no
+windows, the first window it reopens becomes primary. App-wide requests
+such as badges and untargeted alerts follow it. `handle.window_to(id, ..)`
+always targets that specific ID, including when `id` is `WindowId::PRIMARY`
+(the original window). Code that
 drives a backend directly calls the same methods on the `Window` trait
 (`set_min_size`, `set_max_size`, `set_maximized`, `set_fullscreen`,
 `set_icon`, `set_title`, `set_position`, `set_inner_size`,
