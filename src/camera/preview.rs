@@ -130,6 +130,7 @@ mod tests {
                 let frame = Frame {
                     size: PhysicalSize::new(w as u32, h as u32),
                     format: FrameFormat::Rgba,
+                    color_space: Default::default(),
                     planes: &planes,
                     timestamp: std::time::Duration::ZERO,
                     rotation,

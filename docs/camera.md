@@ -125,20 +125,24 @@ thread on the web), as a `Frame`:
 | | |
 |---|---|
 | `size` | width and height, as the sensor delivered it (landscape on a phone) |
-| `format` | `Yuv420` on iOS, macOS and Android; `Rgba` on the web |
+| `format` | `Yuv420` on iOS, macOS, Android and Linux, `Rgba` on the web |
+| `color_space` | matrix and range for YUV samples, ignored for RGBA |
 | `planes` | Y, U and V for YUV, each with its `row_stride` and `pixel_stride` (2 for interleaved chroma: NV12 on iOS and macOS, most Android devices); one plane for RGBA |
 | `timestamp` | on the camera's clock |
 | `rotation` | degrees to turn it clockwise to see it upright on the screen as it's turned now |
 | `mirrored` | whether the preview mirrors it (a camera facing the user) |
 
-The planes borrow the camera's buffer: nothing is copied, and the buffer goes
-back to the camera when the callback returns. A decoder slower than the frame
+The callback borrows the frame buffer until it returns. Linux reads into
+a reusable buffer and libv4l2 may convert the camera's native format. A decoder slower than the frame
 rate makes the camera drop the frames in between (iOS's
 `alwaysDiscardsLateVideoFrames`, Android's `acquireLatestImage`). Copy what
 must outlive the call; `frame.to_pixmap()` is an upright RGBA copy, for a
 snapshot.
 
-YUV is full range (BT.601). On iOS the front camera's buffers come mirrored
+YUV defaults to full-range BT.601 on iOS, macOS and Android. Linux uses
+the matrix and range negotiated with the driver. For example, limited-range
+video uses 16 for black and 235 for white. Both `to_pixmap()` and the preview
+account for this. On iOS the front camera's buffers come mirrored
 already; `mirrored` accounts for that (the preview doesn't mirror them again).
 
 ### The preview
@@ -231,7 +235,8 @@ the lens can't.
 | macOS | the same | NV12 | where the camera has one | where it zooms | where it focuses |
 | Android | Camera2 in the NDK (`libcamera2ndk`, `ACameraCaptureSession`) into an `AImageReader` (`libmediandk`); no Java | `YUV_420_888`, the `AImage` planes | `FLASH_MODE_TORCH` | `SCALER_CROP_REGION` | `CONTROL_AF_REGIONS` |
 | Web | `getUserMedia`, a hidden `<video>` drawn into a canvas on each new frame (`requestVideoFrameCallback`) | RGBA | `applyConstraints({torch})` where offered | `zoom` where offered | `pointsOfInterest` where offered |
-| Windows, Linux | not yet: `Camera::open` returns `Unsupported` | | | | |
+| Linux | single-planar V4L2 via `libv4l2.so.0` | planar YUV420 | — | — | — |
+| Windows, fullrust | `Camera::open` returns `Unsupported` | | | | |
 
 - **iOS.** The back lens prefers the virtual triple or dual-wide camera,
   which switches to the ultra-wide (macro) lens by itself when focusing
@@ -256,8 +261,47 @@ the lens can't.
   are read back from a canvas, which costs a copy per frame; the browser
   turns the stream upright itself.
 
+### Linux webcams
+
+Install the runtime library (`libv4l-0` on Debian and Ubuntu). Stipple
+loads it on demand. Without it, `Camera::open` returns `Unsupported`.
+The process needs read and write access to the device. Linux has no
+permission prompt here, so a permission status of `Granted` can still be
+followed by `NotPermitted` when opening the node.
+
+Linux reports webcams as `Lens::External`, including built-in ones, and
+leaves the preview unmirrored. By default Stipple tries `/dev/videoN` in
+numeric order, skipping metadata nodes and devices that cannot negotiate
+planar YUV420. A specific index selects just that device.
+
+```rust,no_run
+# #[cfg(target_os = "linux")]
+# fn choose() -> Result<(), stipple::camera::CameraError> {
+use stipple::camera::{Camera, CameraOptions};
+
+let devices = Camera::linux_devices();
+if let Some(&index) = devices.first() {
+    let camera = Camera::open(CameraOptions::new().linux_device(index))?;
+    camera.on_frame(|frame| println!("{:?} {:?}", frame.size, frame.color_space));
+    // Keep the camera in app state while the viewfinder is visible.
+}
+# Ok(())
+# }
+```
+
+Enumeration probes capabilities without starting a stream. Device indices
+can change after unplugging. `stop()` releases the device and `start()`
+reopens the same node. A disconnect during capture sets `status()` to
+`Failed`. Frame timestamps use the elapsed monotonic time since opening.
+PipeWire-only and multi-planar-only devices are outside this backend.
+
 ## What CI checks
 
+- Linux unit tests use synthetic frames to exercise the capture thread,
+  row padding, stopping while idle and device disconnects. For a hardware
+  check, run `CAMERAVIEW_SELFTEST=1 cargo run --example cameraview` with
+  a webcam connected and check that the log reports frames with a picture.
+  The example also accepts an empty device list on a machine without a camera.
 - macOS: none (no camera on the runners). Run
   `CAMERAVIEW_SELFTEST=1 cargo run --example cameraview` on a Mac with a
   camera: it opens it and passes once 10 frames with a picture arrived.

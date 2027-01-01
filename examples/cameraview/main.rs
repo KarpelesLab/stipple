@@ -7,8 +7,8 @@
 //! It asks for the camera permission first (`platform::permission`), and
 //! offers the system settings once refused.
 //!
-//! Runs on iOS, Android, macOS and in the browser; Windows and Linux have no
-//! camera support yet, which it says.
+//! Runs on iOS, Android, macOS, Linux (libv4l2) and in the browser.
+//! Windows and fullrust report no camera support.
 //!
 //! **Self-test.** With `CAMERAVIEW_SELFTEST` set (`SIMCTL_CHILD_` on the iOS
 //! simulator), it logs the lenses and the permission, opens the back camera,
@@ -166,6 +166,10 @@ fn view(state: &State, cx: &mut Cx<State>) -> Element {
         buttons.push(button(cx, "Switch lens").on_tap(cx, move |s: &mut State| {
             // The next kind of camera there is, round.
             let lenses = Camera::lenses();
+            if lenses.is_empty() {
+                s.error = Some("The camera was disconnected.".into());
+                return;
+            }
             let at = lenses.iter().position(|&l| l == lens.lens()).unwrap_or(0);
             let next = lenses[(at + 1) % lenses.len()];
             if let Err(e) = lens.set_lens(next) {

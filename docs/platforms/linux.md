@@ -25,6 +25,13 @@ among fontconfig's `sans-serif` preferences first
 `fonts-noto-core` or the like), its letters are boxes.
 Shipping apps should bundle their font and load it with `Font::from_bytes`.
 
+## Cameras
+
+The [camera backend](../camera.md#linux-webcams) loads `libv4l2.so.0`
+at runtime for single-planar V4L2 devices. Use `Camera::linux_devices()`
+to list candidate device indices and `CameraOptions::linux_device(index)`
+to select one. The static fullrust target has no camera backend.
+
 ## High-DPI
 
 - **X11**: the scale is `Xft.dpi / 96`, read from the root window's

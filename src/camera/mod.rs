@@ -34,7 +34,7 @@
 //!   resume it; it also pauses by itself while the app is in the background,
 //!   and closes when the last clone is dropped.
 //! - [`Camera::on_frame`] hears every frame, on the capture thread, as a
-//!   [`Frame`]: YUV 4:2:0 planes on phones and macOS, RGBA on the web, with
+//!   [`Frame`]: YUV 4:2:0 planes on phones, macOS and Linux, RGBA on the web, with
 //!   their strides, a timestamp and the rotation that turns them upright.
 //! - [`camera_preview`] is the viewfinder: an element showing the latest
 //!   frame, filling its box (cropped to cover it).
@@ -50,7 +50,8 @@
 //! | macOS | the same | NV12 |
 //! | Android | Camera2 through the NDK (`ACameraManager`, `ACaptureSession`) into an `AImageReader` | `YUV_420_888` (`AImage` planes, not copied) |
 //! | Web | `getUserMedia`, a `<video>` drawn into a canvas each frame | RGBA, on the page's thread |
-//! | Windows, Linux | not yet: [`Camera::open`] says [`Unsupported`](CameraError::Unsupported) | |
+//! | Linux | V4L2 through the system `libv4l2.so.0` | planar YUV420 |
+//! | Windows, fullrust | not yet: [`Camera::open`] says [`Unsupported`](CameraError::Unsupported) | |
 //!
 //! **The preview's cost.** The first version draws the preview through the
 //! renderer: each frame is converted on the capture thread to an upright RGBA
@@ -87,11 +88,17 @@ mod os;
 #[path = "android.rs"]
 mod os;
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+#[path = "linux.rs"]
+mod os;
+
 #[cfg(target_arch = "wasm32")]
 #[path = "web.rs"]
 pub(crate) mod os;
 
 #[cfg(not(any(
+    target_os = "linux",
     target_os = "ios",
     target_os = "macos",
     target_os = "android",
@@ -125,6 +132,9 @@ pub struct CameraOptions {
     /// (landscape on a phone: 1920×1080 is about 1080p): the closest the
     /// camera offers is chosen. 1280×720 by default.
     pub resolution: PhysicalSize,
+    /// A specific `/dev/videoN` index on Linux. By default the first
+    /// usable capture device is opened. Ignored elsewhere.
+    pub linux_device: Option<u32>,
 }
 
 impl Default for CameraOptions {
@@ -132,6 +142,7 @@ impl Default for CameraOptions {
         Self {
             lens: Lens::Back,
             resolution: PhysicalSize::new(1280, 720),
+            linux_device: None,
         }
     }
 }
@@ -148,6 +159,13 @@ impl CameraOptions {
         self
     }
 
+    /// Open only `/dev/videoN` on Linux, without falling back to another
+    /// camera if the requested one is absent or busy. Ignored elsewhere.
+    pub fn linux_device(mut self, index: u32) -> Self {
+        self.linux_device = Some(index);
+        self
+    }
+
     /// Choose the frame size to aim for.
     pub fn resolution(mut self, width: u32, height: u32) -> Self {
         self.resolution = PhysicalSize::new(width, height);
@@ -159,7 +177,7 @@ impl CameraOptions {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CameraError {
-    /// Stipple has no camera support on this platform (Windows, Linux).
+    /// Stipple has no camera support here (Windows, fullrust, Linux without libv4l2).
     Unsupported,
     /// There's no camera (the iOS simulator), or none for the lens asked for.
     NoCamera,
@@ -527,9 +545,17 @@ impl PartialEq for Camera {
 
 impl Camera {
     /// The kinds of camera this device has (empty where there's none, or no
-    /// support: the iOS simulator, Windows, Linux).
+    /// support: the iOS simulator, Windows, fullrust).
     pub fn lenses() -> Vec<Lens> {
         os::lenses()
+    }
+
+    /// The accessible single-planar V4L2 capture nodes, in numeric order.
+    /// Pass an index to [`CameraOptions::linux_device`] to select one.
+    /// This probes capabilities without starting a video stream.
+    #[cfg(target_os = "linux")]
+    pub fn linux_devices() -> Vec<u32> {
+        os::devices()
     }
 
     /// Open the camera `options` asks for and start capturing.
@@ -552,6 +578,9 @@ impl Camera {
             if !os::SUPPORTED {
                 return Err(CameraError::Unsupported);
             }
+            // Linux opens the requested node directly to distinguish
+            // missing devices, permission errors and absent libv4l2.
+            #[cfg(not(target_os = "linux"))]
             if os::lenses().is_empty() {
                 return Err(CameraError::NoCamera);
             }
@@ -661,7 +690,8 @@ impl Camera {
         Ok(())
     }
 
-    /// Stop capturing (the camera's light goes off), keeping it open.
+    /// Stop capturing (the camera's light goes off). On Linux the device
+    /// is released and [`start`](Self::start) reopens the same video node.
     pub fn stop(&self) {
         let mut state = self.state();
         state.running = false;
@@ -911,6 +941,7 @@ mod tests {
         let frame = Frame {
             size: PhysicalSize::new(2, 2),
             format: FrameFormat::Yuv420,
+            color_space: Default::default(),
             planes: &planes,
             timestamp: std::time::Duration::ZERO,
             rotation: 0,
@@ -947,6 +978,7 @@ mod tests {
         let frame = Frame {
             size: PhysicalSize::new(2, 2),
             format: FrameFormat::Yuv420,
+            color_space: Default::default(),
             planes: &planes,
             timestamp: std::time::Duration::ZERO,
             rotation: 90,
@@ -1012,9 +1044,9 @@ mod tests {
         note_native(&[]);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "fullrust", target_os = "windows"))]
+    #[cfg(any(target_os = "fullrust", target_os = "windows"))]
     #[test]
-    fn desktops_have_no_camera_yet() {
+    fn unsupported_platforms_report_no_camera() {
         assert!(Camera::lenses().is_empty());
         assert_eq!(
             Camera::open(CameraOptions::new()).unwrap_err(),

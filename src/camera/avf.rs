@@ -377,6 +377,7 @@ extern "C" fn did_output(this: Id, _cmd: Sel, _output: Id, buffer: *mut c_void, 
                 &Frame {
                     size: PhysicalSize::new(w as u32, h as u32),
                     format: FrameFormat::Yuv420,
+                    color_space: Default::default(),
                     planes: &planes,
                     timestamp,
                     rotation,

@@ -2,9 +2,10 @@
 //! to an upright RGBA [`Pixmap`] for the preview, and the mapping between
 //! frame and preview coordinates ([`PreviewMapping`]).
 
-// Without a camera backend (Windows, Linux) only the tests convert frames.
+// Without a camera backend (Windows, fullrust) only the tests convert frames.
 #![cfg_attr(
     not(any(
+        target_os = "linux",
         target_os = "ios",
         target_os = "macos",
         target_os = "android",
@@ -15,18 +16,19 @@
 
 use crate::geometry::{PhysicalSize, Point, Size};
 use crate::render::Pixmap;
+use crate::render::external::YuvColorSpace;
 use std::time::Duration;
 
 /// How a [`Frame`]'s pixels are laid out.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameFormat {
-    /// YUV 4:2:0, full range (BT.601): `planes[0]` is luminance (Y), one
+    /// YUV 4:2:0, with the range and matrix in [`Frame::color_space`]. `planes[0]` is luminance (Y), one
     /// byte per pixel; `planes[1]` and `planes[2]` are the blue (U, Cb) and
     /// red (V, Cr) differences at half the width and height. When the two
     /// are interleaved (NV12, as iOS and macOS deliver, and most Android
     /// devices), each has a [`pixel_stride`](Plane::pixel_stride) of 2 and
-    /// they overlap in memory. iOS, macOS and Android.
+    /// they overlap in memory. iOS, macOS, Android and Linux.
     Yuv420,
     /// Packed RGBA, 8 bits a channel, in `planes[0]`. The web.
     Rgba,
@@ -83,6 +85,8 @@ pub struct Frame<'a> {
     pub size: PhysicalSize,
     /// How the planes are laid out.
     pub format: FrameFormat,
+    /// Matrix and range of the YUV samples. Ignored for RGBA.
+    pub color_space: YuvColorSpace,
     /// The planes: Y, U and V for [`Yuv420`](FrameFormat::Yuv420), one for
     /// [`Rgba`](FrameFormat::Rgba).
     pub planes: &'a [Plane<'a>],
@@ -100,11 +104,12 @@ pub struct Frame<'a> {
 impl<'a> Frame<'a> {
     /// An upright, unmirrored YUV frame of `planes`: a YUV buffer read on
     /// the CPU (an `AHardwareBuffer`'s planes, locked).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "android", target_os = "linux")), allow(dead_code))]
     pub(crate) fn yuv(size: PhysicalSize, planes: &'a [Plane<'a>]) -> Self {
         Frame {
             size,
             format: FrameFormat::Yuv420,
+            color_space: Default::default(),
             planes,
             timestamp: Duration::ZERO,
             rotation: 0,
@@ -191,6 +196,7 @@ impl Frame<'_> {
                 }
             }
             FrameFormat::Yuv420 => {
+                let matrix = Conversion::new(self.color_space);
                 let pu = self.planes.get(1).copied().unwrap_or(empty);
                 let pv = self.planes.get(2).copied().unwrap_or(empty);
                 let (ux, uy) = strides(pu);
@@ -214,18 +220,74 @@ impl Frame<'_> {
                         .data
                         .get((y / 2).saturating_mul(vy)..)
                         .unwrap_or_default();
-                    for (px, &(ix, iu, iv)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
-                        let [r, g, b] = yuv_to_rgb(
-                            luma.get(ix).copied().unwrap_or(0),
-                            u.get(iu).copied().unwrap_or(128),
-                            v.get(iv).copied().unwrap_or(128),
-                        );
-                        *px = [r, g, b, 255];
+                    let samples = (luma, u, v);
+                    if self.color_space == YuvColorSpace::Bt601Full {
+                        convert_row(row, &cols, samples, yuv_to_rgb);
+                    } else {
+                        convert_row(row, &cols, samples, |y, u, v| matrix.rgb(y, u, v));
                     }
                 }
             }
         }
         Pixmap::from_rgba8(PhysicalSize::new(ow as u32, oh as u32), data)
+    }
+}
+
+// Select the matrix once per row so the common full-range camera
+// conversion still specializes to constant coefficients.
+fn convert_row(
+    row: &mut [u8],
+    cols: &[(usize, usize, usize)],
+    (luma, u, v): (&[u8], &[u8], &[u8]),
+    rgb: impl Fn(u8, u8, u8) -> [u8; 3],
+) {
+    for (px, &(ix, iu, iv)) in row.as_chunks_mut::<4>().0.iter_mut().zip(cols) {
+        let [r, g, b] = rgb(
+            luma.get(ix).copied().unwrap_or(0),
+            u.get(iu).copied().unwrap_or(128),
+            v.get(iv).copied().unwrap_or(128),
+        );
+        *px = [r, g, b, 255];
+    }
+}
+
+/// The nonzero coefficients of the renderer's YUV matrix in 16.16
+/// fixed point. Compute these once, even for limited-range camera frames.
+struct Conversion {
+    y: i32,
+    offset: i32,
+    rv: i32,
+    gu: i32,
+    gv: i32,
+    bu: i32,
+}
+
+impl Conversion {
+    fn new(space: YuvColorSpace) -> Self {
+        let [r, g, b] = space.matrix();
+        let fixed = |k: f32| (k * 65536.0).round() as i32;
+        let y = fixed(r[0]);
+        Self {
+            y,
+            offset: 32768 - if space.full_range() { 0 } else { 16 * y },
+            rv: fixed(r[2]),
+            gu: fixed(g[1]),
+            gv: fixed(g[2]),
+            bu: fixed(b[1]),
+        }
+    }
+
+    #[inline]
+    fn rgb(&self, y: u8, u: u8, v: u8) -> [u8; 3] {
+        let y = i32::from(y) * self.y + self.offset;
+        let u = i32::from(u) - 128;
+        let v = i32::from(v) - 128;
+        let channel = |c: i32| (c >> 16).clamp(0, 255) as u8;
+        [
+            channel(y + self.rv * v),
+            channel(y + self.gu * u + self.gv * v),
+            channel(y + self.bu * u),
+        ]
     }
 }
 
@@ -357,6 +419,7 @@ mod tests {
         Frame {
             size: PhysicalSize::new(4, 2),
             format: FrameFormat::Yuv420,
+            color_space: Default::default(),
             planes,
             timestamp: Duration::ZERO,
             rotation,
@@ -430,6 +493,7 @@ mod tests {
                     let f = Frame {
                         size: PhysicalSize::new(5, 3),
                         format,
+                        color_space: Default::default(),
                         planes,
                         timestamp: Duration::ZERO,
                         rotation,
@@ -465,6 +529,32 @@ mod tests {
                                 }
                             };
                             assert_eq!(*px, [r, g, b, 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn camera_colors_match_the_renderer_for_each_matrix_and_range() {
+        use YuvColorSpace::*;
+        for space in [
+            Bt601Full,
+            Bt601Limited,
+            Bt709Full,
+            Bt709Limited,
+            Bt2020Full,
+            Bt2020Limited,
+        ] {
+            let matrix = Conversion::new(space);
+            for y in (0..=255).step_by(17) {
+                for u in (0..=255).step_by(5) {
+                    for v in (0..=255).step_by(15) {
+                        let actual = matrix.rgb(y, u, v);
+                        let expected = space.to_rgb(y, u, v);
+                        for (a, b) in actual.into_iter().zip(expected) {
+                            assert!(a.abs_diff(b) <= 1, "{space:?} {y} {u} {v}: {a} vs {b}");
                         }
                     }
                 }

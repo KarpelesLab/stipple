@@ -445,6 +445,7 @@ unsafe extern "C" fn on_image(ctx: *mut c_void, reader: *mut c_void) {
             &Frame {
                 size: PhysicalSize::new(w.max(0) as u32, h.max(0) as u32),
                 format: FrameFormat::Yuv420,
+                color_space: Default::default(),
                 planes: &planes,
                 timestamp: Duration::from_nanos(t.max(0) as u64),
                 rotation,

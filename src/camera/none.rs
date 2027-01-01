@@ -1,4 +1,4 @@
-//! No camera support (Windows, Linux, and anything else): no lenses, and
+//! No camera support (Windows, fullrust, and anything else): no lenses, and
 //! opening says so.
 
 use super::{CameraError, CameraOptions, Caps, Lens, Session, Sink};

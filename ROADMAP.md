@@ -2326,9 +2326,10 @@ Most input only works on X11 today.
   focus, lens switching, paused in the background. AVFoundation on iOS and
   macOS (run on a Mac; CI checks the simulator says there's no camera),
   Camera2 NDK on Android (CI reads frames from the emulator's virtual camera,
-  required), `getUserMedia` on the web (build-checked). The preview is
-  converted and drawn through the renderer; zero-copy is 6g. Windows (Media
-  Foundation) and Linux (V4L2 / PipeWire) are still to do._
+  required), `getUserMedia` on the web (build-checked), V4L2 on Linux
+  (via libv4l2, synthetic frames tested). The preview is converted and
+  drawn through the renderer. Zero-copy is 6g. Windows (Media Foundation)
+  and PipeWire on Linux are still to do._
 - ✅ In-app purchases (`platform::store`, `App::on_transaction`, #56): _StoreKit's
   original API through the Objective-C runtime (StoreKit 2 is Swift-only;
   build-checked), the Play Billing Library over JNI with listener proxies over

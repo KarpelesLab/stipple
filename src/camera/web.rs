@@ -223,6 +223,7 @@ pub(crate) fn frame(id: u32, pixels: &[u8], width: u32, height: u32, timestamp_m
         &Frame {
             size,
             format: FrameFormat::Rgba,
+            color_space: Default::default(),
             planes: &planes,
             timestamp: Duration::from_secs_f64((timestamp_ms / 1000.0).max(0.0)),
             rotation: 0,

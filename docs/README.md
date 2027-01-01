@@ -104,7 +104,7 @@ How to build, package and run on each platform, and what works there today.
 | Message boxes | drawn ⁴⁴ | native ⁴⁴ | native ⁴⁴ | native ³ | drawn ⁴⁴ | native ¹⁰ |
 | Secure password entry | IME off | IME off | `EnableSecureEventInput` ¹⁰ | IME off | IME off | IME off |
 | Sound: effects, streamed music, volume groups, streams the app decodes itself (`stipple::audio`) | ALSA ⁷¹ | WASAPI ⁷¹ | Core Audio ⁷¹ | Core Audio ⁷¹ | AAudio ⁷¹ | Web Audio ⁷¹ |
-| Camera: live preview, every frame, torch, zoom, focus, lenses (`stipple::camera`) | ❌ | ❌ | AVFoundation ⁷² | AVFoundation ⁷² | Camera2 NDK ⁷² | `getUserMedia` ⁷² |
+| Camera: live preview, every frame, torch, zoom, focus, lenses (`stipple::camera`) | V4L2 ⁷² | ❌ | AVFoundation ⁷² | AVFoundation ⁷² | Camera2 NDK ⁷² | `getUserMedia` ⁷² |
 | Runtime permissions (`platform::permission`) | — | — | camera, microphone ⁷² | ✅ ⁷² | ✅ ⁷² | ✅ ⁷² |
 | Video playback, decoded in hardware or software (`stipple::video`) | VA-API ⁹⁵ | Media Foundation ⁹⁵ | VideoToolbox ⁹⁵ | VideoToolbox ⁹⁵ | MediaCodec ⁹⁵ | `<video>` ⁹⁵ |
 | In-app purchases (`platform::store`) | mock ⁷³ | mock ⁷³ | mock ⁷³ | StoreKit ⁷³ | Play Billing ⁷³ | mock ⁷³ |
@@ -602,7 +602,9 @@ flushes, the clock) are unit-tested on the offline mixer the same way, and
 trial; the web's latency (the page's `playbackTime`) hasn't been run. See
 [audio.md](audio.md#sound-the-app-decodes).
 
-⁷² The macOS camera was run (`cameraview`'s self-test sees frames with a
+⁷² Linux uses the optional system libv4l2 for capture and preview, with
+synthetic frames tested. It has no torch, zoom or focus controls.
+The macOS camera was run (`cameraview`'s self-test sees frames with a
 picture from a MacBook's camera, and the permission prompt answers). On the
 iOS simulator, which has no camera, CI checks that opening one says so. On
 the Android emulator CI grants the permission and reads frames from its
