@@ -9,6 +9,8 @@
 //!
 //! Runs on iOS, Android, macOS, Linux (libv4l2) and in the browser.
 //! Windows and fullrust report no camera support.
+//! On Linux use `--list` to print camera names and `--device N` to open
+//! just `/dev/videoN`.
 //!
 //! **Self-test.** With `CAMERAVIEW_SELFTEST` set (`SIMCTL_CHILD_` on the iOS
 //! simulator), it logs the lenses and the permission, opens the back camera,
@@ -22,14 +24,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use stipple::camera::{Camera, CameraOptions, CameraStatus, Lens, camera_preview};
+use stipple::camera::{Camera, CameraOptions, CameraStatus, camera_preview};
 use stipple::core::PinchPhase;
 use stipple::platform::permission::{self, Permission, PermissionStatus};
 use stipple::prelude::*;
 
 #[derive(Default)]
 struct State {
+    options: CameraOptions,
     camera: Option<Camera>,
+    can_switch_lens: bool,
     permission: Option<PermissionStatus>,
     error: Option<String>,
     frames: u64,
@@ -75,9 +79,9 @@ fn luma_stats(frame: &stipple::camera::Frame<'_>) -> Option<(u32, u32)> {
     Some(((sum / n.max(1)) as u32, u32::from(hi - lo)))
 }
 
-/// Open the back camera and start counting its frames.
+/// Open the selected camera and start counting its frames.
 fn open(state: &mut State) {
-    match Camera::open(CameraOptions::new().lens(Lens::Back).resolution(1280, 720)) {
+    match Camera::open(state.options) {
         Ok(camera) => {
             let lively = state.lively.clone();
             let mut n = 0u64;
@@ -162,7 +166,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> Element {
             zoom_in.set_zoom(zoom_in.zoom() * 1.5);
         }));
     }
-    if Camera::lenses().len() > 1 {
+    if state.can_switch_lens {
         buttons.push(button(cx, "Switch lens").on_tap(cx, move |s: &mut State| {
             // The next kind of camera there is, round.
             let lenses = Camera::lenses();
@@ -235,23 +239,50 @@ fn ask(handle: &AppHandle<State>) {
 
 pub fn main() {
     let mut state = State::default();
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if let Some(arg) = args.next() {
+            if arg == "--list" {
+                for c in Camera::linux_device_info() {
+                    println!("/dev/video{}\t{}\t{}\t{}", c.index, c.name, c.driver, c.bus);
+                }
+                return;
+            }
+            if arg == "--device" {
+                let Some(i) = args.next().and_then(|s| s.to_str()?.parse().ok()) else {
+                    eprintln!("Expected --device N, where N is the number in /dev/videoN");
+                    std::process::exit(2);
+                };
+                state.options = state.options.linux_device(i);
+            }
+        }
+    }
     let status = permission::status(Permission::Camera);
-    log(&format!(
-        "cameraview: lenses {:?}, permission {status:?}",
-        Camera::lenses()
-    ));
+    let has_camera = if let Some(index) = state.options.linux_device {
+        log(&format!(
+            "cameraview: /dev/video{index}, permission {status:?}"
+        ));
+        true // Try only this node, without probing the others.
+    } else {
+        let lenses = Camera::lenses();
+        log(&format!(
+            "cameraview: lenses {lenses:?}, permission {status:?}"
+        ));
+        state.can_switch_lens = lenses.len() > 1;
+        !lenses.is_empty()
+    };
     state.permission = Some(status);
-    let lenses = Camera::lenses();
     let mut ask_now = false;
     // On the web the browser asks as the camera opens.
     if status.is_granted() || cfg!(target_arch = "wasm32") {
         open(&mut state);
-    } else if status == PermissionStatus::NotDetermined && !lenses.is_empty() && selftest() {
+    } else if status == PermissionStatus::NotDetermined && has_camera && selftest() {
         ask_now = true;
     } else if selftest() {
         // Where there's no camera: opening must say so, cleanly.
         open(&mut state);
-    } else if lenses.is_empty() {
+    } else if !has_camera {
         state.error = Some("There's no camera here.".into());
     }
     let app = App::new(state, view)
@@ -270,6 +301,11 @@ pub fn main() {
     // The frame counter, twice a second.
     handle.every(Duration::from_millis(500), |s: &mut State| {
         s.frames = s.camera.as_ref().map_or(0, Camera::frame_count);
+        // Discovery can change after opening (notably on the web). Keep
+        // OS probes out of the view. Linux only reports Lens::External.
+        if !cfg!(target_os = "linux") && s.camera.is_some() {
+            s.can_switch_lens = Camera::lenses().len() > 1;
+        }
     });
     if selftest() {
         run_selftest(&handle);
@@ -294,7 +330,7 @@ fn run_selftest(handle: &AppHandle<State>) {
             {
                 Some(Ok(format!("{lively} frames with a picture")))
             }
-            (None, Some(_)) if Camera::lenses().is_empty() => {
+            (None, Some(_)) if s.options.linux_device.is_none() && Camera::lenses().is_empty() => {
                 Some(Ok("no camera, and opening said so".to_string()))
             }
             (None, Some(e)) => Some(Err(format!("opening failed: {e}"))),

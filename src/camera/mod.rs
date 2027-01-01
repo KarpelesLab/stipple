@@ -70,6 +70,8 @@ mod retry;
 
 pub(crate) use frame::yuv_to_rgb;
 pub use frame::{Frame, FrameFormat, Plane, PreviewMapping};
+#[cfg(target_os = "linux")]
+pub use os::LinuxCameraInfo;
 pub use preview::camera_preview;
 
 use crate::geometry::{PhysicalSize, Point, Size};
@@ -582,10 +584,19 @@ impl Camera {
 
     /// The accessible single-planar V4L2 capture nodes, in numeric order.
     /// Pass an index to [`CameraOptions::linux_device`] to select one.
-    /// This probes capabilities without starting a video stream.
+    /// For names as well, see [`Self::linux_device_info`].
     #[cfg(target_os = "linux")]
     pub fn linux_devices() -> Vec<u32> {
         os::devices()
+    }
+
+    /// List Linux capture devices by index, with names for a camera picker.
+    /// Like [`Self::linux_devices`], this opens each node briefly to probe
+    /// its capabilities without starting a stream. Refresh the list when
+    /// devices change, as Linux can reassign indices.
+    #[cfg(target_os = "linux")]
+    pub fn linux_device_info() -> Vec<LinuxCameraInfo> {
+        os::device_info()
     }
 
     /// Open the camera `options` asks for and start capturing.

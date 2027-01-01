@@ -18,6 +18,21 @@ use std::time::{Duration, Instant};
 
 pub(super) const SUPPORTED: bool = true;
 
+/// A Linux camera node reported by [`super::Camera::linux_device_info`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LinuxCameraInfo {
+    /// The N in `/dev/videoN`, accepted by [`CameraOptions::linux_device`].
+    pub index: u32,
+    /// The device's display name, or its path if the name is empty.
+    pub name: String,
+    /// The V4L2 driver name, for example `uvcvideo`.
+    pub driver: String,
+    /// The bus location reported by the driver, useful for distinguishing
+    /// identical cameras. May be empty and can change when moving ports.
+    pub bus: String,
+}
+
 dlsym::library! {
     struct V4l2 {
         unsafe extern "C" {
@@ -67,6 +82,24 @@ impl Capability {
 
     fn captures(&self) -> bool {
         self.flags() & CAPTURE != 0
+    }
+
+    fn info(&self, index: u32) -> LinuxCameraInfo {
+        fn field(raw: &[u8]) -> String {
+            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..end]).trim().to_owned()
+        }
+        let name = field(&self.card);
+        LinuxCameraInfo {
+            index,
+            name: if name.is_empty() {
+                format!("/dev/video{index}")
+            } else {
+                name
+            },
+            driver: field(&self.driver),
+            bus: field(&self.bus),
+        }
     }
 }
 
@@ -123,7 +156,7 @@ impl Drop for Device {
 }
 
 impl Device {
-    fn open(index: u32) -> Result<Self, CameraError> {
+    fn open(index: u32) -> Result<(Self, Capability), CameraError> {
         let lib = library()?;
         let file = OpenOptions::new()
             .read(true)
@@ -154,7 +187,7 @@ impl Device {
             return Err(CameraError::NoCamera);
         }
         device.extended = caps.flags() & 0x0020_0000 != 0; // V4L2_CAP_EXT_PIX_FORMAT
-        Ok(device)
+        Ok((device, caps))
     }
 
     fn configure(&self, size: PhysicalSize) -> Result<Layout, CameraError> {
@@ -301,15 +334,23 @@ fn indices() -> Vec<u32> {
     indices
 }
 
+fn capture_nodes() -> impl Iterator<Item = (u32, Capability)> {
+    indices().into_iter().filter_map(|i| {
+        let (_, caps) = Device::open(i).ok()?;
+        Some((i, caps))
+    })
+}
+
 pub(super) fn devices() -> Vec<u32> {
-    indices()
-        .into_iter()
-        .filter(|&i| Device::open(i).is_ok())
-        .collect()
+    capture_nodes().map(|(i, _)| i).collect()
+}
+
+pub(super) fn device_info() -> Vec<LinuxCameraInfo> {
+    capture_nodes().map(|(i, caps)| caps.info(i)).collect()
 }
 
 pub(super) fn lenses() -> Vec<Lens> {
-    if indices().into_iter().any(|i| Device::open(i).is_ok()) {
+    if capture_nodes().next().is_some() {
         vec![Lens::External]
     } else {
         Vec::new()
@@ -468,7 +509,7 @@ impl Drop for Linux {
 }
 
 fn setup(index: u32, size: PhysicalSize) -> Result<(Device, Layout), CameraError> {
-    let device = Device::open(index)?;
+    let (device, _) = Device::open(index)?;
     let layout = device.configure(size)?;
     Ok((device, layout))
 }
@@ -549,6 +590,20 @@ mod tests {
         c.capabilities |= 0x8000_0000;
         c.device_caps = 0x0080_0000;
         assert!(!c.captures());
+    }
+
+    #[test]
+    fn names_handle_missing_terminators_padding_and_unavailable_fields() {
+        let mut caps = Capability::default();
+        assert_eq!(caps.info(11).name, "/dev/video11");
+        caps.card[..10].copy_from_slice(b"Front  \0xx");
+        caps.driver = *b"0123456789abcdef";
+        caps.bus[..5].copy_from_slice(b"usb-\xff");
+        let info = caps.info(2);
+        assert_eq!(info.index, 2);
+        assert_eq!(info.name, "Front");
+        assert_eq!(info.driver, "0123456789abcdef");
+        assert_eq!(info.bus, "usb-\u{fffd}");
     }
 
     #[test]

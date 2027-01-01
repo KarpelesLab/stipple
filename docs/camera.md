@@ -276,14 +276,20 @@ leaves the preview unmirrored. By default Stipple tries `/dev/videoN` in
 numeric order, skipping metadata nodes and devices that cannot negotiate
 planar YUV420. A specific index selects just that device.
 
+```sh
+cargo run --example cameraview -- --list
+cargo run --example cameraview -- --device 2  # /dev/video2
+```
+
 ```rust,no_run
 # #[cfg(target_os = "linux")]
 # fn choose() -> Result<(), stipple::camera::CameraError> {
 use stipple::camera::{Camera, CameraOptions};
 
-let devices = Camera::linux_devices();
-if let Some(&index) = devices.first() {
-    let camera = Camera::open(CameraOptions::new().linux_device(index))?;
+let devices = Camera::linux_device_info();
+if let Some(device) = devices.first() {
+    println!("{} on {}", device.name, device.bus);
+    let camera = Camera::open(CameraOptions::new().linux_device(device.index))?;
     camera.on_frame(|frame| println!("{:?} {:?}", frame.size, frame.color_space));
     // Keep the camera in app state while the viewfinder is visible.
 }
@@ -291,8 +297,12 @@ if let Some(&index) = devices.first() {
 # }
 ```
 
-Enumeration probes capabilities without starting a stream. Device indices
-can change after unplugging. `stop()` releases the device and `start()`
+For a camera picker, `Camera::linux_device_info()` includes the device's
+name, driver and bus location. The latter can distinguish identical models
+on different ports. Use `Camera::linux_devices()` for just the indices.
+Both functions open each node to probe its capabilities without starting a
+stream. Refresh the list when devices change, outside the view function.
+Indices can change after unplugging. `stop()` releases the device and `start()`
 reopens the same node. A disconnect during capture sets `status()` to
 `Failed`. Frame timestamps use the elapsed monotonic time since opening.
 PipeWire-only and multi-planar-only devices are outside this backend.
