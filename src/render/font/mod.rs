@@ -25,8 +25,9 @@ mod color_tests;
 #[cfg(test)]
 mod script_tests;
 
+use crate::render::shaping::PositionedGlyph;
 use crate::render::text::{Font, FontError, ShapeCache, Shaped};
-use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
+use oxideav_scribe::{Face, FaceChain};
 use sfnt::{FaceInfo, RawMetrics};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

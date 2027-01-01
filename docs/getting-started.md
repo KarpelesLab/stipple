@@ -24,6 +24,14 @@ cargo add stipple
 Stipple needs Rust 1.95 or newer, and no system libraries: it talks to
 Wayland, X11, Win32 and Cocoa itself.
 
+### Updating an existing project
+
+Stipple now uses `oxideav-core` 0.3 throughout. After updating the Stipple
+requirement, run `cargo update -p stipple --recursive` if an older lockfile
+keeps both 0.1 and 0.3 and you see mismatched frame or format types. If
+you register your own codecs, choose releases that use the same core as
+Stipple. Check the result with `cargo tree -d`.
+
 ## 2. A window
 
 Replace `src/main.rs` with:
@@ -323,7 +331,7 @@ makes them snap, as it does for users who ask for it.
   [Android](platforms/android.md) and [the web](platforms/web.md): how to
   build, package and run on each.
 - [Packaging for the App Store, Google Play and Linux](packaging.md):
-  `cargo install stipple` gives `cargo stipple`, which makes the signed
+  `cargo install --locked stipple` gives `cargo stipple`, which makes the signed
   `.ipa` and `.aab` from a manifest in the app's `Cargo.toml`.
 - The [examples](../examples): `cargo run --example widgetsdemo` shows most
   widgets, and the README lists the rest.

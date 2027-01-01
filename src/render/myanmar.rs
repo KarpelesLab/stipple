@@ -26,8 +26,9 @@
 //! (see [`super::pieces`]).
 
 use super::{Faces, Glyph, RunKind, Tables};
+use crate::render::shaping::PositionedGlyph;
 use intl::unicode::script::Script;
-use oxideav_scribe::{FaceChain, PositionedGlyph};
+use oxideav_scribe::FaceChain;
 
 // A character's category (HarfBuzz's `M_Cat`), the number HarfBuzz's
 // Indic table gives it: one the grammar doesn't name (an Indic vowel sign,

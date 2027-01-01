@@ -1,5 +1,5 @@
 //! `cargo stipple`: the store packaging tool (docs/packaging.md), installed
-//! with `cargo install stipple`.
+//! with `cargo install --locked stipple`.
 //!
 //! The tool itself is the Python scripts in `tools/package` (standard library
 //! only, Python 3.11 or later). This binary carries them, writes them to a

@@ -52,6 +52,8 @@ jobs:
           # For the rustdoc step's web build.
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Fresh README app
+        run: bash .github/scripts/check-consumer.sh
       - name: rustfmt
         run: cargo fmt --all -- --check
       # `cargo install stipple` gives `cargo stipple`: the published crate
@@ -306,6 +308,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@1.95
       - uses: Swatinem/rust-cache@v2
+      - name: Fresh README app
+        run: bash .github/scripts/check-consumer.sh
       - name: cargo check (library and examples)
         run: cargo check --examples --features gpu
       # The codec crates (oxideav-aac, -h264, -h265, -av1, -vp9, -mp4,

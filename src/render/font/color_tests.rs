@@ -753,9 +753,12 @@ fn gsub_with(first: &[u8; 4], l0: [i32; 3], l1: [i32; 3]) -> Vec<(&'static [u8; 
 fn only_default_ligatures_form() {
     let font = Font::from_bytes(ttf_with("Liga Test", ['X', 'Y'], gsub())).unwrap();
     let ids = |s: &str| -> Vec<u16> { font.shaped(s, 16.0).iter().map(|g| g.glyph_id).collect() };
-    // Scribe's own shaping takes every ligature, `dlig`'s too.
-    let all = font.chain().shape("XY", 16.0).unwrap();
-    assert_eq!(all.len(), 1, "the font's dlig is read");
+    // Prove the font really has the discretionary ligature by opting in.
+    let discretionary = font
+        .chain()
+        .shape_with_features("XY", 16.0, &[*b"dlig"])
+        .unwrap();
+    assert_eq!(discretionary.len(), 1, "the font's dlig is read");
     assert_eq!(ids("YX"), [1], "liga applies");
     assert_eq!(ids("XY"), [1, 2], "dlig doesn't");
     assert_eq!(
@@ -955,11 +958,8 @@ fn joins_sequences(paths: &[&str]) -> Option<Vec<&'static str>> {
         assert!(caret_ok, "{name}: expected one caret step {w} wide");
         // One glyph that takes room (Apple Color Emoji leaves an empty one
         // after some of its ligatures).
-        let drawn = |glyphs: &[oxideav_scribe::PositionedGlyph]| {
-            glyphs.iter().filter(|g| g.x_advance > 0.0).count()
-        };
         let alone: Vec<_> = alone.into_iter().filter(|g| g.x_advance > 0.0).collect();
-        if drawn(&alone) != 1 {
+        if alone.len() != 1 {
             split.push(name);
             continue;
         }

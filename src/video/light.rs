@@ -597,20 +597,14 @@ mod tests {
         };
         let out = Shared::default();
         let mut mux = MkvMuxer::new_matroska(Box::new(out.clone()), &[stream]).unwrap();
-        mux.set_video_colour(
-            0,
-            MkvVideoColour {
-                max_cll: Some(750),
-                max_fall: Some(200),
-                mastering_metadata: Some(MkvMasteringMetadata {
-                    luminance_max: Some(1500.0),
-                    luminance_min: Some(0.005),
-                    ..MkvMasteringMetadata::default()
-                }),
-                ..MkvVideoColour::default()
-            },
-        )
-        .unwrap();
+        let mut mastering = MkvMasteringMetadata::default();
+        mastering.luminance_max = Some(1500.0);
+        mastering.luminance_min = Some(0.005);
+        let mut colour = MkvVideoColour::default();
+        colour.max_cll = Some(750);
+        colour.max_fall = Some(200);
+        colour.mastering_metadata = Some(mastering);
+        mux.set_video_colour(0, colour).unwrap();
         mux.write_header().unwrap();
         mux.write_trailer().unwrap();
         drop(mux);

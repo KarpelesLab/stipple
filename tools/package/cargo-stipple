@@ -10,7 +10,7 @@ Standard library only (Python 3.11+, for tomllib).
     cargo-stipple linux [--example NAME | --bin NAME] [--prefix /usr] [--config FILE]
     cargo-stipple check [--config FILE]       # read the manifest, print it
 
-`cargo install stipple` installs it as `cargo stipple` (src/bin/cargo-stipple.rs
+`cargo install --locked stipple` installs it as `cargo stipple` (src/bin/cargo-stipple.rs
 carries these scripts and runs them); with this directory on PATH, Cargo runs
 it as a subcommand too. See docs/packaging.md for the manifest's keys,
 signing (environment variables) and uploading.

@@ -1,7 +1,7 @@
 //! Shaping with the OpenType features other toolkits turn on by default, and
 //! no others.
 //!
-//! `oxideav-scribe`'s `FaceChain::shape` forms ligatures from every ligature
+//! Early versions of `oxideav-scribe` formed ligatures from every ligature
 //! lookup in the font, whatever feature it belongs to, so Roboto's
 //! discretionary `dlig` "st" and the historical `hlig` forms showed up in
 //! running text. Here the chain still picks each character's face (and does
@@ -93,10 +93,37 @@ use intl::unicode::script::Script;
 use joining::Form;
 use oxideav_scribe::bidi::{BidiClass, bidi_class};
 use oxideav_scribe::script::{ot_script_tags, script_runs};
-use oxideav_scribe::{Face, FaceChain, PositionedGlyph};
+use oxideav_scribe::{Face, FaceChain};
 use oxideav_ttf::{Direction, RunGlyph, ShapeFeature, ShapeOptions, ShapedGlyph, SharedFont};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// The horizontal glyph metrics the layout and renderer share. Stipple
+/// positions its own glyphs. Scribe's non-exhaustive glyphs only enter
+/// here when we fall back to shaping through the face chain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PositionedGlyph {
+    pub(crate) glyph_id: u16,
+    pub(crate) face_idx: u16,
+    pub(crate) x_offset: f32,
+    pub(crate) y_offset: f32,
+    pub(crate) x_advance: f32,
+}
+
+fn shape_fallback(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGlyph> {
+    chain
+        .shape(text, size_px)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| PositionedGlyph {
+            glyph_id: g.glyph_id,
+            face_idx: g.face_idx,
+            x_offset: g.x_offset,
+            y_offset: g.y_offset,
+            x_advance: g.x_advance,
+        })
+        .collect()
+}
 
 #[path = "indic.rs"]
 mod indic;
@@ -1652,7 +1679,7 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             false => Vec::new(),
         };
         return shape_mapped_tagged(chain, &mapped, &tags, RunKind::LATIN, size_px)
-            .unwrap_or_else(|| chain.shape(text, size_px).unwrap_or_default());
+            .unwrap_or_else(|| shape_fallback(chain, text, size_px));
     }
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::with_capacity(chars.len());
@@ -1722,7 +1749,7 @@ fn shape_plain(chain: &FaceChain, text: &str, size_px: f32) -> Vec<PositionedGly
             size_px,
         ) {
             Some(mut run) => out.append(&mut run),
-            None => out.append(&mut chain.shape(piece, size_px).unwrap_or_default()),
+            None => out.append(&mut shape_fallback(chain, piece, size_px)),
         }
     }
     out
@@ -1811,7 +1838,7 @@ fn shape_complex(
         Shaper::Indic | Shaper::Khmer => shape_indic(chain, &piece, script, size_px, before),
         _ => shape_default(chain, &piece, script, size_px),
     };
-    run.unwrap_or_else(|| chain.shape(&piece, size_px).unwrap_or_default())
+    run.unwrap_or_else(|| shape_fallback(chain, &piece, size_px))
 }
 
 /// The substitution features of HarfBuzz's default shaper, applied

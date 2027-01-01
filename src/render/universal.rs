@@ -42,8 +42,9 @@
 
 use super::joining::{self, Form};
 use super::{Faces, Glyph, RunKind, Tables, USE_STAGES, finish, shape_run};
+use crate::render::shaping::PositionedGlyph;
 use intl::unicode::script::Script;
-use oxideav_scribe::{FaceChain, PositionedGlyph};
+use oxideav_scribe::FaceChain;
 use oxideav_ttf::{RunGlyph, ShapeOptions};
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;

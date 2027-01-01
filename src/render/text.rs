@@ -19,12 +19,13 @@ use crate::render::bidi::{
 use crate::render::color_glyph::ColorGlyph;
 use crate::render::font::{Chain, FaceSource, Family, FontStyle, FontWeight, Synthesis, Variant};
 use crate::render::scene::Scene;
+use crate::render::shaping::PositionedGlyph;
 use crate::render::software::SoftwareRenderer;
 use crate::render::{Color, ImageSource};
 use core::fmt;
 use core::ops::Range;
 use oxideav_core::{Group, LineJoin, Node, Paint, Stroke, Transform2D};
-use oxideav_scribe::{Face, PositionedGlyph, Shaper};
+use oxideav_scribe::{Face, Shaper};
 use std::sync::Arc;
 
 /// A shapeable font: a family (its regular, bold, italic … faces) drawn in

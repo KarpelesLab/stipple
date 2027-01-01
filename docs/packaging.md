@@ -12,7 +12,7 @@ no Xcode project and no Gradle.
 It comes with the crate:
 
 ```sh
-cargo install stipple      # installs cargo-stipple, which Cargo runs as `cargo stipple`
+cargo install --locked stipple      # installs cargo-stipple, which Cargo runs as `cargo stipple`
 ```
 
 and then, in the app's directory:
