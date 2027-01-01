@@ -19,6 +19,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 
+use super::focus::{Change, Focus};
 use super::{
     Class, Id, ObjcSuper, Sel, call_handler, class, class_addMethod, current_window, msg_id,
     objc_msgSend, objc_msgSendSuper, sel,
@@ -31,9 +32,14 @@ unsafe extern "C" {
     static UIApplicationWillEnterForegroundNotification: Id;
     static UIApplicationDidReceiveMemoryWarningNotification: Id;
     static UIApplicationWillTerminateNotification: Id;
+    static UIApplicationDidBecomeActiveNotification: Id;
+    static UIApplicationWillResignActiveNotification: Id;
+    static UIWindowDidBecomeKeyNotification: Id;
+    static UIWindowDidResignKeyNotification: Id;
 }
 
 thread_local! {
+    static FOCUS: Cell<Focus> = const { Cell::new(Focus::new(false, false)) };
     /// The screen's `userInterfaceStyle` last seen (0 until read).
     static STYLE: Cell<i64> = const { Cell::new(0) };
 }
@@ -140,7 +146,32 @@ extern "C" fn did_receive_memory_warning(_this: Id, _cmd: Sel, _notification: Id
     deliver(Lifecycle::LowMemory);
 }
 
-const OBSERVERS: [(&str, extern "C" fn(Id, Sel, Id)); 4] = [
+fn focus_changed(change: Change) {
+    let mut focus = FOCUS.get();
+    let changed = focus.update(change);
+    FOCUS.set(focus);
+    if let Some(focused) = changed {
+        call_handler(Event::FocusChanged(focused), &current_window());
+    }
+}
+
+extern "C" fn became_active(_: Id, _: Sel, _: Id) {
+    focus_changed(Change::Active(true));
+}
+
+extern "C" fn resigning_active(_: Id, _: Sel, _: Id) {
+    focus_changed(Change::Active(false));
+}
+
+extern "C" fn became_key(_: Id, _: Sel, _: Id) {
+    focus_changed(Change::Key(true));
+}
+
+extern "C" fn resigned_key(_: Id, _: Sel, _: Id) {
+    focus_changed(Change::Key(false));
+}
+
+const OBSERVERS: [(&str, extern "C" fn(Id, Sel, Id)); 8] = [
     ("stippleDidEnterBackground:", did_enter_background),
     ("stippleWillEnterForeground:", will_enter_foreground),
     (
@@ -148,6 +179,10 @@ const OBSERVERS: [(&str, extern "C" fn(Id, Sel, Id)); 4] = [
         did_receive_memory_warning,
     ),
     ("stippleWillTerminate:", will_terminate),
+    ("stippleBecameActive:", became_active),
+    ("stippleResigningActive:", resigning_active),
+    ("stippleBecameKey:", became_key),
+    ("stippleResignedKey:", resigned_key),
 ];
 
 /// Add the observer methods and `traitCollectionDidChange:` to the view class.
@@ -173,28 +208,45 @@ pub(super) unsafe fn add_methods(cls: Class) {
 /// appearance.
 ///
 /// # Safety
-/// `view` must be a live `StippleUIView`, which stays alive for the process.
-pub(super) unsafe fn observe(view: Id) {
+/// `view` and its `window` must be live and kept for the process.
+pub(super) unsafe fn observe(view: Id, window: Id) {
     STYLE.with(|s| s.set(screen_style()));
     let add: unsafe extern "C" fn(Id, Sel, Id, Sel, Id, Id) =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe {
         let center = msg_id(class("NSNotificationCenter"), sel("defaultCenter"));
+        let app = msg_id(class("UIApplication"), sel("sharedApplication"));
+        let state: unsafe extern "C" fn(Id, Sel) -> isize = super::msg_send();
+        // The first key notification can precede observer registration.
+        let focus = Focus::new(
+            state(app, sel("applicationState")) == 0, // UIApplicationStateActive
+            super::msg_bool(window, sel("isKeyWindow")),
+        );
+        FOCUS.set(focus);
+        let any = std::ptr::null_mut();
         let names = [
-            UIApplicationDidEnterBackgroundNotification,
-            UIApplicationWillEnterForegroundNotification,
-            UIApplicationDidReceiveMemoryWarningNotification,
-            UIApplicationWillTerminateNotification,
+            (UIApplicationDidEnterBackgroundNotification, any),
+            (UIApplicationWillEnterForegroundNotification, any),
+            (UIApplicationDidReceiveMemoryWarningNotification, any),
+            (UIApplicationWillTerminateNotification, any),
+            (UIApplicationDidBecomeActiveNotification, any),
+            (UIApplicationWillResignActiveNotification, any),
+            // Ignore the keyboard and any other system-owned windows.
+            (UIWindowDidBecomeKeyNotification, window),
+            (UIWindowDidResignKeyNotification, window),
         ];
-        for ((selector, _), name) in OBSERVERS.iter().zip(names) {
+        for ((selector, _), (name, object)) in OBSERVERS.iter().zip(names) {
             add(
                 center,
                 sel("addObserver:selector:name:object:"),
                 view,
                 sel(selector),
                 name,
-                std::ptr::null_mut(),
+                object,
             );
+        }
+        if !focus.focused() {
+            call_handler(Event::FocusChanged(false), &current_window());
         }
     }
 }

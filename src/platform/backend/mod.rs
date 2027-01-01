@@ -75,6 +75,9 @@ mod ios_doc;
 #[path = "ios/edge_swipe.rs"]
 pub(crate) mod ios_edge_swipe;
 #[cfg(all(test, not(target_os = "ios")))]
+#[path = "ios/focus.rs"]
+mod ios_focus;
+#[cfg(all(test, not(target_os = "ios")))]
 #[path = "ios/saved_state.rs"]
 mod ios_saved_state;
 #[cfg(all(test, not(target_os = "macos")))]

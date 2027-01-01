@@ -94,7 +94,7 @@ How to build, package and run on each platform, and what works there today.
 | Back navigation (`App::on_back`) | — | — | — | ✅ edge swipe ⁶⁴ | ✅ ⁵⁷ | — |
 | Predictive back (`App::back_enabled`, `App::on_back_progress`) | — | — | — | ✅ ⁶⁴ | ✅ ⁵⁸ | — |
 | State kept across process death (`App::save_state`) | — | — | — | ✅ ⁶⁵ | ✅ ⁵⁹ | ✅ reload ⁶⁵ |
-| Window focus (`Cx::window_focused`) | ✅ ³⁷ | ✅ ³⁸ | ✅ ³⁸ | ❌ | ✅ | ✅ |
+| Window focus (`Cx::window_focused`) | ✅ ³⁷ | ✅ ³⁸ | ✅ ³⁸ | ✅ | ✅ | ✅ |
 | Attention requests, beep, badge | ✅ ³⁹ | ✅ ³⁹ | ✅ Dock badge ³⁹ | — | — | — |
 | Badge and progress on the app's icon (`set_badge`, `set_progress`) | launcher entry ⁹⁹ | taskbar button ⁹⁹ | Dock tile ⁹⁹ | — | — | — |
 | Title bar on Wayland (xdg-decoration, or drawn) | ✅ ⁴⁰ | — | — | — | — | — |

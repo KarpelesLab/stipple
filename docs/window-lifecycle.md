@@ -94,11 +94,13 @@ App::new(State { focused: true, bells: 0 }, view)
 | Wayland | the toplevel's `activated` state |
 | Windows | `WM_SETFOCUS` / `WM_KILLFOCUS` |
 | macOS | `windowDidBecomeKey:` / `windowDidResignKey:` |
+| iOS | the window is key and the application is active |
 | Android, web | the activity's and the page's focus |
 
 A window counts as focused until the platform says otherwise; X11 and Wayland
-start every window unfocused until the server or compositor focuses it. iOS
-doesn't report focus.
+start every window unfocused until the server or compositor focuses it. On
+iOS an interruption can deactivate the app while the window stays key.
+Focus returns once the app is active and its window is key again.
 
 ## Attention, the bell, the badge and progress
 

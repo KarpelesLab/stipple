@@ -153,9 +153,10 @@ impl<S: 'static> App<S> {
     /// [`Cx::window_focused`](crate::core::Cx::window_focused), and is
     /// rebuilt when it changes.
     ///
-    /// Reported on X11 (`FocusIn`/`FocusOut`), Wayland (the keyboard's
-    /// `enter`/`leave`), Windows (`WM_SETFOCUS`/`WM_KILLFOCUS`), macOS (the
-    /// window becoming or resigning key), Android and the web.
+    /// Reported on X11 (`FocusIn`/`FocusOut`), Wayland (the
+    /// toplevel's activated state), Windows (`WM_SETFOCUS`/`WM_KILLFOCUS`),
+    /// macOS (the window becoming or resigning key), iOS (the key window
+    /// of an active app), Android and the web.
     pub fn on_window_focus(mut self, hook: impl FnMut(&mut S, WindowId, bool) + 'static) -> Self {
         self.lifecycle.focus = Some(Box::new(hook));
         self

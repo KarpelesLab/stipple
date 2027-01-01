@@ -60,6 +60,8 @@ mod drop;
 mod edge_swipe;
 /// The system's edit menu over a text field (`UIEditMenuInteraction`).
 mod edit_menu;
+/// Window focus across key changes and interruptions.
+mod focus;
 /// Background, foreground, memory warnings and appearance changes.
 mod lifecycle;
 /// URLs that open the app: custom schemes and universal links.
@@ -485,7 +487,6 @@ unsafe fn show_window(window: Id) {
         if CTX.with(|c| c.borrow().hdr) {
             screen::observe_brightness(view);
         }
-        lifecycle::observe(view);
         drop::install(view);
         drag::install(view);
         pointer::install(view);
@@ -511,6 +512,7 @@ unsafe fn show_window(window: Id) {
         // the screen decides.
         msg_void(window, sel("makeKeyAndVisible"));
         screen::relayout();
+        lifecycle::observe(view, window);
 
         // UIKit owns the run loop, so wakeups and timers go through the main
         // dispatch queue, which it drains.

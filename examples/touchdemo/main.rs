@@ -176,6 +176,8 @@ struct State {
     /// The views built while in the background, counted on coming back.
     built_away: Option<usize>,
     lifecycle: Vec<Lifecycle>,
+    #[cfg(target_os = "ios")]
+    focus_changes: Vec<bool>,
     /// "A screen is open": there is something to go back from, so the back
     /// swipe is the app's.
     detail: bool,
@@ -663,6 +665,11 @@ fn main() {
             log(&format!("touchdemo: restored text {text:?}"));
             s.field = TextInput::from_text(text);
         });
+    #[cfg(target_os = "ios")]
+    let app = app.on_window_focus(|s, _, focused| {
+        log(&format!("touchdemo: window focus {focused}"));
+        s.focus_changes.push(focused);
+    });
     if services {
         log("touchdemo: services shown");
         // The visible text a timer changes: one tick a second.
@@ -2251,7 +2258,10 @@ mod selftest {
             250,
             Step::Until(Box::new(|_| LAST.lock().unwrap().2 == Some(true)), 240),
         ));
-        steps.run(0, |_| log("touchdemo: waiting for background"));
+        steps.run(0, |s| {
+            s.focus_changes.clear();
+            log("touchdemo: waiting for background");
+        });
         steps.0.push_back((
             250,
             Step::Until(
@@ -2259,6 +2269,7 @@ mod selftest {
                 480,
             ),
         ));
+        steps.until(|s| s.focus_changes.windows(2).any(|pair| pair == [false, true]));
         steps.run(500, |_| simulate::memory_warning());
         steps.until(|s| s.lifecycle.contains(&Lifecycle::LowMemory));
         steps.run(0, |s| {
