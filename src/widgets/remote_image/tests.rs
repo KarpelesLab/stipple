@@ -498,7 +498,7 @@ fn shrinking_weighs_pixels_by_their_alpha() {
     // Opaque red beside transparent black: the average is half-covered red,
     // not a darker red.
     let src = Pixmap::from_rgba8(PhysicalSize::new(2, 1), vec![255, 0, 0, 255, 0, 0, 0, 0]);
-    let out = decode::shrink(src, PhysicalSize::new(1, 1));
+    let out = src.thumbnail(PhysicalSize::new(1, 1));
     assert_eq!(out.pixel(0, 0), Some([255, 0, 0, 128]));
 }
 

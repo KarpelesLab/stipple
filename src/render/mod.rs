@@ -54,6 +54,7 @@ mod software;
 pub(crate) mod sprite;
 pub(crate) mod surface;
 mod text;
+pub(crate) mod thumbnail;
 pub(crate) mod words;
 mod yuv;
 

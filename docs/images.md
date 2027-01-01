@@ -117,6 +117,20 @@ For a still preview, `Pixmap::decode` stops after one frame, as do
 `assets().image` and `remote_image`. `Pixmap::decode_limited(bytes, n)`
 applies the pixel budget to just that frame.
 
+## Thumbnails
+
+`Pixmap::decode_thumbnail(bytes, PhysicalSize::new(320, 180))` decodes
+a still preview that fits in a 320 × 180 physical pixel box. It can
+decode JPEGs at a fraction of their original dimensions. Other formats
+are decoded at full size first. On an existing bitmap, use
+`pixmap.thumbnail(bounds)` to get a smaller copy.
+
+Both methods keep the aspect ratio, round to whole pixels and never
+enlarge the image. They average the source pixels with alpha weights
+so transparent edges retain their colour. A zero width or height gives
+an empty thumbnail. To fill the entire box with cropping, see
+`ImageFit::Cover` on the image widget.
+
 ## Frames from the rest of the stack
 
 Pixels from elsewhere in `oxideav` (a decoded video frame, a filter's output)
