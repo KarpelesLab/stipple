@@ -116,10 +116,9 @@ impl FindOptions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TextView {
     lines: VecDeque<String>,
-    /// Whether the last line is still open: the text appended so far didn't
-    /// end it with a newline, so the next [`append_text`](Self::append_text)
-    /// continues it.
-    open: bool,
+    /// The character count of the open line, if any. Appending many
+    /// fragments to one long line only counts the new characters.
+    open_width: Option<usize>,
     max_lines: Option<usize>,
     /// How many lines the cap has ever dropped off the top.
     dropped: u64,
@@ -232,58 +231,76 @@ impl TextView {
     /// continues the last line unless that one was ended by a `\n`, and each
     /// `\n` in it ends a line. A `\r` before a `\n` is dropped.
     pub fn append_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut parts = text.split('\n').peekable();
-        if let Some(first) = parts.next() {
-            match self.lines.back_mut() {
-                Some(last) if self.open => {
-                    let before = char_count(last);
-                    last.push_str(first);
-                    self.resize_width(before, before + char_count(first));
-                    let i = self.lines.len() - 1;
-                    self.refind_line(i);
+        for chunk in text.split_inclusive('\n') {
+            let (part, end) = match chunk.strip_suffix('\n') {
+                Some(part) => (part, true),
+                None => (chunk, false),
+            };
+            let width = if let Some(before) = self.open_width {
+                let i = self.lines.len() - 1;
+                let line = &mut self.lines[i];
+                line.push_str(part);
+                let removed = end && strip_cr(line);
+                let width = before + char_count(part) - usize::from(removed);
+                if before != width {
+                    remove_width(&mut self.widths, before);
+                    *self.widths.entry(width).or_default() += 1;
                 }
-                _ => self.push_raw(first.to_string()),
-            }
+                // A CR may disappear across chunks, or new characters
+                // may continue the grapheme at the old end of the line.
+                for pos in [&mut self.anchor, &mut self.caret].into_iter().flatten() {
+                    if pos.line == i {
+                        pos.byte = grapheme::floor_boundary(line, pos.byte);
+                    }
+                }
+                self.refind_line(i);
+                width
+            } else {
+                let part = if end {
+                    part.strip_suffix('\r').unwrap_or(part)
+                } else {
+                    part
+                };
+                self.push_raw(part.to_owned())
+            };
+            self.open_width = (!end).then_some(width);
+            self.trim_batch();
         }
-        // The text after its last `\n` (empty if it ends with one) is the
-        // open line.
-        while let Some(part) = parts.next() {
-            let i = self.lines.len() - 1;
-            if strip_cr(&mut self.lines[i]) {
-                let after = char_count(&self.lines[i]);
-                self.resize_width(after + 1, after);
-            }
-            self.refind_line(i);
-            if parts.peek().is_none() && part.is_empty() {
-                self.open = false;
-                self.trim();
-                return;
-            }
-            self.push_raw(part.to_string());
-        }
-        self.open = true;
         self.trim();
     }
 
     /// Append one line (a `\n` in it ends lines there too).
     pub fn push_line(&mut self, line: impl Into<String>) {
-        let line = line.into();
-        self.open = false;
-        for part in line.split('\n') {
-            let mut part = part.to_string();
-            strip_cr(&mut part);
-            self.push_raw(part);
-        }
-        self.trim();
+        self.append([line]);
     }
 
     /// Append each of `lines`.
     pub fn append<L: Into<String>>(&mut self, lines: impl IntoIterator<Item = L>) {
         for line in lines {
-            self.push_line(line);
+            let mut line = line.into();
+            self.open_width = None;
+            if line.contains('\n') {
+                for part in line.split('\n') {
+                    self.push_raw(part.strip_suffix('\r').unwrap_or(part).to_owned());
+                    self.trim_batch();
+                }
+            } else {
+                strip_cr(&mut line);
+                self.push_raw(line);
+                self.trim_batch();
+            }
+        }
+        self.trim();
+    }
+
+    // Bound temporary storage even for an iterator of unknown length.
+    // Moving the surviving matches once per batch avoids walking all
+    // matches for each new row of a full, searchable log.
+    fn trim_batch(&mut self) {
+        if let Some(cap) = self.max_lines
+            && self.lines.len().saturating_sub(cap) >= cap.min(1024)
+        {
+            self.trim();
         }
     }
 
@@ -291,7 +308,7 @@ impl TextView {
     /// and finds in what's appended next).
     pub fn clear(&mut self) {
         self.lines.clear();
-        self.open = false;
+        self.open_width = None;
         self.anchor = None;
         self.caret = None;
         self.matches.clear();
@@ -300,17 +317,13 @@ impl TextView {
         self.scroll.reset();
     }
 
-    fn push_raw(&mut self, line: String) {
-        *self.widths.entry(char_count(&line)).or_default() += 1;
+    fn push_raw(&mut self, line: String) -> usize {
+        let width = char_count(&line);
+        *self.widths.entry(width).or_default() += 1;
         self.lines.push_back(line);
         let i = self.lines.len() - 1;
         self.find_in_line(i);
-    }
-
-    /// A line went from `before` characters to `after`.
-    fn resize_width(&mut self, before: usize, after: usize) {
-        remove_width(&mut self.widths, before);
-        *self.widths.entry(after).or_default() += 1;
+        width
     }
 
     /// The length of the longest line, in characters.
@@ -1171,6 +1184,51 @@ mod tests {
             vec!["ab", "cd", "e", "", "f", "g", "h"]
         );
         assert_eq!(v.text(), "ab\ncd\ne\n\nf\ng\nh");
+    }
+
+    #[test]
+    fn streaming_revalidates_both_ends_of_a_selection() {
+        for reverse in [false, true] {
+            let mut v = TextView::from_text("job complete\r");
+            v.select_all();
+            if reverse {
+                std::mem::swap(&mut v.anchor, &mut v.caret);
+            }
+            v.append_text("\n");
+            assert_eq!(v.selected_text().as_deref(), Some("job complete"));
+            assert_eq!(v.widest(), 12);
+        }
+        let mut v = TextView::from_text("one e");
+        v.select_all();
+        v.append_text("\u{301}");
+        assert_eq!(v.selected_text().as_deref(), Some("one "));
+    }
+
+    #[test]
+    fn every_chunk_boundary_preserves_the_log_and_search() {
+        let input = "一\r\n\nsecond\r\r\n😀error\r\nerror\nfinal\r";
+        let mut expected = TextView::from_text(input).max_lines(4);
+        expected.find("error", FindOptions::default());
+        for (i, _) in input.char_indices() {
+            let mut v = TextView::new().max_lines(4);
+            v.find("error", FindOptions::default());
+            v.append_text(&input[..i]);
+            v.append_text(&input[i..]);
+            assert_eq!(v, expected, "split at {i}");
+        }
+    }
+
+    #[test]
+    fn batched_appends_match_one_line_at_a_time_with_a_cap() {
+        let mut one = TextView::from_text("here").max_lines(20);
+        one.find("x", FindOptions::default());
+        let mut batch = one.clone();
+        let lines = (0..300).map(|i| format!("{i} x\nx\r"));
+        for line in lines.clone() {
+            one.push_line(line);
+        }
+        batch.append(lines);
+        assert_eq!(batch, one);
     }
 
     #[test]
