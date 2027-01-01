@@ -28,7 +28,57 @@ pub(crate) struct DefaultAction<S> {
     pub(crate) run: SharedFn<S>,
 }
 
+impl<S> super::Handlers<S> {
+    pub(crate) fn focus_event(&self, id: FocusId, entering: bool) -> Option<SharedFn<S>> {
+        self.focus_events
+            .iter()
+            .rev()
+            .find(|(target, on, _)| *target == id && *on == entering)
+            .map(|(_, _, action)| action.clone())
+    }
+}
+
 impl Element {
+    /// Run a handler when this control receives keyboard focus, including
+    /// when the window regains focus with this control still selected.
+    /// Attach it to a text field or after [`on_key`](Self::on_key) or
+    /// [`on_tap`](Self::on_tap). It does not make an element focusable.
+    pub fn on_focus<S>(self, cx: &mut Cx<S>, handler: impl FnMut(&mut S) + 'static) -> Self {
+        self.focus_event(cx, true, handler)
+    }
+
+    /// Run a handler when this control loses focus, including when the
+    /// window loses focus. For example, validate an address when the user
+    /// leaves its field. See [`on_focus`](Self::on_focus).
+    ///
+    /// ```
+    /// use stipple::prelude::*;
+    /// struct Form { link: TextInput, valid: bool }
+    /// fn view(s: &Form, cx: &mut Cx<Form>) -> Element {
+    ///     text_field(cx, &s.link, |s| &mut s.link)
+    ///         .on_blur(cx, |s| s.valid = s.link.text().starts_with("https://"))
+    /// }
+    /// ```
+    pub fn on_blur<S>(self, cx: &mut Cx<S>, handler: impl FnMut(&mut S) + 'static) -> Self {
+        self.focus_event(cx, false, handler)
+    }
+
+    fn focus_event<S>(
+        self,
+        cx: &mut Cx<S>,
+        entering: bool,
+        handler: impl FnMut(&mut S) + 'static,
+    ) -> Self {
+        if let Some(id) = self.focus.or_else(|| self.action.map(FocusId::tap)) {
+            cx.focus_events.push((
+                id,
+                entering,
+                std::rc::Rc::new(std::cell::RefCell::new(handler)),
+            ));
+        }
+        self
+    }
+
     /// Take keyboard focus the first time this element is laid out: a
     /// search field in a popup that opens, the name field of a dialog. It
     /// focuses the element itself if it takes focus, else the first

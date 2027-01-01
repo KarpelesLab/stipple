@@ -260,3 +260,73 @@ fn the_width_is_set_and_clamped_to_the_window() {
     let clamped = width(Some(900.0));
     assert!(clamped < 500.0 && clamped > 400.0, "{clamped}");
 }
+
+#[test]
+fn focus_events_follow_tab_click_window_and_programmatic_focus() {
+    let mut app = App::new(State::default(), |s: &State, cx: &mut Cx<State>| {
+        crate::widgets::column(vec![
+            text_field(cx, &s.query, |s| &mut s.query)
+                .key("first")
+                .on_focus(cx, |s| s.log.push("first in".into()))
+                .on_blur(cx, |s| s.log.push("first out".into())),
+            text_field(cx, &s.other, |s| &mut s.other)
+                .key("second")
+                .on_focus(cx, |s| s.log.push("second in".into()))
+                .on_blur(cx, |s| s.log.push("second out".into())),
+            button(cx, "Save").on_tap(cx, |s| s.log.push("save".into())),
+        ])
+    })
+    .no_font();
+    assert!(app.focus_next());
+    app.render_once();
+    app.render_once();
+    assert!(app.focus_next());
+    assert_eq!(app.state().log, ["first in", "first out", "second in"]);
+    app.state_mut().log.clear();
+    assert!(app.set_window_focused(false));
+    assert!(!app.set_window_focused(false));
+    app.render_once();
+    assert!(app.set_window_focused(true));
+    assert_eq!(app.state().log, ["second out", "second in"]);
+    app.state_mut().log.clear();
+    app.handle().focus(WindowId::PRIMARY, "first");
+    app.render_once();
+    assert!(app.click(Role::Button, "Save"));
+    assert_eq!(
+        app.state().log,
+        ["second out", "first in", "first out", "save"]
+    );
+}
+
+#[test]
+fn moving_a_keyed_field_keeps_focus_and_removing_it_blurs_once() {
+    let mut app = App::new(State::default(), |s: &State, cx: &mut Cx<State>| {
+        let mut fields = Vec::new();
+        if s.open {
+            fields.push(
+                text_field(cx, &s.other, |s| &mut s.other)
+                    .key("before")
+                    .on_blur(cx, |s| s.log.push("wrong".into())),
+            );
+        }
+        if !s.submit {
+            fields.push(
+                text_field(cx, &s.query, |s| &mut s.query)
+                    .key("moving")
+                    .autofocus()
+                    .on_focus(cx, |s| s.log.push("in".into()))
+                    .on_blur(cx, |s| s.log.push("out".into())),
+            );
+        }
+        crate::widgets::column(fields)
+    })
+    .no_font();
+    app.render_once();
+    app.state_mut().open = true;
+    app.render_once();
+    assert_eq!(app.state().log, ["in"]);
+    app.state_mut().submit = true;
+    app.render_once();
+    app.render_once();
+    assert_eq!(app.state().log, ["in", "out"]);
+}

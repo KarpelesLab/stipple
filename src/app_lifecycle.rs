@@ -701,6 +701,8 @@ impl<S: 'static> App<S> {
             return false;
         }
         pane.window_focused = focused;
+        let blur = if focused { None } else { pane.blur_handler() };
+        pane.notify_focus(&mut self.state, blur);
         pane.dirty = true;
         if let Some(hook) = self.lifecycle.focus.as_mut() {
             hook(&mut self.state, id, focused);

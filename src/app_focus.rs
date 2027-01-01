@@ -106,6 +106,40 @@ fn autofocus_nodes<'a>(node: &'a LayoutNode, out: &mut Vec<&'a LayoutNode>) {
 }
 
 impl<S> Pane<S> {
+    /// Capture the old callback before a rebuild can drop or renumber its field.
+    pub(crate) fn blur_handler(&self) -> Option<crate::core::runtime::SharedFn<S>> {
+        self.handlers.focus_event(self.focused?, false)
+    }
+
+    pub(crate) fn notify_focus(
+        &mut self,
+        state: &mut S,
+        blur: Option<crate::core::runtime::SharedFn<S>>,
+    ) {
+        let focus = self
+            .focused
+            .filter(|_| self.window_focused)
+            .and_then(|id| self.handlers.focus_event(id, true));
+        if blur.is_none() && focus.is_none() {
+            return;
+        }
+        for handler in blur.into_iter().chain(focus) {
+            handler.borrow_mut()(state);
+        }
+        self.handlers.settle(state);
+        self.dirty = true;
+    }
+
+    pub(crate) fn move_focus(&mut self, state: &mut S, to: Option<FocusId>) {
+        if self.focused != to {
+            let blur = self.blur_handler();
+            self.focused = to;
+            if self.window_focused {
+                self.notify_focus(state, blur);
+            }
+        }
+    }
+
     /// Before the frame being built takes the focus over (see
     /// [`follow_handles`](Self::follow_handles)): note whether it is in the
     /// autofocus element that took it, in the frame before, wherever it

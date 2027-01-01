@@ -84,6 +84,7 @@ struct Entry {
 /// How many handlers of each kind a build has registered so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Counts {
+    focus_events: u32,
     taps: u32,
     keys: u32,
     raw_keys: u32,
@@ -140,6 +141,7 @@ impl Reads {
 
 /// The previous frame's handlers, to move kept subtrees' handlers from.
 struct Previous<S> {
+    focus_events: Vec<Option<(super::FocusId, bool, super::SharedFn<S>)>>,
     taps: Vec<Option<super::TapFn<S>>>,
     keys: Vec<Option<super::KeyFn<S>>>,
     raw_keys: Vec<Option<super::RawKeyFn<S>>>,
@@ -158,6 +160,7 @@ fn open<T>(v: Vec<T>) -> Vec<Option<T>> {
 impl<S> From<Handlers<S>> for Previous<S> {
     fn from(h: Handlers<S>) -> Self {
         Self {
+            focus_events: open(h.focus_events),
             taps: open(h.taps),
             keys: open(h.keys),
             raw_keys: open(h.raw_keys),
@@ -432,6 +435,7 @@ impl<S> Cx<'_, S> {
     /// How many handlers of each kind have been registered so far.
     fn counts(&self) -> Counts {
         Counts {
+            focus_events: self.focus_events.len() as u32,
             taps: self.taps.len() as u32,
             keys: self.keys.len() as u32,
             raw_keys: self.raw_keys.len() as u32,
@@ -495,7 +499,8 @@ impl<S> Cx<'_, S> {
         }
         let prev = self.memo.opened.as_mut()?;
         let (a, b) = (entry.start, entry.end);
-        let there = present(&prev.taps, a.taps, b.taps)
+        let there = present(&prev.focus_events, a.focus_events, b.focus_events)
+            && present(&prev.taps, a.taps, b.taps)
             && present(&prev.keys, a.keys, b.keys)
             && present(&prev.raw_keys, a.raw_keys, b.raw_keys)
             && present(&prev.drags, a.drags, b.drags)
@@ -512,6 +517,12 @@ impl<S> Cx<'_, S> {
                 return None;
             }
         }
+        take(
+            &mut prev.focus_events,
+            a.focus_events,
+            b.focus_events,
+            &mut self.focus_events,
+        );
         take(&mut prev.taps, a.taps, b.taps, &mut self.taps);
         take(&mut prev.keys, a.keys, b.keys, &mut self.keys);
         take(

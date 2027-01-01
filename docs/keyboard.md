@@ -86,6 +86,28 @@ used the press.
 A viewport that holds input focus (see `Element::viewport`) gets keys through
 its `ViewportEvent::Key` sink instead. Raw key handlers don't run then.
 
+## Responding to focus changes
+
+Use `on_focus` to start editing and `on_blur` to commit or validate a field
+when the user leaves it. A change runs the old field's blur handler before
+the new field's focus handler. Deactivating the window also fires blur.
+Reactivating it fires focus on the control that kept keyboard focus.
+
+```rust
+use stipple::prelude::*;
+
+struct Form { address: TextInput, editing: bool }
+
+fn view(s: &Form, cx: &mut Cx<Form>) -> Element {
+    text_field(cx, &s.address, |s| &mut s.address)
+        .on_focus(cx, |s| s.editing = true)
+        .on_blur(cx, |s| s.editing = false)
+}
+```
+
+Attach these handlers after creating a focusable control. Give fields in
+reorderable lists stable keys so that moving the same field preserves focus.
+
 ## Keeping Tab
 
 `Element::captures_tab(true)` keeps Tab and Shift+Tab with the element.

@@ -27,7 +27,7 @@ mod focus;
 mod follow;
 mod memo;
 pub use back::BackHandler;
-pub(crate) use focus::{DefaultAction, FocusRequest};
+pub(crate) use focus::{DefaultAction, FocusRequest, SharedFn};
 #[cfg(test)]
 pub(crate) use follow::lower;
 pub(crate) use follow::{Follow, Handles, Mark, ScrollMarks, ScrollMoves, Who, element_with};
@@ -614,6 +614,7 @@ pub struct Cx<'a, S> {
     themed: Option<Theme>,
     /// Text fields' submit and change handlers, by the field's focus id.
     field_hooks: Vec<(FocusId, std::rc::Rc<crate::widgets::FieldHooks<S>>)>,
+    focus_events: Vec<(FocusId, bool, SharedFn<S>)>,
     taps: Vec<TapFn<S>>,
     keys: Vec<KeyFn<S>>,
     raw_keys: Vec<RawKeyFn<S>>,
@@ -715,6 +716,7 @@ impl<'a, S> Cx<'a, S> {
             theme,
             themed: None,
             field_hooks: Vec::new(),
+            focus_events: Vec::new(),
             taps: Vec::new(),
             keys: Vec::new(),
             raw_keys: Vec::new(),
@@ -1537,6 +1539,7 @@ impl<'a, S> Cx<'a, S> {
     pub fn into_handlers(self) -> Handlers<S> {
         Handlers {
             watchers: self.watchers,
+            focus_events: self.focus_events,
             taps: self.taps,
             keys: self.keys,
             raw_keys: self.raw_keys,
@@ -1593,6 +1596,7 @@ impl<S> core::fmt::Debug for Cx<'_, S> {
 /// [`ActionId`] (from [`hit_test`]) to its handler and invokes it against the
 /// app state.
 pub struct Handlers<S> {
+    focus_events: Vec<(FocusId, bool, SharedFn<S>)>,
     taps: Vec<TapFn<S>>,
     keys: Vec<KeyFn<S>>,
     raw_keys: Vec<RawKeyFn<S>>,
@@ -1824,6 +1828,7 @@ impl<S> Handlers<S> {
 impl<S> Default for Handlers<S> {
     fn default() -> Self {
         Self {
+            focus_events: Vec::new(),
             taps: Vec::new(),
             keys: Vec::new(),
             raw_keys: Vec::new(),

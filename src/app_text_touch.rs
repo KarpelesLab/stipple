@@ -872,7 +872,7 @@ impl<S: 'static> App<S> {
         // A tap on the drawn menu may have moved focus: the menu's field
         // takes the action.
         if let Some(focus) = pane.text_touch.shown.as_ref().map(|s| s.focus) {
-            pane.focused = Some(focus);
+            pane.move_focus(&mut self.state, Some(focus));
         }
         pane.text_touch.menu = action == EditAction::SelectAll;
         pane.dirty = true;

@@ -211,6 +211,7 @@ impl<S: 'static> Pane<S> {
     /// Returns whether a selection started.
     pub(crate) fn select_press_at(
         &mut self,
+        state: &mut S,
         font: Option<&Font>,
         pos: Point,
         now: crate::platform::time::Instant,
@@ -273,7 +274,7 @@ impl<S: 'static> Pane<S> {
         // Clicking text takes the focus from a field, as on the web, so
         // Ctrl/Cmd+C copies this selection.
         if foc != self.focused {
-            self.focused = foc;
+            self.move_focus(state, foc);
             self.focus_visible = false;
         }
         self.read_selecting = true;

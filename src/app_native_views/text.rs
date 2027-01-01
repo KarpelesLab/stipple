@@ -45,10 +45,10 @@ pub(crate) fn keys(edit: &NativeTextEdit) -> Vec<KeyInput> {
 impl<S: 'static> Pane<S> {
     /// Give the field control `id` stands for the keyboard focus (the user
     /// is in it). Returns its key handler, if it has one.
-    fn focus_native_field(&mut self, id: u64) -> Option<crate::core::FocusId> {
+    fn focus_native_field(&mut self, state: &mut S, id: u64) -> Option<crate::core::FocusId> {
         let focus = self.native_host.route(id)?.focus?;
         if self.focused != Some(focus) {
-            self.focused = Some(focus);
+            self.move_focus(state, Some(focus));
             self.focus_visible = false;
             self.dirty = true;
         }
@@ -66,7 +66,7 @@ impl<S: 'static> App<S> {
         crate::platform::native::text::trace(|| format!("app takes {edit:?}"));
         // The next frame tells the control the app took the edit in.
         pane.dirty = true;
-        if let Some(focus) = pane.focus_native_field(id) {
+        if let Some(focus) = pane.focus_native_field(state, id) {
             for key in keys(&edit) {
                 pane.handlers.dispatch_key(focus, &key, state);
             }
@@ -81,12 +81,12 @@ impl<S: 'static> App<S> {
         let pane = &mut self.panes[idx];
         if on {
             let was = pane.focused;
-            pane.focus_native_field(id);
+            pane.focus_native_field(&mut self.state, id);
             return pane.focused != was;
         }
         let focus = pane.native_host.route(id).and_then(|r| r.focus);
         if focus.is_some() && pane.focused == focus {
-            pane.focused = None;
+            pane.move_focus(&mut self.state, None);
             pane.dirty = true;
             return true;
         }
@@ -98,7 +98,9 @@ impl<S: 'static> App<S> {
     /// or moves focus on (Tab), as in Stipple's own field.
     pub(crate) fn native_text_key(&mut self, idx: usize, id: u64, key: NativeKey) -> bool {
         crate::platform::native::text::trace(|| format!("app key {key:?}"));
-        let focused = self.panes[idx].focus_native_field(id).is_some();
+        let focused = self.panes[idx]
+            .focus_native_field(&mut self.state, id)
+            .is_some();
         let changed = match key {
             NativeKey::Tab | NativeKey::BackTab => {
                 let shift = key == NativeKey::BackTab;

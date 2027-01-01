@@ -1431,7 +1431,7 @@ impl<S: 'static> App<S> {
         let event = match kind {
             PointerKind::Down(button) => {
                 self.panes[idx].input_viewport = Some(id);
-                self.panes[idx].focused = None;
+                self.panes[idx].move_focus(&mut self.state, None);
                 ViewportEvent::PointerDown { local, button }
             }
             PointerKind::Up(button) => ViewportEvent::PointerUp { local, button },
@@ -1595,7 +1595,9 @@ impl<S: 'static> Pane<S> {
     /// next frame. Nothing of the first build is drawn, and what it changed
     /// that is kept from frame to frame (transitions, the open menu) is put
     /// back first; what it asked for (focus, scrolls) is kept.
-    fn build_frame(&mut self, state: &S, theme: &Theme, font: Option<&Font>) -> Scene {
+    fn build_frame(&mut self, state: &mut S, theme: &Theme, font: Option<&Font>) -> Scene {
+        let serial = self.focus_serial();
+        let blur = self.blur_handler();
         let theme = *theme; // Theme is Copy; avoids borrowing through `theme` in `cx`.
         // Scroll containers that overflow keep a gutter for a classic bar.
         crate::core::scroll_bar::set_gutter(theme.scroll_bar.gutter());
@@ -1639,7 +1641,13 @@ impl<S: 'static> Pane<S> {
         }
         // Still moved (or still not the height): the next frame.
         let later = reads.moved || refit;
-        self.finish_frame(laid, reads.scrolls, later, &theme, font, now)
+        let scene = self.finish_frame(laid, reads.scrolls, later, &theme, font, now);
+        // Focus follows keyed controls through reordering. Only a real
+        // change in the final layout dispatches callbacks.
+        if self.window_focused && self.focus_serial() != serial {
+            self.notify_focus(state, blur);
+        }
+        scene
     }
 
     /// Build the view and lay it out (with the overlays), with what it reads
@@ -2009,6 +2017,10 @@ impl<S: 'static> Pane<S> {
         // numbers.
         self.note_focus_inside();
         let followed = self.follow_handles(&tree, scrolls);
+        // A replacement can take the old numeric id during autofocus.
+        if followed.lost_focus {
+            self.focus_serial();
+        }
         // Focus goes into a drawn message box while it's up, and back after.
         match alert_focus {
             Some(target) => {
@@ -2492,7 +2504,7 @@ impl<S: 'static> Pane<S> {
     /// previously returned frame. The first call always reports [`Damage::Full`].
     fn render_frame(
         &mut self,
-        state: &S,
+        state: &mut S,
         theme: &Theme,
         font: Option<&Font>,
         content: &HashMap<ViewportId, crate::core::ViewportContent>,
@@ -2529,7 +2541,7 @@ impl<S: 'static> Pane<S> {
         })
     }
 
-    fn ensure_tree(&mut self, state: &S, theme: &Theme, font: Option<&Font>) {
+    fn ensure_tree(&mut self, state: &mut S, theme: &Theme, font: Option<&Font>) {
         if self.tree.is_none() || self.dirty {
             let _ = self.build_frame(state, theme, font);
         }
@@ -2604,7 +2616,7 @@ impl<S: 'static> Pane<S> {
         });
         let refocused = !keeps && foc != self.focused;
         if refocused {
-            self.focused = foc;
+            self.move_focus(state, foc);
             self.dirty = true;
         }
         self.pressed_focus();
@@ -2785,7 +2797,7 @@ impl<S: 'static> Pane<S> {
             return true;
         }
         let Some(id) = self.focused else {
-            return self.enter_spatial(&document_as_line(input));
+            return self.enter_spatial(state, &document_as_line(input));
         };
         // Ctrl+Home and its kin go to the ends of text whose caret they
         // move; any other element (a log, which only selects) takes them as
@@ -2900,7 +2912,7 @@ impl<S: 'static> Pane<S> {
     /// Returns whether it moved.
     fn page_scroll(
         &mut self,
-        state: &S,
+        state: &mut S,
         theme: &Theme,
         font: Option<&Font>,
         focused: FocusId,
@@ -2975,7 +2987,7 @@ impl<S: 'static> Pane<S> {
         else {
             return false;
         };
-        self.focused = Some(next);
+        self.move_focus(state, Some(next));
         self.keyed_focus();
         self.dirty = true;
         if let Some((action, at)) = press {
@@ -2988,7 +3000,7 @@ impl<S: 'static> Pane<S> {
     /// With nothing focused, an arrow key (or Enter) focuses the first
     /// control of a spatial group, if the window has one. Returns whether
     /// it did.
-    fn enter_spatial(&mut self, input: &KeyInput) -> bool {
+    fn enter_spatial(&mut self, state: &mut S, input: &KeyInput) -> bool {
         let wants = crate::core::tab_focus::Direction::of(input).is_some()
             || crate::core::tab_focus::activates(input);
         let Some(first) = self.tree.as_ref().filter(|_| wants).and_then(|t| {
@@ -2996,7 +3008,7 @@ impl<S: 'static> Pane<S> {
         }) else {
             return false;
         };
-        self.focused = Some(first);
+        self.move_focus(state, Some(first));
         self.keyed_focus();
         self.dirty = true;
         true
@@ -3039,7 +3051,7 @@ impl<S: 'static> Pane<S> {
     /// Before the window opens: build the view once to learn its content's
     /// size limits (and its natural size, when the window opens at it), and
     /// bring the size it opens at within them.
-    fn fit_to_content(&mut self, state: &S, theme: &Theme, font: Option<&Font>) {
+    fn fit_to_content(&mut self, state: &mut S, theme: &Theme, font: Option<&Font>) {
         // Where the user left it last time, if it's remembered: the content's
         // limits below still apply.
         self.placement.restore(&mut self.attrs);
@@ -3182,7 +3194,13 @@ impl<S: 'static> Pane<S> {
     /// Move focus to the next focusable element in tree order (wrapping),
     /// like pressing Tab, or the previous one (`back`, Shift+Tab). Returns
     /// `true` if focus changed.
-    fn focus_step(&mut self, state: &S, theme: &Theme, font: Option<&Font>, back: bool) -> bool {
+    fn focus_step(
+        &mut self,
+        state: &mut S,
+        theme: &Theme,
+        font: Option<&Font>,
+        back: bool,
+    ) -> bool {
         self.ensure_tree(state, theme, font);
         let order = self
             .tree
@@ -3193,7 +3211,7 @@ impl<S: 'static> Pane<S> {
             return false;
         };
         let changed = self.focused != Some(next) || !self.focus_visible;
-        self.focused = Some(next);
+        self.move_focus(state, Some(next));
         self.keyed_focus();
         self.dirty = true;
         changed
@@ -3309,7 +3327,7 @@ impl<S: 'static> Pane<S> {
             return false;
         };
         if foc != self.focused {
-            self.focused = foc;
+            self.move_focus(state, foc);
         }
         self.pressed_focus();
         self.text_selecting = Some(id);
@@ -3378,7 +3396,7 @@ impl<S: 'static> Pane<S> {
 
     /// Update the hovered element to whatever tappable sits under `pos`.
     /// Returns `true` if the hovered element changed (the UI should repaint).
-    fn hover_at(&mut self, state: &S, theme: &Theme, font: Option<&Font>, pos: Point) -> bool {
+    fn hover_at(&mut self, state: &mut S, theme: &Theme, font: Option<&Font>, pos: Point) -> bool {
         // Built first, with the pointer where it was: the hover it takes
         // again there (see `Pane::rest_hover`) is what this move changes.
         self.ensure_tree(state, theme, font);
@@ -3422,7 +3440,7 @@ impl<S: 'static> Pane<S> {
     /// re-clamped to the content during the next build).
     fn scroll_by(
         &mut self,
-        state: &S,
+        state: &mut S,
         theme: &Theme,
         font: Option<&Font>,
         dx: f64,
@@ -3483,7 +3501,7 @@ impl<S: 'static> Pane<S> {
     /// the clamp stopped it short (it reached an end).
     fn scroll_container_by(
         &mut self,
-        state: &S,
+        state: &mut S,
         theme: &Theme,
         font: Option<&Font>,
         id: crate::core::ScrollId,
@@ -4032,7 +4050,13 @@ impl<S: 'static> App<S> {
         let pane = &mut panes[idx];
         pane.ensure_tree(state, theme, font.get());
         let tapping = pane.pressed.is_some();
-        pane.select_press_at(font.get(), pos, crate::platform::time::now(), tapping)
+        pane.select_press_at(
+            state,
+            font.get(),
+            pos,
+            crate::platform::time::now(),
+            tapping,
+        )
     }
 
     fn pane_text_drag_at(&mut self, idx: usize, pos: Point) -> bool {
@@ -5236,7 +5260,7 @@ impl<S: 'static> App<S> {
             pane.menu_bar = self.menu.clone();
             pane.attrs = attrs;
             // It opens at the size its content's layout allows.
-            pane.fit_to_content(&self.state, &self.theme, self.font.get());
+            pane.fit_to_content(&mut self.state, &self.theme, self.font.get());
             let attrs = pane.open_attrs();
             let Some(native) = window.open_window(self.native_attrs(attrs.clone())) else {
                 app_dbg(format_args!("the backend has a single window"));
