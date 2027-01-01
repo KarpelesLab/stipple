@@ -350,8 +350,8 @@ announced:
 | iOS | `UIAccessibilityAnnouncementNotification` (the layout-changed notification as for any new element, not a screen change) |
 | Android | a `TYPE_ANNOUNCEMENT` accessibility event from the toast's node, with its message |
 | Web | the node gets ARIA role `alert`, which browsers' screen readers generally announce (the bridge reuses its elements, so this is not guaranteed) |
-| Linux (AT-SPI) | the role is `notification`; no announcement event is raised yet |
-| Windows (UIA) | a group; no notification event (`UiaRaiseNotificationEvent`) yet |
+| Linux (AT-SPI) | a polite live region with role `notification` raises `object:announcement` |
+| Windows (UIA) | the alert provider raises `UiaRaiseNotificationEvent` on Windows 10 version 1709 and later |
 
 ## Tab bar
 

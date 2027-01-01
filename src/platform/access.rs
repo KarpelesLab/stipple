@@ -451,25 +451,36 @@ impl A11yNode {
                 path.pop();
             }
         }
+        fn count<'a>(n: &'a A11yNode, before: &mut std::collections::HashMap<&'a str, usize>) {
+            if n.role == A11yRole::Alert && !n.name.is_empty() {
+                *before.entry(&n.name).or_default() += 1;
+            }
+            for child in &n.children {
+                count(child, before);
+            }
+        }
         let Some(old) = old else {
             return Vec::new();
         };
-        let mut before = Vec::new();
-        alerts(old, &mut Vec::new(), &mut before);
+        // Most frames have no announcements. Skip the old tree entirely
+        // then, and only count names there when a new alert may exist.
         let mut now = Vec::new();
         alerts(self, &mut Vec::new(), &mut now);
+        if now.is_empty() {
+            return Vec::new();
+        }
+        let mut before = std::collections::HashMap::new();
+        count(old, &mut before);
         now.into_iter()
-            .filter(|(_, name)| {
-                // Each alert there before matches one now, by name.
-                match before.iter().position(|(_, b)| b == name) {
-                    Some(i) => {
-                        before.swap_remove(i);
-                        false
-                    }
-                    None => true,
+            .filter_map(|(path, name)| {
+                if let Some(left) = before.get_mut(name)
+                    && *left != 0
+                {
+                    *left -= 1;
+                    return None;
                 }
+                Some((path, name.to_owned()))
             })
-            .map(|(path, name)| (path, name.to_owned()))
             .collect()
     }
 }

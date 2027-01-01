@@ -903,7 +903,7 @@ pub(crate) fn events(old: &A11yNode, new: &A11yNode) -> Vec<UiaEvent> {
             }
         }
     }
-    for (path, text) in new_alerts(old, new) {
+    for (path, text) in new.alert_paths_new_since(Some(old)) {
         out.push(UiaEvent::Notification { path, text });
     }
     out
@@ -960,35 +960,6 @@ fn came_and_went(old: &A11yNode, new: &A11yNode, path: &[usize]) -> Vec<UiaEvent
     out
 }
 
-/// The alerts in `new` that `old` didn't have (see
-/// [`A11yNode::alerts_new_since`]), with the path to each one.
-fn new_alerts(old: &A11yNode, new: &A11yNode) -> Vec<(Vec<usize>, String)> {
-    fn alerts(n: &A11yNode, path: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, String)>) {
-        if n.role == A11yRole::Alert && !n.name.is_empty() {
-            out.push((path.clone(), n.name.clone()));
-        }
-        for (i, c) in n.children.iter().enumerate() {
-            path.push(i);
-            alerts(c, path, out);
-            path.pop();
-        }
-    }
-    let mut all = Vec::new();
-    alerts(new, &mut Vec::new(), &mut all);
-    let mut wanted = new.alerts_new_since(Some(old));
-    // The last of each name is the new one (an alert there before keeps
-    // its earlier place).
-    let mut out = Vec::new();
-    for (path, name) in all.into_iter().rev() {
-        if let Some(i) = wanted.iter().rposition(|w| *w == name) {
-            wanted.remove(i);
-            out.push((path, name));
-        }
-    }
-    out.reverse();
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +980,30 @@ mod tests {
             horizontal,
             rtl: false,
         }
+    }
+
+    #[test]
+    fn duplicate_alerts_announce_only_the_added_occurrences_in_order() {
+        let window = |names: &[&str]| A11yNode {
+            children: names
+                .iter()
+                .map(|name| leaf(A11yRole::Alert, name))
+                .collect(),
+            ..leaf(A11yRole::Window, "")
+        };
+        let old = window(&["Saved", "Saved"]);
+        let new = window(&["Saved", "Deleted", "Saved", "Saved"]);
+        let notices: Vec<_> = events(&old, &new)
+            .into_iter()
+            .filter_map(|e| match e {
+                UiaEvent::Notification { path, text } => Some((path, text)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices,
+            [(vec![1], "Deleted".into()), (vec![3], "Saved".into())]
+        );
     }
 
     #[test]
