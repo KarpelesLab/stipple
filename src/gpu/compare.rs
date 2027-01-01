@@ -1168,6 +1168,31 @@ fn stats_count_a_threads_shared_caches_once() {
     crate::app_gpu::reset(None);
 }
 
+/// The Windows loader lock is held when the thread's renderer goes away.
+/// Joining the worker must finish, including when the driver has workers
+/// of its own to join on the last device release.
+#[cfg(all(target_os = "windows", feature = "d3d"))]
+#[test]
+fn direct3d_workers_exit_with_cached_renderers() {
+    use crate::prelude::*;
+    use crate::render::Renderer;
+    for _ in 0..2 {
+        std::thread::spawn(|| {
+            if gpu(&images(), BACKGROUND, 1.0).is_none() {
+                return;
+            }
+            let mut app = App::new((), |_, cx| panel(cx).width(16.0))
+                .logical_size(Size::new(32.0, 32.0))
+                .renderer(Renderer::Gpu);
+            app.render_once();
+            assert!(crate::app_gpu::current(|r| r.is_some()));
+            // Leave both the app and the offscreen renderer cached.
+        })
+        .join()
+        .unwrap();
+    }
+}
+
 /// Renderers made, drawn on and dropped on several threads at once, as
 /// the tests of this file do, each on its thread's own: NVIDIA's Vulkan
 /// driver hangs in its teardown (or refuses an instance) unless setting up

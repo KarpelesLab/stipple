@@ -871,6 +871,19 @@ failed `Map`, `GetDeviceRemovedReason`), or any call that fails mid-frame, is
 a lost device: that frame is drawn on the CPU and the renderer is set up
 again, once, as on Metal.
 
+Offscreen, `draw_scene_scaled` waits on a reusable Direct3D event query.
+Only a caller asking for pixels (`render_scene_scaled`) pays for a staging
+texture and a copy to the CPU.
+
+Stipple keeps a renderer on the calling thread. When a worker exits,
+Windows holds the loader lock while destroying its thread-local data.
+The last release of a Direct3D device can wait for driver threads that
+need that same lock to exit. Stipple releases the context and its resources
+on the owner thread and queues the final device reference for the Windows
+thread pool. The GPU comparison suite exercises this under Wine and DXVK
+on Linux as well as on native Windows in CI. The Linux run uses Vulkan
+underneath, so hardware validation on Windows remains open.
+
 ### HDR output in scRGB
 
 A window that asked for HDR output (`App::hdr`, `WindowAttributes::hdr`),

@@ -71,6 +71,11 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
+    fn QueueUserWorkItem(
+        callback: unsafe extern "system" fn(*mut c_void) -> u32,
+        context: *mut c_void,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -90,8 +95,8 @@ unsafe extern "system" {
 /// calls into a runtime whose threads are gone: it crashed the process at
 /// exit on CI (exit code 127 once `main` had returned). So at process exit
 /// every COM reference and handle is left to the OS, which frees all of it
-/// with the process anyway. Threads that end normally, and renderers dropped
-/// while the app runs (a lost device), release as usual.
+/// with the process anyway. On thread exit only the device's final
+/// reference needs special handling (see Device).
 fn exiting() -> bool {
     unsafe { RtlDllShutdownInProgress() != 0 }
 }
@@ -140,6 +145,43 @@ impl Drop for Com {
     fn drop(&mut self) {
         if !self.0.is_null() && !exiting() {
             unsafe { release(self.0) };
+        }
+    }
+}
+
+/// Keep the device alive until the context and all its resources are
+/// gone. The last Release can join driver threads, which themselves need
+/// the Windows loader lock to exit. A TLS destructor already holds that
+/// lock during DLL_THREAD_DETACH (reproduced with DXVK).
+struct Device(Com);
+
+impl Device {
+    fn ptr(&self) -> *mut c_void {
+        self.0.ptr()
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        if exiting() {
+            return;
+        }
+        if crate::gpu::DEFAULT.try_with(|_| ()).is_err() || crate::app_gpu::gpu_detaching() {
+            // ID3D11Device is free-threaded. IUnknown::Release has exactly
+            // the work item's ABI (ULONG WINAPI with the object pointer).
+            // Transfer our reference to the pool. If submission fails, leave
+            // it to process cleanup instead of risking a deadlock.
+            let device = std::mem::replace(&mut self.0, Com::null());
+            // The device was created without D3D11_CREATE_DEVICE_SINGLETHREADED.
+            // All context and swap chain calls have finished on their owner.
+            unsafe {
+                let callback = core::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*mut c_void) -> u32,
+                >(vmethod(device.ptr(), VT_RELEASE));
+                QueueUserWorkItem(callback, device.ptr(), 0);
+            }
+            std::mem::forget(device);
         }
     }
 }
@@ -340,7 +382,6 @@ struct Prog {
 
 /// The Direct3D 11 executor: device, shaders, states, targets and caches.
 pub(crate) struct D3dExecutor {
-    device: Com,
     ctx: Com,
     /// The largest texture side the device takes.
     max: i32,
@@ -407,6 +448,8 @@ pub(crate) struct D3dExecutor {
     count: u64,
     uploads: usize,
     draws: usize,
+    // Must drop last, see Device.
+    device: Device,
 }
 
 impl Drop for D3dExecutor {
@@ -505,7 +548,7 @@ impl D3dExecutor {
             };
             let device_name = adapter_name(device.ptr());
             let mut me = D3dExecutor {
-                device,
+                device: Device(device),
                 ctx,
                 max,
                 device_name,

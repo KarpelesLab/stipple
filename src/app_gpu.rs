@@ -410,6 +410,11 @@ mod shared {
         })
     }
 
+    #[cfg(all(target_os = "windows", feature = "d3d"))]
+    pub(crate) fn detaching() -> bool {
+        GPU.try_with(|_| ()).is_err()
+    }
+
     /// Run `f` on the thread's renderer, if there is one (for its stats).
     pub(crate) fn inspect<T>(f: impl FnOnce(Option<&GpuRenderer>) -> T) -> T {
         GPU.with(|g| match g.try_borrow() {
@@ -438,6 +443,8 @@ mod shared {
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "d3d"))]
+pub(crate) use shared::detaching as gpu_detaching;
 #[cfg(feature = "gpu")]
 pub(crate) use shared::inspect as inspect_gpu;
 #[cfg(all(test, feature = "gpu"))]
