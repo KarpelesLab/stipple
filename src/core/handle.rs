@@ -13,10 +13,10 @@ use crate::platform::{UserAttention, WindowId, WindowRequest};
 use crate::platform::{WindowAttributes, WindowInfo};
 use crate::render::ExternalImage;
 use crate::render::Pixmap;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 type Update<S> = Box<dyn FnOnce(&mut S) + Send>;
-type Tick<S> = Box<dyn FnMut(&mut S) + Send>;
+type Tick<S> = Box<dyn FnMut(&mut S) -> bool + Send>;
 /// What a message box's answer does to the state.
 pub(crate) type Answer<S> = Box<dyn FnOnce(&mut S, MessageResponse) + Send>;
 
@@ -100,6 +100,9 @@ struct Timer<S> {
 struct Shared<S> {
     updates: Vec<Update<S>>,
     timers: Vec<Timer<S>>,
+    // Timers removed from the queue for this pump are still cancellable,
+    // including the repeating timer whose callback is running.
+    dispatching: HashSet<TimerId>,
     next_id: u64,
     exit: bool,
     /// Canvas areas to repaint, queued by [`AppHandle::invalidate_canvas`].
@@ -180,6 +183,7 @@ impl<S> AppHandle<S> {
             shared: Arc::new(Mutex::new(Shared {
                 updates: Vec::new(),
                 timers: Vec::new(),
+                dispatching: HashSet::new(),
                 next_id: 1,
                 exit: false,
                 window: Vec::new(),
@@ -292,11 +296,35 @@ impl<S> AppHandle<S> {
             if let Some(f) = f.take() {
                 f(s);
             }
+            false
         })
     }
 
     /// Run `f` on the state every `interval`, until [`cancel`](Self::cancel)led.
-    pub fn every(&self, interval: Duration, f: impl FnMut(&mut S) + Send + 'static) -> TimerId {
+    pub fn every(&self, interval: Duration, mut f: impl FnMut(&mut S) + Send + 'static) -> TimerId {
+        self.every_while(interval, move |s| {
+            f(s);
+            true
+        })
+    }
+
+    /// Run `f` after each `interval` until it returns `false` or the timer
+    /// is cancelled. The last tick still updates the view.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use stipple::core::AppHandle;
+    /// let handle = AppHandle::<u32>::new();
+    /// handle.every_while(Duration::from_secs(1), |remaining| {
+    ///     *remaining = remaining.saturating_sub(1);
+    ///     *remaining > 0
+    /// });
+    /// ```
+    pub fn every_while(
+        &self,
+        interval: Duration,
+        f: impl FnMut(&mut S) -> bool + Send + 'static,
+    ) -> TimerId {
         self.add_timer(interval, Some(interval), f)
     }
 
@@ -304,7 +332,7 @@ impl<S> AppHandle<S> {
         &self,
         delay: Duration,
         every: Option<Duration>,
-        f: impl FnMut(&mut S) + Send + 'static,
+        f: impl FnMut(&mut S) -> bool + Send + 'static,
     ) -> TimerId {
         let id = self.with(|s| {
             let id = TimerId(s.next_id);
@@ -321,9 +349,24 @@ impl<S> AppHandle<S> {
         id
     }
 
-    /// Stop a timer. Does nothing if it already fired or was cancelled.
+    /// Stop a timer, including from its own callback. An invocation
+    /// already in progress finishes. Cancelling twice is harmless.
     pub fn cancel(&self, id: TimerId) {
-        self.with(|s| s.timers.retain(|t| t.id != id));
+        // A captured value may use this handle in Drop.
+        let removed = self.with(|s| {
+            s.dispatching.remove(&id);
+            s.timers
+                .iter()
+                .position(|t| t.id == id)
+                .map(|i| s.timers.remove(i))
+        });
+        drop(removed);
+    }
+
+    /// Whether a timer can still fire. A repeating timer stays active
+    /// during its callback until it is cancelled or decides to stop.
+    pub fn timer_active(&self, id: TimerId) -> bool {
+        self.with(|s| s.dispatching.contains(&id) || s.timers.iter().any(|t| t.id == id))
     }
 
     /// End the app's event loop, as closing its last window would.
@@ -928,15 +971,24 @@ impl<S> AppHandle<S> {
             update(state);
             ran = true;
         }
-        let due: Vec<Timer<S>> = self.with(|s| {
-            let (due, later) = std::mem::take(&mut s.timers)
-                .into_iter()
-                .partition(|t| t.due <= now);
-            s.timers = later;
-            due
+        // Leave the queue in place on wakes when no timers are due.
+        let due: Vec<_> = self.with(|s| {
+            s.timers
+                .extract_if(.., |t| t.due <= now)
+                .inspect(|t| {
+                    s.dispatching.insert(t.id);
+                })
+                .collect()
         });
         for mut timer in due {
-            (timer.tick)(state);
+            let active = self.with(|s| match timer.every {
+                None => s.dispatching.remove(&timer.id),
+                Some(_) => s.dispatching.contains(&timer.id),
+            });
+            if !active {
+                continue;
+            }
+            let repeat = (timer.tick)(state);
             ran = true;
             if let Some(every) = timer.every {
                 // Skip missed ticks rather than firing a burst after a stall.
@@ -945,7 +997,14 @@ impl<S> AppHandle<S> {
                     next = now + every;
                 }
                 timer.due = next;
-                self.with(|s| s.timers.push(timer));
+                self.with(|s| {
+                    if s.dispatching.remove(&timer.id) && repeat {
+                        s.timers.push(timer);
+                        None
+                    } else {
+                        Some(timer)
+                    }
+                });
             }
         }
         let next = self.with(|s| s.timers.iter().map(|t| t.due).min());
@@ -1132,6 +1191,52 @@ mod tests {
         h.pump(&mut n, start + Duration::from_secs(1));
         assert_eq!(n, 102, "cancelled, and the one-shot is gone");
         assert_eq!(h.pump(&mut n, start + Duration::from_secs(2)).1, None);
+    }
+
+    #[test]
+    fn a_tick_can_cancel_itself_and_another_due_timer() {
+        let h = AppHandle::<(Vec<TimerId>, usize)>::new();
+        let inner = h.clone();
+        let a = h.every(Duration::from_secs(1), move |(ids, n)| {
+            *n += 1;
+            for &id in ids.iter() {
+                assert!(inner.timer_active(id));
+                inner.cancel(id);
+                assert!(!inner.timer_active(id));
+            }
+        });
+        let b = h.after(Duration::from_secs(1), |_| panic!("cancelled while due"));
+        let mut state = (vec![a, b], 0);
+        let now = crate::platform::time::now();
+        assert_eq!(
+            h.pump(&mut state, now + Duration::from_secs(1)),
+            (true, None)
+        );
+        assert_eq!(
+            h.pump(&mut state, now + Duration::from_secs(2)),
+            (false, None)
+        );
+        assert_eq!(state.1, 1);
+    }
+
+    #[test]
+    fn a_conditional_timer_stops_after_the_last_tick() {
+        let h = AppHandle::<usize>::new();
+        let id = h.every_while(Duration::from_secs(1), |n| {
+            *n += 1;
+            *n < 3
+        });
+        let mut n = 0;
+        for tick in 1..=4 {
+            let (ran, next) = h.pump(
+                &mut n,
+                crate::platform::time::now() + Duration::from_secs(tick),
+            );
+            assert_eq!(ran, tick <= 3);
+            assert_eq!(next.is_some(), tick < 3);
+            assert_eq!(h.timer_active(id), tick < 3);
+        }
+        assert_eq!(n, 3);
     }
 
     #[test]

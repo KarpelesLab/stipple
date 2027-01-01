@@ -30,11 +30,30 @@ state needs no locks and nothing else changes it at the same time.
 | `update(f)` | Run `f` on the state as soon as possible |
 | `after(delay, f)` | Run `f` once, after `delay` |
 | `every(interval, f)` | Run `f` repeatedly, until `cancel(id)` |
-| `cancel(id)` | Stop a timer |
+| `every_while(interval, f)` | Run `f` repeatedly until it returns `false` |
+| `timer_active(id)` | Check whether a timer can still fire |
+| `cancel(id)` | Stop a timer, even from inside its callback |
 | `exit()` | End the event loop, as closing the last window would |
 
 A repeating timer that falls behind (say, the machine slept) skips the ticks it
 missed rather than firing them all at once.
+
+A countdown can stop itself without storing its timer ID. Each tick
+updates the view, including the final one.
+
+```rust,no_run
+# use std::time::Duration;
+# use stipple::core::AppHandle;
+# struct State { remaining: u32 }
+# let handle = AppHandle::<State>::new();
+handle.every_while(Duration::from_secs(1), |s| {
+    s.remaining = s.remaining.saturating_sub(1);
+    s.remaining > 0
+});
+```
+
+Cancelling a timer from another callback in the same batch prevents
+the pending tick. A callback already running finishes normally.
 
 To start work from a button, clone the handle into its handler:
 
