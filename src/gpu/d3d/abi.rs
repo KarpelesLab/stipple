@@ -18,6 +18,7 @@ use core::ffi::c_void;
 
 pub(crate) type Hresult = i32;
 pub(crate) const S_OK: Hresult = 0;
+pub(crate) const S_FALSE: Hresult = 1;
 
 // --- d3dcommon.h ---
 pub(crate) const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
@@ -151,7 +152,8 @@ pub(crate) const VT_DEVICE_CREATE_BLEND_STATE: usize = 20;
 pub(crate) const VT_DEVICE_CREATE_DEPTH_STENCIL_STATE: usize = 21;
 pub(crate) const VT_DEVICE_CREATE_RASTERIZER_STATE: usize = 22;
 pub(crate) const VT_DEVICE_CREATE_SAMPLER_STATE: usize = 23;
-// 24 CreateQuery, 25 CreatePredicate, 26 CreateCounter,
+pub(crate) const VT_DEVICE_CREATE_QUERY: usize = 24;
+// 25 CreatePredicate, 26 CreateCounter,
 // 27 CreateDeferredContext, 28 OpenSharedResource, 29 CheckFormatSupport,
 // 30 CheckMultisampleQualityLevels, 31 CheckCounterInfo, 32 CheckCounter,
 // 33 CheckFeatureSupport, 34 GetPrivateData, 35 SetPrivateData,
@@ -175,7 +177,9 @@ pub(crate) const VT_CTX_IA_SET_VERTEX_BUFFERS: usize = 18;
 // 19 IASetIndexBuffer, 20 DrawIndexedInstanced, 21 DrawInstanced,
 // 22 GSSetConstantBuffers, 23 GSSetShader
 pub(crate) const VT_CTX_IA_SET_PRIMITIVE_TOPOLOGY: usize = 24;
-// 25 VSSetShaderResources, 26 VSSetSamplers, 27 Begin, 28 End, 29 GetData,
+// 25 VSSetShaderResources, 26 VSSetSamplers, 27 Begin
+pub(crate) const VT_CTX_END: usize = 28;
+pub(crate) const VT_CTX_GET_DATA: usize = 29;
 // 30 SetPredication, 31 GSSetShaderResources, 32 GSSetSamplers
 pub(crate) const VT_CTX_OM_SET_RENDER_TARGETS: usize = 33;
 // 34 OMSetRenderTargetsAndUnorderedAccessViews
@@ -360,6 +364,15 @@ impl Texture2dDesc {
         }
     }
 }
+
+/// `D3D11_QUERY_DESC` for an event that signals completion of preceding draws.
+#[repr(C)]
+pub(crate) struct QueryDesc {
+    pub Query: u32,
+    pub MiscFlags: u32,
+}
+pub(crate) const D3D11_QUERY_EVENT: u32 = 0;
+pub(crate) const D3D11_ASYNC_GETDATA_DONOTFLUSH: u32 = 1;
 
 /// `D3D11_BUFFER_DESC`
 #[repr(C)]
@@ -1078,6 +1091,7 @@ mod tests {
     fn descriptors_have_the_sdk_layouts() {
         assert_eq!(size_of::<Guid>(), 16);
         assert_eq!(size_of::<Texture2dDesc>(), 44);
+        assert_eq!(size_of::<QueryDesc>(), 8);
         assert_eq!(size_of::<BufferDesc>(), 24);
         assert_eq!(size_of::<D3d11Box>(), 24);
         #[cfg(target_pointer_width = "64")]

@@ -1,5 +1,5 @@
 //! The Direct3D 11 scene executor: draws a lowered [`Plan`] with D3D11,
-//! offscreen (and read back) or into a window's flip-model DXGI swap chain
+//! offscreen (optionally read back) or into a window's flip-model DXGI swap chain
 //! (and presented); a transparent window's is a premultiplied one shown
 //! through DirectComposition (`dcomp`).
 //!
@@ -386,8 +386,9 @@ pub(crate) struct D3dExecutor {
     vbuf: Com,
     vcap: usize,
     vused: usize,
-    /// The offscreen frame (read-back), its staging copy, layers, the path
-    /// scratch.
+    /// An event query, reused only after the preceding wait has finished.
+    completion: Com,
+    /// The offscreen frame, its optional staging copy, layers, the path scratch.
     frame: Option<Target>,
     staging: Option<(Com, i32, i32)>,
     layers: Vec<Target>,
@@ -539,6 +540,7 @@ impl D3dExecutor {
                 vused: 0,
                 frame: None,
                 staging: None,
+                completion: Com::null(),
                 layers: Vec::new(),
                 scratch: None,
                 chains: HashMap::new(),
@@ -1744,9 +1746,8 @@ impl D3dExecutor {
         Ok(())
     }
 
-    /// Draw `plan` into the offscreen frame target and copy it back
-    /// (premultiplied BGRA).
-    unsafe fn offscreen(&mut self, plan: &Plan) -> Result<Vec<u8>, GpuError> {
+    /// Draw into the offscreen target shared by full and partial redraws.
+    unsafe fn draw_offscreen(&mut self, plan: &Plan) -> Result<(), GpuError> {
         unsafe {
             self.removed()?;
             let (w, h) = self.check_size(plan)?;
@@ -1759,14 +1760,60 @@ impl D3dExecutor {
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                 )?);
             }
-            let (rtv, dsv, color) = {
-                let t = self.frame.as_ref().unwrap();
-                (t.rtv.ptr(), t.stencil.dsv.ptr(), t.color.ptr())
-            };
-            let mut f = Frame::sdr(rtv, dsv, w, h);
+            let t = self.frame.as_ref().unwrap();
+            let mut f = Frame::sdr(t.rtv.ptr(), t.stencil.dsv.ptr(), w, h);
             let encoded = self.encode(&mut f, plan);
-            self.finish_frame(encoded)?;
+            self.finish_frame(encoded)
+        }
+    }
 
+    /// Wait on the immediate context without allocating a staging texture
+    /// or transferring pixels to the CPU. An event query takes End alone.
+    unsafe fn wait_for_frame(&mut self) -> Result<(), GpuError> {
+        unsafe {
+            if self.completion.is_null() {
+                let desc = QueryDesc {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                };
+                let mut query = std::ptr::null_mut();
+                let hr = com!(self.device.ptr(), VT_DEVICE_CREATE_QUERY,
+                    (*const QueryDesc, *mut *mut c_void) -> Hresult, &desc, &mut query);
+                if hr < 0 || query.is_null() {
+                    return Err(failed(hr, "CreateQuery (frame completion)"));
+                }
+                self.completion = Com(query);
+            }
+            let ctx = self.ctx.ptr();
+            let query = self.completion.ptr();
+            com!(ctx, VT_CTX_END, (*mut c_void) -> (), query);
+            com!(ctx, VT_CTX_FLUSH, () -> ());
+            // GetData with a null destination tests readiness only. We
+            // already submitted the work, so polling needn't flush again.
+            let start = std::time::Instant::now();
+            loop {
+                let hr = com!(ctx, VT_CTX_GET_DATA,
+                    (*mut c_void, *mut c_void, u32, u32) -> Hresult,
+                    query, std::ptr::null_mut(), 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                match hr {
+                    S_OK => return Ok(()),
+                    S_FALSE if start.elapsed().as_secs() < 10 => std::thread::yield_now(),
+                    S_FALSE => {
+                        self.removed()?;
+                        return Err(GpuError::Lost("Direct3D frame completion timed out".into()));
+                    }
+                    _ => return Err(failed(hr, "GetData (frame completion)")),
+                }
+            }
+        }
+    }
+
+    /// Draw and copy the frame back as premultiplied BGRA.
+    unsafe fn offscreen(&mut self, plan: &Plan) -> Result<Vec<u8>, GpuError> {
+        unsafe {
+            self.draw_offscreen(plan)?;
+            let t = self.frame.as_ref().unwrap();
+            let (w, h, color) = (t.w, t.h, t.color.ptr());
             if self.staging.as_ref().is_none_or(|s| (s.1, s.2) != (w, h)) {
                 self.staging = None;
                 let desc = Texture2dDesc::new(
@@ -2422,6 +2469,13 @@ impl Executor for D3dExecutor {
         ))
     }
 
+    fn finish(&mut self, plan: &Plan) -> Result<(), GpuError> {
+        unsafe {
+            self.draw_offscreen(plan)?;
+            self.wait_for_frame()
+        }
+    }
+
     fn can_present(&self, layer: &GpuLayer) -> bool {
         matches!(layer, GpuLayer::Hwnd { hwnd, .. } if !hwnd.is_null())
     }
@@ -2480,6 +2534,39 @@ mod tests {
             }
             Err(e) => eprintln!("skipping: no Direct3D 11 executor: {e}"),
         }
+    }
+
+    /// Finishing two frames uses one event and never stages pixels. A real
+    /// read-back can still see the preceding draw outside its update.
+    #[test]
+    fn finishing_frames_reuses_the_query_without_staging_pixels() {
+        use crate::geometry::Size;
+        use crate::gpu::ops::{RasterCache, plan};
+        use crate::render::{Color, Scene};
+        let mut me = match D3dExecutor::new() {
+            Ok(e) => e,
+            Err(e) if std::env::var_os("STIPPLE_REQUIRE_GPU").is_some() => {
+                panic!("no Direct3D 11 executor: {e}")
+            }
+            Err(e) => {
+                eprintln!("skipping: no Direct3D 11 executor: {e}");
+                return;
+            }
+        };
+        let scene = Scene::new(Size::new(8.0, 8.0));
+        let size = PhysicalSize::new(8, 8);
+        let mut rasters = RasterCache::default();
+        let mut first = plan(&scene, Color::BLACK, size, &mut rasters);
+        let second = plan(&scene, Color::rgb(10, 20, 30), size, &mut rasters);
+        me.finish(&first).unwrap();
+        let query = me.completion.ptr();
+        assert!(!query.is_null());
+        me.finish(&second).unwrap();
+        assert_eq!(me.completion.ptr(), query);
+        assert!(me.staging.is_none());
+        first.limit([0, 0, 1, 1]);
+        let image = me.read_back(&first).unwrap();
+        assert_eq!(&image.as_bytes()[..8], &[0, 0, 0, 255, 10, 20, 30, 255]);
     }
 
     /// The value of half float `bits`.
