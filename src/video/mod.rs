@@ -428,6 +428,14 @@ pub(crate) struct State {
     on_frame: Option<FrameFn>,
 }
 
+impl State {
+    fn position(&self) -> Duration {
+        self.target
+            .or_else(|| self.frame.as_ref().map(|f| f.timestamp))
+            .unwrap_or_default()
+    }
+}
+
 pub(crate) struct Shared {
     pub(crate) state: Mutex<State>,
     pub(crate) changed: Condvar,
@@ -493,6 +501,11 @@ impl Shared {
     pub(crate) fn show(&self, frame: VideoFrame) {
         let mut callback = {
             let mut st = self.lock();
+            // Publish the landing frame and retire its target together. A
+            // new seek may already be queued while decoding the old frame.
+            if st.seek.is_none() {
+                st.target = None;
+            }
             st.frame = Some(frame.clone());
             st.on_frame.take()
         };
@@ -516,6 +529,9 @@ impl Shared {
             && st.status != status
         {
             eprintln!("stipple: video: {e}");
+        }
+        if matches!(status, VideoStatus::Ended | VideoStatus::Failed(_)) && st.seek.is_none() {
+            st.target = None;
         }
         st.status = status;
         for (_, wake) in &st.wakes {
@@ -838,7 +854,7 @@ impl Video {
     /// Play from where it is (from the start again after the end).
     pub fn play(&self) {
         self.inner.shared.update(|st| {
-            if st.status == VideoStatus::Ended {
+            if st.status == VideoStatus::Ended && st.seek.is_none() && st.target.is_none() {
                 st.seek = Some(Duration::ZERO);
             }
             st.playing = true;
@@ -868,9 +884,16 @@ impl Video {
     /// from there if it was playing. A stream that has nothing fed there
     /// asks for it ([`VideoFeed::on_need`]) and says
     /// [`VideoStatus::Buffering`] until it comes; its
-    /// [`position`](Self::position) is `at` meanwhile.
+    /// [`position`](Self::position) is `at` as soon as the seek is requested.
+    /// Read the [`VideoFrame::timestamp`] from [`frame`](Self::frame) to
+    /// check which frame has actually been displayed.
     pub fn seek(&self, at: Duration) {
-        self.inner.shared.update(|st| st.seek = Some(at));
+        self.inner.shared.update(|st| {
+            st.seek = Some(at);
+            if st.stream {
+                st.target = Some(at);
+            }
+        });
         #[cfg(target_arch = "wasm32")]
         if let Backend::Web(id) = self.inner.backend {
             web::seek(id, at);
@@ -1041,10 +1064,7 @@ impl Video {
     /// The time of the frame showing (zero before the first; a stream's
     /// seek waiting for data: where it goes).
     pub fn position(&self) -> Duration {
-        let st = self.inner.shared.lock();
-        st.target
-            .or_else(|| st.frame.as_ref().map(|f| f.timestamp))
-            .unwrap_or(Duration::ZERO)
+        self.inner.shared.lock().position()
     }
 
     /// How far the video can play from its position without waiting: for
@@ -1052,8 +1072,8 @@ impl Video {
     /// from the position (the position itself where nothing is fed there);
     /// for a file, its end. A seek bar's buffered mark.
     pub fn buffered(&self) -> Duration {
-        let position = self.position();
         let st = self.inner.shared.lock();
+        let position = st.position();
         if !st.stream {
             return st.duration.unwrap_or(position).max(position);
         }

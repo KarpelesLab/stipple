@@ -104,13 +104,6 @@ pub(super) fn play(id: u32, on: bool) {
 }
 
 pub(super) fn seek(id: u32, at: Duration) {
-    if let Some(shared) = shared(id) {
-        let mut st = shared.lock();
-        if st.stream {
-            // Where it goes, until the page shows a frame there.
-            st.target = Some(at);
-        }
-    }
     js::video_seek(id, at.as_secs_f64());
     check(id);
 }
@@ -256,7 +249,6 @@ pub(crate) fn frame(id: u32, source: u32, width: u32, height: u32, seconds: f64,
         let mut st = shared.lock();
         st.size = size;
         st.seek = None;
-        st.target = None;
         st.playing = !paused;
     }
     shared.show(VideoFrame {

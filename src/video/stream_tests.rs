@@ -503,7 +503,12 @@ fn a_seek_where_nothing_is_fed_asks_for_it_and_lands_when_it_comes() {
         video.frame().is_some() && video.status() == VideoStatus::Paused
     });
     assert_eq!(video.position(), ms(100));
-    video.seek(ms(850));
+    // A burst of requests races the decoder taking the previous one.
+    for at in 800..=850 {
+        video.seek(ms(at));
+        assert_eq!(video.position(), ms(at));
+        assert_eq!(video.buffered(), ms(at));
+    }
     reached(&video, "buffering", || {
         video.status() == VideoStatus::Buffering
     });
@@ -535,7 +540,9 @@ fn a_seek_where_nothing_is_fed_asks_for_it_and_lands_when_it_comes() {
     );
     // Back where it was fed: at once.
     video.seek(ms(200));
-    reached(&video, "the seek back", || video.position() == ms(200));
+    reached(&video, "the seek back", || {
+        video.frame().is_some_and(|f| f.timestamp == ms(200))
+    });
     assert_halves(
         &video.frame().unwrap().image,
         RED,

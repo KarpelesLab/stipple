@@ -848,7 +848,9 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
         if let Some(at) = seeking {
             match stream.seek(at) {
                 Ok(Next::Wait) => {
-                    shared.lock().target = Some(at);
+                    // A loop back to the start can wait too. Never overwrite
+                    // a newer seek requested while stream.seek was running.
+                    shared.lock().target.get_or_insert(at);
                     set_waiting();
                     stream.look_ahead(at);
                     wait(None);
@@ -856,7 +858,6 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 }
                 Ok(next) => {
                     seeking = None;
-                    shared.lock().target = None;
                     let frame = match next {
                         Next::Frame(f) => Some(f),
                         _ => None,
