@@ -510,6 +510,13 @@ impl Measured {
         same.then_some(m.size)
     }
 
+    /// For elements whose size is independent of the available space.
+    #[inline]
+    pub(crate) fn in_pass(&self, pass: u64) -> Option<crate::geometry::Size> {
+        let m = self.0.get()?;
+        (m.pass.get() == pass).then_some(m.size)
+    }
+
     /// Keep `size` as measured in `avail` during pass `pass`.
     #[inline]
     pub(crate) fn set(&self, pass: u64, avail: crate::geometry::Size, size: crate::geometry::Size) {

@@ -49,7 +49,12 @@ pub fn measure(el: &Element, avail: Size, font: Option<&Font>) -> Size {
     // up, laying out or measuring its own).
     let _pass = Pass::enter();
     let pass = Pass::number(font);
-    if let Some(size) = el.measured.get(pass, avail).filter(|_| Pass::keeps()) {
+    if let Some(size) = el
+        .measured
+        .get(pass, avail)
+        .or_else(|| measured_label(el, pass))
+        .filter(|_| Pass::keeps())
+    {
         // In tests, every size kept is checked against measuring again.
         #[cfg(test)]
         pass::check_kept(size, measure_element(el, avail, font), font, pass);
@@ -65,6 +70,32 @@ pub fn measure(el: &Element, avail: Size, font: Option<&Font>) -> Size {
         mark.remember_measure(avail, size);
     }
     size
+}
+
+/// For an unwrapped label without constraints or padding, the measured
+/// size is also the text size used to compute overflow. Neither depends
+/// on how much room a parent gives the label at each level.
+fn measured_label(el: &Element, pass: u64) -> Option<Size> {
+    let measured = el.measured.in_pass(pass)?;
+    let ElementKind::Text { style, .. } = &el.kind else {
+        return None;
+    };
+    // Measuring adds padding and clamps dimensions to zero. Don't reuse
+    // clamped values or lose a signed zero from an empty line.
+    let layout = &el.layout;
+    (measured.width > 0.0
+        && measured.height > 0.0
+        && !el.wrap
+        && style.cut.is_none()
+        && style.flow.is_none()
+        && el.scroll.is_none()
+        && el.scroll_x.is_none()
+        && layout.aspect.is_none()
+        && layout.padding == crate::geometry::Insets::ZERO
+        && layout.size == Default::default()
+        && layout.min == Default::default()
+        && layout.max == Default::default())
+    .then_some(measured)
 }
 
 /// The room a stack's children measure in, out of the stack's `inner` size:
@@ -835,7 +866,15 @@ fn layout_element(
                 Some((shown, style)) => (shown, style),
                 None => (text.clone(), style.clone()),
             };
-            let laid = text_size(&text, *size, &style, wrap, room.width(), font);
+            let fresh = || text_size(&text, *size, &style, wrap, room.width(), font);
+            let pass = Pass::number(font);
+            let laid = if let Some(kept) = measured_label(el, pass).filter(|_| Pass::keeps()) {
+                #[cfg(test)]
+                pass::check_kept(kept, fresh(), font, pass);
+                kept
+            } else {
+                fresh()
+            };
             let overflow = crate::core::runtime::TextOverflow {
                 across: (laid.width - room.width()).max(0.0) as f32,
                 below: (laid.height - room.height()).max(0.0) as f32,

@@ -285,3 +285,44 @@ fn a_copy_of_a_measured_element_measures_for_itself() {
     let taller = copy.height(40.0);
     assert_eq!(measure(&taller, room, None), Size::new(10.0, 40.0));
 }
+
+#[test]
+fn only_unconstrained_labels_reuse_their_size_for_overflow() {
+    use crate::core::render::measured_label;
+
+    let font = Font::system_default();
+    let font = font.as_ref();
+    let room = Size::new(240.0, 100.0);
+    let narrow = Size::new(24.0, 10.0);
+    let label = Element::text("Wide label\nSecond line", 16.0, Color::BLACK);
+    let natural = Size::new(80.0, 35.0);
+    // Seed a pass directly. A system fallback loaded on another test
+    // thread can invalidate a live pass at any time.
+    label.measured.set(1, room, natural);
+    assert_eq!(measured_label(&label, 1), Some(natural));
+    assert_eq!(measured_label(&label, 2), None);
+    for size in [Size::new(0.0, 10.0), Size::new(10.0, 0.0)] {
+        label.measured.set(1, room, size);
+        assert_eq!(measured_label(&label, 1), None);
+    }
+    let _pass = super::Pass::enter();
+    for changed in [
+        label.clone().wrap(),
+        label.clone().max_lines(1),
+        label.clone().ellipsis(Ellipsis::End),
+        label.clone().width(42.0),
+        label.clone().min_height(100.0),
+        label.clone().max_width(80.0),
+        label.clone().padding(Insets::uniform(2.0)),
+        label.clone().aspect_ratio(2.0),
+    ] {
+        let seeded = changed.clone();
+        seeded.measured.set(1, room, natural);
+        assert_eq!(measured_label(&seeded, 1), None);
+        measure(&changed, room, font);
+        assert_eq!(
+            measure(&changed, narrow, font),
+            without_kept(|| measure(&changed, narrow, font))
+        );
+    }
+}
