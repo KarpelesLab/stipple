@@ -2142,9 +2142,9 @@ impl Scene {
     /// Paint a [`TextLayout`] with its top-left at `origin`, in `color` (rich
     /// text's stretches with a color of their own in that, and its images).
     ///
-    /// Glyphs are emitted as scene-graph nodes under a group translated to each
-    /// line's baseline, so they rasterize and composite like any other
-    /// primitive.
+    /// The scene keeps shaped, positioned runs at each line's baseline.
+    /// The software renderer caches coverage masks and the GPU keeps a
+    /// glyph atlas. Converting the scene to a vector frame emits outlines.
     pub fn fill_layout(&mut self, layout: &TextLayout<'_>, origin: Point, color: Color) {
         self.glyph_pass(layout, origin, color, None);
     }
@@ -2219,6 +2219,9 @@ impl Scene {
                 };
                 let chain = font.chain();
                 let mut pen = run.x as f32;
+                let mut builder = solid
+                    .is_none()
+                    .then(|| super::glyphs::DrawBuilder::new(font, size, fill, run.glyphs.len()));
                 for g in &run.glyphs {
                     let x = pen + g.x_offset;
                     pen += g.x_advance;
@@ -2237,6 +2240,9 @@ impl Scene {
                     ) {
                         match art {
                             ColorGlyph::Vector(node) => {
+                                if let Some(marker) = builder.as_mut().and_then(|b| b.take(self)) {
+                                    glyphs.push(marker);
+                                }
                                 let mut key = salted(
                                     glyph_cache_key(gface, g.glyph_id, size, Synthesis::default()),
                                     u32::from_be_bytes([fill.r, fill.g, fill.b, fill.a]) as u64
@@ -2288,7 +2294,11 @@ impl Scene {
                         }
                         continue;
                     }
-                    // Cached: building a glyph's node re-parses its font.
+                    if let Some(builder) = &mut builder {
+                        builder.push(gface, g.face_idx, g.glyph_id, x, g.y_offset);
+                        continue;
+                    }
+                    // Shadow and stroke passes need their own paths.
                     let Some(node) = super::glyphs::outline(font, g.face_idx, g.glyph_id, size)
                     else {
                         continue;
@@ -2326,6 +2336,9 @@ impl Scene {
                         .with_transform(place)
                         .with_child(Node::Group(cached));
                     glyphs.push(Node::Group(glyph));
+                }
+                if let Some(marker) = builder.as_mut().and_then(|b| b.take(self)) {
+                    glyphs.push(marker);
                 }
             }
             if !glyphs.is_empty() {

@@ -432,13 +432,17 @@ impl Scene {
         self.emit_uncommanded(placeholder(index, bounds));
     }
 
-    /// Draw `glyphs` (a glyph run, shaped and placed), whose outlines lie
-    /// within `bounds`, when the scene is lowered.
-    pub(crate) fn draw_glyphs(&mut self, bounds: Rect, glyphs: crate::render::glyphs::GlyphDraw) {
+    /// Keep the glyphs in a deferred run. Its marker can appear inside a
+    /// line group alongside vector emoji and other runs.
+    pub(super) fn glyph_marker(
+        &mut self,
+        bounds: Rect,
+        glyphs: crate::render::glyphs::GlyphDraw,
+    ) -> Node {
         let index = self.deferred.len();
         self.deferred
             .push(Deferred::Glyphs(std::rc::Rc::new(glyphs)));
-        self.emit(placeholder(index, bounds));
+        placeholder(index, bounds)
     }
 
     /// Emit a node into the current (innermost) clip frame.

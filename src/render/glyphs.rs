@@ -251,6 +251,12 @@ impl GlyphDraw {
         self.color
     }
 
+    /// A synthesized bold has two overlapping paints. A single tinted
+    /// coverage mask can't reproduce the overlap at partial opacity.
+    pub(super) fn needs_separate_paints(&self, glyph: &RunGlyph) -> bool {
+        self.color.a < 255 && self.faces[glyph.face as usize].synth.bold
+    }
+
     /// Where `g`'s outline is drawn: at its origin, leaning when its face
     /// is a synthesized oblique (about the baseline point; y grows downward,
     /// so up is negative y).
@@ -315,6 +321,104 @@ impl GlyphDraw {
     }
 }
 
+/// Collect monochrome glyphs without cloning a path per occurrence.
+/// Both laid-out text and explicitly positioned clusters use the same
+/// outlines, masks and GPU atlas keys.
+pub(super) struct DrawBuilder<'a> {
+    font: &'a Font,
+    size: f64,
+    color: Color,
+    faces: Vec<RunFace>,
+    glyphs: Vec<RunGlyph>,
+    ink: Bounds,
+}
+
+impl<'a> DrawBuilder<'a> {
+    const EMPTY: Bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+
+    pub(super) fn new(font: &'a Font, size: f64, color: Color, capacity: usize) -> Self {
+        Self {
+            font,
+            size,
+            color,
+            faces: Vec::new(),
+            glyphs: Vec::with_capacity(capacity),
+            ink: Self::EMPTY,
+        }
+    }
+
+    pub(super) fn push(&mut self, face: &Face, idx: u16, glyph_id: u16, x: f32, y: f32) {
+        let fi = match self.faces.iter().position(|f| f.idx == idx) {
+            Some(i) => i,
+            None => {
+                let synth = self.font.synthesis(idx);
+                self.faces.push(RunFace {
+                    idx,
+                    id: crate::render::font::stable_id(face),
+                    synth,
+                    base: glyph_cache_key(face, 0, self.size, synth),
+                });
+                self.faces.len() - 1
+            }
+        };
+        let f = &self.faces[fi];
+        let Some(b) = with_outline(face, f.id, glyph_id, self.size, |_, b| b) else {
+            return;
+        };
+        let glyph = RunGlyph {
+            face: fi as u16,
+            glyph: glyph_id,
+            key: mix(f.base, glyph_id as u64),
+            x,
+            y,
+        };
+        // Bold strokes and the oblique's lean reach past the
+        // outline: a size's worth either side is plenty.
+        let pad = if f.synth.bold || f.synth.oblique {
+            self.size as f32 * 0.5
+        } else {
+            0.0
+        };
+        self.ink = [
+            self.ink[0].min(glyph.x + b[0] - pad),
+            self.ink[1].min(glyph.y + b[1] - pad),
+            self.ink[2].max(glyph.x + b[2] + pad),
+            self.ink[3].max(glyph.y + b[3] + pad),
+        ];
+        self.glyphs.push(glyph);
+    }
+
+    /// Finish this stretch, for instance before a colored emoji.
+    pub(super) fn take(&mut self, scene: &mut Scene) -> Option<Node> {
+        if self.glyphs.is_empty() {
+            return None;
+        }
+        let [x0, y0, x1, y1] = std::mem::replace(&mut self.ink, Self::EMPTY);
+        // One logical pixel of padding for antialiasing.
+        let bounds = Rect::from_xywh(
+            x0 as f64 - 1.0,
+            y0 as f64 - 1.0,
+            (x1 - x0) as f64 + 2.0,
+            (y1 - y0) as f64 + 2.0,
+        );
+        Some(scene.glyph_marker(
+            bounds,
+            GlyphDraw {
+                font: self.font.clone(),
+                size: self.size,
+                color: self.color,
+                faces: std::mem::take(&mut self.faces),
+                glyphs: std::mem::take(&mut self.glyphs),
+            },
+        ))
+    }
+}
+
 impl Scene {
     /// Draw a [`GlyphRun`]: every cluster at its own pen position, in the
     /// run's font (synthesizing bold or oblique where the family lacks the
@@ -326,18 +430,10 @@ impl Scene {
         let font = &run.font;
         let top = font.baseline(run.size);
         let chain = font.chain();
-        let mut faces: Vec<RunFace> = Vec::new();
-        let mut glyphs = Vec::with_capacity(run.len());
+        let mut builder = DrawBuilder::new(font, run.size, run.color, run.len());
         // Color glyphs (emoji): layered ones as nodes, bitmaps after.
         let mut colored = Vec::new();
         let mut bitmaps = Vec::new();
-        // The box around the glyphs' outlines.
-        let mut ink = [
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        ];
         // Stretches of adjacent clusters on one baseline: (pen, width).
         let mut spans: Vec<(Point, f64)> = Vec::new();
         let mut start = 0;
@@ -381,45 +477,13 @@ impl Scene {
                     }
                     continue;
                 }
-                let face = chain.face(g.face_idx);
-                let fi = match faces.iter().position(|f| f.idx == g.face_idx) {
-                    Some(i) => i,
-                    None => {
-                        let synth = font.synthesis(g.face_idx);
-                        faces.push(RunFace {
-                            idx: g.face_idx,
-                            id: crate::render::font::stable_id(face),
-                            synth,
-                            base: glyph_cache_key(face, 0, run.size, synth),
-                        });
-                        faces.len() - 1
-                    }
-                };
-                let f = &faces[fi];
-                let Some(b) = with_outline(face, f.id, g.glyph_id, run.size, |_, b| b) else {
-                    continue;
-                };
-                let glyph = RunGlyph {
-                    face: fi as u16,
-                    glyph: g.glyph_id,
-                    key: mix(f.base, g.glyph_id as u64),
-                    x: at,
-                    y: pen.y as f32 + g.y_offset,
-                };
-                // Bold strokes and the oblique's lean reach past the
-                // outline: a size's worth either side is plenty.
-                let pad = if f.synth.bold || f.synth.oblique {
-                    run.size as f32 * 0.5
-                } else {
-                    0.0
-                };
-                ink = [
-                    ink[0].min(glyph.x + b[0] - pad),
-                    ink[1].min(glyph.y + b[1] - pad),
-                    ink[2].max(glyph.x + b[2] + pad),
-                    ink[3].max(glyph.y + b[3] + pad),
-                ];
-                glyphs.push(glyph);
+                builder.push(
+                    chain.face(g.face_idx),
+                    g.face_idx,
+                    g.glyph_id,
+                    at,
+                    pen.y as f32 + g.y_offset,
+                );
             }
             if !run.decoration.is_none() {
                 let w = width.unwrap_or((x - pen.x as f32) as f64);
@@ -431,24 +495,8 @@ impl Scene {
                 }
             }
         }
-        if !glyphs.is_empty() {
-            // One pixel around for antialiasing.
-            let bounds = Rect::from_xywh(
-                ink[0] as f64 - 1.0,
-                ink[1] as f64 - 1.0,
-                (ink[2] - ink[0]) as f64 + 2.0,
-                (ink[3] - ink[1]) as f64 + 2.0,
-            );
-            self.draw_glyphs(
-                bounds,
-                GlyphDraw {
-                    font: font.clone(),
-                    size: run.size,
-                    color: run.color,
-                    faces,
-                    glyphs,
-                },
-            );
+        if let Some(marker) = builder.take(self) {
+            self.push_node(marker);
         }
         if !colored.is_empty() {
             self.push_node(Node::Group(Group::new().with_children(colored)));
@@ -595,7 +643,7 @@ mod tests {
     }
 
     /// Drawn from coverage masks, runs are what their outlines filled by
-    /// the rasterizer are (up to the masks' sixteenth-of-a-pixel
+    /// the rasterizer are (up to the masks' subpixel
     /// positions), at any scale, synthesized bold and oblique included.
     #[test]
     fn masks_match_the_outlines() {
@@ -620,6 +668,39 @@ mod tests {
             );
             scene.fill_glyph_run(&run);
         }
+        compare_outlines(&scene);
+    }
+
+    #[test]
+    fn laid_out_text_keeps_its_shape_and_color_in_the_mask_cache() {
+        use crate::render::TextPaint;
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let mut scene = Scene::new(Size::new(190.0, 100.0));
+        for (i, (face, color)) in [
+            (font.clone(), Color::WHITE),
+            (font.clone(), Color::rgba(220, 72, 20, 130)),
+            (font.bold(), Color::rgba(80, 110, 240, 171)),
+            (font.italic(), Color::BLACK),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            scene.fill_text(
+                "Wgj 123 office אב",
+                Point::new(8.35, 2.75 + 24.0 * i as f64),
+                &TextPaint::new(&face, 16.0, color),
+            );
+        }
+        // The forms drawn through the compositor share the glyph cache.
+        let blits = std::cell::RefCell::new(crate::render::lower::Blits::default());
+        scene.lower_root_with(None, &Transform2D::identity(), Some(&blits));
+        assert!(blits.borrow().glyphs.len() >= 4);
+        compare_outlines(&scene);
+    }
+
+    fn compare_outlines(scene: &Scene) {
         // The same glyphs as plain outlines.
         let mut outlines = Scene::new(scene.logical_size());
         for node in scene.lower_root(None, &Transform2D::identity()) {

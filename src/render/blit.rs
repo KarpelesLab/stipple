@@ -527,7 +527,12 @@ impl<'a> Compositor<'a> {
         for g in run.glyphs() {
             let local = t.compose(&run.place(g));
             let outline = || run.outline(g, glyph_mask::MASK_COLOR);
-            let Some(placed) = glyph_mask::place(g.key, &local, outline) else {
+            let mask = if run.needs_separate_paints(g) {
+                None
+            } else {
+                glyph_mask::place(g.key, &local, outline)
+            };
+            let Some(placed) = mask else {
                 if let Some(node) = run.glyph_node(g, false) {
                     self.push(node, t, clip);
                 }

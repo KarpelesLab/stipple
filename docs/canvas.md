@@ -246,10 +246,11 @@ costs about one row's worth. A whole frame with many primitives (a screenful
 of glyphs, or any canvas) is rasterized in bands of 32 pixel rows the same way,
 with the same result.
 
-A glyph run's glyphs are rasterized once each (per font, glyph, size and
-position within a sixteenth of a pixel) and kept as coverage masks, then
-blended in the run's color wherever they're drawn; the GPU renderers keep them
-in their glyph atlas. Every cell of a 200×60 grid in mixed colors repaints in
+Ordinary labels and positioned glyph runs share the software renderer's
+coverage masks. The renderer caches each glyph by font, size, transform
+and position within a pixel, rounded to 1/128 of a pixel. It can reuse
+the mask in different colors. The cache is limited to 16 MiB per thread.
+GPU renderers keep the glyphs in their atlas. Every cell of a 200×60 grid in mixed colors repaints in
 about 3 ms on an Apple M5 (6 ms at scale 2), and scrolling it by a line in
 0.2 ms (`canvas_full_1x`, `canvas_full_2x` and `canvas_scroll` in
 [performance.md](performance.md)).

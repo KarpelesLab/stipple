@@ -5,7 +5,7 @@
 //! draws ten thousand glyphs a frame, the same hundred over and over. So the
 //! compositor rasterizes each glyph once, as coverage, per glyph (face,
 //! glyph, size and synthesis), device transform and position within a pixel
-//! (snapped to a sixteenth, as the GPU renderers' glyph atlas does), keeps
+//! (snapped to 1/128 of a pixel), keeps
 //! it, and blends it tinted with the run's color wherever it's drawn.
 
 use crate::render::Color;
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 /// Positions within a pixel a glyph is rasterized for, per axis.
-pub(crate) const SUBPIXEL: f32 = 16.0;
+const SUBPIXEL: f32 = 128.0;
 /// A glyph larger than this on either side is drawn as an outline.
 const MAX_SIDE: u32 = 256;
 /// Past this many bytes of masks the cache starts over.
