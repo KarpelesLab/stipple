@@ -4,6 +4,7 @@
 //! averaging the pixels each target pixel covers.
 
 use crate::geometry::PhysicalSize;
+use crate::render::orientation::Orientation;
 use crate::render::{ImageFit, Pixmap};
 
 /// The size a picture is wanted at, in physical pixels: a box, one side of
@@ -122,9 +123,17 @@ fn jpeg_reduced(bytes: &[u8], want: Want) -> Option<Decoded> {
         return None;
     }
     let info = oxideav_mjpeg::info(bytes).ok()?;
-    let natural = PhysicalSize::new(info.width, info.height);
+    // Layout and cache sizes are in display coordinates. The DCT
+    // decoder takes a target in the original, stored coordinates.
+    let orientation = if info.has_exif {
+        Orientation::from_exif(oxideav_mjpeg::read_metadata(bytes).ok()?.exif.as_deref())
+    } else {
+        Orientation::from_exif(None)
+    };
+    let natural = orientation.size(PhysicalSize::new(info.width, info.height));
     let need = want.size_for(natural);
-    let scale = DecodeScale::for_target(info.width, info.height, need.width, need.height);
+    let stored = orientation.size(need);
+    let scale = DecodeScale::for_target(info.width, info.height, stored.width, stored.height);
     if scale == DecodeScale::Full {
         return None;
     }
@@ -135,7 +144,7 @@ fn jpeg_reduced(bytes: &[u8], want: Want) -> Option<Decoded> {
     }
     let pixmap = Pixmap::from_rgba8(PhysicalSize::new(img.width, img.height), img.data);
     Some(Decoded {
-        pixmap: shrink(pixmap, need),
+        pixmap: shrink(orientation.apply(pixmap), need),
         natural,
     })
 }

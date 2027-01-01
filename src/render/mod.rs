@@ -44,6 +44,7 @@ pub(crate) mod linebreak;
 pub(crate) mod lower;
 mod morx;
 pub(crate) mod nine_slice;
+pub(crate) mod orientation;
 mod path;
 mod renderer;
 pub(crate) mod rich;

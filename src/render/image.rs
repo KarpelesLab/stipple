@@ -95,7 +95,9 @@ impl Pixmap {
     /// sniffing the format through the `oxideav` registry (see
     /// [`image_formats`] for the formats). Animated formats yield their first
     /// frame. Use [`AnimatedImage`](super::AnimatedImage) for playback.
-    /// Images without alpha decode fully opaque.
+    /// Images without alpha decode fully opaque. The file's EXIF
+    /// orientation is applied when present. For stored coordinates,
+    /// see [`Self::decode_unoriented`].
     ///
     /// ```
     /// # use stipple::render::{ImageError, Pixmap};
@@ -109,6 +111,15 @@ impl Pixmap {
     /// formats beyond the built-in set.
     pub fn decode_with(formats: &RuntimeContext, bytes: &[u8]) -> Result<Pixmap, ImageError> {
         Self::decode_primary(formats, bytes, OpenOptions::new())
+    }
+
+    /// Decode the first picture with its original pixel order, ignoring
+    /// EXIF orientation. Useful for working in stored coordinates or
+    /// when the app already rotates and mirrors the image itself.
+    pub fn decode_unoriented(bytes: &[u8]) -> Result<Self, ImageError> {
+        let options = OpenOptions::new().with_max_frames(1);
+        let file = oxideav_image::decode_bytes_with(image_formats(), bytes, &options)?;
+        Self::from_stored_pixels(file.into_primary())
     }
 
     /// Decode only the first picture as in [`Self::decode`], rejecting
@@ -131,6 +142,11 @@ impl Pixmap {
     }
 
     pub(super) fn from_decoded(image: oxideav_image::Image) -> Result<Self, ImageError> {
+        let orientation = super::orientation::Orientation::from_exif(image.exif());
+        Ok(orientation.apply(Self::from_stored_pixels(image)?))
+    }
+
+    fn from_stored_pixels(image: oxideav_image::Image) -> Result<Self, ImageError> {
         if image.format() == PixelFormat::Rgba {
             let size = PhysicalSize::new(image.width(), image.height());
             Self::from_owned_video_frame(image.into_video_frame().0, size, PixelFormat::Rgba)
@@ -141,7 +157,8 @@ impl Pixmap {
     }
 
     /// Convert a decoded `oxideav-image` picture (any pixel layout the stack
-    /// converts from) to RGBA.
+    /// converts from) to RGBA. This pixel conversion keeps the stored
+    /// coordinates regardless of EXIF orientation.
     pub fn from_oxideav_image(image: &oxideav_image::Image) -> Result<Pixmap, ImageError> {
         let (w, h) = (image.width(), image.height());
         let data = image.to_rgba8()?;

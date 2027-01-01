@@ -837,3 +837,40 @@ fn leaving_a_gallery_evicts_many_pictures_but_keeps_the_newest_and_visible() {
         );
     }
 }
+
+#[test]
+fn orientation_sizes_reduced_jpegs_and_cache_entries_in_display_coordinates() {
+    let (w, h) = (256, 128);
+    let rgba: Vec<_> = (0..w * h)
+        .flat_map(|i| {
+            if i / w < h / 2 {
+                [230, 20, 20, 255]
+            } else {
+                [20, 20, 230, 255]
+            }
+        })
+        .collect();
+    let tag = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+    let metadata = oxideav_mjpeg::Metadata::default().with_exif(tag.to_vec());
+    let options = oxideav_mjpeg::EncodeOptions::default().with_metadata(metadata);
+    let jpeg = oxideav_mjpeg::encode_rgba8(w, h, &rgba, &options).unwrap();
+    for (want, expected) in [
+        (Want::default(), PhysicalSize::new(h, w)),
+        (
+            Want::new(Some(20.), None, 1., ImageFit::Contain),
+            PhysicalSize::new(20, 40),
+        ),
+        (
+            Want::new(Some(30.), Some(30.), 1., ImageFit::Cover),
+            PhysicalSize::new(30, 60),
+        ),
+    ] {
+        let decoded = decode::decode(&jpeg, want).unwrap();
+        assert_eq!(decoded.natural, PhysicalSize::new(h, w));
+        assert_eq!(decoded.pixmap.size(), expected);
+        assert!(!want.wants_more(decoded.pixmap.size(), decoded.natural));
+        let sample = |x| decoded.pixmap.pixel(x, expected.height / 2).unwrap();
+        assert!(sample(2)[2] > 200);
+        assert!(sample(expected.width - 3)[0] > 200);
+    }
+}

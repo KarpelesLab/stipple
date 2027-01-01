@@ -59,6 +59,14 @@ For a format the stack has that Stipple doesn't register (HEIF, AVIF, TIFF, …)
 build an `oxideav_core::RuntimeContext`, register that crate into it, and call
 `Pixmap::decode_with(&ctx, bytes)`.
 
+Stipple applies EXIF orientation when decoding a file, including rotated
+and mirrored phone photos. The reported dimensions are the dimensions on
+screen. This also applies to packaged images, animated images and
+`remote_image` thumbnails, including reduced JPEG decodes. Apps that
+already handle orientation or need stored pixel coordinates can use
+`Pixmap::decode_unoriented(bytes)`. Raw frame and pixel conversions
+keep their original coordinates.
+
 SVG support is what `oxideav-svg` parses: shapes, paths, gradients, transforms,
 `<use>`, clip paths, masks and CSS styling. `<text>` is skipped unless a font
 resolver is installed in `oxideav-svg`. In the current release a gradient in
@@ -527,7 +535,5 @@ they're shown at, and their cache is bounded in bytes: see
   SDR using their declared peak or a nominal 1000 cd/m². See
   [HDR output](video.md#hdr-output) for the platforms and GPU paths that
   support an HDR window.
-- A JPEG's EXIF orientation isn't applied (by `Pixmap::decode` nor by a
-  remote image).
 - A remote image's cache counts the decoded pictures, not the textures the
   GPU path makes of them.
