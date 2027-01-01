@@ -202,10 +202,10 @@ fn measure_element(el: &Element, avail: Size, font: Option<&Font>) -> Size {
         // A viewport sizes purely to its width/height overrides (or grow); it
         // has no intrinsic content size.
         ElementKind::Leaf | ElementKind::Viewport { .. } | ElementKind::Canvas { .. } => Size::ZERO,
-        ElementKind::Image { source, .. } => {
+        ElementKind::Image { source, region, .. } => {
             // The natural size, unless one axis is fixed: then the other follows
             // the image's aspect ratio.
-            let natural = source.size();
+            let natural = region.map_or_else(|| source.size(), |rect| rect.size);
             let fixed = |v: Option<f64>, p: f64| v.map(|v| (v - p).max(0.0));
             let w = fixed(el.layout.size.width, pad.horizontal());
             let h = fixed(el.layout.size.height, pad.vertical());
@@ -905,7 +905,12 @@ fn layout_element(
             paint: paint.clone(),
             revision: *revision,
         },
-        ElementKind::Image { source, fit } => NodeContent::Image {
+        ElementKind::Image {
+            source,
+            fit,
+            region,
+        } => NodeContent::Image {
+            region: *region,
             source: source.clone(),
             fit: *fit,
             padding: if dir.is_rtl() {
@@ -1852,6 +1857,7 @@ fn paint_node(node: &LayoutNode, scene: &mut Scene, font: Option<&Font>, visible
         }
         NodeContent::Image {
             source,
+            region,
             fit,
             padding,
         } => {
@@ -1859,7 +1865,7 @@ fn paint_node(node: &LayoutNode, scene: &mut Scene, font: Option<&Font>, visible
             // what of the radius the padding leaves (concentric corners).
             let p = [padding.top, padding.right, padding.bottom, padding.left];
             let radius = node.decoration.radius - p.into_iter().fold(0.0, f64::max);
-            scene.draw_image_source_rounded(node.bounds.inset(*padding), source, *fit, radius);
+            scene.draw_image_part(node.bounds.inset(*padding), source, *region, *fit, radius);
         }
         // The app draws it, when it is rasterized (see `Scene::draw_canvas`).
         NodeContent::Canvas { paint, id, .. } => {
@@ -3011,6 +3017,52 @@ mod tests {
             })
             .collect();
         assert_eq!(rects, vec![Rect::from_xywh(5.0, 15.0, 40.0, 20.0)]);
+    }
+
+    #[test]
+    fn an_image_region_fits_its_own_aspect_and_reuses_the_sheet() {
+        use crate::geometry::{PhysicalSize, ScaleFactor};
+        use crate::render::{DrawCmd, ImageFit, Pixmap, SoftwareRenderer};
+        use std::sync::Arc;
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let sheet = Arc::new(Pixmap::from_rgba8(
+            PhysicalSize::new(3, 2),
+            [red, red, blue, red, red, blue].concat(),
+        ));
+        let region = Rect::from_xywh(1.9, -1.0, 3.0, 3.0);
+        let tile = Element::image(&sheet).source(region).fit(ImageFit::Contain);
+        let bounds = Rect::from_xywh(0.0, 0.0, 20.0, 20.0);
+        assert_eq!(measure(&tile, bounds.size, None), Size::new(1.0, 2.0));
+        assert_eq!(
+            measure(&tile.clone().width(5.0), bounds.size, None),
+            Size::new(5.0, 10.0)
+        );
+        let mut scene = Scene::new(bounds.size);
+        paint(&layout(&tile, bounds, None), &mut scene, None);
+        assert!(scene.commands().iter().any(|cmd| matches!(cmd,
+            DrawCmd::ImageRegion { src, dst, image, .. }
+                if *src == Rect::from_xywh(2.0, 0.0, 1.0, 2.0)
+                && *dst == Rect::from_xywh(5.0, 0.0, 10.0, 20.0)
+                && Arc::ptr_eq(image, &sheet))));
+        let pixels = SoftwareRenderer::new().render(scene, ScaleFactor::IDENTITY);
+        assert_eq!(pixels.pixel(3, 10), Some([0; 4]));
+        assert_eq!(pixels.pixel(5, 10), Some(blue));
+        assert_eq!(pixels.pixel(14, 10), Some(blue));
+        let copy = sheet.crop(region);
+        assert_eq!(copy.size(), PhysicalSize::new(1, 2));
+        assert_eq!(copy.as_bytes(), [blue, blue].concat());
+        assert_eq!(
+            sheet.crop(Rect::from_xywh(f64::NAN, 0.0, 2.0, 2.0)).size(),
+            PhysicalSize::new(0, 0)
+        );
+        let mut empty = Scene::new(bounds.size);
+        paint(
+            &layout(&tile.source(Rect::ZERO), bounds, None),
+            &mut empty,
+            None,
+        );
+        assert!(empty.commands().is_empty());
     }
 
     fn rtl(el: &Element, bounds: Rect) -> LayoutNode {

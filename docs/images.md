@@ -42,6 +42,29 @@ the executable, on the web server) and load each when it's needed, off the UI
 thread with `AppHandle::load_asset`; see
 [Packaged assets](os-integration.md#packaged-assets).
 
+## Sprite sheets and preview tiles
+
+Keep the sheet in an `Arc<Pixmap>` and pass a source rectangle in its
+original pixels. The layout uses the clipped tile's aspect ratio, so
+a width of 89 displays this 178 × 100 preview at 89 × 50. Changing the
+tile keeps the same texture.
+
+```rust
+use std::sync::Arc;
+use stipple::geometry::Rect;
+use stipple::prelude::*;
+
+fn thumbnail(sheet: &Arc<Pixmap>, index: usize) -> Element {
+    let x = (index % 10) as f64 * 178.0;
+    let y = (index / 10) as f64 * 100.0;
+    image(sheet).source(Rect::from_xywh(x, y, 178.0, 100.0)).width(89.0)
+}
+```
+
+`source` supports bitmaps and YUV images. It rounds the edges to whole
+pixels, clips to the picture, and draws nothing if the region is empty.
+Use `sheet.crop(rect)` to copy the same pixels for export or editing.
+
 ## Formats
 
 | Format | Crate | Notes |

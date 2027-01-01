@@ -433,7 +433,45 @@ impl PartialEq for ImageSource {
     }
 }
 
+/// A source rectangle shared by layout, paint and CPU crop.
+fn pixel_region(rect: Rect, size: PhysicalSize) -> Rect {
+    let [x, y, right, bottom] = [rect.min_x(), rect.min_y(), rect.max_x(), rect.max_y()];
+    if ![x, y, right, bottom].into_iter().all(f64::is_finite) {
+        return Rect::ZERO;
+    }
+    let h = |v: f64| v.round().clamp(0.0, size.width as f64);
+    let v = |v: f64| v.round().clamp(0.0, size.height as f64);
+    let r = Rect::from_xywh(h(x), v(y), h(right) - h(x), v(bottom) - v(y));
+    if r.is_empty() { Rect::ZERO } else { r }
+}
+
+impl Pixmap {
+    /// Copy the pixels in `rect` into a new tightly packed pixmap. Edges
+    /// round to whole pixels and clip to this picture. An empty or invalid
+    /// rectangle yields a 0 × 0 picture. For display, [`Element::source`](crate::core::Element::source)
+    /// uses the same rectangle without copying.
+    pub fn crop(&self, rect: Rect) -> Self {
+        let rect = pixel_region(rect, self.size());
+        let size = PhysicalSize::new(rect.width() as u32, rect.height() as u32);
+        let mut pixels = Vec::with_capacity(size.pixel_count() as usize * 4);
+        let start = rect.min_y() as usize * self.stride() + rect.min_x() as usize * 4;
+        for row in 0..size.height as usize {
+            let offset = start + row * self.stride();
+            pixels.extend_from_slice(&self.as_bytes()[offset..offset + size.width as usize * 4]);
+        }
+        Self::from_rgba8(size, pixels)
+    }
+}
+
 impl ImageSource {
+    pub(crate) fn pixel_region(&self, rect: Rect) -> Option<Rect> {
+        match self {
+            Self::Bitmap(pm) => Some(pixel_region(rect, pm.size())),
+            Self::Yuv { image, .. } => Some(pixel_region(rect, image.size())),
+            Self::Svg(_) => None,
+        }
+    }
+
     /// The natural size in logical pixels: one logical pixel per bitmap pixel,
     /// or the SVG's document size.
     pub fn size(&self) -> Size {
@@ -546,35 +584,38 @@ impl Scene {
         fit: ImageFit,
         radius: f64,
     ) {
-        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        self.draw_image_part(bounds, source, None, fit, radius);
+    }
+
+    pub(crate) fn draw_image_part(
+        &mut self,
+        bounds: Rect,
+        source: &ImageSource,
+        region: Option<Rect>,
+        fit: ImageFit,
+        radius: f64,
+    ) {
+        if bounds.is_empty() || region.is_some_and(Rect::is_empty) {
             return;
         }
         let rounded = radius > 0.0;
+        let cover = fit == ImageFit::Cover && !matches!(source, ImageSource::Svg(_));
         if rounded {
             self.push_round_clip(bounds, radius);
+        } else if cover {
+            self.push_clip(bounds);
         }
+        let dst = fit.place(region.map_or_else(|| source.size(), |r| r.size), bounds);
+        let opts = crate::render::ImageOptions::new();
         match source {
-            ImageSource::Bitmap(pm) => {
-                let rect = fit.place(source.size(), bounds);
-                // The rounded clip already keeps a cover inside the box.
-                if fit == ImageFit::Cover && !rounded {
-                    self.push_clip(bounds);
-                    self.draw_image(rect, pm.clone());
-                    self.pop_clip();
-                } else {
-                    self.draw_image(rect, pm.clone());
-                }
-            }
-            ImageSource::Yuv { image, .. } => {
-                let rect = fit.place(source.size(), bounds);
-                if fit == ImageFit::Cover && !rounded {
-                    self.push_clip(bounds);
-                    self.draw_yuv_image(rect, image);
-                    self.pop_clip();
-                } else {
-                    self.draw_yuv_image(rect, image);
-                }
-            }
+            ImageSource::Bitmap(pm) => match region {
+                Some(src) => self.draw_image_region(src, dst, pm, &opts),
+                None => self.draw_image(dst, pm.clone()),
+            },
+            ImageSource::Yuv { image, .. } => match region {
+                Some(src) => self.draw_yuv_image_region(src, dst, image, &opts),
+                None => self.draw_yuv_image(dst, image),
+            },
             ImageSource::Svg(svg) => {
                 let scale = self.scale();
                 let size = PhysicalSize::new(
@@ -584,7 +625,7 @@ impl Scene {
                 self.draw_image(bounds, svg.rasterize_cached(size, fit));
             }
         }
-        if rounded {
+        if rounded || cover {
             self.pop_clip();
         }
     }

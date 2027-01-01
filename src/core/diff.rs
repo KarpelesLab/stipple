@@ -559,6 +559,7 @@ mod tests {
             let mut n = node(Rect::from_xywh(10.0, 10.0, 16.0, 16.0), None, vec![]);
             n.content = NodeContent::Image {
                 source: ImageSource::from(pm),
+                region: None,
                 fit: ImageFit::Contain,
                 padding: Insets::default(),
             };

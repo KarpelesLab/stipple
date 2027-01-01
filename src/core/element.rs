@@ -328,7 +328,11 @@ pub(crate) enum ElementKind {
     /// the image's natural size in logical pixels; a single
     /// [`width`](Element::width)/[`height`](Element::height) override scales
     /// the other axis to keep the aspect ratio.
-    Image { source: ImageSource, fit: ImageFit },
+    Image {
+        source: ImageSource,
+        fit: ImageFit,
+        region: Option<crate::geometry::Rect>,
+    },
     /// A custom-paint leaf: `paint` draws it (see [`Element::canvas`]).
     /// Sizes like a viewport, to its overrides or grow. `revision` repaints
     /// it whole when it changes between builds.
@@ -746,6 +750,7 @@ impl Element {
             kind: ElementKind::Image {
                 source: source.into(),
                 fit: ImageFit::default(),
+                region: None,
             },
         }
     }
@@ -2146,6 +2151,30 @@ impl Element {
         let sem = self.semantics.get_or_insert_with(Semantics::default);
         sem.role.get_or_insert(Role::CheckBox);
         sem.checked = Some(checked);
+        self
+    }
+
+    /// Display a rectangle of a bitmap or YUV image, in the picture's own
+    /// pixels. The edges round to whole pixels and are clipped to the image.
+    /// The result sets the natural size and aspect ratio for [`fit`](Self::fit).
+    /// An empty region draws nothing. Has no effect on SVGs or other elements.
+    ///
+    /// The renderer samples the same texture for every tile of a sheet.
+    /// Use [`Pixmap::crop`](crate::render::Pixmap::crop) for a separate copy.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use stipple::prelude::*;
+    /// use stipple::geometry::Rect;
+    /// fn preview(sheet: &Arc<Pixmap>, tile: usize) -> Element {
+    ///     let (x, y) = ((tile % 10) as f64 * 178.0, (tile / 10) as f64 * 100.0);
+    ///     image(sheet).source(Rect::from_xywh(x, y, 178.0, 100.0)).width(89.0)
+    /// }
+    /// ```
+    pub fn source(mut self, rect: crate::geometry::Rect) -> Self {
+        if let ElementKind::Image { source, region, .. } = &mut self.kind {
+            *region = source.pixel_region(rect);
+        }
         self
     }
 

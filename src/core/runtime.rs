@@ -1895,6 +1895,7 @@ pub(crate) enum NodeContent {
     /// by image identity, so swapping the image damages the node.
     Image {
         source: crate::render::ImageSource,
+        region: Option<Rect>,
         fit: crate::render::ImageFit,
         padding: crate::geometry::Insets,
     },
