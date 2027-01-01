@@ -262,6 +262,29 @@ pub(super) fn self_test(jni: &Jni) {
             &[JValue { l: text("にほ")? }, JValue { i: 1 }],
         )?;
         let composing = before(jni, ic)?;
+        // Select the last kana inside the preedit, then return to its
+        // end. The committing keyboard must still replace both kana.
+        let mark_end = editor().composing16().1;
+        let select = |a, b| {
+            jni.call_bool(
+                ic,
+                c"setSelection",
+                c"(II)Z",
+                &[JValue { i: a }, JValue { i: b }],
+            )
+        };
+        if !select(mark_end, mark_end - 1)? {
+            return None;
+        }
+        let kana = jni.call_object(
+            ic,
+            c"getSelectedText",
+            c"(I)Ljava/lang/CharSequence;",
+            &[JValue { i: 0 }],
+        )?;
+        if jni.char_sequence(kana)? != "ほ" || !select(mark_end, mark_end)? {
+            return None;
+        }
         jni.call_bool(
             ic,
             c"commitText",
@@ -463,10 +486,10 @@ pub(super) unsafe extern "C" fn commit_text(
     env: Env,
     _this: JObject,
     text: JObject,
-    _cursor: i32,
+    cursor: i32,
 ) -> u8 {
     let text = text_of(env, text).unwrap_or_default();
-    send(editor().commit(&text));
+    send(editor().replace_from_ime(&text, cursor, false));
     1
 }
 
@@ -474,10 +497,10 @@ pub(super) unsafe extern "C" fn set_composing_text(
     env: Env,
     _this: JObject,
     text: JObject,
-    _cursor: i32,
+    cursor: i32,
 ) -> u8 {
     let text = text_of(env, text).unwrap_or_default();
-    send(editor().set_composing(&text));
+    send(editor().replace_from_ime(&text, cursor, true));
     1
 }
 

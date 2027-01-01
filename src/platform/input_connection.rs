@@ -43,6 +43,9 @@ pub(crate) struct Editor {
     anchor: usize,
     /// The composition in progress, at the selection.
     composing: String,
+    /// Anchor and caret in the preedit, in UTF-8 bytes. The committed
+    /// selection stays in place until the preedit is committed.
+    preedit_selection: (usize, usize),
     /// A keyboard can mark existing text for replacement without typing.
     /// Leave it in the field until the keyboard actually replaces it.
     region: Option<(usize, usize)>,
@@ -95,6 +98,7 @@ impl Editor {
         cursor: 0,
         anchor: 0,
         composing: String::new(),
+        preedit_selection: (0, 0),
         region: None,
         in_flight: 0,
         stale: false,
@@ -112,33 +116,33 @@ impl Editor {
         (self.cursor.min(self.anchor), self.cursor.max(self.anchor))
     }
 
-    /// The editable's text before the selection (the composition included,
-    /// which sits there), the selected text, and the text after it.
-    fn parts(&self) -> (String, &str, &str) {
-        let (s, e) = self.selection();
-        let mut before = self.text[..s].to_string();
-        if !self.composing.is_empty() {
-            before.push_str(&self.composing);
-            return (before, "", &self.text[e..]);
-        }
-        (before, &self.text[s..e], &self.text[e..])
+    fn preedit_range(&self) -> (usize, usize) {
+        let (a, b) = self.preedit_selection;
+        (a.min(b), a.max(b))
     }
 
     /// The whole editable, as the input method sees it.
     fn editable(&self) -> String {
-        let (before, selected, after) = self.parts();
-        format!("{before}{selected}{after}")
+        if !self.is_composing() {
+            return self.text.clone();
+        }
+        let (s, e) = self.selection();
+        [&self.text[..s], &self.composing, &self.text[e..]].concat()
     }
 
     /// The selection in the editable, in UTF-16 units. Android keeps the
     /// anchor first even for a selection extended towards the start.
     pub(crate) fn selection16(&self) -> (i32, i32) {
-        let anchor = len16(&self.text[..self.anchor]) as i32;
         if self.is_composing() {
-            let end = anchor + len16(&self.composing) as i32;
-            (end, end)
+            let start = len16(&self.text[..self.selection().0]);
+            let offset = |i| (start + len16(&self.composing[..i])) as i32;
+            let (a, b) = self.preedit_selection;
+            (offset(a), offset(b))
         } else {
-            (anchor, len16(&self.text[..self.cursor]) as i32)
+            (
+                len16(&self.text[..self.anchor]) as i32,
+                len16(&self.text[..self.cursor]) as i32,
+            )
         }
     }
 
@@ -164,35 +168,59 @@ impl Editor {
 
     /// `getTextBeforeCursor`: up to `n` UTF-16 units before the selection.
     pub(crate) fn text_before(&self, n: usize) -> String {
-        tail16(&self.parts().0, n).to_string()
+        // Only visit the requested suffix, even in a very large field.
+        // If the limit splits a surrogate pair, stop at that character.
+        let marked = &self.composing[..self.preedit_range().0];
+        let tail = tail16(marked, n);
+        if tail.len() < marked.len() {
+            return tail.to_string();
+        }
+        let before = tail16(&self.text[..self.selection().0], n - len16(tail));
+        [before, tail].concat()
     }
 
     /// `getTextAfterCursor`: up to `n` UTF-16 units after the selection.
     pub(crate) fn text_after(&self, n: usize) -> String {
-        head16(self.parts().2, n).to_string()
+        let marked = &self.composing[self.preedit_range().1..];
+        let head = head16(marked, n);
+        if head.len() < marked.len() {
+            return head.to_string();
+        }
+        let after = head16(&self.text[self.selection().1..], n - len16(head));
+        [head, after].concat()
     }
 
     /// `getSelectedText`: the selection, or `None` when it's empty.
     pub(crate) fn selected(&self) -> Option<String> {
-        let (_, selected, _) = self.parts();
-        (!selected.is_empty()).then(|| selected.to_string())
+        let (s, e) = if self.is_composing() {
+            self.preedit_range()
+        } else {
+            self.selection()
+        };
+        let text = if self.is_composing() {
+            &self.composing
+        } else {
+            &self.text
+        };
+        (s != e).then(|| text[s..e].to_string())
     }
 
-    /// `getCursorCapsMode`: which of the `req` modes apply at the caret, as
-    /// `TextUtils.getCapsMode` decides: words after a space or at the start,
-    /// sentences after `.`, `!` or `?` (and spaces) or at the start.
+    /// `getCursorCapsMode`: words start after whitespace, sentences
+    /// after a sentence terminator and whitespace, or at the start.
     pub(crate) fn caps_mode(&self, req: i32) -> i32 {
-        let before = self.parts().0;
+        let mut before = self.composing[..self.preedit_range().0]
+            .chars()
+            .rev()
+            .chain(self.text[..self.selection().0].chars().rev());
         let mut mode = req & CAP_MODE_CHARACTERS;
-        let last = before.chars().next_back();
-        if last.is_none_or(char::is_whitespace) {
+        if before.next().is_none_or(char::is_whitespace) {
             mode |= req & CAP_MODE_WORDS;
-        }
-        let trimmed = before.trim_end();
-        if trimmed.is_empty()
-            || (trimmed.ends_with(['.', '!', '?']) && trimmed.len() < before.len())
-        {
-            mode |= req & CAP_MODE_SENTENCES;
+            if matches!(
+                before.find(|c| !c.is_whitespace()),
+                None | Some('.' | '!' | '?')
+            ) {
+                mode |= req & CAP_MODE_SENTENCES;
+            }
         }
         mode
     }
@@ -236,6 +264,7 @@ impl Editor {
         self.cursor = s + text.len();
         self.anchor = self.cursor;
         self.composing.clear();
+        self.preedit_selection = (0, 0);
     }
 
     /// A replacement targets the composing region, even if the selection
@@ -246,6 +275,39 @@ impl Editor {
             self.cursor = caret;
             edits.push(Ime::SetSelection { anchor, caret });
         }
+    }
+
+    /// Android measures positive cursor positions from the end of the
+    /// replacement (1 means immediately after it), and zero or negative
+    /// positions from its start. Counts are UTF-16 units.
+    pub(crate) fn replace_from_ime(
+        &mut self,
+        text: &str,
+        cursor: i32,
+        composing: bool,
+    ) -> Vec<Ime> {
+        let at = self.region.unwrap_or_else(|| self.selection()).0;
+        let target = (cursor != 1).then(|| {
+            let start = len16(&self.text[..at]);
+            if cursor > 0 {
+                start
+                    .saturating_add(len16(text))
+                    .saturating_add((cursor - 1) as usize)
+            } else {
+                start.saturating_sub(cursor.unsigned_abs() as usize)
+            }
+        });
+        let mut edits = if composing {
+            self.set_composing(text)
+        } else {
+            self.commit(text)
+        };
+        if let Some(pos) = target
+            && let Some(moved) = self.set_selection(pos, pos)
+        {
+            edits.extend(moved);
+        }
+        edits
     }
 
     /// `commitText`: `text` replaces the composition, or the selection.
@@ -287,7 +349,7 @@ impl Editor {
             // committed text. It would be lost if focus left now.
             return self.move_selection(b, b);
         }
-        if text == self.composing {
+        if text == self.composing && self.preedit_selection == (text.len(), text.len()) {
             return Vec::new();
         }
         let mut edits = Vec::new();
@@ -299,6 +361,7 @@ impl Editor {
             self.replace("");
         }
         self.composing = text.to_string();
+        self.preedit_selection = (text.len(), text.len());
         let cursor = (!text.is_empty()).then_some((text.len(), text.len()));
         edits.push(Ime::Preedit {
             text: text.to_string(),
@@ -313,9 +376,13 @@ impl Editor {
         if self.composing.is_empty() {
             return Vec::new();
         }
+        let start = self.selection().0;
+        let (anchor, caret) = self.preedit_selection;
         let text = std::mem::take(&mut self.composing);
         self.replace(&text);
-        self.send(vec![Ime::Commit(text)])
+        let mut edits = self.send(vec![Ime::Commit(text)]);
+        edits.extend(self.move_selection(start + anchor, start + caret));
+        edits
     }
 
     /// BaseInputConnection counts past both the selection and any
@@ -419,11 +486,40 @@ impl Editor {
     /// keys would step by visual grapheme, which can skip several code
     /// points or move the opposite way in right-to-left text.
     pub(crate) fn set_selection(&mut self, start: usize, end: usize) -> Option<Vec<Ime>> {
-        if !self.focused || self.is_composing() || self.stale {
+        if !self.focused || self.stale {
             return None;
         }
-        let (anchor, caret) = super::input::selection_from_utf16(&self.text, start, end);
-        Some(self.move_selection(anchor, caret))
+        use super::input::selection_from_utf16;
+        if !self.is_composing() {
+            let (anchor, caret) = selection_from_utf16(&self.text, start, end);
+            return Some(self.move_selection(anchor, caret));
+        }
+        let base = self.selection().0;
+        let first = len16(&self.text[..base]);
+        let span = first..=first + len16(&self.composing);
+        if span.contains(&start) && span.contains(&end) {
+            let cursor = selection_from_utf16(&self.composing, start - first, end - first);
+            if self.preedit_selection == cursor {
+                return Some(vec![]);
+            }
+            self.preedit_selection = cursor;
+            return Some(self.send(vec![Ime::Preedit {
+                text: self.composing.clone(),
+                cursor: Some(cursor),
+            }]));
+        }
+
+        // A preedit can only render a selection inside its own span.
+        // Materialize it and mark the same bytes for replacement. Android
+        // can now move anywhere and the next commit still replaces the
+        // marked word, even when the selection no longer touches it.
+        let text = std::mem::take(&mut self.composing);
+        self.replace(&text);
+        self.region = Some((base, base + text.len()));
+        let (anchor, caret) = selection_from_utf16(&self.text, start, end);
+        let mut edits = self.send(vec![Ime::Commit(text)]);
+        edits.extend(self.move_selection(anchor, caret));
+        Some(edits)
     }
 
     fn move_selection(&mut self, anchor: usize, caret: usize) -> Vec<Ime> {
@@ -456,15 +552,32 @@ impl Editor {
         let gained = !self.focused;
         let text_changed = state.surrounding != self.text;
         self.focused = true;
-        let selection_changed = state.cursor != self.cursor || state.anchor != self.anchor;
-        self.text = state.surrounding.clone();
-        self.cursor = state.cursor.min(self.text.len());
-        self.anchor = state.anchor.min(self.text.len());
+        let cursor = state.surrounding.floor_char_boundary(state.cursor);
+        let anchor = state.surrounding.floor_char_boundary(state.anchor);
+        let selection_changed = cursor != self.cursor || anchor != self.anchor;
+        // A length-limited field previews a replacement over its selection
+        // until the commit fits. It and a field that already deleted the
+        // selection have the same editable as far as Android is concerned.
+        let (lo, hi) = (cursor.min(anchor), cursor.max(anchor));
+        let held = self.is_composing()
+            && lo < hi
+            && self.selection() == (lo, lo)
+            && state.surrounding[..lo] == self.text[..lo]
+            && state.surrounding[hi..] == self.text[lo..];
+        if text_changed {
+            self.text.clone_from(&state.surrounding);
+        }
+        self.cursor = cursor;
+        self.anchor = anchor;
+        if held {
+            return Sync::Unchanged;
+        }
         if text_changed || selection_changed {
             self.region = None;
         }
         if text_changed {
             self.composing.clear();
+            self.preedit_selection = (0, 0);
         }
         if gained {
             Sync::Restart
@@ -879,7 +992,127 @@ mod tests {
         e.handled();
         assert_eq!(e.sync(Some(&state("az", 1))), Sync::Unchanged);
         assert_eq!(e.editable(), "aにz");
-        assert_eq!(e.set_selection(0, 0), None);
+        assert!(e.set_selection(0, 0).is_some());
+        assert_eq!(e.composing16(), (1, 2));
+        e.commit("日");
+        assert_eq!(e.editable(), "a日z");
+    }
+
+    #[test]
+    fn selection_moves_inside_the_preedit_and_survives_finish() {
+        let mut e = editor("ab", 1);
+        e.set_composing("日🎉X");
+        assert_eq!(
+            e.set_selection(4, 2),
+            Some(vec![Ime::Preedit {
+                text: "日🎉X".into(),
+                cursor: Some((7, 3)),
+            }])
+        );
+        assert_eq!(e.selection16(), (4, 2));
+        assert_eq!(e.composing16(), (1, 5));
+        assert_eq!(e.text_before(2), "a日");
+        assert_eq!(e.selected().as_deref(), Some("🎉"));
+        assert_eq!(e.text_after(2), "Xb");
+        assert_eq!(e.set_selection(4, 2), Some(vec![]));
+        assert_eq!(
+            e.finish_composing(),
+            [
+                Ime::Commit("日🎉X".into()),
+                Ime::SetSelection {
+                    anchor: 8,
+                    caret: 4
+                }
+            ]
+        );
+        assert_eq!(e.composing16(), (-1, -1));
+        assert_eq!(e.selection16(), (4, 2));
+        assert_eq!(e.selected().as_deref(), Some("🎉"));
+        assert_eq!(e.editable(), "a日🎉Xb");
+    }
+
+    #[test]
+    fn moving_outside_the_preedit_retains_its_replacement_range() {
+        let mut e = editor("left right", 4);
+        e.set_composing("🎉");
+        assert_eq!(
+            e.set_selection(7, 2),
+            Some(vec![
+                Ime::Commit("🎉".into()),
+                Ime::SetSelection {
+                    anchor: 9,
+                    caret: 2
+                }
+            ])
+        );
+        assert_eq!(e.composing16(), (4, 6));
+        assert_eq!(e.selection16(), (7, 2));
+        assert_eq!(e.selected().unwrap(), "ft🎉 ");
+        assert_eq!(
+            e.commit("!"),
+            [
+                Ime::SetSelection {
+                    anchor: 4,
+                    caret: 8
+                },
+                Ime::Commit("!".into())
+            ]
+        );
+        assert_eq!(e.editable(), "left! right");
+    }
+
+    #[test]
+    fn replacement_positions_are_relative_to_the_correct_end_in_utf16() {
+        let mut e = editor("a🎉bc", 5);
+        e.replace_from_ime("に", 0, true);
+        assert_eq!(e.selection16(), (3, 3));
+        assert_eq!(e.text_after(2), "にb");
+        e.replace_from_ime("に", 1, true);
+        assert_eq!(e.selection16(), (4, 4));
+        e.replace_from_ime("🎉", 2, false);
+        assert_eq!(e.selection16(), (6, 6));
+        assert_eq!(e.editable(), "a🎉🎉bc");
+        e.replace_from_ime("!", -1, false);
+        assert_eq!(e.selection16(), (5, 5));
+        e.replace_from_ime("?", i32::MIN, false);
+        assert_eq!(e.selection16(), (0, 0));
+        e.replace_from_ime("x", i32::MAX, true);
+        assert_eq!(e.selection16(), (10, 10));
+        assert_eq!(e.composing16(), (0, 1));
+        assert_eq!(e.editable(), "xa🎉🎉?b!c");
+    }
+
+    #[test]
+    fn small_cursor_reads_never_skip_a_surrogate_or_copy_the_wrong_side() {
+        let mut e = editor("a🎉x", 1);
+        e.set_composing("🎉. 🎉");
+        e.set_selection(5, 5).unwrap();
+        assert_eq!(e.text_before(3), ". ");
+        assert_eq!(e.text_after(1), "");
+        assert_eq!(e.text_after(3), "🎉");
+        assert_eq!(e.text_after(4), "🎉🎉");
+        assert_eq!(e.caps_mode(CAP_MODE_SENTENCES), CAP_MODE_SENTENCES);
+        e.set_selection(3, 3).unwrap();
+        assert_eq!(e.text_before(1), "");
+        assert_eq!(e.text_before(2), "🎉");
+        assert_eq!(e.text_before(3), "a🎉");
+        assert_eq!(e.caps_mode(CAP_MODE_SENTENCES), 0);
+    }
+
+    #[test]
+    fn an_uncommitted_preview_can_keep_the_selected_bytes_in_a_limited_field() {
+        let mut e = editor("aoldz", 1);
+        e.set_selection(1, 4).unwrap();
+        e.handled();
+        e.set_composing("に");
+        e.handled();
+        let mut held = state("aoldz", 4);
+        held.anchor = 1;
+        assert_eq!(e.sync(Some(&held)), Sync::Unchanged);
+        assert_eq!(e.editable(), "aにz");
+        assert_eq!(e.composing16(), (1, 2));
+        e.set_selection(1, 1).unwrap();
+        assert_eq!(e.text_after(10), "にz");
         e.commit("日");
         assert_eq!(e.editable(), "a日z");
     }

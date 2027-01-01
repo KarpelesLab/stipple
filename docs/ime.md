@@ -481,8 +481,8 @@ Wayland; Japanese on Windows and macOS (required).
 - Per-segment styling of the preedit (IMEs mark the segment being converted;
   Stipple shows the highlighted range as the selection and underlines all of
   it).
-- On Android, `getExtractedText`, cursor-anchor info, selection moves during
-  composition and typing on a physical phone with a composing keyboard.
+- On Android, `getExtractedText`, cursor-anchor info and typing on a
+  physical phone with a composing keyboard.
 - On iOS, selection rectangles, hit-testing a point to a position and moving
   the selection outside the marked range during composition.
 - Autofill hints on Android (the host view isn't an autofill view; the

@@ -391,9 +391,13 @@ suggestions and autocorrect work as in any Android app:
   the document. Gboard can mark a word after Backspace removes an adjacent
   emoji, then send a second range using the old caret. Rejecting that
   range keeps the original word marked for the next edit.
-  `setSelection` sends one `Ime::SetSelection` event. Both the field and
-  the keyboard's copy keep the selection direction and use grapheme
-  boundaries for the two endpoints.
+  `setSelection` inside the preedit moves its caret or selection. Moving
+  outside it commits the displayed text and keeps its range marked for
+  replacement, so the next commit still replaces the marked word. The
+  keyboard can query either end of a reversed selection. Both endpoints
+  snap to grapheme boundaries. `commitText` and `setComposingText` honor
+  `newCursorPosition` in UTF-16 units, including zero (the start of the
+  replacement) and negative positions before it.
 - **Dead keys.** A hardware keyboard's dead key (a
   `KeyCharacterMap` value with `COMBINING_ACCENT`, as Alt+E is in the
   Generic layout) shows its accent as the preedit, and the next key commits
@@ -1377,8 +1381,7 @@ examples/androiddemo/test-on-device.sh stipple.apk shots
 - **CJK input on a phone remains unverified.** The demo drives Japanese
   composition through the Java connection. The Gboard test exercises English
   word recomposition. There's no extracted-text or cursor-anchor
-  support (fullscreen landscape editing, the candidate bar's position), and a
-  selection move during composition is refused. Hardware
+  support (fullscreen landscape editing, the candidate bar's position). Hardware
   keyboards' dead keys compose (see [ime.md](../ime.md#dead-keys-on-mobile-hardware-keyboards)), checked with a
   `uinput` keyboard, not a person's.
 - **Drags between apps run against a probe app.** The drag into another
