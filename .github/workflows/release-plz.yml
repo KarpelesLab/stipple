@@ -55,6 +55,11 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      # Only the PR job compares APIs. The adapter delegates to the tool
+      # installed by the action and uses the published lockfile for 0.0.16.
+      - name: Use locked rustdoc for the Stipple 0.0.16 baseline
+        run: echo "$GITHUB_WORKSPACE/.github/scripts/release-plz" >> "$GITHUB_PATH"
+
       - name: Run release-plz
         uses: release-plz/action@v0.5
         with:
