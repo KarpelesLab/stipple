@@ -506,6 +506,36 @@ struct State {
     zoom: f32,
 }
 
+impl State {
+    /// A backend can report a failure from a capture thread before
+    /// start() itself returns. Never overwrite that failure with Running.
+    fn resume(&mut self, sink: &Sink) -> Result<(), CameraError> {
+        sink.set_status(CameraStatus::Starting);
+        let started = self
+            .session
+            .as_mut()
+            .ok_or(CameraError::NoCamera)
+            .and_then(|session| {
+                session.start()?;
+                if self.torch {
+                    let _ = session.set_torch(true);
+                }
+                Ok(())
+            });
+        if let Err(e) = started {
+            sink.set_status(CameraStatus::Failed(e.clone()));
+            return Err(e);
+        }
+        let mut status = sink.status.lock().unwrap_or_else(|e| e.into_inner());
+        if *status == CameraStatus::Starting {
+            *status = CameraStatus::Running;
+        }
+        drop(status);
+        sink.wake_preview();
+        Ok(())
+    }
+}
+
 struct Inner {
     id: u32,
     sink: Arc<Sink>,
@@ -623,12 +653,29 @@ impl Camera {
     /// takes longer than a frame drops the frames in between), and copy
     /// what must outlive the call. Don't call the camera's methods from it.
     pub fn on_frame(&self, f: impl FnMut(&Frame<'_>) + Send + 'static) {
-        *self
+        // Drop the old callback (and anything it captured) after unlocking.
+        let previous = self
             .inner
             .sink
             .on_frame
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Box::new(f));
+        drop(previous);
+    }
+
+    /// Stop calling [`on_frame`](Self::on_frame) without stopping the
+    /// preview. Returns whether there was a callback. This waits for any
+    /// callback in progress, so call it from outside that callback.
+    pub fn clear_on_frame(&self) -> bool {
+        let previous = self
+            .inner
+            .sink
+            .on_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        previous.is_some()
     }
 
     /// Where it stands.
@@ -676,17 +723,13 @@ impl Camera {
     /// Resume capturing after [`stop`](Self::stop).
     pub fn start(&self) -> Result<(), CameraError> {
         let mut state = self.state();
-        state.running = true;
         if state.background {
+            state.running = true;
+            self.inner.sink.set_status(CameraStatus::Paused);
             return Ok(());
         }
-        let torch = state.torch;
-        let session = state.session.as_mut().ok_or(CameraError::NoCamera)?;
-        session.start()?;
-        if torch {
-            let _ = session.set_torch(true);
-        }
-        self.inner.sink.set_status(CameraStatus::Running);
+        state.resume(&self.inner.sink)?;
+        state.running = true;
         Ok(())
     }
 
@@ -872,23 +915,14 @@ pub(crate) fn set_app_background(background: bool) {
         if !state.running {
             continue;
         }
-        let torch = state.torch;
-        let Some(session) = state.session.as_mut() else {
-            continue;
-        };
         if background {
-            session.stop();
+            if let Some(session) = state.session.as_mut() {
+                session.stop();
+            }
             inner.sink.set_status(CameraStatus::Paused);
         } else {
-            match session.start() {
-                Ok(()) => {
-                    if torch {
-                        let _ = session.set_torch(true);
-                    }
-                    inner.sink.set_status(CameraStatus::Running);
-                }
-                Err(e) => inner.sink.set_status(CameraStatus::Failed(e)),
-            }
+            // Keep the request active for the next foreground transition.
+            let _ = state.resume(&inner.sink);
         }
     }
 }
@@ -896,6 +930,90 @@ pub(crate) fn set_app_background(background: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestSession {
+        sink: Arc<Sink>,
+        attempts: usize,
+    }
+
+    impl Session for TestSession {
+        fn start(&mut self) -> Result<(), CameraError> {
+            self.attempts += 1;
+            match self.attempts {
+                1 => return Err(CameraError::NoCamera),
+                2 => self
+                    .sink
+                    .set_status(CameraStatus::Failed(CameraError::NotPermitted)),
+                _ => {}
+            }
+            Ok(())
+        }
+        fn stop(&mut self) {}
+        fn set_torch(&mut self, _: bool) -> Result<(), CameraError> {
+            Err(CameraError::NotAvailable)
+        }
+        fn set_zoom(&mut self, _: f32) {}
+        fn focus_at(&mut self, _: Point) {}
+    }
+
+    fn stopped_camera() -> Camera {
+        let sink = Arc::new(Sink::new());
+        let session = TestSession {
+            sink: sink.clone(),
+            attempts: 0,
+        };
+        Camera {
+            inner: Arc::new(Inner {
+                id: 0,
+                sink,
+                state: Mutex::new(State {
+                    session: Some(Box::new(session)),
+                    options: CameraOptions::default(),
+                    running: false,
+                    background: false,
+                    torch: false,
+                    zoom: 1.0,
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn restart_reports_errors_and_can_be_retried() {
+        let camera = stopped_camera();
+        assert_eq!(camera.start(), Err(CameraError::NoCamera));
+        assert!(!camera.is_running());
+        assert_eq!(camera.status(), CameraStatus::Failed(CameraError::NoCamera));
+        // The device opened but its worker immediately reported a failure.
+        camera.start().unwrap();
+        assert_eq!(
+            camera.status(),
+            CameraStatus::Failed(CameraError::NotPermitted)
+        );
+        camera.stop();
+        camera.start().unwrap();
+        assert!(camera.is_running());
+        assert_eq!(camera.status(), CameraStatus::Running);
+        camera.stop();
+        camera.state().background = true;
+        camera.start().unwrap();
+        assert_eq!(camera.status(), CameraStatus::Paused);
+        assert!(camera.is_running());
+    }
+
+    #[test]
+    fn removing_the_frame_callback_keeps_capture_active() {
+        let camera = stopped_camera();
+        camera.on_frame(|_| panic!("removed callback"));
+        assert!(camera.clear_on_frame());
+        assert!(!camera.clear_on_frame());
+        let planes = [Plane::new(&[50; 4], 2, 1)];
+        camera
+            .inner
+            .sink
+            .deliver(&Frame::yuv(PhysicalSize::new(2, 2), &planes));
+        assert_eq!(camera.frame_count(), 1);
+    }
 
     #[test]
     fn rotation_follows_the_sensor_and_the_screen() {

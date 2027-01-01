@@ -137,7 +137,9 @@ a reusable buffer and libv4l2 may convert the camera's native format. A decoder 
 rate makes the camera drop the frames in between (iOS's
 `alwaysDiscardsLateVideoFrames`, Android's `acquireLatestImage`). Copy what
 must outlive the call; `frame.to_pixmap()` is an upright RGBA copy, for a
-snapshot.
+snapshot. Call `camera.clear_on_frame()` outside the callback to stop
+processing frames while leaving the viewfinder running. It waits for a
+callback already in progress to return.
 
 YUV defaults to full-range BT.601 on iOS, macOS and Android. Linux uses
 the matrix and range negotiated with the driver. For example, limited-range
