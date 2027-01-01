@@ -101,14 +101,20 @@ pub(crate) struct ParagraphLevels {
 impl ParagraphLevels {
     /// Run UAX #9 (P to I, with bracket pairs) over one paragraph.
     pub fn new(para: &str, direction: TextDirection) -> Self {
-        let chars: Vec<char> = para.chars().collect();
+        Self::resolve(para, direction).unwrap_or_else(|| Self {
+            base: 0,
+            classes: Vec::new(),
+            levels: vec![0; para.chars().count()],
+        })
+    }
+
+    /// Resolve the paragraph only when it needs reordering. Ordinary
+    /// left-to-right layout can work directly in byte ranges.
+    pub(super) fn resolve(para: &str, direction: TextDirection) -> Option<Self> {
         if !needs_bidi(para, direction) {
-            return Self {
-                base: 0,
-                classes: Vec::new(),
-                levels: vec![0; chars.len()],
-            };
+            return None;
         }
+        let chars: Vec<char> = para.chars().collect();
         let classes: Vec<BidiClass> = chars.iter().copied().map(bidi_class).collect();
         let carrier =
             process_paragraph_classes_with_brackets(&classes, &chars, direction.base_level());
@@ -124,11 +130,11 @@ impl ParagraphLevels {
                 levels[i] = levels[i - 1];
             }
         }
-        Self {
+        Some(Self {
             base: carrier.paragraph_level & 1,
             classes: carrier.classes,
             levels,
-        }
+        })
     }
 
     /// The levels of the characters in `range` (char indices) as one display

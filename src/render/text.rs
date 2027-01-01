@@ -884,14 +884,15 @@ impl Styling {
             } else {
                 direction
             };
-            let levels = ParagraphLevels::new(para, para_dir);
-            // Byte offset of each char, plus the end.
-            let offsets: Vec<usize> = para
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(para.len()))
-                .collect();
-            let char_at = |b: usize| offsets.partition_point(|&o| o < b);
+            let bidi = ParagraphLevels::resolve(para, para_dir).map(|levels| {
+                let offsets: Vec<usize> = para
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(para.len()))
+                    .collect();
+                (levels, offsets)
+            });
+            let rtl = bidi.as_ref().is_some_and(|(levels, _)| levels.base == 1);
             let wrapped = match max_width {
                 Some(w) if w.is_finite() => self.wrap_ranges(text, start..start + para.len(), w),
                 _ => vec![Wrapped {
@@ -900,12 +901,19 @@ impl Styling {
                 }],
             };
             for Wrapped { range, hyphen } in wrapped {
-                let chars = char_at(range.start)..char_at(range.end);
-                let line_levels = levels.line_levels(chars.clone());
-                let mut runs = self.shape_line(para, start, &offsets, chars, &line_levels, hyphen);
-                for run in &mut runs {
-                    run.range = start + run.range.start..start + run.range.end;
-                }
+                let runs = if let Some((levels, offsets)) = &bidi {
+                    let char_at = |b: usize| offsets.partition_point(|&o| o < b);
+                    let chars = char_at(range.start)..char_at(range.end);
+                    let line_levels = levels.line_levels(chars.clone());
+                    let mut runs =
+                        self.shape_line(para, start, offsets, chars, &line_levels, hyphen);
+                    for run in &mut runs {
+                        run.range = start + run.range.start..start + run.range.end;
+                    }
+                    runs
+                } else {
+                    self.shape_ltr(text, start + range.start..start + range.end, hyphen)
+                };
                 let (ascent, descent) = if runs.is_empty() {
                     let f = self.face_at(start + range.start);
                     (f.ascent(), f.descent())
@@ -918,7 +926,7 @@ impl Styling {
                 lines.push(LayoutLine {
                     hits: OnceLock::new(),
                     range: start + range.start..start + range.end,
-                    rtl: levels.base == 1,
+                    rtl,
                     width: runs.iter().map(|r| r.width).sum(),
                     runs,
                     top,
@@ -940,6 +948,68 @@ impl Styling {
             align_width: width,
             start_right,
             flow: None,
+        }
+    }
+
+    /// A paragraph with no direction changes needs neither character
+    /// offsets nor a reordering pass. Its runs are the spans it covers.
+    fn shape_ltr(&self, text: &str, range: Range<usize>, hyphen: bool) -> Vec<GlyphRun> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let mut runs = Vec::with_capacity(1);
+        let mut start = range.start;
+        let mut x = 0.0;
+        while start < range.end {
+            let span = self.span_at(start);
+            let end = text.ceil_char_boundary(self.span_end(span).min(range.end));
+            let mut run = self.shape_run(text, start..end, self.spans[span].1, 0);
+            run.x = x;
+            x += run.width;
+            runs.push(run);
+            start = end;
+        }
+        if hyphen {
+            self.hyphenate(&mut runs);
+        }
+        runs
+    }
+
+    fn shape_run(&self, text: &str, bytes: Range<usize>, face_idx: usize, level: u8) -> GlyphRun {
+        let rtl = level & 1 == 1;
+        let face = &self.faces[face_idx];
+        let (glyphs, shaped, width) = if let Some((_, size)) = &face.icon {
+            let piece = &text[bytes.clone()];
+            (
+                Vec::new(),
+                piece.to_owned(),
+                size.width * piece.chars().count() as f64,
+            )
+        } else {
+            let shaped: String = if rtl {
+                text[bytes.clone()]
+                    .chars()
+                    .map(|c| oxideav_scribe::bidi::mirrored_glyph(c).unwrap_or(c))
+                    .collect()
+            } else {
+                text[bytes.clone()].to_string()
+            };
+            let mut glyphs = face.font.shape_cached(&shaped, face.size);
+            if rtl {
+                glyphs.reverse();
+            }
+            let width = glyphs.iter().map(|g| g.x_advance as f64).sum();
+            (glyphs, shaped, width)
+        };
+        GlyphRun {
+            range: bytes,
+            rtl,
+            level,
+            x: 0.0,
+            width,
+            glyphs,
+            shaped,
+            face: face_idx,
         }
     }
 
@@ -981,41 +1051,10 @@ impl Styling {
                 e += 1;
             }
             let bytes = offsets[chars.start + s]..offsets[chars.start + e];
-            let rtl = levels[s] & 1 == 1;
-            let face_idx = self.spans[k].1;
-            let face = &self.faces[face_idx];
-            let (glyphs, shaped, width) = if let Some((_, size)) = &face.icon {
-                let piece = para[bytes.clone()].to_string();
-                (Vec::new(), piece, size.width * (e - s) as f64)
-            } else {
-                let shaped: String = if rtl {
-                    para[bytes.clone()]
-                        .chars()
-                        .map(|c| oxideav_scribe::bidi::mirrored_glyph(c).unwrap_or(c))
-                        .collect()
-                } else {
-                    para[bytes.clone()].to_string()
-                };
-                let mut glyphs = face.font.shape_cached(&shaped, face.size);
-                if rtl {
-                    glyphs.reverse();
-                }
-                let width = glyphs.iter().map(|g| g.x_advance as f64).sum();
-                (glyphs, shaped, width)
-            };
             let rank = (s..e).map(|i| visual_pos[i]).min().unwrap_or(s);
             runs.push((
                 rank,
-                GlyphRun {
-                    range: bytes,
-                    rtl,
-                    level: levels[s],
-                    x: 0.0,
-                    width,
-                    glyphs,
-                    shaped,
-                    face: face_idx,
-                },
+                self.shape_run(para, bytes, self.spans[k].1, levels[s]),
             ));
             s = e;
         }
@@ -1288,7 +1327,7 @@ impl LayoutLine {
 }
 
 /// A run of one embedding level and one look, shaped.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct GlyphRun {
     /// Byte range in the layout's text (logical order). Empty for the
     /// hyphen of a line that breaks at a soft hyphen: glyphs for no text.
@@ -3389,6 +3428,52 @@ mod tests {
         // A left-to-right-only range is one rectangle.
         assert_eq!(layout.selection_rects(0, 3).len(), 1);
         assert!(layout.selection_rects(3, 3).is_empty());
+    }
+
+    #[test]
+    fn left_to_right_spans_shape_like_the_general_bidi_path() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let style = Styling::new(
+            SpanFace::plain(&font, 13.),
+            vec![SpanFace::plain(&font, 16.), SpanFace::plain(&font, 22.)],
+            vec![(0, 0), (6, 1), (15, 0)],
+        );
+        for para in [
+            "abc",
+            "hello 世界 abcdefg",
+            "a\u{301}bcd😊defgh ijkl",
+            "한글文 キウイ 123",
+            "abcde abcdefghijkl",
+            "",
+        ] {
+            assert!(ParagraphLevels::resolve(para, TextDirection::Auto).is_none());
+            let offsets: Vec<_> = para
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([para.len()])
+                .collect();
+            let levels = ParagraphLevels::new(para, TextDirection::Auto);
+            for start in 0..offsets.len() {
+                for end in start..offsets.len() {
+                    let chars = start..end;
+                    let line_levels = levels.line_levels(chars.clone());
+                    for hyphen in [false, true] {
+                        let general = style.shape_line(
+                            para,
+                            0,
+                            &offsets,
+                            chars.clone(),
+                            &line_levels,
+                            hyphen,
+                        );
+                        let direct = style.shape_ltr(para, offsets[start]..offsets[end], hyphen);
+                        assert_eq!(direct, general, "{para:?} {start}..{end}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
