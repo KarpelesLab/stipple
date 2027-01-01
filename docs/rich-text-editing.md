@@ -295,5 +295,7 @@ in its input hints) whose text is what the editor shows, bullets and
 numbers included, with the caret and selection in it, through the same
 bridges as a `text_area` (AT-SPI, UI Automation, NSAccessibility,
 UIAccessibility, Android, ARIA). An image reads as U+FFFC, the object
-replacement character, so the caret's index stays right; the marks and
-links aren't reported as text attributes yet.
+replacement character, so the caret's index stays right. The accessibility
+tree exposes marks and link targets through `AccessNode::text_runs()`.
+See [text attribute runs](accessibility.md#text-attribute-runs) for the
+attributes each platform reports.

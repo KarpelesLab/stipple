@@ -21,7 +21,7 @@ pixels from the left arrives at x = 100.
 | X11 | `Xft.dpi` / 96, from `RESOURCE_MANAGER` | ✅ when the root's `RESOURCE_MANAGER` changes (a settings daemon, `xrdb -merge`) |
 | Wayland | The compositor's preferred fractional scale (`wp_fractional_scale_v1`), else the scale of the output the window is on | ✅ |
 | Web | `devicePixelRatio`; the canvas's backing store is its CSS size times the ratio | ✅ on resize, zoom, or moving to another screen |
-| Android | Not yet: always 1x | — |
+| Android | The display density in dpi / 160 | ✅ when the configuration changes |
 
 On Wayland, a compositor with `wp_fractional_scale_v1` and `wp_viewporter`
 (GNOME, KDE, sway and most others) tells each window its preferred scale,

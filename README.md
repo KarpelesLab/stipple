@@ -80,18 +80,18 @@ wl"):
 ## Native look
 
 `Theme::native()` follows the system's light/dark mode and accent color, and on
-Windows, macOS and iOS has the OS's own UI framework draw the controls: `uxtheme`,
-AppKit and UIKit, each rendering a control's chrome into a bitmap. Stipple keeps
-layout, input, the caret and the labels. Linux has no native framework and Android's
-needs the JVM, so controls stay self-drawn there, in the system's colors.
+Windows, macOS and iOS can host live system controls in the window. Where
+a live control cannot appear, such as under a transform or in an offscreen
+render, Stipple can draw the OS's picture of it with either the CPU or GPU.
+Linux and Android draw controls in the system's colors.
 
 | Windows | macOS | iOS | Linux |
 |---|---|---|---|
 | ![Windows](./docs/screenshots/stipple-windows-native.png) | ![macOS](./docs/screenshots/stipple-macos-native.png) | ![iOS](./docs/screenshots/stipple-ios-native.png) | ![Linux](./docs/screenshots/stipple-x11-native.png) |
 
 Windows has no switch and iOS has no checkbox or radio button, so those stay
-self-drawn. The GPU backends can't draw these bitmaps yet, so `App::render_with`
-skips the controls' chrome under this theme.
+self-drawn. The [native theme guide](docs/native-theme.md) covers live
+controls, rendering fallbacks and platform differences.
 
 These screenshots, and the others on this page, are committed by CI after each
 green push to `master`.
@@ -209,17 +209,19 @@ Working today, each verified in CI on its platform:
   **Cocoa**, plus **web** (wasm + canvas), an **iOS UIKit** backend (run on the
   simulator), and an **Android** `NativeActivity` backend with touch, keys,
   timers and display-paced frames (driven on the emulator).
-- **GPU**: scenes drawn with Vulkan or OpenGL ES (Linux, Android) and Metal
-  (macOS, iOS), presented straight to the window; off-screen D3D11 and
-  WebGPU pipelines.
+- [GPU rendering](docs/gpu.md) presents scenes to the window with Vulkan
+  or OpenGL ES on Linux and Android, Metal on macOS and iOS, and Direct3D
+  11 on Windows. The web backend draws to a canvas with WebGPU or WebGL2.
+- [Mobile lifecycle](docs/window-lifecycle.md) covers background and
+  foreground events, memory warnings, back gestures and state restoration.
 - **Accessibility**: the full element tree on all three desktops.
 - **Compositor seams** for embedding a sandboxed content process (e.g. a
   browser engine): viewports, shared-memory and dma-buf / IOSurface / D3D
   shared-handle buffer transport, input forwarding, seccomp sandboxing, and
   DRI3 + Present on-window GPU present.
 
-Next up (see `ROADMAP.md`): mobile touch input and full lifecycle, zero-copy
-GPU swapchain present, accessibility change events, and broader toolkit depth.
+See the [platform matrix](docs/README.md#what-works-where) for current
+coverage and the [roadmap](ROADMAP.md) for planned work.
 
 ## License
 

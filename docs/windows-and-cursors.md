@@ -403,6 +403,7 @@ children unless they pick their own:
 ```rust,no_run
 # use stipple::prelude::*;
 # let theme = Theme::light();
+# let cx = &mut Cx::<()>::new(&theme);
 let splitter = Element::boxed(BoxStyle::default())
     .width(4.0)
     .cursor(CursorIcon::EwResize);

@@ -340,7 +340,7 @@ App::new(State { screens: vec!["home"], peek: 0.0 }, view)
     .on_back_progress(|s, gesture| match gesture {
         BackGesture::Progressed { progress } => s.peek = progress,
         BackGesture::Cancelled => s.peek = 0.0,
-        BackGesture::Started { .. } => {}
+        _ => {}
     })
     .run();
 ```

@@ -10,6 +10,9 @@ tune into a stream a chunk at a time and follows its clock.
 
 <!-- live: audiodemo -->
 
+To run this example, enable the `audio` feature and put `jump.wav` and
+`theme.ogg` in the working directory. Both files are read at runtime.
+
 ```rust,no_run
 use std::time::Duration;
 use stipple::audio::{Audio, Group, MusicParams, PlayParams, Sound};
@@ -17,7 +20,7 @@ use stipple::audio::{Audio, Group, MusicParams, PlayParams, Sound};
 let audio = Audio::shared(); // the process's output, opened on first use
 
 // Effects: decode once, play as often as you like (they overlap).
-let jump = audio.load(include_bytes!("jump.wav")).unwrap();
+let jump = audio.load(&std::fs::read("jump.wav").unwrap()).unwrap();
 audio.play(&jump, PlayParams::default().volume(0.8).pan(-0.3));
 
 // Music: streamed from its encoded bytes, decoded as it plays.

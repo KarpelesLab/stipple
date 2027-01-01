@@ -516,7 +516,9 @@ font's when the text names none). A field's text changing and its caret
 or selection moving raise UIA's `TextChanged` and `TextSelectionChanged`
 events (AT-SPI had its text and caret events already).
 
-**Text attribute runs.** Rich text varies within one node: a bold word, a
+### Text attribute runs
+
+Rich text varies within one node: a bold word, a
 link, a phrase in another language, a highlighted search match.
 `AccessNode::text_runs()` returns its `AccessTextRun`s, in order and
 covering the node's name with no gaps. Each run has a byte range, a font
