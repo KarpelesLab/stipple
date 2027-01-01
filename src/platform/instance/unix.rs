@@ -23,11 +23,27 @@ unsafe extern "C" {
 
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
+const LOCK_UN: i32 = 8;
+
+struct InstanceLock(File);
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A concurrent process launch can hold a duplicate between fork
+        // and exec. Closing our descriptor alone would leave the lock held
+        // until that copy also closed.
+        while unsafe { flock(self.0.as_raw_fd(), LOCK_UN) } != 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
 
 /// The lock and the listening socket of the process that owns an id.
 pub(super) struct Owner {
-    lock: File,
     listener: UnixListener,
+    lock: InstanceLock,
 }
 
 /// The directory the lock and the socket go in.
@@ -101,6 +117,7 @@ fn own_in(dir: &Path, id: &str) -> io::Result<Option<Owner>> {
             _ => Err(e),
         };
     }
+    let lock = InstanceLock(lock);
     // The last owner's socket, if it died without removing it.
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock)?;
@@ -200,9 +217,16 @@ mod tests {
         drop(UnixListener::bind(paths(&dir, id).1).unwrap());
         assert!(connect_in(&dir, id).is_err());
         let owner = own_in(&dir, id).unwrap().expect("no lock held");
+        let inherited = owner.lock.0.try_clone().unwrap();
+        assert!(own_in(&dir, id).unwrap().is_none());
         drop(owner);
-        // The lock went with the owner.
-        assert!(own_in(&dir, id).unwrap().is_some());
+        // Even while a duplicate descriptor is still open.
+        let next = own_in(&dir, id)
+            .unwrap()
+            .expect("the lock went with the owner");
+        drop(inherited);
+        assert!(own_in(&dir, id).unwrap().is_none());
+        drop(next);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
