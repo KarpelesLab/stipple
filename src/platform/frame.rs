@@ -665,13 +665,23 @@ pub(crate) fn now() -> Option<Instant> {
 /// the [test clock](crate::platform::time::test_clock)'s base, so the same on
 /// every thread.
 pub(crate) fn elapsed() -> Option<Duration> {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
     let now = now()?;
+    Some(now.saturating_duration_since(epoch(now)))
+}
+
+/// Convert from the view's animation timeline to the event loop clock.
+/// A long build must not shift a requested frame by the build time.
+pub(crate) fn instant_at(time: Duration) -> Option<Instant> {
+    epoch(now()?).checked_add(time)
+}
+
+fn epoch(_now: Instant) -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
     #[cfg(test)]
     let first = crate::platform::time::test_clock::base();
     #[cfg(not(test))]
-    let first = now;
-    Some(now.saturating_duration_since(*EPOCH.get_or_init(|| first)))
+    let first = _now;
+    *EPOCH.get_or_init(|| first)
 }
 
 #[cfg(test)]

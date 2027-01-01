@@ -524,6 +524,7 @@ struct Pane<S> {
     // may skip the rebuild (see `app_frame`).
     animating: bool,
     view_animating: bool,
+    redraw_at: Option<crate::platform::time::Instant>,
     anim_only: bool,
     // The theme the last frame was built with, and the cross-fade from the
     // frame on screen when it changes.
@@ -712,6 +713,7 @@ impl<S: 'static> Pane<S> {
             painted_highlights: Vec::new(),
             animating: false,
             view_animating: false,
+            redraw_at: None,
             anim_only: false,
             built_theme: None,
             crossfade: Default::default(),
@@ -1732,6 +1734,7 @@ impl<S: 'static> Pane<S> {
         // The animation timeline, or `None` where there's no clock.
         let now = crate::platform::frame::now().map(|_| cx.frame_time());
         let frame_requested = cx.frame_requested();
+        self.redraw_at = cx.frame_deadline();
         let read = cx.take_scroll_read();
         self.memo_cache = cx.take_memo_cache();
         let mut overlays = cx.take_overlays();
@@ -2076,6 +2079,13 @@ impl<S: 'static> Pane<S> {
         self.dnd.highlight = crate::app_dnd::highlighted(&self.dnd.fades.states(drop_now), |id| {
             !self.dnd.queried.contains(&id) && !self.styled_drops.contains(&id)
         });
+        // The last build of the frame decides when this view needs
+        // rebuilding. Leave an earlier timer or another window's wake alone.
+        if let Some(at) = self.redraw_at
+            && crate::platform::wake::deadline().is_none_or(|d| at < d)
+        {
+            crate::platform::wake::set_deadline(Some(at));
+        }
         self.view_animating = frame_requested;
         self.animating = frame_requested
             || self.highlights.animating(now)
@@ -3650,6 +3660,7 @@ impl<S: 'static> App<S> {
             ..
         } = self;
         let pane = &mut panes[0];
+        pane.wake_view(crate::platform::time::now());
         pane.anim_only = pane.animating && !pane.dirty;
         pane.dirty |= pane.animating && !pane.anim_only;
         let (scene, damage) = match pane.repaint(theme, font.get(), false) {
@@ -3682,11 +3693,24 @@ impl<S: 'static> App<S> {
         self.panes[0].dirty = true;
     }
 
-    /// Whether the primary window's last frame asked for another: something on
-    /// it animates (a spinner, a fading highlight). An idle app returns `false`
-    /// and gets no frames.
+    /// Whether the primary window asked for the next display refresh
+    /// (a spinner, a fading highlight). A delayed frame on its own leaves
+    /// this false. See [`Self::next_frame_delay`].
     pub fn animating(&self) -> bool {
         self.panes[0].animating
+    }
+
+    /// How long until the primary window wants another frame, for a
+    /// host driving [`Self::present_frame`]. Zero for an animation at the
+    /// display rate or a delayed frame already due. `None` if the view
+    /// requested neither. Independent of app timers and input events.
+    pub fn next_frame_delay(&self) -> Option<std::time::Duration> {
+        if self.animating() {
+            return Some(std::time::Duration::ZERO);
+        }
+        self.panes[0]
+            .redraw_at
+            .map(|at| at.saturating_duration_since(crate::platform::time::now()))
     }
 
     /// The primary window's currently focused element, if any.
@@ -4452,6 +4476,7 @@ impl<S: 'static> App<S> {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
                 };
+                let next = next.into_iter().chain(self.wake_views(now)).min();
                 crate::platform::wake::set_deadline(next);
                 if self.handle.exit_requested() {
                     return ControlFlow::Exit;

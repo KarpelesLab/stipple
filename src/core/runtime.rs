@@ -677,6 +677,7 @@ pub struct Cx<'a, S> {
 struct FrameInfo {
     time: std::time::Duration,
     requested: bool,
+    redraw_at: Option<std::time::Duration>,
     /// How many times the build asked (a memoized subtree that asks is
     /// never kept).
     requests: u32,
@@ -721,6 +722,7 @@ impl<'a, S> Cx<'a, S> {
             frame: FrameInfo {
                 time: crate::platform::frame::elapsed().unwrap_or_default(),
                 requested: false,
+                redraw_at: None,
                 requests: 0,
             },
             window: crate::platform::WindowId::PRIMARY,
@@ -895,8 +897,8 @@ impl<'a, S> Cx<'a, S> {
 
     /// The time of the frame being built, on the app's animation timeline (it
     /// starts when the first frame is built). The same for the whole build, so
-    /// every animated widget in a frame agrees. Zero on targets without a clock
-    /// (the web, for now), where nothing animates.
+    /// every animated widget in a frame agrees. On the web the clock uses
+    /// the page's `performance.now()`.
     pub fn frame_time(&self) -> std::time::Duration {
         self.frame.time
     }
@@ -914,6 +916,46 @@ impl<'a, S> Cx<'a, S> {
     pub fn request_frame(&mut self) {
         self.frame.requested = true;
         self.frame.requests += 1;
+    }
+
+    /// Ask this window to rebuild once at `time`, on the timeline of
+    /// [`Self::frame_time`]. The earliest request in this build wins.
+    /// A new build replaces the previous requests, so keep asking until
+    /// the view no longer needs the frame. A time already reached asks
+    /// for the next display refresh.
+    ///
+    /// For example, to update an elapsed-seconds label without drawing
+    /// on every refresh:
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use stipple::prelude::*;
+    /// let app = App::new((), |_, cx: &mut Cx<()>| {
+    ///     let seconds = cx.frame_time().as_secs();
+    ///     cx.request_frame_at(Duration::from_secs(seconds + 1));
+    ///     label(cx, format!("{seconds} s"))
+    /// });
+    /// ```
+    pub fn request_frame_at(&mut self, time: std::time::Duration) {
+        if time <= self.frame.time {
+            self.request_frame();
+            return;
+        }
+        self.frame.requests += 1;
+        self.frame.redraw_at = Some(self.frame.redraw_at.map_or(time, |t| t.min(time)));
+    }
+
+    /// Like [`Self::request_frame_at`], relative to this frame's time.
+    /// A zero delay requests the next refresh. Use [`AppHandle::after`]
+    /// for work that changes app state even when the view goes away.
+    pub fn request_frame_after(&mut self, delay: std::time::Duration) {
+        self.request_frame_at(self.frame.time.saturating_add(delay));
+    }
+
+    pub(crate) fn frame_deadline(&self) -> Option<crate::platform::time::Instant> {
+        self.frame
+            .redraw_at
+            .and_then(crate::platform::frame::instant_at)
     }
 
     /// Whether motion is reduced: the OS asks for it, or the app said so with

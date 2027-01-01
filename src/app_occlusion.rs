@@ -237,6 +237,37 @@ mod tests {
     }
 
     #[test]
+    fn a_delayed_wake_rebuilds_only_the_windows_that_asked_for_it() {
+        use crate::platform::time::test_clock;
+        use std::time::Duration;
+        let _lock = lock();
+        let view = |delay| {
+            move |_: &(), cx: &mut Cx<()>| {
+                cx.request_frame_after(Duration::from_millis(delay));
+                label(cx, format!("{}", cx.frame_time().as_millis()))
+            }
+        };
+        let mut app = App::new((), view(100))
+            .no_font()
+            .logical_size(Size::new(40., 30.));
+        app.open_window(WindowAttributes::new(), view(150));
+        let (_, handler) = app.into_handler();
+        let mut rig = Rig {
+            handler,
+            presents: Rc::new(Cell::new(0)),
+            next: Rc::new(Cell::new(100)),
+        };
+        for id in [100, 101] {
+            rig.send(id, Event::RedrawRequested);
+        }
+        for (delta, first, second) in [(99, 0, 0), (1, 1, 0), (50, 0, 1), (50, 1, 0), (100, 1, 1)] {
+            test_clock::advance(Duration::from_millis(delta));
+            assert_eq!(rig.send(100, Event::Wake), first);
+            assert_eq!(rig.send(101, Event::Wake), second);
+        }
+    }
+
+    #[test]
     fn a_hidden_window_draws_no_frames_until_it_shows() {
         let _lock = lock();
         let mut rig = rig(1);

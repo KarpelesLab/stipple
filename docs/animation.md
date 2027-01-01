@@ -32,8 +32,18 @@ Take start times from `cx.frame_time()` too, so they're on the same timeline. A
 way: step it by the time since the last frame and keep asking until
 `is_at_rest()`.
 
-`App::animating()` tells whether the last frame asked for another, which is handy
-in tests.
+For a clock, countdown or image with discrete frames, ask for one rebuild
+with `cx.request_frame_at(time)` on that timeline, or
+`cx.request_frame_after(delay)` relative to the current frame. The earliest
+request in a build wins. A build for any reason replaces those requests,
+so ask again if the next change still lies ahead. An absolute time keeps
+a countdown on schedule when input causes extra builds. A zero delay or
+a time already reached requests the next display refresh.
+
+Only windows with a frame due need rebuilding. For a callback that should
+run even after the view disappears, use [an app timer](async.md).
+`App::animating()` reports continuous motion. For a headless host,
+`App::next_frame_delay()` also accounts for delayed frames.
 
 Or let `Cx::play(&anim, started)` do the sampling and the asking: it samples
 any `Animation` (below) at the frame time minus `started`, and asks for the

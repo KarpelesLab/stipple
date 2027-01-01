@@ -12,15 +12,32 @@
 //! cross-fading, a fling, a drag's drop-target fade, or an element moving into or out of the pointer's way
 //! when its look, the view or the theme's hover highlight depends on that.
 
-use crate::Pane;
 use crate::core::ActionId;
 use crate::core::{Damage, ElementKey, LayoutNode, transition::Painted};
 use crate::geometry::{Affine, Rect};
+use crate::platform::time::Instant;
 use crate::render::{Font, Scene};
 use crate::style::Theme;
+use crate::{App, Pane};
 use std::collections::HashMap;
 
+impl<S: 'static> App<S> {
+    /// A wake reaches the windows one by one. Mark every due view at
+    /// once, without invalidating windows that did not request a frame.
+    pub(crate) fn wake_views(&mut self, now: Instant) -> Option<Instant> {
+        self.panes.iter_mut().filter_map(|p| p.wake_view(now)).min()
+    }
+}
+
 impl<S: 'static> Pane<S> {
+    pub(crate) fn wake_view(&mut self, now: Instant) -> Option<Instant> {
+        if self.redraw_at.is_some_and(|at| at <= now) {
+            self.redraw_at = None;
+            self.dirty = true;
+        }
+        self.redraw_at
+    }
+
     /// The next animation frame drawn from the tree on screen, and its damage,
     /// or `None` when it has to be built.
     pub(crate) fn animation_frame(
@@ -146,5 +163,79 @@ fn patch(
     let inner = crate::core::diff::to_window(node, outer);
     for child in &mut node.children {
         patch(child, painted, inner, rects);
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use crate::platform::time::{self, test_clock};
+    use crate::prelude::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    #[test]
+    fn timed_builds_keep_the_first_deadline_and_rebuild_memos() {
+        let builds = Rc::new(Cell::new(0));
+        let count = builds.clone();
+        let mut app = App::new((), move |_, cx: &mut Cx<()>| {
+            cx.memo("clock", (), |cx| {
+                let n = count.get();
+                count.set(n + 1);
+                if n == 0 {
+                    cx.request_frame_after(Duration::from_secs(1));
+                    cx.request_frame_at(cx.frame_time() + Duration::from_millis(250));
+                    cx.request_frame_after(Duration::from_secs(2));
+                }
+                label(cx, format!("{n}"))
+            })
+        })
+        .logical_size(Size::new(80., 40.))
+        .no_font();
+        app.render_once();
+        assert!(!app.animating());
+        assert_eq!(app.next_frame_delay(), Some(Duration::from_millis(250)));
+        test_clock::advance(Duration::from_millis(249));
+        assert_eq!(app.next_frame_delay(), Some(Duration::from_millis(1)));
+        assert_eq!(
+            app.wake_views(time::now()),
+            Some(time::now() + Duration::from_millis(1))
+        );
+        assert!(!app.panes[0].dirty);
+        test_clock::advance(Duration::from_millis(1));
+        assert_eq!(app.next_frame_delay(), Some(Duration::ZERO));
+        assert_eq!(app.wake_views(time::now()), None);
+        assert!(app.panes[0].dirty);
+        app.render_once();
+        assert_eq!(builds.get(), 2);
+        assert_eq!(app.next_frame_delay(), None);
+        app.render_once();
+        assert_eq!(builds.get(), 2, "the idle subtree can be reused");
+    }
+
+    #[test]
+    fn a_new_build_can_cancel_or_bring_forward_its_wake() {
+        let mut app = App::new(0, |n: &i32, cx| {
+            match n {
+                0 => cx.request_frame_after(Duration::from_millis(100)),
+                1 => (),
+                2 => cx.request_frame_at(cx.frame_time()),
+                _ => cx.request_frame_after(Duration::ZERO),
+            }
+            label(cx, "clock")
+        })
+        .logical_size(Size::new(80., 40.))
+        .no_font();
+        app.render_once();
+        assert!(app.next_frame_delay().is_some());
+        app.state = 1;
+        app.render_once();
+        assert_eq!(app.next_frame_delay(), None);
+        for n in [2, 3] {
+            app.state = n;
+            app.render_once();
+            assert!(app.animating());
+            assert_eq!(app.next_frame_delay(), Some(Duration::ZERO));
+        }
     }
 }
