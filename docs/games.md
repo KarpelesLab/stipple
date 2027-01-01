@@ -403,6 +403,13 @@ key without one), mouse buttons as `Left`, `Right`, `Middle`, `Back`,
 
 ## Drawing
 
+For offscreen software rendering, `SoftwareRenderer::render_into(&scene,
+&mut target)` draws at the resolution of an existing `Pixmap`. You can
+keep both the scene and the target across frames. Each call replaces
+all pixels, including those that become transparent. The compositor
+reuses the target's storage where possible. Vector passes can replace
+it. The windowed software path does this automatically.
+
 <!-- live: spritedemo -->
 
 A game draws its world into a canvas (`Element::canvas`, see

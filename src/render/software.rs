@@ -101,7 +101,33 @@ impl SoftwareRenderer {
     pub fn render_at(&self, scene: Scene, physical: PhysicalSize) -> Pixmap {
         let size = scene.logical_size();
         let view = Rect::from_xywh(0.0, 0.0, size.width, size.height);
-        self.rasterize_scene(&scene, view, false, physical)
+        self.rasterize_scene(&scene, view, false, physical, None)
+    }
+
+    /// Redraw an entire scene at the target's resolution, borrowing
+    /// the scene and reusing the target's pixels where possible.
+    /// Replaces the previous contents, including transparent areas.
+    /// Vector-only passes may replace the backing allocation. An empty
+    /// target is left untouched.
+    ///
+    /// ```
+    /// use stipple::geometry::{PhysicalSize, Size};
+    /// use stipple::render::{Pixmap, Scene, SoftwareRenderer};
+    ///
+    /// let scene = Scene::new(Size::new(320., 180.));
+    /// let mut target = Pixmap::new(PhysicalSize::new(640, 360));
+    /// SoftwareRenderer::new().render_into(&scene, &mut target);
+    /// assert_eq!(target.pixel(0, 0), Some([0; 4]));
+    /// ```
+    pub fn render_into(&self, scene: &Scene, target: &mut Pixmap) {
+        let physical = target.size();
+        if physical.pixel_count() == 0 {
+            return;
+        }
+        let size = scene.logical_size();
+        let view = Rect::from_xywh(0.0, 0.0, size.width, size.height);
+        let previous = std::mem::replace(target, Pixmap::new(PhysicalSize::new(0, 0)));
+        *target = self.rasterize_scene(scene, view, false, physical, Some(previous));
     }
 
     /// Rasterize only `view` — a logical sub-rect of `scene` — into a buffer of
@@ -109,7 +135,7 @@ impl SoftwareRenderer {
     /// but without consuming the scene, so an area repaint of several rects
     /// lowers one scene several times instead of cloning it for each.
     pub fn render_area(&self, scene: &Scene, view: Rect, physical: PhysicalSize) -> Pixmap {
-        self.rasterize_scene(scene, view, true, physical)
+        self.rasterize_scene(scene, view, true, physical, None)
     }
 
     /// Rasterize only `view` — a logical sub-rect of `scene` — into a buffer of
@@ -121,7 +147,7 @@ impl SoftwareRenderer {
     /// straight copy (see [`Pixmap::blit`]). This is the area-repaint path: a
     /// hover change re-rasterizes two small button rects instead of the window.
     pub fn render_region(&self, scene: Scene, view: Rect, physical: PhysicalSize) -> Pixmap {
-        self.rasterize_scene(&scene, view, true, physical)
+        self.rasterize_scene(&scene, view, true, physical, None)
     }
 
     /// Lower `scene` for `view` once (culling what can't touch it when
@@ -135,6 +161,7 @@ impl SoftwareRenderer {
         view: Rect,
         cull: bool,
         physical: PhysicalSize,
+        previous: Option<Pixmap>,
     ) -> Pixmap {
         let (w, h) = (physical.width.max(1), physical.height.max(1));
         PIXELS.fetch_add(w as u64 * h as u64, Ordering::Relaxed);
@@ -165,7 +192,7 @@ impl SoftwareRenderer {
         };
         let raster =
             |nodes: Vec<Node>, r: [i32; 4], bg: Color| self.raster_run(nodes, r, bg, heavy);
-        Compositor::new(w, h, self.background, &sprites, &raster).run(&root, &base)
+        Compositor::new(w, h, self.background, &sprites, &raster, previous).run(&root, &base)
     }
 
     /// Rasterize `nodes` (in device pixels) for the device rect `r` over
@@ -210,18 +237,13 @@ impl SoftwareRenderer {
         let (w, h) = (physical.width.max(1), physical.height.max(1));
         let mut renderer = Renderer::new(w, h);
         renderer.background = self.background.to_oxideav();
-        let mut video = renderer.render(&frame);
-        let plane = &mut video.planes[0];
-        let stride = w as usize * 4;
-        if plane.stride != stride {
-            // Compact from the top so a move never overwrites an unread row.
-            for y in 1..h as usize {
-                let start = y * plane.stride;
-                plane.data.copy_within(start..start + stride, y * stride);
-            }
-        }
-        plane.data.truncate(stride * h as usize);
-        Pixmap::from_rgba8(PhysicalSize::new(w, h), std::mem::take(&mut plane.data))
+        let video = renderer.render(&frame);
+        Pixmap::from_owned_video_frame(
+            video,
+            PhysicalSize::new(w, h),
+            oxideav_core::PixelFormat::Rgba,
+        )
+        .expect("the rasterizer produces an RGBA frame")
     }
 }
 
@@ -229,6 +251,94 @@ impl SoftwareRenderer {
 mod tests {
     use super::*;
     use crate::geometry::{Rect, Size};
+
+    #[test]
+    fn previous_frame_is_cleared_even_where_no_sprite_lands() {
+        use crate::render::ImageOptions;
+        use std::sync::Arc;
+
+        let size = PhysicalSize::new(128, 10);
+        let mut target = Pixmap::from_rgba8(size, vec![213; 128 * 10 * 4]);
+        let original = target.as_bytes().as_ptr();
+        let sheet = Arc::new(Pixmap::from_rgba8(
+            PhysicalSize::new(90, 6),
+            (0..90 * 6)
+                .flat_map(|i| {
+                    [
+                        i as u8,
+                        (i / 90) as u8,
+                        8,
+                        if i % 90 == 45 { 100 } else { 255 },
+                    ]
+                })
+                .collect(),
+        ));
+        for background in [
+            Color::TRANSPARENT,
+            Color::rgba(25, 40, 80, 128),
+            Color::WHITE,
+        ] {
+            let renderer = SoftwareRenderer::new().background(background);
+            for (x, y) in [(-7., -2.), (70., 7.), (4., 2.), (129., 12.)] {
+                let mut scene = Scene::new(Size::new(128., 10.));
+                scene.draw_image_region(
+                    Rect::from_xywh(3., 1., 82., 4.),
+                    Rect::from_xywh(x, y, 82., 4.),
+                    &sheet,
+                    &ImageOptions::new(),
+                );
+                let expected = renderer.render(scene.clone(), ScaleFactor::IDENTITY);
+                renderer.render_into(&scene, &mut target);
+                assert_eq!(target.as_bytes().as_ptr(), original);
+                assert_eq!(target, expected);
+                if x == -7. {
+                    assert_eq!(target.pixel(0, 0), sheet.pixel(10, 3));
+                    assert_ne!(target.pixel(35, 0).unwrap()[3], 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_image_replaces_the_clear_only_when_opaque() {
+        use crate::render::ImageOptions;
+        use std::sync::Arc;
+        let size = PhysicalSize::new(257, 2);
+        let mut target = Pixmap::new(size);
+        let renderer = SoftwareRenderer::new().background(Color::WHITE);
+        for alpha in [255, 0, 128] {
+            let mut data = [255, 0, 0, 255].repeat(514);
+            data[512 * 4 + 3] = alpha;
+            let image = Arc::new(Pixmap::from_rgba8(size, data));
+            let mut scene = Scene::new(Size::new(257., 2.));
+            scene.draw_image_with(
+                Rect::from_xywh(0., 0., 257., 2.),
+                &image,
+                &ImageOptions::new(),
+            );
+            renderer.render_into(&scene, &mut target);
+            assert_eq!(target.pixel(1, 0), Some([255, 0, 0, 255]));
+            assert_eq!(
+                target.pixel(255, 1),
+                Some([255, 255 - alpha, 255 - alpha, 255])
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_draws_replace_the_target_and_allow_empty_buffers() {
+        let renderer = SoftwareRenderer::new();
+        let mut scene = Scene::new(Size::new(12., 4.));
+        scene.fill_rect(Rect::from_xywh(0., 0., 12., 4.), Color::WHITE);
+        let mut target = Pixmap::new(PhysicalSize::new(24, 8));
+        renderer.render_into(&scene, &mut target);
+        assert_eq!(target.pixel(23, 7), Some([255; 4]));
+        renderer.render_into(&Scene::new(Size::new(12., 4.)), &mut target);
+        assert_eq!(target.pixel(23, 7), Some([0; 4]));
+        let mut empty = Pixmap::new(PhysicalSize::new(0, 12));
+        renderer.render_into(&scene, &mut empty);
+        assert_eq!(empty.size(), PhysicalSize::new(0, 12));
+    }
 
     #[test]
     fn fills_pixel_at_expected_location() {

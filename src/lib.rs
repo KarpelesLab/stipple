@@ -1527,7 +1527,18 @@ impl<S: 'static> Pane<S> {
         }
         match self.frame_renderer.as_mut() {
             Some(render) => render(&scene, bg, scale),
-            None => SoftwareRenderer::new().background(bg).render(scene, scale),
+            None => {
+                let renderer = SoftwareRenderer::new().background(bg);
+                if let Some(mut target) = self.last_pixmap.take().filter(|p| {
+                    p.size().pixel_count() != 0
+                        && p.size() == scale.to_physical(scene.logical_size())
+                }) {
+                    renderer.render_into(&scene, &mut target);
+                    target
+                } else {
+                    renderer.render(scene, scale)
+                }
+            }
         }
     }
 
@@ -2490,9 +2501,12 @@ impl<S: 'static> Pane<S> {
         if self.crossfade.needs_full() {
             damage = Damage::Full;
         }
-        let shown = self.crossfade.compose(&pixmap);
-        self.last_pixmap = Some(pixmap.clone());
-        (shown.unwrap_or(pixmap), damage)
+        let shown = self
+            .crossfade
+            .compose(&pixmap)
+            .unwrap_or_else(|| pixmap.clone());
+        self.last_pixmap = Some(pixmap);
+        (shown, damage)
     }
 
     /// Build the [accessibility tree](crate::core::accessibility_tree) for the

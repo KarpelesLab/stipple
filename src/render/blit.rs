@@ -8,8 +8,8 @@
 //! thousands of small bitmaps a frame. So the scene is walked in paint order:
 //!
 //! - an image region is blitted straight from its bitmap into the frame, with
-//!   fast paths for upright regions drawn unscaled or scaled by whole numbers
-//!   (a column/row index table, no per-pixel transform), a separable bilinear
+//!   a row path for whole-pixel translations, column and row tables for
+//!   nearest-neighbor scaling and flips, a separable bilinear
 //!   path for other upright ones, and a per-pixel inverse-mapped path for
 //!   rotated ones;
 //! - a solid rect whose edges fall on device pixels (a game's background, a
@@ -60,8 +60,11 @@ pub(crate) struct Compositor<'a> {
     blits: &'a Blits,
     background: Color,
     raster: RasterRun<'a>,
-    /// Nothing is drawn yet: the frame holds only the background.
+    /// Nothing has been drawn yet. The background clear is deferred.
     fresh: bool,
+    /// The frame holds pixels from a previous render until the first
+    /// clear or a draw that replaces the entire frame.
+    reused: bool,
     /// The run waiting to be rasterized, in device pixels.
     pending: Vec<Node>,
     /// The box the run covers.
@@ -142,10 +145,14 @@ impl<'a> Compositor<'a> {
         background: Color,
         blits: &'a Blits,
         raster: RasterRun<'a>,
+        previous: Option<Pixmap>,
     ) -> Self {
+        let size = crate::geometry::PhysicalSize::new(width, height);
+        let previous = previous.filter(|p| p.size() == size);
         Self {
             // Cleared to the background when something is first blitted.
-            out: Pixmap::new(crate::geometry::PhysicalSize::new(width, height)),
+            reused: previous.is_some(),
+            out: previous.unwrap_or_else(|| Pixmap::new(size)),
             blits,
             background,
             raster,
@@ -174,7 +181,9 @@ impl<'a> Compositor<'a> {
         }
         self.fresh = false;
         let b = self.background;
-        if b.a != 0 {
+        if self.reused && b.a == 0 {
+            self.out.as_bytes_mut().fill(0);
+        } else if b.a != 0 {
             let px = [b.r, b.g, b.b, b.a];
             for d in self.out.as_bytes_mut().as_chunks_mut::<4>().0 {
                 *d = px;
@@ -200,6 +209,15 @@ impl<'a> Compositor<'a> {
                     if let Some(i) = sprite_index(img) {
                         self.flush();
                         if let Some(s) = self.blits.sprites.get(i) {
+                            if self.fresh
+                                && self.mode == BlendMode::Normal
+                                && clip == self.target
+                                && opaque_background(s, img, t, self.out.size())
+                            {
+                                self.out.as_bytes_mut().copy_from_slice(s.image.as_bytes());
+                                self.fresh = false;
+                                continue;
+                            }
                             self.start();
                             blit_sprite(&mut self.out, s, img, t, clip, self.mode);
                         }
@@ -322,7 +340,7 @@ impl<'a> Compositor<'a> {
         // filtering are unchanged. A small fading item on a large display
         // only needs a temporary the size of its visible bounds.
         let (w, h) = ((area[2] - area[0]) as u32, (area[3] - area[1]) as u32);
-        let mut sub = Compositor::new(w, h, Color::TRANSPARENT, self.blits, self.raster);
+        let mut sub = Compositor::new(w, h, Color::TRANSPARENT, self.blits, self.raster, None);
         let shift = Transform2D::translate(-area[0] as f32, -area[1] as f32);
         if g.clip.is_none() {
             sub.walk(&g.children, &shift.compose(&local), sub.target);
@@ -817,10 +835,47 @@ fn blend_premul(d: &mut [u8; 4], sr: u32, sg: u32, sb: u32, sa: u32) {
     d[3] = oa.min(255) as u8;
 }
 
+/// A full-frame background can replace the clear. Check geometry
+/// before scanning alpha and stop at the first non-opaque block.
+fn opaque_background(
+    s: &SpriteDraw,
+    image: &ImageRef,
+    t: &Transform2D,
+    size: crate::geometry::PhysicalSize,
+) -> bool {
+    s.image.size() == size
+        && s.src == [0, 0, size.width, size.height]
+        && s.plain()
+        && !s.flip_x
+        && !s.flip_y
+        && image.bounds.x == 0.0
+        && image.bounds.y == 0.0
+        && f64::from(image.bounds.width) == f64::from(size.width)
+        && f64::from(image.bounds.height) == f64::from(size.height)
+        && t.compose(&image.transform) == Transform2D::identity()
+        && s.image
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .chunks(256)
+            .all(opaque)
+}
+
+fn opaque(row: &[[u8; 4]]) -> bool {
+    row.iter().fold(255, |a, p| a & p[3]) == 255
+}
+
 /// Source-over a row of straight-alpha pixels onto `dst`, copying opaque
 /// runs whole.
 fn blend_row(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
     let n = dst.len().min(src.len());
+    // Large, opaque rows (backgrounds and photographs) can be
+    // copied whole. Reducing alpha with AND lets the compiler scan
+    // several pixels at once. Skip the scan on small or mixed rows.
+    if n >= 64 && src[0][3] == 255 && src[n - 1][3] == 255 && opaque(&src[..n]) {
+        dst[..n].copy_from_slice(&src[..n]);
+        return;
+    }
     let mut i = 0;
     while i < n {
         if src[i][3] == 255 {
@@ -945,6 +1000,30 @@ fn blit_sprite_with<M: Mix>(
         la * ox + lc * oy + le,
         lb * ox + ld * oy + lf,
     ];
+    // A whole-pixel translation needs neither corner transforms nor
+    // coordinate tables. Intersect the destination and advance both
+    // images by the same number of rows and columns.
+    if m[..4] == [1.0, 0.0, 0.0, 1.0] && m[4].fract() == 0.0 && m[5].fract() == 0.0 && s.plain() {
+        let (x, y) = (m[4] as i32, m[5] as i32);
+        let area = intersect(clip, [x, y, (m[4] + sw) as i32, (m[5] + sh) as i32]);
+        if !empty(area) {
+            let w = (area[2] - area[0]) as usize;
+            let sx = s.src[0] as usize + area[0].abs_diff(x) as usize;
+            let sy = s.src[1] as usize + area[1].abs_diff(y) as usize;
+            let (ss, ds) = (s.image.stride(), out.stride());
+            let src = s.image.as_bytes();
+            let dst = out.as_bytes_mut();
+            for (i, r) in (area[1]..area[3]).enumerate() {
+                let a = (sy + i) * ss + sx * 4;
+                let b = r as usize * ds + area[0] as usize * 4;
+                M::row(
+                    dst[b..b + w * 4].as_chunks_mut::<4>().0,
+                    src[a..a + w * 4].as_chunks::<4>().0,
+                );
+            }
+        }
+        return;
+    }
     let corner = |u: f64, v: f64| (m[0] * u + m[2] * v + m[4], m[1] * u + m[3] * v + m[5]);
     let pts = [
         corner(0.0, 0.0),
@@ -1250,6 +1329,28 @@ fn blit_general<M: Mix>(
                 c[k] = (p00[k] * w00 + p01[k] * w01 + p10[k] * w10 + p11[k] * w11 + 32768) >> 16;
             }
             put_premul::<M>(d, c, cov, md);
+        }
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+
+    #[test]
+    fn long_rows_match_straight_alpha_pixel_by_pixel() {
+        for len in [1, 63, 64, 65, 700] {
+            for alpha in [0, 1, 101, 254, 255] {
+                let mut src = vec![[101, 227, 82, 255]; len];
+                src[len / 2][3] = alpha;
+                let mut dst = vec![[244, 55, 32, 171]; len + 1];
+                let mut want = dst.clone();
+                for (d, [r, g, b, a]) in want.iter_mut().zip(src.iter().copied()) {
+                    blend(d, r.into(), g.into(), b.into(), a.into());
+                }
+                blend_row(&mut dst, &src);
+                assert_eq!(dst, want);
+            }
         }
     }
 }
