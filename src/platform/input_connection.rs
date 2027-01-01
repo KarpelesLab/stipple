@@ -644,6 +644,7 @@ mod tests {
 
     fn state(text: &str, cursor: usize) -> ImeState {
         ImeState {
+            geometry: None,
             cursor_area: Rect::from_xywh(0.0, 0.0, 2.0, 10.0),
             surrounding: text.to_string(),
             cursor,

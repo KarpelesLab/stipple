@@ -82,6 +82,8 @@ pub(crate) use handle::ViewportContent;
 pub use handle::runtime;
 pub(crate) use handle::{AlertInput, AlertView};
 pub use handle::{AppHandle, StoreHandle, TimerId};
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use ime::ImeGeometry;
 pub(crate) use ime::{
     entry_leaf, focused_caret, ime_state, input_hints, is_text_entry, paint_preedit, secure_focused,
 };

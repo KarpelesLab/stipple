@@ -1621,7 +1621,8 @@ mod selftest {
                 status.contains("text_input=true")
                     && status.contains("doc=\"Hiにほん\"")
                     && status.contains("selected=5..5")
-                    && status.contains("marked=\"にほん\""),
+                    && status.contains("marked=\"にほん\"")
+                    && status.contains("geometry=true"),
                 format!("composing status {status}"),
             );
             // The candidate bar goes by the caret, inside the field.

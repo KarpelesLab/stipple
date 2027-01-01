@@ -1911,14 +1911,16 @@ Most input only works on X11 today.
   `Ime::Preedit`, `insertText:` / `unmarkText` commit, `replaceRange:withText:`
   becomes `Ime::DeleteSurrounding` plus a commit. Outside marked text,
   `setSelectedTextRange:` sends `Ime::SetSelection` with both endpoints
-  on grapheme boundaries. `firstRectForRange:` and `caretRectForPosition:`
-  return the caret rectangle. The input delegate hears about app edits.
+  on grapheme boundaries. Within a mark the selection moves in the preedit.
+  The field's layout supplies selection and caret rectangles, character
+  ranges and the nearest position to a point. The input delegate hears
+  about app edits.
   The document model has host tests. On the simulator, `touchdemo` calls
   UIKit methods through Objective-C dispatch. CI read back the document,
   selection and caret rectangle, saw the `にほん` preedit and got `"HiJP"`
   after committing and replacing. The test now also selects a joined emoji.
-  A real CJK keyboard, selection rectangles and point-to-position hit
-  testing remain open.
+  The simulator test also queries selection rectangles and hit-tests
+  the first character. A real CJK keyboard remains unverified.
   See [docs/ime.md](docs/ime.md).
 - ✅ Android composition: an `InputConnection`, from a host `View` the backend
   adds to the `NativeActivity`. With no Java toolchain, its classes are
@@ -1944,8 +1946,10 @@ Most input only works on X11 today.
   `Stipple日本!`. Tapping Gboard's own Backspace twice deletes a joined
   emoji and then an accented letter, exercising recomposition of an
   existing word. Japanese, Chinese and Korean input on a physical phone
-  remains untested. There is no `getExtractedText` or cursor-anchor info
-  for the candidate bar. Selection moves during preedit are refused. See
+  remains untested. `getExtractedText` and monitored updates give the
+  keyboard a bounded window. The selection can move within a preedit
+  and beyond it, preserving the composing region. Cursor-anchor info
+  for the candidate bar remains open. See
   [docs/platforms/android.md](docs/platforms/android.md).
 - ✅ Keyboard hints and keyboard avoidance (#39): `input_kind`,
   `autocapitalize`, `autocorrect`, `enter_action` and `autofill` on fields

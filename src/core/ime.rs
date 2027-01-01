@@ -51,16 +51,121 @@ fn caret_rect(leaf: &LayoutNode, font: Option<&Font>, i: usize) -> Option<Rect> 
     let Some(layout) = crate::core::leaf_layout(leaf, font) else {
         return Some(Rect::from_xywh(bounds.min_x(), bounds.min_y(), 2.0, *size));
     };
+    Some(layout_caret(&layout, bounds, *size, i))
+}
+
+fn layout_caret(layout: &crate::render::TextLayout<'_>, bounds: Rect, size: f64, i: usize) -> Rect {
     let point = layout.caret_position(i);
     let x = (bounds.min_x() + point.x)
         .clamp(bounds.min_x(), (bounds.max_x() - 1.0).max(bounds.min_x()));
     let h = layout.line_height(layout.line_of(i));
-    Some(Rect::from_xywh(
+    Rect::from_xywh(
         x,
         bounds.min_y() + point.y,
         2.0,
-        if h > 0.0 { h } else { *size },
-    ))
+        if h > 0.0 { h } else { size },
+    )
+}
+
+/// The inputs to a focused text field's layout. Keep the text in the
+/// keyboard's document, since UIKit can edit it and ask for geometry
+/// before the next view update.
+#[cfg(any(target_os = "ios", test))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ImeGeometry {
+    bounds: Rect,
+    transform: crate::geometry::Affine,
+    font: Font,
+    size: f64,
+    direction: crate::render::TextDirection,
+    wrap: bool,
+    rtl: bool,
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl ImeGeometry {
+    fn for_leaf(
+        leaf: &LayoutNode,
+        font: Option<&Font>,
+        transform: crate::geometry::Affine,
+    ) -> Option<Self> {
+        let NodeContent::Text {
+            size,
+            style,
+            direction,
+            ..
+        } = &leaf.content
+        else {
+            return None;
+        };
+        Some(Self {
+            bounds: leaf.text_rect(),
+            transform,
+            font: style.resolve(font)?,
+            size: *size,
+            direction: *direction,
+            wrap: leaf.wrap,
+            rtl: leaf.rtl,
+        })
+    }
+
+    fn layout<'a>(&self, text: &'a str) -> Option<crate::render::TextLayout<'a>> {
+        super::render::text_layout(
+            &super::TextStyle::default(),
+            Some(&self.font),
+            text,
+            self.size,
+            self.direction,
+            self.wrap,
+            self.bounds.width(),
+            self.rtl,
+        )
+    }
+
+    pub(crate) fn caret(&self, text: &str, byte: usize) -> Option<Rect> {
+        let layout = self.layout(text)?;
+        Some(
+            self.transform
+                .map_rect(layout_caret(&layout, self.bounds, self.size, byte)),
+        )
+    }
+
+    pub(crate) fn selection(
+        &self,
+        text: &str,
+        lo: usize,
+        hi: usize,
+    ) -> Vec<crate::render::SelectionFragment> {
+        let Some(layout) = self.layout(text) else {
+            return vec![];
+        };
+        let mut spans = layout.selection_fragments(lo, hi);
+        let origin = crate::geometry::Vec2::new(self.bounds.min_x(), self.bounds.min_y());
+        for span in &mut spans {
+            span.rect = self.transform.map_rect(span.rect.translate(origin));
+        }
+        spans
+    }
+
+    fn local(&self, point: crate::geometry::Point) -> Option<crate::geometry::Point> {
+        let point = self.transform.inverse()?.apply(point);
+        Some(crate::geometry::Point::new(
+            point.x - self.bounds.min_x(),
+            point.y - self.bounds.min_y(),
+        ))
+    }
+
+    pub(crate) fn nearest(&self, text: &str, point: crate::geometry::Point) -> Option<usize> {
+        Some(self.layout(text)?.index_at(self.local(point)?))
+    }
+
+    pub(crate) fn character(
+        &self,
+        text: &str,
+        point: crate::geometry::Point,
+    ) -> Option<std::ops::Range<usize>> {
+        self.layout(text)?.character_range_at(self.local(point)?)
+    }
 }
 
 /// Underline the focused field's composition text, one stroke per line it
@@ -209,6 +314,8 @@ pub(crate) fn ime_state(
         }
     };
     Some(ImeState {
+        #[cfg(any(target_os = "ios", test))]
+        geometry: ImeGeometry::for_leaf(leaf, font, transform).map(std::sync::Arc::new),
         cursor_area,
         surrounding,
         cursor,
@@ -284,6 +391,35 @@ mod tests {
             assert!((state.cursor_area.min_x() - x - 23.0).abs() < 0.01);
             assert!((state.cursor_area.min_y() - bounds.min_y() - drawn.y - 17.0).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn keyboard_geometry_uses_the_transformed_layout_and_current_composition() {
+        use crate::geometry::{Point, Transform};
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let (_, id) = tree_for(&EditBuffer::from_text(""));
+        let el = Element::text("a", 18.0, Color::BLACK)
+            .caret(0)
+            .transform(Transform::IDENTITY.translate(40.0, 17.0));
+        let mut tree = layout(&el, Rect::from_xywh(10.0, 5.0, 250.0, 120.0), Some(&font));
+        tree.focus = Some(id);
+        let state = ime_state(&tree, Some(id), Some(&font)).unwrap();
+        let geom = state.geometry.unwrap();
+        assert_eq!(geom.caret("a", 0), Some(state.cursor_area));
+        // UIKit can ask about an edit before the app lays it out again.
+        let text = "a\nB\u{301}C";
+        let spans = geom.selection(text, 2, text.len());
+        assert_eq!(spans.len(), 1);
+        let rect = spans[0].rect;
+        assert!(rect.min_y() > state.cursor_area.min_y());
+        let left = Point::new(rect.min_x() + 0.2, rect.min_y() + 1.0);
+        let right = Point::new(rect.max_x() - 0.2, rect.min_y() + 1.0);
+        assert_eq!(geom.character(text, left), Some(2..5));
+        assert_eq!(geom.nearest(text, left), Some(2));
+        assert_eq!(geom.nearest(text, right), Some(text.len()));
+        assert_eq!(geom.character(text, Point::new(-10.0, -10.0)), None);
     }
 
     #[test]

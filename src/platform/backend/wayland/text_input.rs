@@ -338,6 +338,7 @@ mod tests {
         setup(&mut conn, MANAGER_ID, SEAT);
         let ti = conn.text_input.object.unwrap();
         let state = ImeState {
+            geometry: None,
             cursor_area: crate::geometry::Rect::from_xywh(10.0, 20.0, 2.0, 18.0),
             surrounding: "héllo".into(),
             cursor: 3,

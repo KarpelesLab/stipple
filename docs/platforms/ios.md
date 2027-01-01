@@ -213,8 +213,17 @@ their `replaceRange:withText:` becomes a delete around the caret
 move or selection from the keyboard (`setSelectedTextRange:`) reaches the
 field as `Ime::SetSelection`. The backend converts the UTF-16 offsets to
 byte indices and snaps both ends to grapheme boundaries. UIKit can read
-the new selection back immediately. `firstRectForRange:`
-and `caretRectForPosition:` give the caret's rectangle for the candidate bar.
+the new selection back immediately. Within marked text a selection
+moves the preedit caret or highlight. Moving outside accepts the mark
+and applies the requested selection to that document.
+
+Standard text fields answer `firstRectForRange:`, `caretRectForPosition:`
+and `selectionRectsForRange:` using the focused field's font, wrapping,
+alignment and window transform. A selection crossing a direction change
+has a separate rectangle per run. `closestPositionToPoint:` finds an
+insertion point, while `characterRangeAtPoint:` identifies a grapheme
+cluster. A custom IME client that supplies only a caret rectangle still
+uses that rectangle as its fallback.
 Positions are UTF-16 offsets held by `UITextPosition` and `UITextRange`
 subclasses the backend builds at run time. See [ime.md](../ime.md).
 
@@ -686,11 +695,9 @@ bundles a font and loads it with `Font::from_bytes`.
 
 ## Known gaps
 
-- `UITextInput` knows the caret's rectangle only: `firstRectForRange:` answers
-  it for any range, `selectionRectsForRange:` is empty and a touch on the text
-  doesn't place the caret through the text system (the app does it).
-  The simulator self-test sets a selection through `UITextInput`. The
-  keyboard's space-bar trackpad gesture still needs testing on a device.
+- The simulator self-test queries selection rectangles and character
+  positions through `UITextInput`. The keyboard's space-bar trackpad
+  gesture still needs testing on a device.
 - Hardware keyboard keys only reach the app while a text input has focus (the
   view is first responder only then); they're build-checked, not run in CI.
   The self-test sends the view what UIKit sends for a dead key, not a real

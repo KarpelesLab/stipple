@@ -79,6 +79,46 @@ pub(crate) fn spliced(ime: &ImeState, lo: usize, hi: usize, text: &str) -> ImeSt
     }
 }
 
+/// Apply a selection from UIKit. Inside the marked text the selection
+/// belongs to the preedit. Moving out accepts the marked text first, so
+/// the new position still refers to the same document the keyboard saw.
+pub(crate) fn select(
+    ime: &mut ImeState,
+    marked: &mut String,
+    marked_sel: &mut (usize, usize),
+    (a, b): (usize, usize),
+) -> Vec<Ime> {
+    use crate::platform::input::selection_from_utf16;
+    let mut edits = Vec::new();
+    if !marked.is_empty() {
+        let (lo, hi) = (ime.cursor.min(ime.anchor), ime.cursor.max(ime.anchor));
+        let start = utf16_len(&ime.surrounding[..lo]);
+        let span = start..=start + utf16_len(marked);
+        if span.contains(&a) && span.contains(&b) {
+            let (s, e) = selection_from_utf16(marked, a - start, b - start);
+            let next = (utf16_len(&marked[..s]), utf16_len(&marked[..e]));
+            if *marked_sel != next {
+                *marked_sel = next;
+                edits.push(Ime::Preedit {
+                    text: marked.clone(),
+                    cursor: Some((s, e)),
+                });
+            }
+            return edits;
+        }
+        *ime = spliced(ime, lo, hi, marked);
+        *marked_sel = (0, 0);
+        edits.push(Ime::Commit(std::mem::take(marked)));
+    }
+    let (anchor, caret) = selection_from_utf16(&ime.surrounding, a, b);
+    if (ime.anchor, ime.cursor) != (anchor, caret) {
+        ime.anchor = anchor;
+        ime.cursor = caret;
+        edits.push(Ime::SetSelection { anchor, caret });
+    }
+    edits
+}
+
 /// Mirror the field's Backspace before UIKit asks for the document again.
 pub(crate) fn backspaced(ime: &ImeState) -> ImeState {
     let (lo, hi) = (ime.cursor.min(ime.anchor), ime.cursor.max(ime.anchor));
@@ -137,6 +177,7 @@ mod tests {
 
     fn field(text: &str, cursor: usize, anchor: usize) -> ImeState {
         ImeState {
+            geometry: None,
             cursor_area: Rect::from_xywh(10.0, 20.0, 2.0, 16.0),
             surrounding: text.into(),
             cursor,
@@ -164,6 +205,38 @@ mod tests {
             (doc.text.as_str(), doc.sel, doc.marked),
             ("ab", (1, 1), Some((0, 2)))
         );
+    }
+
+    #[test]
+    fn selection_moves_through_and_out_of_a_mark_in_the_document_uikit_saw() {
+        let mut ime = field("éZ", 2, 2);
+        let mut marked = "日🎉".to_string();
+        let mut sel = (3, 3);
+        let before = document(Some(&ime), &marked, sel);
+        assert_eq!(&before.text, "é日🎉Z");
+        assert_eq!(
+            select(&mut ime, &mut marked, &mut sel, (2, 4)),
+            [Ime::Preedit {
+                text: "日🎉".into(),
+                cursor: Some((3, 7))
+            }]
+        );
+        assert_eq!(document(Some(&ime), &marked, sel).sel, (2, 4));
+        assert!(select(&mut ime, &mut marked, &mut sel, (2, 4)).is_empty());
+        assert_eq!(
+            select(&mut ime, &mut marked, &mut sel, (0, 5)),
+            [
+                Ime::Commit("日🎉".into()),
+                Ime::SetSelection {
+                    anchor: 0,
+                    caret: 10
+                },
+            ]
+        );
+        let after = document(Some(&ime), &marked, sel);
+        assert_eq!(after.text, before.text);
+        assert_eq!(after.marked, None);
+        assert_eq!(after.sel, (0, 5));
     }
 
     #[test]

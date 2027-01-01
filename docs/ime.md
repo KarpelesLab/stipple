@@ -222,8 +222,11 @@ into `Ime::DeleteSurrounding` and a commit; a range that doesn't touch the
 caret, or covers only part of a selection, is ignored. Moving the caret from
 the keyboard (dragging on the space bar) or selecting a range outside a
 composition sends `Ime::SetSelection`. The field and the keyboard's document
-both snap the two ends to grapheme boundaries. `firstRectForRange:` and `caretRectForPosition:` answer
-with the caret rectangle, in the view's coordinates. The keyboard's own edits
+both snap the two ends to grapheme boundaries. Selecting within the mark
+updates the preedit. Moving out commits it and selects in the resulting
+document. The field's text layout answers caret, selection rectangle and
+hit-testing queries in view coordinates, including across wrapped lines
+and changes of writing direction. The keyboard's own edits
 show in its document at once; other changes to the field (a click moving the
 caret, the app replacing the text) are announced to it through its
 `inputDelegate` (`textDidChange:`, `selectionDidChange:`), but not while it
@@ -307,8 +310,8 @@ Wayland does the same with `wtype` under sway. On macOS the self-check drives
 simulator `touchdemo`'s self-test does the same with the view's `UITextInput`
 methods: `setMarkedText:selectedRange:` must reach the field as a preedit, the
 document read back through `textInRange:` / `selectedTextRange` /
-`markedTextRange` must match, `firstRectForRange:` must lie in the field, and
-a committing `insertText:` and a `replaceRange:withText:` must edit the
+`markedTextRange` must match, `firstRectForRange:` must lie in the field,
+a hit on the selection rectangle must find a character, and a committing `insertText:` and a `replaceRange:withText:` must edit the
 field's text. Selecting from inside a joined emoji must select the whole
 emoji. Backspace then removes the selection, and at the end of a letter
 with a combining accent it removes just the accent. The document model is
@@ -483,7 +486,5 @@ Wayland; Japanese on Windows and macOS (required).
   it).
 - On Android, cursor-anchor info and typing on a physical phone with a
   composing keyboard.
-- On iOS, selection rectangles, hit-testing a point to a position and moving
-  the selection outside the marked range during composition.
 - Autofill hints on Android (the host view isn't an autofill view; the
   keyboard still gets the `inputType`).

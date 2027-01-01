@@ -21,9 +21,9 @@
 //! - `setSelectedTextRange:` moves the caret or selects a range;
 //! - `deleteBackward` is Backspace.
 //!
-//! `firstRectForRange:` (the candidate bar) and `caretRectForPosition:` come
-//! from the caret rectangle `set_ime` reports, in the view's coordinates, which
-//! are the app's logical pixels. When the field's text or caret changes other
+//! Candidate windows, caret and selection rectangles, and point queries
+//! use the focused field's text layout in the view's logical pixels.
+//! When the field's text or caret changes other
 //! than by the keyboard's own edits, the keyboard's `inputDelegate` is told
 //! (`textWillChange:` / `textDidChange:`, `selectionWillChange:` /
 //! `selectionDidChange:`), so autocorrect reads the new text.
@@ -450,21 +450,20 @@ extern "C" fn set_selected_text_range(_this: Id, _cmd: Sel, r: Id) {
     let Some((a, b)) = range_of(r) else {
         return;
     };
-    let edit = STATE.with(|s| {
+    let edits = STATE.with(|s| {
         let mut s = s.borrow_mut();
-        if !s.marked.is_empty() {
-            return None;
-        }
-        let ime = s.ime.as_mut()?;
-        let (anchor, caret) = input::selection_from_utf16(&ime.surrounding, a, b);
-        if (anchor, caret) == (ime.anchor, ime.cursor) {
-            return None;
-        }
-        ime.anchor = anchor;
-        ime.cursor = caret;
-        Some(Ime::SetSelection { anchor, caret })
+        let TextState {
+            ime: Some(ime),
+            marked,
+            marked_sel,
+            ..
+        } = &mut *s
+        else {
+            return Vec::new();
+        };
+        super::doc::select(ime, marked, marked_sel, (a, b))
     });
-    if let Some(edit) = edit {
+    for edit in edits {
         send(Event::Ime(edit));
     }
 }
@@ -584,62 +583,224 @@ extern "C" fn set_base_writing_direction(_this: Id, _cmd: Sel, _direction: isize
 
 // ---- UITextInput: geometry ---------------------------------------------------------
 
-/// The caret rectangle `set_ime` reported, in the view's coordinates (the
-/// app's logical pixels).
-fn caret_area() -> CgRect {
-    let area = STATE.with(|s| s.borrow().ime.as_ref().map(|i| i.cursor_area));
-    match area {
-        Some(r) => CgRect {
-            origin: CgPoint {
-                x: r.min_x(),
-                y: r.min_y(),
-            },
-            size: CgSize {
-                width: r.width(),
-                height: r.height(),
-            },
+/// UIKit may query the current document before the next layout. Use the
+/// latest field's font and bounds with the keyboard's own text.
+fn geometry() -> Option<(std::sync::Arc<crate::core::ImeGeometry>, Doc)> {
+    let layout = STATE.with(|s| s.borrow().ime.as_ref()?.geometry.clone())?;
+    Some((layout, current_doc()))
+}
+
+fn cg_rect(r: crate::geometry::Rect) -> CgRect {
+    CgRect {
+        origin: CgPoint {
+            x: r.min_x(),
+            y: r.min_y(),
         },
-        None => CgRect {
-            origin: CgPoint { x: 0.0, y: 0.0 },
-            size: CgSize {
-                width: 0.0,
-                height: 0.0,
-            },
+        size: CgSize {
+            width: r.width(),
+            height: r.height(),
         },
     }
 }
 
-/// `firstRectForRange:`: where the candidate bar goes. The field reports
-/// only the caret (the start of the composition), so that is the answer.
-extern "C" fn first_rect_for_range(_this: Id, _cmd: Sel, _r: Id) -> CgRect {
-    caret_area()
+fn caret_at(index: usize) -> CgRect {
+    let rect = geometry()
+        .and_then(|(layout, doc)| layout.caret(&doc.text, input::utf16_to_byte(&doc.text, index)))
+        .or_else(|| STATE.with(|s| s.borrow().ime.as_ref().map(|i| i.cursor_area)));
+    cg_rect(rect.unwrap_or_default())
 }
 
-extern "C" fn caret_rect_for_position(_this: Id, _cmd: Sel, _p: Id) -> CgRect {
-    let mut r = caret_area();
+extern "C" fn first_rect_for_range(_this: Id, _cmd: Sel, r: Id) -> CgRect {
+    let Some((start, end)) = range_of(r) else {
+        return caret_at(current_doc().sel.1);
+    };
+    if start < end
+        && let Some((layout, doc)) = geometry()
+    {
+        let (lo, hi) = byte_range(&doc, start, end);
+        if let Some(first) = layout
+            .selection(&doc.text, lo, hi)
+            .into_iter()
+            .min_by_key(|s| s.range.start)
+        {
+            return cg_rect(first.rect);
+        }
+    }
+    caret_at(start)
+}
+
+extern "C" fn caret_rect_for_position(_this: Id, _cmd: Sel, p: Id) -> CgRect {
+    let mut r = caret_at(offset_of(p));
     r.size.width = r.size.width.clamp(1.0, 2.0);
     r
 }
 
-extern "C" fn selection_rects_for_range(_this: Id, _cmd: Sel, _r: Id) -> Id {
-    unsafe { msg_id(class("NSArray"), sel("array")) }
+fn nearest(point: CgPoint) -> usize {
+    if let Some((layout, doc)) = geometry()
+        && let Some(i) = layout.nearest(&doc.text, crate::geometry::Point::new(point.x, point.y))
+    {
+        return utf16_len(&doc.text[..i]);
+    }
+    current_doc().sel.1
 }
 
-extern "C" fn closest_position_to_point(_this: Id, _cmd: Sel, _point: CgPoint) -> Id {
-    position(current_doc().sel.1)
+extern "C" fn closest_position_to_point(_this: Id, _cmd: Sel, point: CgPoint) -> Id {
+    position(nearest(point))
 }
 
-extern "C" fn closest_position_within_range(_this: Id, _cmd: Sel, _point: CgPoint, r: Id) -> Id {
-    let caret = current_doc().sel.1;
-    match range_of(r) {
-        Some((a, b)) => position(caret.clamp(a, b)),
-        None => position(caret),
+extern "C" fn closest_position_within_range(_this: Id, _cmd: Sel, point: CgPoint, r: Id) -> Id {
+    let caret = nearest(point);
+    position(range_of(r).map_or(caret, |(a, b)| caret.clamp(a, b)))
+}
+
+extern "C" fn character_range_at_point(_this: Id, _cmd: Sel, point: CgPoint) -> Id {
+    if let Some((layout, doc)) = geometry()
+        && let Some(hit) =
+            layout.character(&doc.text, crate::geometry::Point::new(point.x, point.y))
+    {
+        let start = utf16_len(&doc.text[..hit.start]);
+        return range(start, start + utf16_len(&doc.text[hit]));
+    }
+    let caret = nearest(point);
+    range(caret, caret)
+}
+
+// UITextSelectionRect is abstract. Keep the geometry and three flags
+// inline in each autoreleased instance, with no Rust owner to outlive.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SelectionData {
+    rect: CgRect,
+    rtl: u8,
+    start: u8,
+    end: u8,
+}
+
+static SELECTION_OFFSET: AtomicIsize = AtomicIsize::new(0);
+
+fn selection_data(this: Id) -> SelectionData {
+    // SAFETY: used only by the methods of StippleSelectionRect, whose
+    // value is initialized in selection_rects_for_range before delivery.
+    unsafe {
+        *this
+            .cast::<u8>()
+            .offset(SELECTION_OFFSET.load(Ordering::Relaxed))
+            .cast::<SelectionData>()
     }
 }
 
-extern "C" fn character_range_at_point(_this: Id, _cmd: Sel, _point: CgPoint) -> Id {
-    let caret = current_doc().sel.1;
-    range(caret, caret)
+extern "C" fn selection_rect(this: Id, _cmd: Sel) -> CgRect {
+    selection_data(this).rect
+}
+
+extern "C" fn selection_direction(this: Id, _cmd: Sel) -> isize {
+    isize::from(selection_data(this).rtl)
+}
+
+extern "C" fn selection_starts(this: Id, _cmd: Sel) -> Bool {
+    Bool::from(selection_data(this).start != 0)
+}
+
+extern "C" fn selection_ends(this: Id, _cmd: Sel) -> Bool {
+    Bool::from(selection_data(this).end != 0)
+}
+
+extern "C" fn selection_vertical(_this: Id, _cmd: Sel) -> Bool {
+    Bool::from(false)
+}
+
+fn selection_class() -> Option<Class> {
+    let name = c"StippleSelectionRect";
+    // SAFETY: UIKit calls the input view on the main thread. Each method
+    // matches its UIKit signature, and the ivar contains only plain data.
+    unsafe {
+        let existing = objc_getClass(name.as_ptr());
+        if !existing.is_null() {
+            return (SELECTION_OFFSET.load(Ordering::Relaxed) > 0).then_some(existing);
+        }
+        let cls = objc_allocateClassPair(class("UITextSelectionRect"), name.as_ptr(), 0);
+        let ivar = c"_stippleSelection";
+        if cls.is_null()
+            || class_addIvar(
+                cls,
+                ivar.as_ptr(),
+                size_of::<SelectionData>(),
+                align_of::<SelectionData>().trailing_zeros() as u8,
+                c"{StippleSelection={CGRect={CGPoint=dd}{CGSize=dd}}CCC}".as_ptr(),
+            ) == 0
+        {
+            return None;
+        }
+        let methods = [
+            (
+                "rect",
+                selection_rect as *const c_void,
+                c"{CGRect={CGPoint=dd}{CGSize=dd}}@:",
+            ),
+            (
+                "writingDirection",
+                selection_direction as *const c_void,
+                c"q@:",
+            ),
+            ("containsStart", selection_starts as *const c_void, c"B@:"),
+            ("containsEnd", selection_ends as *const c_void, c"B@:"),
+            ("isVertical", selection_vertical as *const c_void, c"B@:"),
+        ];
+        for (name, imp, types) in methods {
+            class_addMethod(cls, sel(name), imp, types.as_ptr());
+        }
+        objc_registerClassPair(cls);
+        let field = class_getInstanceVariable(cls, ivar.as_ptr());
+        if field.is_null() {
+            return None;
+        }
+        SELECTION_OFFSET.store(ivar_getOffset(field), Ordering::Relaxed);
+        Some(cls)
+    }
+}
+
+extern "C" fn selection_rects_for_range(_this: Id, _cmd: Sel, r: Id) -> Id {
+    let array = unsafe { msg_id(class("NSMutableArray"), sel("array")) };
+    let Some((start, end)) = range_of(r) else {
+        return array;
+    };
+    if start >= end {
+        return array;
+    }
+    let Some((layout, doc)) = geometry() else {
+        return array;
+    };
+    let Some(cls) = selection_class() else {
+        return array;
+    };
+    let (lo, hi) = byte_range(&doc, start, end);
+    let spans = layout.selection(&doc.text, lo, hi);
+    // A range can start or end on whitespace consumed by a line wrap.
+    let first = spans.iter().map(|s| s.range.start).min();
+    let last = spans.iter().map(|s| s.range.end).max();
+    for span in spans {
+        let value = SelectionData {
+            rect: cg_rect(span.rect),
+            rtl: span.rtl.into(),
+            start: (first == Some(span.range.start)).into(),
+            end: (last == Some(span.range.end)).into(),
+        };
+        // SAFETY: this subclass owns an aligned SelectionData ivar.
+        // addObject: retains each object before our reference is released.
+        unsafe {
+            let obj = msg_id(msg_id(cls, sel("alloc")), sel("init"));
+            if obj.is_null() {
+                continue;
+            }
+            obj.cast::<u8>()
+                .offset(SELECTION_OFFSET.load(Ordering::Relaxed))
+                .cast::<SelectionData>()
+                .write(value);
+            super::msg_void_id(array, sel("addObject:"), obj);
+            super::msg_void(obj, sel("release"));
+        }
+    }
+    array
 }
 
 // ---- Wiring ------------------------------------------------------------------------
@@ -1045,12 +1206,39 @@ pub(super) unsafe fn status(view: Id) -> String {
         );
         let int: unsafe extern "C" fn(Id, Sel) -> isize =
             std::mem::transmute(objc_msgSend as *const c_void);
+        // Exercise UIKit's real dispatch on the marked range in the
+        // simulator, including the abstract selection rectangle subclass.
+        let geometry_ok = if marked_range.is_null() {
+            false
+        } else {
+            let rects = one(view, sel("selectionRectsForRange:"), marked_range);
+            let first = msg_id(rects, sel("firstObject"));
+            let last = msg_id(rects, sel("lastObject"));
+            if first.is_null() || last.is_null() {
+                false
+            } else {
+                let read: unsafe extern "C" fn(Id, Sel) -> CgRect = msg_send();
+                let rect = read(first, sel("rect"));
+                let point = CgPoint {
+                    x: rect.origin.x + 0.5,
+                    y: rect.origin.y + rect.size.height / 2.0,
+                };
+                let hit: unsafe extern "C" fn(Id, Sel, CgPoint) -> Id = msg_send();
+                let glyph = hit(view, sel("characterRangeAtPoint:"), point);
+                let pos = hit(view, sel("closestPositionToPoint:"), point);
+                rect.size.width > 0.0
+                    && rect.size.height > 0.0
+                    && msg_bool(first, sel("containsStart"))
+                    && msg_bool(last, sel("containsEnd"))
+                    && range_of(glyph).is_some_and(|(a, b)| a < b && offset_of(pos) == a)
+            }
+        };
         let content = msg_id(view, sel("textContentType"));
         format!(
             "text_input={conforms} doc={doc:?} selected={s0}..{s1} marked={marked} has_text={} \
              first_rect=({:.0},{:.0},{:.0},{:.0}) caret=({:.0},{:.0},{:.0},{:.0}) \
              keyboard_type={} return_key={} autocapitalization={} autocorrection={} \
-             secure={} content={:?}",
+             secure={} content={:?} geometry={geometry_ok}",
             msg_bool(view, sel("hasText")),
             r.origin.x,
             r.origin.y,
