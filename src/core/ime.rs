@@ -41,28 +41,26 @@ pub(crate) fn entry_leaf(tree: &LayoutNode, focused: FocusId) -> Option<&LayoutN
     leaf.caret.is_some().then_some(leaf)
 }
 
-/// Where byte `i` of a text leaf sits: its x and the top of its line, and the
-/// line height. Lines break at `\n`, as the caret drawing does.
-fn position(leaf: &LayoutNode, font: Option<&Font>, i: usize) -> Option<(f64, f64, f64)> {
-    let NodeContent::Text {
-        text, size, style, ..
-    } = &leaf.content
-    else {
+/// The same visual line, shaping, alignment and bidi stops as the
+/// painted caret. Measuring a prefix misses wraps and reordered runs.
+fn caret_rect(leaf: &LayoutNode, font: Option<&Font>, i: usize) -> Option<Rect> {
+    let NodeContent::Text { size, .. } = &leaf.content else {
         return None;
     };
-    let styled = style.resolve(font);
-    let font = styled.as_ref();
-    let line_h = font.map(|f| f.line_height(*size)).unwrap_or(*size);
-    let mut i = i.min(text.len());
-    while !text.is_char_boundary(i) {
-        i -= 1;
-    }
-    let ls = text[..i].rfind('\n').map_or(0, |n| n + 1);
-    let line = text[..ls].bytes().filter(|&b| b == b'\n').count();
-    let w = font.map_or(0.0, |f| f.measure(&text[ls..i], *size).width);
-    let b = leaf.text_rect();
-    let x = (b.min_x() + w).min(b.max_x().max(b.min_x()));
-    Some((x, b.min_y() + line as f64 * line_h, line_h))
+    let bounds = leaf.text_rect();
+    let Some(layout) = crate::core::leaf_layout(leaf, font) else {
+        return Some(Rect::from_xywh(bounds.min_x(), bounds.min_y(), 2.0, *size));
+    };
+    let point = layout.caret_position(i);
+    let x = (bounds.min_x() + point.x)
+        .clamp(bounds.min_x(), (bounds.max_x() - 1.0).max(bounds.min_x()));
+    let h = layout.line_height(layout.line_of(i));
+    Some(Rect::from_xywh(
+        x,
+        bounds.min_y() + point.y,
+        2.0,
+        if h > 0.0 { h } else { *size },
+    ))
 }
 
 /// Underline the focused field's composition text, one stroke per line it
@@ -88,19 +86,21 @@ pub(crate) fn paint_preedit(
     let Some(at) = crate::core::highlight::Drawn::find(tree, &|n| std::ptr::eq(n, leaf)) else {
         return;
     };
+    let Some(layout) = crate::core::leaf_layout(leaf, font) else {
+        return;
+    };
+    let bounds = leaf.text_rect();
     at.over(scene, |scene| {
-        let e = e.min(text.len());
-        let mut start = s.min(e);
-        while start < e {
-            // The rest of this line, up to a '\n' or the end of the preedit.
-            let end = text[start..e].find('\n').map_or(e, |n| start + n);
-            if let (Some((x0, y, h)), Some((x1, _, _))) =
-                (position(leaf, font, start), position(leaf, font, end))
-                && x1 > x0
-            {
-                scene.fill_rect(Rect::from_xywh(x0, y + h - 2.0, x1 - x0, 1.5), color);
-            }
-            start = end + 1;
+        for rect in layout.selection_rects(s, e.min(text.len())) {
+            scene.fill_rect(
+                Rect::from_xywh(
+                    bounds.min_x() + rect.min_x(),
+                    bounds.min_y() + rect.max_y() - 2.0,
+                    rect.width(),
+                    1.5,
+                ),
+                color,
+            );
         }
     });
 }
@@ -162,9 +162,9 @@ pub(crate) fn focused_caret(
     };
     let caret = leaf.caret.unwrap_or(text.len()).min(text.len());
     let at = leaf.preedit.map_or(caret, |(s, _)| s);
-    let (x, y, h) = position(leaf, font, at)?;
+    let rect = caret_rect(leaf, font, at)?;
     let field = find_focus(tree, focused).map_or(leaf.bounds, |n| n.bounds);
-    Some((Rect::from_xywh(x, y, 2.0, h), field, at))
+    Some((rect, field, at))
 }
 
 /// What the input method should know about the focused field, or `None` when
@@ -184,7 +184,9 @@ pub(crate) fn ime_state(
     };
     // The candidate window goes by the start of the composition, else the caret.
     let caret = leaf.caret.unwrap_or(text.len()).min(text.len());
-    let (cursor_area, _, _) = focused_caret(tree, focused, font)?;
+    let at = leaf.preedit.map_or(caret, |(s, _)| s);
+    let (_, transform, _) = crate::core::node_to_window(tree, &|n| std::ptr::eq(n, leaf))?;
+    let cursor_area = transform.map_rect(caret_rect(leaf, font, at)?);
     // The text without the preedit, and the caret and anchor in it.
     let (surrounding, cursor, anchor) = match leaf.preedit {
         Some((s, e)) if e <= text.len() && s <= e => {
@@ -252,6 +254,36 @@ mod tests {
         assert!(state.cursor_area.min_x() >= leaf.bounds.min_x());
         // Nothing focused: the IME is off.
         assert_eq!(ime_state(&tree, None, None), None);
+    }
+
+    #[test]
+    fn ime_anchor_follows_visual_lines_bidi_and_transforms() {
+        use crate::geometry::Transform;
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let (_, id) = tree_for(&EditBuffer::from_text(""));
+        for (text, caret) in [("one two three four five", 20), ("אבג", 0)] {
+            let el = Element::text(text, 16.0, Color::BLACK)
+                .width(55.0)
+                .wrap()
+                .caret(caret)
+                .transform(Transform::IDENTITY.translate(23.0, 17.0));
+            let mut tree = layout(&el, Rect::from_xywh(10.0, 5.0, 55.0, 160.0), Some(&font));
+            tree.focus = Some(id);
+            let layout = crate::core::leaf_layout(&tree, Some(&font)).unwrap();
+            let drawn = layout.caret_position(caret);
+            let bounds = tree.text_rect();
+            let state = ime_state(&tree, Some(id), Some(&font)).unwrap();
+            if caret == 0 {
+                assert!(drawn.x > 10.0);
+            } else {
+                assert!(drawn.y > 10.0);
+            }
+            let x = (bounds.min_x() + drawn.x).min(bounds.max_x() - 1.0);
+            assert!((state.cursor_area.min_x() - x - 23.0).abs() < 0.01);
+            assert!((state.cursor_area.min_y() - bounds.min_y() - drawn.y - 17.0).abs() < 0.01);
+        }
     }
 
     #[test]
