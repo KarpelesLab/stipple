@@ -964,7 +964,9 @@ impl<'a, S> Cx<'a, S> {
     /// [`anim::motion_duration`](crate::anim::motion_duration) are already
     /// zero.
     pub fn reduced_motion(&self) -> bool {
-        crate::anim::reduced_motion()
+        let reduced = crate::anim::reduced_motion();
+        self.memo.read_reduced_motion(reduced);
+        reduced
     }
 
     /// Whether this build called [`request_frame`](Self::request_frame).

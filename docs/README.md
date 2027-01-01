@@ -1127,7 +1127,7 @@ they: use `open_file_contents` and `save_file_contents` there.
 - [Secure storage](secure-storage.md): `platform::secure_store`: secrets in the Keychain, the Android Keystore, Credential Manager and the Secret Service, sharing them with an app extension, and what each platform protects
 - [Drag and drop](drag-and-drop.md): drop targets, their animated drag-over state, in-app drags, and dragging files and text out to other apps
 - [Timers and background work](async.md): `AppHandle`, threads and tokio
-- [Animation](animation.md): the display-driven frame clock, the spinner and hover fades,
+- [Animation](animation.md): the display-driven frame clock, timed redraws, the spinner and hover fades,
   interaction states, transitions, enter/exit and layout animations, the
   built-in widgets' motion, theme cross-fades and reduced motion
 - [Performance](performance.md): memoized subtrees and derived values (`Cx::memo`, `Cx::derive`), animation frames without a rebuild, painting only what shows, and what a frame costs
@@ -1146,7 +1146,7 @@ they: use `open_file_contents` and `save_file_contents` there.
 - [Gamepads](gamepads.md): connected pads, buttons and axes on a standard layout, rumble, and Linux device permissions
 - [Input methods, dead keys and compose](ime.md): CJK IMEs, preedit, and Compose files
 - [The native theme](native-theme.md): `Theme::native()` and OS-drawn controls
-- [Images and SVG](images.md): the `image` and `svg` widgets, formats, oxideav interop, and pictures that arrive later (`remote_image`, `ImageLoader`)
+- [Images and SVG](images.md): bitmaps, [animated images](images.md#animated-images), [thumbnails](images.md#thumbnails), SVG, oxideav interop and remote images
 - [Windows and cursors](windows-and-cursors.md): several windows opened and closed at run time, titles, position, size and state, size limits, maximize, fullscreen, the icon, and cursor shapes
 - [Closing, quitting, focus and attention](window-lifecycle.md): asking before a window closes or the app quits, window focus, attention requests, the bell, Wayland title bars, and mobile apps going to the background
 - [The camera and permissions](camera.md): `stipple::camera`'s live preview, frames on a capture thread, torch, zoom, focus and lenses; asking for the camera, microphone, notifications, photos and location

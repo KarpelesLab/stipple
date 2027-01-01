@@ -41,11 +41,13 @@ fn view(s: &Inbox, cx: &mut Cx<Inbox>) -> Element {
 - **What it reads through `Cx` is an input.** The interaction states
   (`cx.interaction`), drop-target states (`cx.drop_state`), scroll offsets
   (`cx.scroll_offset`, which `virtual_list` reads) and window info
-  (`cx.window_info`) it read are recorded and compared, as are the theme, the
+  (`cx.window_info`) and reduced motion (`cx.reduced_motion()`) it read
+  are recorded and compared, as are the theme, the
   window's size and its focus. A reused subtree still counts as having read
   them: the app rebuilds when they change, and the subtree is built again.
 - **Some subtrees are never kept**: one that asks for frames
-  (`request_frame`, `animate`, `play`), declares overlays or context menus
+  (`request_frame`, `request_frame_at`, `request_frame_after`, `animate`,
+  `play`), declares overlays or context menus
   (`Element::context_menu`), or sets the window title. `frame_time` isn't
   tracked, so sample animations outside a memoized closure.
 - **Layout comes along too.** A reused subtree that lowers to the same
@@ -96,6 +98,12 @@ whose look (or the view) depends on that.
 So prefer a transition over sampling an `Animated` in the view when the view
 doesn't need the value: `.transform(t).transition(...)` animates without
 builds, `cx.animate(&anim)` builds every frame.
+
+For a view that changes at known intervals, such as a countdown or an
+[animated image](images.md#animated-images), use a [delayed
+frame](animation.md) so the window sleeps between changes. Rebuilding
+early for input replaces the request. Using `cx.request_frame_at` with
+the original deadline keeps the timing independent of user input.
 
 ## Painting only what shows
 

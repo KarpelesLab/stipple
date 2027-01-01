@@ -106,6 +106,7 @@ struct Reads {
     window_info: Option<WindowInfo>,
     safe_area: Option<crate::geometry::Insets>,
     keyboard_inset: Option<f64>,
+    reduced_motion: Option<bool>,
     /// Memoized subtrees and derived values inside it (kept with it).
     nested: Vec<u64>,
     values: Vec<u64>,
@@ -126,6 +127,9 @@ impl Reads {
         }
         if inner.keyboard_inset.is_some() {
             self.keyboard_inset = inner.keyboard_inset;
+        }
+        if inner.reduced_motion.is_some() {
+            self.reduced_motion = inner.reduced_motion;
         }
         self.nested.extend_from_slice(&inner.nested);
         self.values.extend_from_slice(&inner.values);
@@ -235,6 +239,10 @@ impl<S> MemoFrame<S> {
         self.record(|r| r.safe_area = Some(insets));
     }
 
+    pub(super) fn read_reduced_motion(&self, reduced: bool) {
+        self.record(|r| r.reduced_motion = Some(reduced));
+    }
+
     pub(super) fn read_keyboard_inset(&self, inset: f64) {
         self.record(|r| r.keyboard_inset = Some(inset));
     }
@@ -288,7 +296,8 @@ impl<S> Cx<'_, S> {
     /// state it reads); the theme, the window's size and focus, and what it
     /// reads through the `Cx` ([`interaction`](Cx::interaction),
     /// [`drop_state`](Cx::drop_state), [`scroll_offset`](Cx::scroll_offset),
-    /// [`window_info`](Cx::window_info)) are tracked for it. Its handlers too
+    /// [`window_info`](Cx::window_info), [`reduced_motion`](Cx::reduced_motion))
+    /// are tracked for it. Its handlers too
     /// are the ones built with those deps, so they must not capture anything
     /// else that changes.
     ///
@@ -299,7 +308,8 @@ impl<S> Cx<'_, S> {
     /// A kept subtree is reused only where its ids come out the same: when
     /// everything built before it registered as many handlers of each kind as
     /// last time (else it is built again). A subtree that asks for frames
-    /// ([`request_frame`](Cx::request_frame), [`animate`](Cx::animate)),
+    /// ([`request_frame`](Cx::request_frame), [`request_frame_at`](Cx::request_frame_at),
+    /// [`animate`](Cx::animate)),
     /// declares overlays or context menus, or sets the title is built every
     /// time; [`frame_time`](Cx::frame_time) isn't tracked. Keys are per
     /// window and must be unique within a build (a second use of a key in
@@ -444,6 +454,10 @@ impl<S> Cx<'_, S> {
             && entry.theme == *self.theme()
             && entry.size == self.window_size
             && entry.focused == self.window_focused
+            && entry
+                .reads
+                .reduced_motion
+                .is_none_or(|reduced| reduced == crate::anim::reduced_motion())
             && entry
                 .reads
                 .interactions

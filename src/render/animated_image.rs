@@ -310,6 +310,27 @@ mod tests {
     }
 
     #[test]
+    fn nested_memos_resume_playback_when_reduced_motion_is_turned_off() {
+        let mut animation = AnimatedImage::decode(WEBP).unwrap();
+        animation.set_plays(0);
+        let mut app = App::new(animation, |clip, cx| {
+            cx.memo("card", (), |cx| {
+                cx.memo("animation", (), |cx| {
+                    animated_image(cx, clip, Duration::ZERO)
+                })
+            })
+        })
+        .logical_size(Size::new(4., 3.))
+        .no_font();
+        for reduced in [true, true, false, true, false] {
+            crate::anim::set_reduced_motion(Some(reduced));
+            app.render_once();
+            assert_eq!(app.next_frame_delay().is_none(), reduced);
+        }
+        crate::anim::set_reduced_motion(None);
+    }
+
+    #[test]
     fn widget_asks_only_for_visible_changes_and_respects_reduced_motion() {
         crate::anim::set_reduced_motion(Some(false));
         let mut animation = AnimatedImage::decode(APNG).unwrap();
