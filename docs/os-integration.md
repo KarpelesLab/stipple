@@ -482,7 +482,8 @@ Paths are relative and `/`-separated on every platform; `..`, `.`, `\`,
 | Android | the APK's `assets/` | `AAssetManager_open` / `AAsset_read` on the activity's asset manager (no JNI) |
 | iOS | `YourApp.app/assets/` | the file system, under `NSBundle.mainBundle.resourcePath` |
 | macOS | `YourApp.app/Contents/Resources/assets/`; unbundled, `assets/` next to the executable | the same |
-| Windows, Linux | `assets/` next to the executable | the file system |
+| Linux | `<prefix>/share/<name>/assets/` for `<prefix>/bin/<name>`, then `assets/` next to the executable | the file system |
+| Windows | `assets/` next to the executable | the file system |
 | Web | `assets/` next to the page (`stipple.js`'s `assets` option) | `fetch` |
 
 Off Android and the web, `$STIPPLE_ASSETS` names the directory instead of the

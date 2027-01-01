@@ -1205,6 +1205,23 @@ class LinuxTests(unittest.TestCase):
         self.assertEqual(linux.exec_quote('/a"$b'), '"/a\\"\\$b"')
         self.assertEqual(linux.exec_quote("50%"), "50%%")
 
+    def test_linux_assets_use_the_binary_name_and_preserve_subdirectories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            assets = d / "files"
+            (assets / "art").mkdir(parents=True)
+            (assets / "art/日本語.txt").write_text("hello")
+            (assets / ".hidden").write_text("skip")
+            m = manifest(assets=str(assets), linux={"prefix": "/opt/my app"})
+            exe = d / "built"
+            exe.write_bytes(b"binary")
+            files = linux.stage(m, d / "root", exe, "my-example")
+            rel = "opt/my app/share/my-example/assets/art/日本語.txt"
+            self.assertIn(rel, files)
+            self.assertEqual((d / "root" / rel).read_text(), "hello")
+            self.assertFalse(any(".hidden" in name for name in files))
+            self.assertEqual(len(files), 3)
+
     def test_stage(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)

@@ -3,6 +3,7 @@ prefix, `/usr` by default) and a tarball of it, for a distribution package
 or a plain `cp -a` onto the system:
 
     <prefix>/bin/<exe>
+    <prefix>/share/<exe>/assets/                   (when configured)
     <prefix>/share/applications/<id>.desktop
     <prefix>/share/dbus-1/services/<id>.service     (linux.dbus-activatable)
     <prefix>/share/icons/hicolor/<n>x<n>/apps/<id>.png (and scalable/, for an SVG)
@@ -18,7 +19,7 @@ import shutil
 import tarfile
 from pathlib import Path
 
-from common import PackageError, cargo_build, log, output, warn
+from common import PackageError, cargo_build, log, output, walk, warn
 
 # The icon sizes installed, as the hicolor theme names them.
 ICON_SIZES = (16, 24, 32, 48, 64, 128, 256, 512)
@@ -131,7 +132,11 @@ def stage(m, root, exe, exe_name, helper=None):
     else:
         warn("no icon in the manifest: the desktop shows a generic one")
     if m.assets:
-        warn("linux: assets aren't installed (the app finds them beside its executable)")
+        if m.assets.is_dir():
+            for src, rel in walk(m.assets):
+                put(f"share/{exe_name}/assets/{rel}", src=src)
+        else:
+            warn(f"no assets directory {m.assets}")
     return written
 
 

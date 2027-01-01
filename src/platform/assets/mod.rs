@@ -112,7 +112,8 @@ impl AssetError {
 /// | Android | the APK's `assets/` | `AAssetManager_open`, `AAsset_read` |
 /// | iOS | `<App>.app/assets/` | the main bundle's `resourcePath` |
 /// | macOS | `<App>.app/Contents/Resources/assets/`, else `assets/` next to the executable | the main bundle's `resourcePath` |
-/// | Windows, Linux | `assets/` next to the executable | the file system |
+/// | Linux | `<prefix>/share/<name>/assets/` for `<prefix>/bin/<name>`, then `assets/` next to the executable | the file system |
+/// | Windows | `assets/` next to the executable | the file system |
 /// | Web | `assets/` next to the page (`stipple.js`'s `assets` option) | `fetch`, so asynchronous: see below |
 ///
 /// Off Android and the web, `$STIPPLE_ASSETS` names the directory instead,
@@ -192,6 +193,11 @@ fn candidates() -> Vec<PathBuf> {
     if let Some(env) = std::env::var_os("STIPPLE_ASSETS").filter(|v| !v.is_empty()) {
         out.push(PathBuf::from(env));
     }
+    #[cfg(target_os = "linux")]
+    if let Ok(exe) = std::env::current_exe() {
+        linux_candidates(&exe, &mut out);
+    }
+    #[cfg(not(target_os = "linux"))]
     if let Some(dir) = packaged() {
         out.push(dir);
     }
@@ -209,8 +215,22 @@ fn packaged() -> Option<PathBuf> {
     crate::platform::bundle::resource_dir().map(|d| d.join("assets"))
 }
 
+/// Cargo Stipple installs bin/<name> alongside share/<name>/assets.
+/// Derive both from the running executable so a staged tree is relocatable.
+#[cfg(target_os = "linux")]
+fn linux_candidates(exe: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let Some(dir) = exe.parent() else { return };
+    if dir.ends_with("bin")
+        && let (Some(prefix), Some(name)) = (dir.parent(), exe.file_name())
+    {
+        out.push(prefix.join("share").join(name).join("assets"));
+    }
+    out.push(dir.join("assets"));
+}
+
 /// `assets` next to the executable.
 #[cfg(not(any(
+    target_os = "linux",
     target_os = "macos",
     target_os = "ios",
     target_os = "android",
@@ -603,6 +623,27 @@ impl Seek for AssetReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installed_assets_follow_the_prefix_and_executable_name() {
+        let mut dirs = vec![PathBuf::from("/override")];
+        linux_candidates(
+            std::path::Path::new("/mnt/Example App/bin/my-app"),
+            &mut dirs,
+        );
+        assert_eq!(
+            dirs,
+            [
+                PathBuf::from("/override"),
+                PathBuf::from("/mnt/Example App/share/my-app/assets"),
+                PathBuf::from("/mnt/Example App/bin/assets"),
+            ]
+        );
+        let mut dirs = Vec::new();
+        linux_candidates(std::path::Path::new("/work/debug/my-app"), &mut dirs);
+        assert_eq!(dirs, [PathBuf::from("/work/debug/assets")]);
+    }
 
     #[test]
     fn paths_stay_inside_the_assets() {

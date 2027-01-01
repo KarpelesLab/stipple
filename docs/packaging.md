@@ -665,6 +665,7 @@ of it beside (`<id>-<version>-<arch>.tar.gz`) for a distribution package's
 | File | What it is |
 |---|---|
 | `bin/<name>` | the executable |
+| `share/<name>/assets/` | files from the manifest's `assets` directory, preserving subdirectories and skipping dotfiles |
 | `share/applications/<id>.desktop` | `Name` (and its translations), `Exec=… %U`, `Icon=<id>`, `Categories`, `StartupWMClass=<id>` (with `AppInfo::new(id)`, the X11 class and the Wayland app id), `MimeType` (`x-scheme-handler/` for each of `url-schemes`, then `linux.mime-types`), `Actions` |
 | `share/dbus-1/services/<id>.service` | with `dbus-activatable`: `Name=<id>`, `Exec=… --gapplication-service` |
 | `share/icons/hicolor/<n>x<n>/apps/<id>.png` | 16 to 512 px, drawn from `icon` (and `scalable/apps/<id>.svg` for an SVG) |
@@ -677,7 +678,13 @@ on `App::dbus_activatable(true)` (with `App::single_instance` under the
 same id) to serve it; see [os-integration.md](os-integration.md#one-instance-reopening-and-the-dock).
 A desktop action is `ActivateAction(id)` then (`Launch::action`); a desktop
 that doesn't activate over D-Bus runs its `Exec`, which only starts or
-raises the app. `assets` aren't installed.
+raises the app.
+
+The binary name determines the asset directory, including for examples.
+For a binary named `my-app` under `/usr/bin`, `platform::assets()` reads
+`/usr/share/my-app/assets/`. You can move the entire prefix or run the
+staged binary directly. An existing `STIPPLE_ASSETS` directory takes
+precedence. See [packaged files](os-integration.md) for other platforms.
 
 ## In CI
 
