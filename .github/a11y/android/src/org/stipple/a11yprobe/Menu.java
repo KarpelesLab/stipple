@@ -212,7 +212,8 @@ public class Menu extends AccessibilityService {
     }
 
     static AccessibilityNodeInfo find(AccessibilityNodeInfo n, String text) {
-        if (n.isVisibleToUser() && text.equals(Probe.label(n))) {
+        // Android 7 exposes the toolbar labels in upper case ("COPY").
+        if (n.isVisibleToUser() && text.equalsIgnoreCase(Probe.label(n))) {
             return n;
         }
         for (int i = 0; i < n.getChildCount(); i++) {

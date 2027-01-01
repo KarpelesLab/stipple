@@ -661,7 +661,7 @@ shown in the system's monospaced font, which the web doesn't have. See
 ⁷⁷ In the shared core, from the platform's touches, for text fields, text
 areas and the rich editor: the handles and the web's edit menu are drawn by
 Stipple; iOS 16+ shows the system's menu (`UIEditMenuInteraction`) and
-Android 8+ a floating `ActionMode` (the drawn menu before those). App-tested
+Android 6+ a floating `ActionMode` (the drawn menu before those). App-tested
 with synthetic touches; the iOS simulator self-test checks the system menu,
 and CI's Android 14 emulator clicks the floating toolbar's Copy through an
 accessibility service and reads the word back from the clipboard in

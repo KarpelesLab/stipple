@@ -431,6 +431,16 @@ fn clipboard_manager(jni: &Jni, context: JObject) -> Option<JObject> {
     )
 }
 
+/// Older releases construct ClipboardManager's Handler on the thread
+/// that first asks the activity for the service. Get it on Android's
+/// main thread in onCreate, before the app thread (which has no Java
+/// Looper) asks for it. The activity caches it. This reads no clip.
+pub(super) unsafe fn prepare_clipboard(env: Env, context: JObject) {
+    unsafe {
+        in_native(env, |jni| clipboard_manager(jni, context).map(|_| ()));
+    }
+}
+
 /// The clipboard's text, through `ClipboardManager.getPrimaryClip()`.
 pub(super) unsafe fn clipboard_text(vm: *mut c_void, context: JObject) -> Option<String> {
     unsafe {

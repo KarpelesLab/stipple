@@ -311,7 +311,7 @@ moves, and on a mouse press.
 | | The edit menu |
 |---|---|
 | iOS 16 and later | the system's, a `UIEditMenuInteraction` on the view. Its items are UIKit's standard `cut:`, `copy:`, `paste:` and `selectAll:` actions, which the view accepts (`canPerformAction:withSender:`) as the menu offers them; the delegate points it at the selection |
-| Android 8 and later | the system's floating toolbar: a floating `ActionMode` started on the app's view, its items titled with the system's own (translated) strings |
+| Android 6 and later | the system's floating toolbar: a floating `ActionMode` started on the app's view, its items titled with the system's own (translated) strings |
 | The web, older iOS and Android | drawn by Stipple: a row of buttons above the selection (below it when there's no room), menu items to screen readers |
 
 `App::edit_menu()` says what the menu shows, and `App::edit_action(..)`

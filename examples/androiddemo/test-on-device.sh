@@ -152,19 +152,31 @@ tap_when() {
   return 1
 }
 
+sdk="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
+# On Android 7 a streamed install can hang while replacing the old
+# APK. Ask adb to push the file before invoking the package manager.
+install_apk() {
+  if ((sdk < 26)); then
+    adb install --no-streaming "$@"
+  else
+    adb install "$@"
+  fi
+}
+
 # Each build signs with a fresh debug key, so an older install has to go first.
-adb install -r "$apk" || { adb uninstall "$pkg" && adb install "$apk"; }
+install_apk -r "$apk" || { adb uninstall "$pkg" && install_apk "$apk"; }
 adb shell am force-stop "$pkg" || true
 # Start without the notification permission, as a fresh install does, so the
 # app asks for it.
-adb shell pm revoke "$pkg" android.permission.POST_NOTIFICATIONS 2>/dev/null || true
-adb shell pm clear-permission-flags "$pkg" android.permission.POST_NOTIFICATIONS \
-  user-set user-fixed 2>/dev/null || true
+if ((sdk >= 33)); then
+  adb shell pm revoke "$pkg" android.permission.POST_NOTIFICATIONS 2>/dev/null || true
+  adb shell pm clear-permission-flags "$pkg" android.permission.POST_NOTIFICATIONS \
+    user-set user-fixed 2>/dev/null || true
+fi
 # ... nor Stipple's note of the prompts answered (an earlier run's).
 adb shell run-as "$pkg" rm -f files/stipple-permissions-asked 2>/dev/null || true
 adb logcat -c
 adb shell am start -W -n "$pkg/android.app.NativeActivity"
-sdk="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
 echo "android: API $sdk"
 
 wait_for "Stipple Android: window [0-9]+x[0-9]+ presented=true" 90
@@ -227,11 +239,21 @@ if ! wait_for "androiddemo: safe area [1-9][0-9.]* [0-9.]+ [0-9.]+ [0-9.]+ Portr
   screen_failed="$screen_failed safe-area"
 fi
 log | grep -E "Stipple Android: safe area" | tail -3 || true
-orientation="$(adb shell dumpsys activity activities | tr -d '\r' | grep -iE "requestedOrientation|mOrientation=|orientation=" | head -5 || true)"
+windows="$(adb shell dumpsys window windows | tr -d '\r')"
+if ((sdk < 26)); then
+  # Older dumpsys reports the foreground app's forced orientation
+  # in WindowManager and prints window flags only as a number.
+  orientation="$(grep 'mForcedAppOrientation=' <<< "$windows" || true)"
+else
+  orientation="$(adb shell dumpsys activity activities | tr -d '\r' | grep -iE "requestedOrientation|mOrientation=|orientation=" | head -5 || true)"
+fi
 echo "android: orientation: $orientation"
-echo "$orientation" | grep -qiE "(requestedOrientation|mOrientation|orientation)=(1|portrait|SCREEN_ORIENTATION_PORTRAIT)\b" \
+echo "$orientation" | grep -qiE "(requestedOrientation|mOrientation|orientation|mForcedAppOrientation)=(1|portrait|SCREEN_ORIENTATION_PORTRAIT)\b" \
   || screen_failed="$screen_failed orientation"
-if ! adb shell dumpsys window windows | tr -d '\r' | grep -E "KEEP_SCREEN_ON" | head -3; then
+if ((sdk < 26)); then
+  grep -E 'mHoldScreenWindow=Window\{.*com\.karpeleslab\.stipple/' <<< "$windows" \
+    || screen_failed="$screen_failed keep-awake"
+elif ! grep -m3 "KEEP_SCREEN_ON" <<< "$windows"; then
   screen_failed="$screen_failed keep-awake"
 fi
 if [ -n "$screen_failed" ]; then
@@ -533,8 +555,8 @@ edit_menu_word="Stipple"
 edit_menu_check() {
   local b x1 y1 x2 y2
   if [ -n "$a11y_probe" ]; then
-    adb install -r "$a11y_probe" >/dev/null \
-      || { adb uninstall org.stipple.a11yprobe >/dev/null; adb install "$a11y_probe" >/dev/null; }
+    install_apk -r "$a11y_probe" >/dev/null \
+      || { adb uninstall org.stipple.a11yprobe >/dev/null; install_apk "$a11y_probe" >/dev/null; }
     adb shell settings put secure enabled_accessibility_services \
       org.stipple.a11yprobe/org.stipple.a11yprobe.Menu
     adb shell settings put secure accessibility_enabled 1
@@ -568,10 +590,13 @@ edit_menu_check() {
   [ -n "$clip_probe" ] || return 0
   # Another app, in front, reads the clipboard: the word the long press
   # selected.
-  adb install -r "$clip_probe" >/dev/null \
-    || { adb uninstall org.stipple.clip >/dev/null; adb install "$clip_probe" >/dev/null; }
+  install_apk -r "$clip_probe" >/dev/null \
+    || { adb uninstall org.stipple.clip >/dev/null; install_apk "$clip_probe" >/dev/null; }
   sleep 2
-  adb shell am start -W -n org.stipple.clip/.Read >/dev/null
+  # Read finishes from onWindowFocusChanged. On Android 7, am start
+  # -W can wait forever for that short-lived window to be displayed.
+  # Wait for the clipboard result itself below.
+  adb shell am start -n org.stipple.clip/.Read >/dev/null
   local i read=""
   for ((i = 0; i < 15; i++)); do
     read="$(adb logcat -d -s stipple-clip:I 2>/dev/null | grep -E "stipple-clip: read" | tail -1 || true)"

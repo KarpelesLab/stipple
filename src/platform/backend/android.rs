@@ -806,6 +806,7 @@ pub unsafe fn start<F>(
         (*activity).instance = Arc::into_raw(instance.clone()) as *mut c_void;
         // The VM and the application context, for platform::android.
         java::activity_created(&*activity);
+        jni::prepare_clipboard((*activity).env, (*activity).clazz);
         // The input method's connection, accessibility and memory warnings.
         classes::install(&*activity);
     }

@@ -178,6 +178,9 @@ pub unsafe extern "C" fn ANativeActivity_onCreate(
   Material 3's baseline colors.
 - **Clipboard.** `ClipboardManager` over JNI, so copy and paste reach other
   apps (checked both ways with another app by `test-services.sh`, below).
+  Stipple initializes the service on the Android main thread when the
+  activity starts, without reading the clipboard. On Android 7 the service
+  needs a Java looper when it creates its message handler.
 - **Fullscreen.** `WindowAttributes::fullscreen` and `AppHandle::window`
   hide the status bar.
 
@@ -463,19 +466,20 @@ suggestions and autocorrect work as in any Android app:
   `Stipple Android: keyboard inset N`.
 - **The edit menu**, over a field's selection after a long press or a double
   tap (see [text-editing.md](../text-editing.md#editing-with-a-finger)), is
-  the system's floating toolbar on Android 8 and later: a floating
-  `ActionMode` (`startActionMode(callback, TYPE_FLOATING)`) on the host
-  view, whose `ActionMode.Callback2` is a class of its own assembled at run
-  time and loaded on its own (like the back callback): `onPrepareActionMode`
+  the system's floating toolbar on Android 6 and later. Stipple calls
+  `startActionMode(callback, TYPE_FLOATING)` on the host view. It assembles
+  an `ActionMode.Callback2` at run time and loads it from the code cache
+  on Android 6 and 7 or from memory on newer systems. `onPrepareActionMode`
   adds the items the App's menu offers, titled with `android.R.string.cut`,
   `copy`, `paste` and `selectAll`; `onGetContentRect` points it at the
   selection; `onActionItemClicked` hands the pick to the App
   (`Event::EditAction`). Logged as `stipple: edit menu shown: ...`,
-  `picked ...` and `closed`. Before Android 8 the App draws its own menu.
+  `picked ...` and `closed`. Before Android 6 the App draws its own menu.
   CI's emulator script long-presses the name field and clicks the menu's
   Copy, and another app then reads the selected word from the clipboard
   ("Stipple": a Latin word ends where the Han text after it begins), on
-  API 34, 33 and 30; required. The toolbar is a window of its own, which
+  API 34, 33 and 30. The same check passed on an API 24 emulator locally.
+  The toolbar is a window of its own, which
   `uiautomator dump` doesn't read (it reads the active window only), so the
   click comes from an accessibility service of the probe's APK
   (`.github/a11y/android/src/org/stipple/a11yprobe/Menu.java`): it asks for

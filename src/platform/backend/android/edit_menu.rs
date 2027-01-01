@@ -1,10 +1,10 @@
 //! The system's edit menu over a text field's selection: a floating
 //! `ActionMode` (`View.startActionMode(callback, TYPE_FLOATING)`) started on
-//! the host view, as `TextView` does, on Android 8 and later.
+//! the host view, as `TextView` does, on Android 6 and later.
 //!
 //! Its callback is an `ActionMode.Callback2` of our own, assembled by
-//! [`dex`](crate::platform::dex) and loaded from a dex of its own (with
-//! `InMemoryDexClassLoader`, hence Android 8), every method native:
+//! [`dex`](crate::platform::dex) and loaded by the same loader as the host
+//! view, from its own dex file. Every method is native.
 //! `onPrepareActionMode` fills the menu with the items the App's menu offers
 //! (titled with the system's own `android.R.string.cut`, `copy`, `paste` and
 //! `selectAll`, so they're translated), `onGetContentRect` places it by the
@@ -93,10 +93,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether the system shows the edit menu on Android `sdk`: a floating
-/// action mode, with the callback loaded from memory (Android 8).
+/// Both TYPE_FLOATING and ActionMode.Callback2 arrived in Android 6.
 pub(super) fn available(sdk: i32) -> bool {
-    sdk >= 26
+    sdk >= 23
 }
 
 /// The Rust function behind each of the callback's natives.
@@ -113,23 +112,8 @@ fn function(name: &str) -> Option<*const c_void> {
 
 /// Load the callback class, through `activity`'s class loader, and bind its
 /// natives.
-fn load(jni: &Jni, activity: JObject) -> Option<JObject> {
-    let parent = jni.call_object(
-        activity,
-        c"getClassLoader",
-        c"()Ljava/lang/ClassLoader;",
-        &[],
-    )?;
-    let bytes: &'static [u8] = Box::leak(dex::build(&[CALLBACK]).into_boxed_slice());
-    let buffer = jni.direct_buffer(bytes)?;
-    let Some(loader) = jni.new_named(
-        c"dalvik/system/InMemoryDexClassLoader",
-        c"(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
-        &[JValue { l: buffer }, JValue { l: parent }],
-    ) else {
-        jni.failed("creating the edit menu's class loader");
-        return None;
-    };
+fn load(jni: &Jni, activity: &super::ANativeActivity) -> Option<JObject> {
+    let loader = super::classes::loader(jni, activity, "edit_menu", dex::build(&[CALLBACK]))?;
     let name = jni.string(&dex::binary_name(CALLBACK.name))?;
     let Some(loaded) = jni.call_object(
         loader,
@@ -169,7 +153,7 @@ pub(super) fn show(menu: Option<&EditMenu>, scale: f64) {
             (r.max_y() * scale).ceil() as i32,
         ]
     });
-    run_on_main(move |jni, activity| {
+    run_on_main(move |jni, _| {
         let mode = {
             let mut s = state();
             s.menu = menu;
@@ -189,7 +173,9 @@ pub(super) fn show(menu: Option<&EditMenu>, scale: f64) {
             log("stipple: edit menu updated");
             return;
         }
-        let class = *CLASS.get_or_init(|| load(jni, activity).map_or(0, |c| c as usize));
+        let class = *CLASS.get_or_init(|| {
+            super::with_activity(|activity| load(jni, activity)).map_or(0, |c| c as usize)
+        });
         let view = super::classes::host().view.get();
         if class == 0 || view.is_null() {
             log("stipple: no edit menu (no callback or host view)");
