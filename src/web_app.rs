@@ -14,11 +14,11 @@
 /// `wasm32-unknown-unknown`; on other targets it expands to nothing, so the
 /// crate still builds and tests natively.
 ///
-/// ```ignore
+/// ```
 /// use stipple::prelude::*;
 ///
-/// fn app() -> App<State> {
-///     App::new(State::default(), view).theme(Theme::dark())
+/// fn app() -> App<()> {
+///     App::new((), |_, cx| label(cx, "Hello, web!")).theme(Theme::dark())
 /// }
 ///
 /// stipple::web_app!(app);

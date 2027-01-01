@@ -308,8 +308,26 @@ pub fn safe_area<S>(cx: &mut Cx<S>) -> Element {
 /// selected icon on a pill. ↑ ↓ move the selection; otherwise it works as
 /// the bar does. Pick between the two by width, say:
 ///
-/// ```ignore
-/// if cx.window_size().width >= 600.0 { /* a row: rail, pages */ } else { /* a column: pages, bar */ }
+/// ```
+/// use stipple::prelude::*;
+///
+/// struct State {
+///     destinations: Vec<NavItem>,
+///     selected: usize,
+/// }
+///
+/// fn view(s: &State, cx: &mut Cx<State>) -> Element {
+///     let items = s.destinations.clone();
+///     let pages = page_stack(cx, items.len(), s.selected, |cx, i, _| {
+///         heading(cx, format!("Page {}", i + 1))
+///     });
+///     let select = |s: &mut State, i| s.selected = i;
+///     if cx.window_size().width >= 600.0 {
+///         row(vec![navigation_rail(cx, items, s.selected, select), pages])
+///     } else {
+///         column(vec![pages, navigation_bar(cx, items, s.selected, select)])
+///     }
+/// }
 /// ```
 pub fn navigation_rail<S: 'static>(
     cx: &mut Cx<S>,

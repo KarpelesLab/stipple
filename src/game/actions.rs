@@ -579,8 +579,15 @@ impl<A: Copy + Eq + Hash> Actions<A> {
     /// pairs, `x` (left, right) and `y` (up, down): `(x, y)` with `y` down as
     /// on screen, no longer than 1 (a diagonal isn't faster).
     ///
-    /// ```ignore
+    /// ```
+    /// use stipple::game::Actions;
+    ///
+    /// #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    /// enum Act { Left, Right, Up, Down }
+    ///
+    /// let actions = Actions::new();
     /// let (dx, dy) = actions.axis2((Act::Left, Act::Right), (Act::Up, Act::Down));
+    /// assert_eq!((dx, dy), (0.0, 0.0)); // no inputs held
     /// ```
     pub fn axis2(&self, x: (A, A), y: (A, A)) -> (f32, f32) {
         let ((left, right), (up, down)) = (x, y);

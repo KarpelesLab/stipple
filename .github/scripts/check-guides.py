@@ -2,6 +2,8 @@
 
 Use rust,no_run for complete examples (including hidden rustdoc lines),
 plain rust for fragments that refer to names in the surrounding text.
+The getting-started guide also includes partial functions and expressions
+from the todo app. Check those against the example built and run in CI.
 Run from any directory with Python 3.11+.
 """
 import json
@@ -34,7 +36,22 @@ def examples(path):
     return count, "\n".join(output) + "\n"
 
 
+def check_tutorial():
+    """Keep the tutorial's excerpts in sync with the executable todo example."""
+    path = ROOT / "docs/getting-started.md"
+    source = (ROOT / "examples/todo/main.rs").read_text(encoding="utf-8")
+    tutorial = path.read_text(encoding="utf-8")
+    count = 0
+    for match in re.finditer(r"^```rust(?:,\s*| +)ignore *\n(.*?)\n``` *$", tutorial, re.M | re.S):
+        if match[1] not in source:
+            line = tutorial.count("\n", 0, match.start()) + 1
+            raise SystemExit(f"{path}:{line}: excerpt differs from examples/todo/main.rs")
+        count += 1
+    print(f"Checked {count} tutorial excerpts against examples/todo/main.rs", flush=True)
+
+
 def main():
+    check_tutorial()
     with tempfile.TemporaryDirectory(prefix="stipple-guides-") as tmp:
         app = Path(tmp)
         src = app / "src"
