@@ -68,9 +68,9 @@ fn layout_caret(layout: &crate::render::TextLayout<'_>, bounds: Rect, size: f64,
 }
 
 /// The inputs to a focused text field's layout. Keep the text in the
-/// keyboard's document, since UIKit can edit it and ask for geometry
+/// keyboard's document, since it can edit and ask for geometry
 /// before the next view update.
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ImeGeometry {
     bounds: Rect,
@@ -82,7 +82,7 @@ pub(crate) struct ImeGeometry {
     rtl: bool,
 }
 
-#[cfg(any(target_os = "ios", test))]
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 impl ImeGeometry {
     fn for_leaf(
         leaf: &LayoutNode,
@@ -122,6 +122,25 @@ impl ImeGeometry {
         )
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn insertion_marker(&self, text: &str, byte: usize) -> Option<(Rect, f64, bool)> {
+        let layout = self.layout(text)?;
+        let line = layout.line_of(byte);
+        let caret = layout_caret(&layout, self.bounds, self.size, byte);
+        let baseline = self.transform.apply(crate::geometry::Point::new(
+            caret.min_x(),
+            caret.min_y() + layout.line_ascent(line),
+        ));
+        Some((
+            self.transform.map_rect(caret),
+            baseline.y,
+            layout.line_is_rtl(line),
+        ))
+    }
+}
+
+#[cfg(any(target_os = "ios", test))]
+impl ImeGeometry {
     pub(crate) fn caret(&self, text: &str, byte: usize) -> Option<Rect> {
         let layout = self.layout(text)?;
         Some(
@@ -314,7 +333,7 @@ pub(crate) fn ime_state(
         }
     };
     Some(ImeState {
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "android", test))]
         geometry: ImeGeometry::for_leaf(leaf, font, transform).map(std::sync::Arc::new),
         cursor_area,
         surrounding,
@@ -406,8 +425,27 @@ mod tests {
         let mut tree = layout(&el, Rect::from_xywh(10.0, 5.0, 250.0, 120.0), Some(&font));
         tree.focus = Some(id);
         let state = ime_state(&tree, Some(id), Some(&font)).unwrap();
-        let geom = state.geometry.unwrap();
+        let geom = state.geometry.as_ref().unwrap();
         assert_eq!(geom.caret("a", 0), Some(state.cursor_area));
+        // Android asks for a live marker even between an edit and a paint.
+        let mut ed = crate::platform::input_connection::Editor::default();
+        assert!(ed.cursor_snapshot(geom).is_none());
+        ed.sync(Some(&state));
+        ed.set_composing("🎉b");
+        ed.set_selection(3, 2).unwrap();
+        let snap = ed.cursor_snapshot(geom).unwrap();
+        assert_eq!(snap.selection, (3, 2));
+        assert_eq!(snap.composition, Some((0, "🎉b".into())));
+        assert_eq!(Some(snap.marker.0), geom.caret("🎉ba", "🎉".len()));
+        assert!(!snap.marker.2);
+        for text in ["", "abc", "אבג"] {
+            let (rect, baseline, rtl) = geom.insertion_marker(text, 0).unwrap();
+            assert!(
+                rect.min_y() < baseline && baseline <= rect.max_y(),
+                "{text:?}"
+            );
+            assert_eq!(rtl, text == "אבג");
+        }
         // UIKit can ask about an edit before the app lays it out again.
         let text = "a\nB\u{301}C";
         let spans = geom.selection(text, 2, text.len());

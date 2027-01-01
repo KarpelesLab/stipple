@@ -1948,8 +1948,8 @@ Most input only works on X11 today.
   existing word. Japanese, Chinese and Korean input on a physical phone
   remains untested. `getExtractedText` and monitored updates give the
   keyboard a bounded window. The selection can move within a preedit
-  and beyond it, preserving the composing region. Cursor-anchor info
-  for the candidate bar remains open. See
+  and beyond it, preserving the composing region. Keyboards can request
+  or monitor the cursor anchor for candidate placement. See
   [docs/platforms/android.md](docs/platforms/android.md).
 - ✅ Keyboard hints and keyboard avoidance (#39): `input_kind`,
   `autocapitalize`, `autocorrect`, `enter_action` and `autofill` on fields

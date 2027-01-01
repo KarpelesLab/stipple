@@ -423,6 +423,13 @@ suggestions and autocorrect work as in any Android app:
   capped at 65,536 UTF-16 units. Requests in a password field or for a
   selection larger than that cap return no text. Stipple still requests
   inline editing in landscape.
+- `requestCursorUpdates` supplies the insertion marker for candidate
+  placement. The keyboard can request one update, monitor changes or do
+  both. The marker follows the shaped line, including its baseline and
+  direction, as the selection moves or the field scrolls. The anchor
+  includes the UTF-16 selection and composing text (up to 64 KiB). Both
+  Android method signatures accept the insertion marker filter. Other
+  filters and updates for password fields are declined.
 - `EditorInfo.inputType` and `imeOptions` come from the focused field's
   [keyboard hints](../text-editing.md#keyboard-hints) (`InputKind::Number`
   is `TYPE_CLASS_NUMBER`, `EnterAction::Go` is `IME_ACTION_GO`, ...); a
@@ -1388,8 +1395,8 @@ examples/androiddemo/test-on-device.sh stipple.apk shots
   from their timestamps.
 - **CJK input on a phone remains unverified.** The demo drives Japanese
   composition through the Java connection. The Gboard test exercises English
-  word recomposition. The connection provides extracted text but
-  does not yet position the candidate bar with cursor-anchor updates. Hardware
+  word recomposition. Placement of the candidate bar depends on the
+  keyboard using the insertion marker. Hardware
   keyboards' dead keys compose (see [ime.md](../ime.md#dead-keys-on-mobile-hardware-keyboards)), checked with a
   `uinput` keyboard, not a person's.
 - **Drags between apps run against a probe app.** The drag into another

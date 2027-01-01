@@ -680,7 +680,7 @@ fn scroll_wheel(n: &Node, forward: bool) -> (f64, f64) {
 }
 
 /// Where the window is on screen, in pixels (the decor view's position).
-fn window_origin(jni: &Jni) -> Option<(i32, i32)> {
+pub(super) fn window_origin(jni: &Jni) -> Option<(i32, i32)> {
     let activity = classes::host().activity.get();
     let window = jni.call_object(activity, c"getWindow", c"()Landroid/view/Window;", &[])?;
     let decor = jni.call_object(window, c"getDecorView", c"()Landroid/view/View;", &[])?;

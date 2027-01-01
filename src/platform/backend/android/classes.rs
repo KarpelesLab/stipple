@@ -80,7 +80,7 @@ pub(super) fn host() -> Host {
 }
 
 /// The Rust function behind native method `name` of class `class`.
-fn function(class: &str, name: &str) -> Option<*const c_void> {
+fn function(class: &str, name: &str, arity: usize) -> Option<*const c_void> {
     use super::{a11y, ime};
     Some(match (class, name) {
         ("HostView", "onCreateInputConnection") => ime::on_create_input_connection as *const c_void,
@@ -91,6 +91,12 @@ fn function(class: &str, name: &str) -> Option<*const c_void> {
             super::screen::on_apply_window_insets as *const c_void
         }
         ("HostView", "onDragEvent") => super::drag::on_drag_event as *const c_void,
+        ("Input", "requestCursorUpdates") if arity == 1 => {
+            ime::anchor::request_updates as *const c_void
+        }
+        ("Input", "requestCursorUpdates") if arity == 2 => {
+            ime::anchor::request_filtered as *const c_void
+        }
         ("Input", "beginBatchEdit") => ime::begin_batch_edit as *const c_void,
         ("Input", "endBatchEdit") => ime::end_batch_edit as *const c_void,
         ("Input", "commitText") => ime::commit_text as *const c_void,
@@ -207,7 +213,7 @@ fn load(jni: &Jni, activity: &ANativeActivity) -> Option<Loaded> {
             .trim_end_matches(';');
         let mut methods = Vec::new();
         for n in class.natives {
-            let f = function(short, n.name)?;
+            let f = function(short, n.name, n.params.len())?;
             methods.push((
                 CString::new(n.name).ok()?,
                 CString::new(n.signature()).ok()?,

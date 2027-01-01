@@ -589,6 +589,68 @@ impl Editor {
     }
 }
 
+/// Android's cursor update modes. API 33 added a separate filter argument,
+/// while some input methods put the filter bits in the mode itself.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CursorUpdates {
+    pub(crate) immediate: bool,
+    pub(crate) monitor: bool,
+}
+
+impl CursorUpdates {
+    pub(crate) fn request(mode: i32, filter: i32) -> Option<Self> {
+        const IMMEDIATE: i32 = 1;
+        const MONITOR: i32 = 2;
+        const INSERTION_MARKER: i32 = 16;
+        if mode & !(IMMEDIATE | MONITOR | INSERTION_MARKER) != 0 || filter & !INSERTION_MARKER != 0
+        {
+            return None;
+        }
+        Some(Self {
+            immediate: mode & IMMEDIATE != 0,
+            monitor: mode & MONITOR != 0,
+        })
+    }
+}
+
+/// The parts of CursorAnchorInfo the keyboard reads from the editable.
+pub(crate) struct CursorSnapshot {
+    pub(crate) selection: (i32, i32),
+    pub(crate) composition: Option<(i32, String)>,
+    pub(crate) marker: (crate::geometry::Rect, f64, bool),
+}
+
+impl Editor {
+    pub(crate) fn cursor_snapshot(
+        &self,
+        geometry: &crate::core::ImeGeometry,
+    ) -> Option<CursorSnapshot> {
+        if !self.focused {
+            return None;
+        }
+        let (marker, composition) = if self.is_composing() {
+            let text = self.editable();
+            let caret = self.selection().0 + self.preedit_selection.1;
+            let marker = geometry.insertion_marker(&text, caret)?;
+            let composition = (self.composing.len() <= 65536)
+                .then(|| (self.composing16().0, self.composing.clone()));
+            (marker, composition)
+        } else {
+            let marker = geometry.insertion_marker(&self.text, self.cursor)?;
+            let composition = self
+                .region
+                .filter(|(a, b)| b - a <= 65536)
+                .map(|(a, b)| (len16(&self.text[..a]) as i32, self.text[a..b].to_string()));
+            (marker, composition)
+        };
+        Some(CursorSnapshot {
+            selection: self.selection16(),
+            composition,
+            marker,
+        })
+    }
+}
+
 /// A bounded portion of the editable for Android's ExtractedText.
 /// All offsets are in UTF-16. The selection is relative to the window.
 #[derive(Debug, PartialEq, Eq)]
@@ -656,6 +718,26 @@ mod tests {
         let mut e = Editor::default();
         assert_eq!(e.sync(Some(&state(text, cursor))), Sync::Restart);
         e
+    }
+
+    #[test]
+    fn cursor_update_requests_support_both_signatures_and_cancellation() {
+        for (mode, immediate, monitor) in [
+            (0, false, false),
+            (1, true, false),
+            (2, false, true),
+            (3, true, true),
+        ] {
+            let expected = Some(CursorUpdates { immediate, monitor });
+            assert_eq!(CursorUpdates::request(mode, 0), expected);
+            assert_eq!(CursorUpdates::request(mode | 16, 0), expected);
+            assert_eq!(CursorUpdates::request(mode, 16), expected);
+        }
+        for invalid in [-1, i32::MIN, 4, 8, 24, 32, 64] {
+            assert_eq!(CursorUpdates::request(invalid, 0), None);
+            assert_eq!(CursorUpdates::request(1, invalid), None);
+        }
+        assert_eq!(CursorUpdates::request(2, 1), None);
     }
 
     #[test]

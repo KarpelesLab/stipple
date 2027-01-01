@@ -26,6 +26,8 @@ use crate::platform::input_connection::{Editor, Sync};
 use crate::platform::input_hints::android;
 use crate::platform::window::ImeState;
 
+pub(super) mod anchor;
+
 static EDITOR: Mutex<Editor> = Mutex::new(Editor::EMPTY);
 
 thread_local! {
@@ -67,8 +69,14 @@ const IME_ACTION_PREVIOUS: i32 = 7;
 
 /// The field's state changed (see [`Editor::sync`]): what to tell the input
 /// method.
-pub(super) fn sync(state: Option<&ImeState>) -> Sync {
-    editor().sync(state)
+pub(super) fn sync(state: Option<&ImeState>, content: super::ARect, scale: f64) -> Sync {
+    let moved = anchor::sync(state.and_then(|s| s.geometry.as_ref()), content, scale);
+    let change = editor().sync(state);
+    if change == Sync::Unchanged && moved {
+        Sync::Selection
+    } else {
+        change
+    }
 }
 
 /// The focused field's keyboard hints. Returns whether they changed.
@@ -143,6 +151,7 @@ pub(super) fn notify(jni: &Jni, what: Sync) -> bool {
             Sync::Selection if BATCH_DEPTH.get() > 0 => Some(()),
             Sync::Restart => {
                 EXTRACT_MONITOR.set(None);
+                anchor::reset();
                 jni.call_void(
                     imm,
                     c"restartInput",
@@ -151,6 +160,7 @@ pub(super) fn notify(jni: &Jni, what: Sync) -> bool {
                 )
             }
             Sync::Selection => {
+                anchor::notify(jni, imm, view);
                 if let Some((token, hint)) = EXTRACT_MONITOR.get()
                     && let Some(snapshot) = extracted_text(jni, hint)
                 {
@@ -313,6 +323,28 @@ pub(super) fn self_test(jni: &Jni) {
             || jni.int_field(snapshot, c"selectionStart")? != 2
             || jni.int_field(snapshot, c"selectionEnd")? != 1
             || jni.int_field(snapshot, c"startOffset")? != mark_end - 2
+        {
+            return None;
+        }
+        // Read a marker for the selection while our batch is still
+        // open. The field's next frame has not landed yet.
+        if !jni.call_bool(ic, c"requestCursorUpdates", c"(I)Z", &[JValue { i: 1 }])?
+            || !jni.call_bool(
+                ic,
+                c"requestCursorUpdates",
+                c"(II)Z",
+                &[JValue { i: 1 }, JValue { i: 16 }],
+            )?
+        {
+            return None;
+        }
+        let marker = anchor::info(jni)?;
+        let top = jni.call_float(marker, c"getInsertionMarkerTop", c"()F", &[])?;
+        let bottom = jni.call_float(marker, c"getInsertionMarkerBottom", c"()F", &[])?;
+        let baseline = jni.call_float(marker, c"getInsertionMarkerBaseline", c"()F", &[])?;
+        if !(top < baseline && baseline <= bottom)
+            || jni.call_int(marker, c"getSelectionEnd", c"()I", &[])? != mark_end - 1
+            || jni.call_int(marker, c"getComposingTextStart", c"()I", &[])? != mark_end - 2
         {
             return None;
         }
@@ -487,6 +519,7 @@ pub(super) unsafe extern "C" fn on_create_input_connection(
             )?;
             BATCH_DEPTH.set(0);
             EXTRACT_MONITOR.set(None);
+            anchor::reset();
             log(&format!(
                 "stipple: input connection created (inputType 0x{input_type:x}, \
                  imeOptions 0x{ime_options:x}, selection {start}..{end})"

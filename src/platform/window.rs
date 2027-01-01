@@ -48,8 +48,8 @@ pub enum CursorIcon {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ImeState {
-    /// Layout parameters for UIKit's geometry queries between edits.
-    #[cfg(any(target_os = "ios", test))]
+    /// Layout parameters for mobile keyboards' geometry queries between edits.
+    #[cfg(any(target_os = "ios", target_os = "android", test))]
     pub(crate) geometry: Option<std::sync::Arc<crate::core::ImeGeometry>>,
     /// The caret (or, while composing, the start of the composition), in
     /// window-relative logical pixels. The IME puts its candidate window next

@@ -1696,7 +1696,7 @@ impl Window for AndroidWindow {
         }
     }
     fn set_ime(&self, state: Option<&crate::platform::window::ImeState>) {
-        let what = ime::sync(state);
+        let what = ime::sync(state, self.view.content_rect(), self.view.scale.get());
         if what != crate::platform::input_connection::Sync::Unchanged {
             self.view.request_ime(what);
         }

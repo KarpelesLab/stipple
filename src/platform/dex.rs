@@ -589,6 +589,8 @@ pub(crate) const INPUT: Class = Class {
     interfaces: &[],
     ctor: &["Landroid/view/View;", "Z"],
     natives: &[
+        native("requestCursorUpdates", &["I"], "Z"),
+        native("requestCursorUpdates", &["I", "I"], "Z"),
         native("beginBatchEdit", &[], "Z"),
         native("endBatchEdit", &[], "Z"),
         native("commitText", &[CHAR_SEQUENCE, "I"], "Z"),

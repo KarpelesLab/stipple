@@ -209,7 +209,7 @@ pub(crate) fn custom_ime_state(node: &LayoutNode) -> Option<ImeState> {
         None => b,
     };
     Some(ImeState {
-        #[cfg(any(target_os = "ios", test))]
+        #[cfg(any(target_os = "ios", target_os = "android", test))]
         geometry: None,
         cursor_area: area,
         surrounding: String::new(),

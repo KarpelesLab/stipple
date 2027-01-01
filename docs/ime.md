@@ -324,7 +324,10 @@ capitals or corrections, and a Return after the digits must submit it.
 On the Android emulator, `androiddemo`'s barcode field must restart the
 input connection as `inputType 0x2` and `imeOptions 0x12000006`
 (`IME_ACTION_DONE`, no fullscreen editor), and the editor action pressed
-through the connection must submit it. On API 34, the sheet test taps
+through the connection must submit it. The demo also requests a cursor
+anchor during Japanese composition and checks the selection, composing
+offset, insertion marker and baseline before the next frame. On API 34,
+the sheet test taps
 Gboard's Backspace twice. The first tap removes a joined emoji and the
 second recomposes the preceding word without duplicating it.
 The hint tables themselves are
@@ -484,7 +487,8 @@ Wayland; Japanese on Windows and macOS (required).
 - Per-segment styling of the preedit (IMEs mark the segment being converted;
   Stipple shows the highlighted range as the selection and underlines all of
   it).
-- On Android, cursor-anchor info and typing on a physical phone with a
-  composing keyboard.
+- On Android, additional cursor update filters for character bounds,
+  editor bounds, visible lines and text appearance. Typing on a physical
+  phone with a composing keyboard also needs testing.
 - Autofill hints on Android (the host view isn't an autofill view; the
   keyboard still gets the `inputType`).
