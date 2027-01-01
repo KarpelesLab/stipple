@@ -319,20 +319,27 @@ pinch_events() {
   printf '{"id":1,"command":"inject","events":[3,47,0,3,57,-1,1,330,0,0,0,0]}\n'
   printf "$delay" 500
 }
+
+register_touch_screen() {
+  local abs='"info":{"value":0,"minimum":0,"maximum":%d,"fuzz":0,"flat":0,"resolution":0}'
+  # A direct touch screen (INPUT_PROP_DIRECT) with BTN_TOUCH and the
+  # multi-touch slots, mapped onto the display's pixels.
+  printf '{"id":1,"command":"register","name":"stipple-touch","vid":6353,"pid":43981,"bus":"usb",'
+  printf '"configuration":[{"type":100,"data":[0,1,3]},{"type":101,"data":[330]},'
+  printf '{"type":103,"data":[47,53,54,57]},{"type":110,"data":[1]}],"abs_info":['
+  printf "{\"code\":47,$abs},{\"code\":53,$abs},{\"code\":54,$abs},{\"code\":57,$abs}]}\n" \
+    9 $((width - 1)) $((height - 1)) 65535
+  # The system picks up the new device.
+  printf '{"id":1,"command":"delay","duration":1500}\n'
+}
+
+have_uinput=no
 if adb shell command -v uinput >/dev/null 2>&1; then
+  have_uinput=yes
   taps="$(count "androiddemo: tapped")"
   begun="$(count "androiddemo: pinch Began")"
-  abs='"info":{"value":0,"minimum":0,"maximum":%d,"fuzz":0,"flat":0,"resolution":0}'
   {
-    # A direct touch screen (INPUT_PROP_DIRECT) with BTN_TOUCH and the
-    # multi-touch slots, mapped onto the display's pixels.
-    printf '{"id":1,"command":"register","name":"stipple-pinch","vid":6353,"pid":43981,"bus":"usb",'
-    printf '"configuration":[{"type":100,"data":[0,1,3]},{"type":101,"data":[330]},'
-    printf '{"type":103,"data":[47,53,54,57]},{"type":110,"data":[1]}],"abs_info":['
-    printf "{\"code\":47,$abs},{\"code\":53,$abs},{\"code\":54,$abs},{\"code\":57,$abs}]}\n" \
-      9 $((width - 1)) $((height - 1)) 65535
-    # The system picks up the new device.
-    printf '{"id":1,"command":"delay","duration":1500}\n'
+    register_touch_screen
     pinch_events 60 180 12
     pinch_events 180 60 -12
   } | adb shell uinput - >/dev/null
@@ -427,10 +434,10 @@ tap_for_back() {
   registered="$(count "stipple: back callback registered")"
   adb shell input tap "$tap_x" "$tap_y"
   if ((sdk >= 33)); then
-    for _ in $(seq 20); do
-      (($(count "stipple: back callback registered") > registered)) && break
-      sleep 1
-    done
+    if ! wait_more "stipple: back callback registered" "$registered"; then
+      echo "tapping the button didn't register a back callback" >&2
+      exit 1
+    fi
   else
     sleep 2
   fi
@@ -444,20 +451,49 @@ wait_more() {
   done
   return 1
 }
+
+# Schedule the swipe as one uinput sequence. Starting an Android shell
+# command per MOVE can stall between DOWN and the first movement on a busy
+# emulator. A plain `input swipe` can bunch all the moves into one frame,
+# leaving Android 14 no chance to send back progress before the lift.
+edge_swipe() {
+  local kind="$1" y=$((height / 2)) i x
+  local -a points=()
+  for ((i = 1; i <= 10; i++)); do points+=("$((width * i / 15))"); done
+  if [ "$kind" = cancel ]; then
+    for i in 8 6 4 2; do points+=("$((width * i / 15))"); done
+    points+=(3)
+  fi
+  if [ "$have_uinput" = yes ]; then
+    {
+      register_touch_screen
+      printf '{"id":1,"command":"inject","events":[3,47,0,3,57,1,3,53,1,3,54,%d,1,330,1,0,0,0]}\n' "$y"
+      for x in "${points[@]}"; do
+        printf '{"id":1,"command":"delay","duration":60}\n'
+        printf '{"id":1,"command":"inject","events":[3,47,0,3,53,%d,0,0,0]}\n' "$x"
+      done
+      printf '{"id":1,"command":"delay","duration":500}\n'
+      printf '{"id":1,"command":"inject","events":[3,47,0,3,57,-1,1,330,0,0,0,0]}\n'
+      printf '{"id":1,"command":"delay","duration":500}\n'
+    } | adb shell uinput - >/dev/null
+  else
+    # Android 11 and older have no uinput command.
+    adb shell "set -e; input motionevent DOWN 1 $y; for x in ${points[*]}; do input motionevent MOVE \$x $y; done; sleep 0.5; input motionevent UP \$x $y"
+  fi
+}
+
 if [ "$gestures" = yes ]; then
   handled="$(count "androiddemo: back handled")"
   started="$(count "androiddemo: back gesture Started")"
+  progress="$(count "androiddemo: back gesture progress")"
   callback="$(count "stipple: back from OnBackInvokedCallback")"
   tap_for_back
-  # Step by step, with a pause before lifting: seen in CI, a slow emulator
-  # delivered `input swipe`'s moves all at once, the gesture starting and
-  # going back in the same few milliseconds, with no progress in between.
-  y=$((height / 2))
-  out="$(for i in 1 2 3 4 5 6 7 8 9 10; do echo $((width * i * 2 / 30)); done | tr '\n' ' ')"
-  adb shell "input motionevent DOWN 1 $y; for x in $out; do input motionevent MOVE \$x $y; done; sleep 0.5; input motionevent UP $((width * 2 / 3)) $y"
+  edge_swipe commit
   if ! wait_more "androiddemo: back handled" "$handled"; then
     echo "the edge swipe didn't go back:" >&2
     log | grep -v "androiddemo: tick" | tail -20 >&2
+    adb shell dumpsys activity service com.android.systemui 2>/dev/null \
+      | grep -A45 -m1 'EdgeBackGestureHandler:' >&2 || true
     adb exec-out screencap -p > "$shots/android-edge-swipe.png" || true
     exit 1
   fi
@@ -471,16 +507,17 @@ if [ "$gestures" = yes ]; then
       echo "the edge swipe's start didn't reach the app" >&2
       exit 1
     fi
-    wait_for "androiddemo: back gesture progress" 10
+    if ! wait_more "androiddemo: back gesture progress" "$progress"; then
+      echo "the edge swipe didn't report back progress" >&2
+      exit 1
+    fi
+    log | grep "androiddemo: back gesture progress" | tail -1
   fi
   echo "android: the edge swipe went back"
   # ...while one the finger takes back to the edge goes nowhere.
   handled="$(count "androiddemo: back handled")"
   tap_for_back
-  y=$((height / 2))
-  out="$(for i in 1 2 3 4 5 6 7 8; do echo $((width * i * 7 / 64)); done | tr '\n' ' ')"
-  back="$(for i in 6 4 2 1; do echo $((width * i * 7 / 64)); done | tr '\n' ' ')"
-  adb shell "input motionevent DOWN 1 $y; for x in $out; do input motionevent MOVE \$x $y; done; sleep 0.5; for x in $back 3; do input motionevent MOVE \$x $y; done; sleep 0.5; input motionevent UP 3 $y"
+  edge_swipe cancel
   if ((sdk >= 34)); then
     wait_for "androiddemo: back gesture Cancelled" 20
   fi

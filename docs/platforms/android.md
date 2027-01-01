@@ -1307,7 +1307,11 @@ count must come back.
   reason, when SystemUI's edge handler is still off;
   `STIPPLE_ANDROID_STRICT=1` fails instead, and also when the keyboard's
   inset doesn't reach the app or `dumpsys input_method` doesn't show the
-  number field's `inputType=0x2` (warnings without it).
+  number field's `inputType=0x2` (warnings without it). On Android 13 and
+  14 the virtual touch screen schedules each swipe as one sequence, with
+  moves 60 ms apart and a pause before the finger lifts. This gives
+  Android 14 time to report progress even on a busy emulator. Android 11
+  uses `input motionevent` for each step.
 - **The screen checks** (a non-zero safe area, the requested orientation
   and `FLAG_KEEP_SCREEN_ON` in `dumpsys`) are reported;
   `STIPPLE_ANDROID_SCREEN_STRICT=1` makes them fatal. CI sets both.
