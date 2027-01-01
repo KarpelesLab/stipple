@@ -825,6 +825,47 @@ fn separate_sound_plays_with_the_picture() {
     rig.assert_never_ahead();
 }
 
+/// The first repaint after buffering must already be able to hear
+/// the sound. Reading back on the wake catches a premature Playing
+/// notification even when the player thread is faster than the test.
+#[test]
+fn resuming_from_buffering_starts_sound_before_waking_the_view() {
+    let rig = Rig::new(
+        StreamOptions::new().duration(ms(1000)).separate_audio(true),
+        VideoOptions::new().autoplay(true),
+    );
+    let pictures = cut(MPEG2);
+    rig.feed.video().init(pictures.init).unwrap();
+    for (at, bytes) in pictures.segments {
+        rig.feed.video().segment(at, bytes).unwrap();
+    }
+    reached(&rig.video, "waiting for audio", || {
+        rig.video.status() == VideoStatus::Buffering
+    });
+
+    let heard = Arc::new(std::sync::OnceLock::new());
+    let first = heard.clone();
+    let audio = rig.audio.clone();
+    rig.video.set_wake(
+        1,
+        Box::new(move || {
+            first.get_or_init(|| {
+                let mut samples = [0.0; 1024];
+                audio.render(&mut samples) && samples.iter().any(|s| s.abs() > 0.1)
+            });
+        }),
+    );
+    let sound = cut(PCM);
+    rig.feed.audio().init(sound.init).unwrap();
+    for (at, bytes) in sound.segments {
+        rig.feed.audio().segment(at, bytes).unwrap();
+    }
+    reached(&rig.video, "playing", || {
+        rig.video.status() == VideoStatus::Playing
+    });
+    assert_eq!(heard.get(), Some(&true));
+}
+
 /// The sound runs out of what was fed: the picture waits with it, the app
 /// is asked, and both go on once it's fed.
 #[test]

@@ -955,9 +955,6 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
                 buffering = false;
                 anchor = None;
                 heard = None;
-                if shared.lock().status == VideoStatus::Buffering {
-                    shared.set_status(VideoStatus::Playing);
-                }
             } else {
                 // Held, picture and sound, until the app has fed enough.
                 let heard_at = sound.as_ref().and_then(|s| s.now());
@@ -1007,17 +1004,24 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
             } else {
                 s.set_running(true);
             }
-            if s.starving() && !show_now {
-                // A stream's sound ran out of what was fed.
+            if s.starving() {
+                // Show the first frame even when its sound hasn't
+                // arrived. Stay in Buffering until both are ready.
                 buffering = true;
-                continue;
+                if !show_now {
+                    continue;
+                }
             }
         }
         sound_at.get_or_insert(frame.time);
         let now = Instant::now();
         if !show_now {
-            // Playing from here on, though the next frame isn't due yet.
-            if shared.lock().status == VideoStatus::Paused {
+            // Publish Playing only after the sound has started or
+            // resumed. A view can pull audio as soon as we wake it.
+            if matches!(
+                shared.lock().status,
+                VideoStatus::Paused | VideoStatus::Buffering
+            ) {
                 shared.set_status(VideoStatus::Playing);
             }
             // How late the frame is, in real time, and where the clock is.
@@ -1118,7 +1122,9 @@ fn run<F: Frames, S: SoundOut>(mut stream: F, shared: Arc<Shared>, mut sound: Op
             image: frame.image,
         });
         last_shown = now;
-        let status = if playing {
+        let status = if buffering {
+            VideoStatus::Buffering
+        } else if playing {
             VideoStatus::Playing
         } else {
             VideoStatus::Paused
