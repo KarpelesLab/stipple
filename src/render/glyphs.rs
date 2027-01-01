@@ -556,6 +556,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_fading_line_keeps_its_ink_at_a_fractional_translation() {
+        use crate::geometry::{Affine, Vec2};
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let mut scene = Scene::new(Size::new(180.0, 90.0));
+        scene.push_layer(Affine::translate(Vec2::new(37.375, 22.5)), 0.5);
+        let mut run = GlyphRun::new(&font.italic(), 17.5, Color::WHITE);
+        run.push("Soft edge", Point::new(1.0, 4.5));
+        scene.fill_glyph_run(&run);
+        scene.pop_layer();
+        let mut outlines = Scene::new(scene.logical_size());
+        for node in scene.lower_root(None, &Transform2D::identity()) {
+            outlines.push_node(node);
+        }
+        let r = SoftwareRenderer::new().background(Color::BLACK);
+        for scale in [1.0, 1.5, 2.0] {
+            let scale = ScaleFactor::new(scale);
+            let a = r.render(scene.clone(), scale);
+            let b = r.render(outlines.clone(), scale);
+            let mut peak = 0;
+            let mut worst = 0;
+            for (p, q) in a
+                .as_bytes()
+                .chunks_exact(4)
+                .zip(b.as_bytes().chunks_exact(4))
+            {
+                peak = peak.max(p[0]);
+                worst = worst.max(p[0].abs_diff(q[0]));
+            }
+            assert!((110..=128).contains(&peak), "peak {peak}");
+            assert!(worst <= 16, "at {scale:?}: worst {worst}");
+        }
+    }
+
     /// Drawn from coverage masks, runs are what their outlines filled by
     /// the rasterizer are (up to the masks' sixteenth-of-a-pixel
     /// positions), at any scale, synthesized bold and oblique included.

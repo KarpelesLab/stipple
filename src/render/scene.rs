@@ -1244,6 +1244,40 @@ mod tests {
     }
 
     #[test]
+    fn a_clipped_fading_layer_composites_overlapping_sprites_once() {
+        use crate::geometry::{PhysicalSize, Vec2};
+        use crate::render::{ImageOptions, Pixmap};
+        let image = Arc::new(Pixmap::from_rgba8(
+            PhysicalSize::new(1, 1),
+            vec![255, 0, 0, 255],
+        ));
+        let mut scene = Scene::new(Size::new(120.0, 100.0));
+        scene.push_clip(Rect::from_xywh(42.0, 54.0, 25.0, 12.0));
+        scene.push_layer(Affine::translate(Vec2::new(40.0, 50.0)), 0.5);
+        for x in [0.0, 10.0] {
+            scene.draw_image_region(
+                Rect::from_xywh(0.0, 0.0, 1.0, 1.0),
+                Rect::from_xywh(x, 0.0, 20.0, 20.0),
+                &image,
+                &ImageOptions::new().nearest(),
+            );
+        }
+        scene.pop_layer();
+        scene.pop_clip();
+        let out = raster(scene);
+        for y in 48..72 {
+            for x in 38..72 {
+                let red = if (42..67).contains(&x) && (54..66).contains(&y) {
+                    128
+                } else {
+                    0
+                };
+                assert_eq!(out.pixel(x, y), Some([red, 0, 0, 255]), "at {x}, {y}");
+            }
+        }
+    }
+
+    #[test]
     fn a_clip_inside_a_layer_moves_with_it() {
         use crate::geometry::Vec2;
         let mut scene = Scene::new(Size::new(40.0, 40.0));

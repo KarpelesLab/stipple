@@ -20,8 +20,9 @@
 //!   the whole frame with the background, as a scene without regions is.
 //!
 //! Groups (clips, transforms) holding regions are descended into when they
-//! are upright rect clips or plain transforms at full opacity; any other
-//! group is rasterized whole, its regions turned into plain image nodes.
+//! are upright rect clips or plain transforms. A translucent layer keeps
+//! glyph and sprite blits by drawing into its own clipped buffer. Other
+//! groups are rasterized whole, their regions turned into plain images.
 //!
 //! **Blend modes** ([`Scene::push_blend`]) are the compositor's too:
 //! `oxideav-raster` only draws source-over. Inside a scope with another mode
@@ -73,7 +74,7 @@ enum Inner {
     Clip([i32; 4]),
     Empty,
     Opaque,
-    /// A translucent group holding a blend scope: drawn on its own.
+    /// A translucent group, drawn on its own.
     Isolated,
     /// A clip that isn't an upright rect, around blended content.
     Masked,
@@ -210,7 +211,7 @@ impl<'a> Compositor<'a> {
                     let inner = if g.cache_key.is_some() {
                         Inner::Opaque
                     } else if g.opacity < 1.0 {
-                        if self.holds_blends(&g.children) {
+                        if g.clip.is_none() || self.holds_blends(&g.children) {
                             Inner::Isolated
                         } else {
                             Inner::Opaque
@@ -280,11 +281,14 @@ impl<'a> Compositor<'a> {
     }
 
     /// Draw the translucent group `g` (through `t`, clipped to `clip`),
-    /// which holds a blend scope: its content on its own over nothing, by a
-    /// compositor of its own, then blended in once at the group's opacity.
+    /// then blend it once at the group's opacity. Walking the children
+    /// here lets a page transition reuse the same cached glyph masks as
+    /// the opaque page, without expanding its text into outline paths.
     fn isolated(&mut self, g: &Group, t: &Transform2D, clip: [i32; 4]) {
-        self.flush();
-        self.start();
+        let alpha = (g.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if alpha == 0 {
+            return;
+        }
         let local = t.compose(&g.transform);
         let area = match lower::subtree_bounds(&g.children) {
             Some(b) => {
@@ -304,19 +308,28 @@ impl<'a> Compositor<'a> {
         if empty(area) {
             return;
         }
-        let (w, h) = (self.target[2] as u32, self.target[3] as u32);
+        self.flush();
+        self.start();
+        // Keep the origin on device pixels so glyph phases and image
+        // filtering are unchanged. A small fading item on a large display
+        // only needs a temporary the size of its visible bounds.
+        let (w, h) = ((area[2] - area[0]) as u32, (area[3] - area[1]) as u32);
         let mut sub = Compositor::new(w, h, Color::TRANSPARENT, self.blits, self.raster);
-        let opaque = Node::Group(Group {
-            opacity: 1.0,
-            ..g.clone()
-        });
-        sub.walk(std::slice::from_ref(&opaque), t, area);
+        let shift = Transform2D::translate(-area[0] as f32, -area[1] as f32);
+        if g.clip.is_none() {
+            sub.walk(&g.children, &shift.compose(&local), sub.target);
+        } else {
+            let opaque = Node::Group(Group {
+                opacity: 1.0,
+                ..g.clone()
+            });
+            sub.walk(std::slice::from_ref(&opaque), &shift.compose(t), sub.target);
+        }
         sub.flush();
-        let alpha = (g.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
         with_mix!(
             self.mode,
             Over,
-            mix_area(&mut self.out, &sub.out, area, [0, 0], alpha)
+            mix_area(&mut self.out, &sub.out, area, [area[0], area[1]], alpha)
         );
     }
 
