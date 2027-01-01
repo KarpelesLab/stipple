@@ -528,6 +528,28 @@ fn canvases_match_the_software_renderer() {
     agree("canvas", &s, 1.0, 0.5, 0.005);
 }
 
+/// Finishing a draw without a read-back must still write the target. A
+/// subsequent partial redraw should see exactly the same pixels outside
+/// its update as if we had read the first frame back.
+#[test]
+fn finishing_offscreen_keeps_the_frame_for_a_partial_redraw() {
+    let (before, after, region) = partial();
+    let bg = BACKGROUND;
+    let scale = ScaleFactor::IDENTITY;
+    let r = device_region(region, 1.0);
+    let update = || with_default(|g| g.render_partial(&after, bg, scale, r)).unwrap();
+    if gpu(&before, bg, 1.0).is_none() {
+        return;
+    }
+    let expected = update();
+    // Overwrite the surrounding pixels so an omitted draw would be visible.
+    draw_scene_scaled(&after, bg, scale).unwrap();
+    let whole = update();
+    assert!(diff(&expected, &whole).mean > 2.0);
+    draw_scene_scaled(&before, bg, scale).unwrap();
+    assert_eq!(diff(&update(), &expected).mean, 0.0);
+}
+
 /// A window's partial redraw: a frame drawn whole, then the next redrawn
 /// only in a region over it (the executor's target keeps the first), against
 /// the software renderer's two frames put together the same way.

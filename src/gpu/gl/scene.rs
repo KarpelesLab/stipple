@@ -2150,6 +2150,23 @@ impl Executor for GlExecutor {
         with_state(|state| unsafe { state.render(plan) }.map_err(GpuError::Lost))
     }
 
+    fn finish(&mut self, plan: &Plan) -> Result<(), GpuError> {
+        with_state(|state| unsafe {
+            // An offscreen frame replaces any window's saved frame, just as
+            // a read-back does. Wait for the draw without copying its pixels.
+            state.kept.forget();
+            state.draw(plan).map_err(GpuError::Lost)?;
+            glFinish();
+            let err = glGetError();
+            if err != GL_NO_ERROR {
+                return Err(GpuError::Lost(format!(
+                    "GL error {err:#x} finishing the scene"
+                )));
+            }
+            Ok(())
+        })
+    }
+
     fn can_present(&self, layer: &GpuLayer) -> bool {
         #[cfg(target_os = "linux")]
         if let Some((_, sink)) = crate::gpu::dmabuf_present::sink_of(layer) {

@@ -1686,9 +1686,10 @@ CPU elsewhere, and the CPU is always the fallback.
   `STIPPLE_RENDERER` and `App::renderer` still win; a GPU that doesn't
   start or is lost twice leaves the app on the CPU
   (`src/app_gpu/auto_tests.rs`). Measured on an RTX 5080: the corpus
-  matches on Vulkan and GLES, Vulkan meets the benchmark targets (0.33 ms,
-  1.07 ms, transition p95 2.9 ms) and GLES doesn't (5.7 ms, 7.7 ms), so
-  GLES stays an explicit choice. iOS and Android now run the corpus, the
+  matches on Vulkan and GLES. Both meet the offscreen targets as of
+  January 2027 (Vulkan 0.19 ms, 0.96 ms, transition p95 3.84 ms and GLES
+  0.21 ms, 1.06 ms, p95 3.50 ms). GLES stays an explicit choice given
+  the X11 presentation issue below. iOS and Android now run the corpus, the
   device-loss test and the benchmark as plain executables
   (`tools/gpu-mobile.sh`; `gpu-ios-sim` and `gpu-android` in CI, not
   blocking): all matched in the iOS simulator (Metal) and on the emulator
@@ -1703,7 +1704,8 @@ CPU elsewhere, and the CPU is always the fallback.
   5080, December 2026): the corpus matched on Vulkan and GLES (47
   comparisons each, mean at most 0.56 of 255; 123 and 124 tests with the
   device loss), Vulkan met the targets again (0.31 ms, 1.02 ms, p95 3.1 ms) and
-  GLES didn't (5.0 ms, 6.1 ms); `Auto` picked Vulkan on the hardware
+  GLES still included the extra read-back (5.0 ms, 6.1 ms, fixed in
+  January 2027). `Auto` picked Vulkan on the hardware
   device and presented `widgetsdemo` (resized too), `spritedemo
   --selftest`, `glass`, `multiwindow --selftest` and `framepacing`
   straight to their windows: 60.0 presents a second paced by Present's

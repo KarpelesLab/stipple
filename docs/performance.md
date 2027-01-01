@@ -206,29 +206,32 @@ where these scenarios run in the module on the CPU):
 | `canvas_scroll` | 0.23 ms (25 600 pixels) | 2.9 ms | — |
 | `transition` (per frame) | 103 ms | 3.5 ms (p95 4.1) | 494 ms |
 
-On Linux with an NVIDIA GeForce RTX 5080 (release build, November 2026),
-Vulkan meets the hardware targets and OpenGL ES (NVIDIA's EGL) misses two:
+On Linux with an NVIDIA GeForce RTX 5080 (driver 595.99.02, release
+build, January 2027), both Vulkan and OpenGL ES meet the offscreen
+targets. These are medians except for the transition's 95th percentile.
 
 | Scenario | Software | Vulkan | OpenGL ES |
 |---|---|---|---|
-| `gallery_4k` | 29 ms | 0.33 ms | 5.7 ms |
-| `sprites_10k` | 20 ms | 1.07 ms | 7.7 ms |
-| `canvas_row` | 0.62 ms | 1.09 ms | 1.06 ms |
-| `transition` (per frame, p95) | 57 ms | 2.9 ms | 3.2 ms |
+| `gallery_4k` | 10.68 ms | 0.19 ms | 0.21 ms |
+| `sprites_10k` | 23.89 ms | 0.96 ms | 1.06 ms |
+| `canvas_row` | 0.04 ms | 0.49 ms | 0.79 ms |
+| `transition` (per frame, p95) | 20.67 ms | 3.84 ms | 3.50 ms |
 
-Run again in December 2026 (driver 595.99.02, the desktop in use): Vulkan
-0.31 ms, 1.02 ms and p95 3.1 ms; OpenGL ES 5.0 ms, 6.1 ms and p95 3.0 ms.
-Its caches hold 34 MB of textures after `sprites_10k`, within the 48 MB
-budget (Vulkan: 36 MB). That run reported 69 MB: the benchmark's thread
-has two renderers by then (an app's, and the one that draws whole scenes),
-OpenGL ES renderers on a thread share its context and its textures, and
-`gpu::stats` added the same 34 MB once for each. It counts shared caches
-once now; Vulkan's, Metal's and Direct3D's renderers each have their own
-device and textures, so theirs are summed (Vulkan's 36 MB is two glyph
-atlas pages where OpenGL ES has one).
+Earlier OpenGL ES timings for the first two scenarios included copying
+each frame back to the CPU and converting its pixels. On the same machine
+those steps brought the totals to 6.04 ms and 8.39 ms. Now
+`draw_scene_scaled` waits for the GPU with `glFinish` and leaves the frame
+on the GPU. Three runs measured 0.17–0.21 ms and 0.91–1.06 ms. Direct
+presentation to an EGL window surface already avoided that copy.
 
-That's why `Renderer::Auto` picks Vulkan on X11 and leaves OpenGL ES to an
-explicit choice ([gpu.md](gpu.md#the-default)). The report's
+After `sprites_10k`, the OpenGL ES texture cache holds 34 MB, within
+the 48 MB budget. `gpu::stats` counts shared caches once. OpenGL ES
+renderers on a thread share their context and textures, while Vulkan,
+Metal and Direct3D renderers each have their own device and textures.
+
+`Renderer::Auto` picks Vulkan on X11. On this setup, requesting OpenGL ES
+for an X11 window gets Mesa's software renderer even though offscreen EGL
+can use the hardware ([gpu.md](gpu.md#the-default)). The report's
 `gpu_hardware` comes from `stipple::gpu::is_hardware_device`, the test
 `Renderer::Auto` makes too.
 
@@ -268,7 +271,9 @@ Apple M5 Max, so a desktop GPU behind a translation layer, not a phone's:
 | `canvas_row` | 0.41 ms | 1.7 ms | 2.4 ms | 2.7 ms |
 | `transition` (per frame, p95) | 42 ms | 5.6 ms | 6.7 ms | 8.4 ms |
 
-On the emulator's default SwiftShader (as on CI) the GPU numbers are
+The emulator's OpenGL ES timings for the first two rows predate the
+removal of the extra read-back. On the emulator's default SwiftShader
+(as on CI) the GPU numbers are
 several times those, and `gpu_hardware` is false.
 
 **In the browser**, the same scenarios run in the wasm module on the
