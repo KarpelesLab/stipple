@@ -702,45 +702,83 @@ pub(crate) fn android_buttons(mask: i32) -> impl Iterator<Item = PointerButton> 
     .map(|(_, b)| b)
 }
 
-/// The touches an `AMotionEvent` from a finger or stylus reports, from its
-/// masked action, the action's pointer index, and every pointer's id and
-/// position: the finger that went down or lifted, every finger on a move
-/// (Android doesn't say which moved), and all of them on a cancel.
+/// The contacts from a finger or stylus in an Android motion event.
+/// Reuse both buffers across events. A pointer index can change when
+/// another finger lifts, so compare the positions by pointer id.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn android_touches(action: i32, index: usize, pointers: &[(i32, Point)]) -> Vec<Touch> {
-    const DOWN: i32 = 0;
-    const UP: i32 = 1;
-    const MOVE: i32 = 2;
-    const CANCEL: i32 = 3;
-    const POINTER_DOWN: i32 = 5;
-    const POINTER_UP: i32 = 6;
-    let touch = |&(id, position): &(i32, Point), phase| Touch {
-        id: id as u64,
-        phase,
-        position,
-    };
-    match action {
-        DOWN | POINTER_DOWN | UP | POINTER_UP => {
-            let phase = if matches!(action, DOWN | POINTER_DOWN) {
-                TouchPhase::Started
-            } else {
-                TouchPhase::Ended
-            };
-            pointers
-                .get(index)
-                .map(|p| touch(p, phase))
-                .into_iter()
-                .collect()
+#[derive(Default)]
+pub(crate) struct AndroidTouches {
+    previous: Vec<(i32, Point)>,
+    events: Vec<Touch>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl AndroidTouches {
+    pub(crate) fn update(
+        &mut self,
+        action: i32,
+        index: usize,
+        pointers: impl ExactSizeIterator<Item = (i32, Point)>,
+    ) -> &[Touch] {
+        const DOWN: i32 = 0;
+        const UP: i32 = 1;
+        const MOVE: i32 = 2;
+        const CANCEL: i32 = 3;
+        const POINTER_DOWN: i32 = 5;
+        const POINTER_UP: i32 = 6;
+        self.events.clear();
+        let phase = match action {
+            DOWN | POINTER_DOWN => TouchPhase::Started,
+            UP | POINTER_UP => TouchPhase::Ended,
+            MOVE => TouchPhase::Moved,
+            CANCEL => TouchPhase::Cancelled,
+            _ => return &[],
+        };
+        if matches!(phase, TouchPhase::Started | TouchPhase::Ended) && index >= pointers.len() {
+            return &[];
         }
-        MOVE => pointers
-            .iter()
-            .map(|p| touch(p, TouchPhase::Moved))
-            .collect(),
-        CANCEL => pointers
-            .iter()
-            .map(|p| touch(p, TouchPhase::Cancelled))
-            .collect(),
-        _ => Vec::new(),
+        let mut changed = None;
+        if !matches!(action, POINTER_DOWN | POINTER_UP) {
+            self.previous.clear();
+        }
+        for (i, (id, position)) in pointers.enumerate() {
+            let touch = |phase| Touch {
+                id: id as u64,
+                phase,
+                position,
+            };
+            match action {
+                DOWN | UP | POINTER_DOWN | POINTER_UP if i == index => {
+                    changed = Some(touch(phase));
+                    if phase == TouchPhase::Started {
+                        self.previous.push((id, position));
+                    } else if let Some(at) = self.previous.iter().position(|p| p.0 == id) {
+                        self.previous.swap_remove(at);
+                    }
+                }
+                POINTER_DOWN | POINTER_UP => {
+                    // Android may have batched the other finger's final
+                    // movement into this event. Deliver it before starting
+                    // or ending a pinch, even when its index comes last.
+                    if let Some((_, last)) = self.previous.iter_mut().find(|p| p.0 == id)
+                        && *last != position
+                    {
+                        *last = position;
+                        self.events.push(touch(TouchPhase::Moved));
+                    }
+                }
+                _ => {
+                    self.events.push(touch(phase));
+                    if phase == TouchPhase::Moved {
+                        self.previous.push((id, position));
+                    }
+                }
+            }
+        }
+        if let Some(touch) = changed {
+            self.events.push(touch);
+        }
+        &self.events
     }
 }
 
@@ -1176,6 +1214,12 @@ mod tests {
 
     #[test]
     fn android_touches_follow_each_finger() {
+        let mut state = AndroidTouches::default();
+        let mut android_touches = |action, index, pointers: &[(i32, Point)]| {
+            state
+                .update(action, index, pointers.iter().copied())
+                .to_vec()
+        };
         let a = (4, Point::new(10.0, 20.0));
         let b = (7, Point::new(30.0, 40.0));
         let t = |id, phase, p: Point| Touch {
@@ -1211,6 +1255,36 @@ mod tests {
         // Hover and scroll aren't touches.
         assert!(android_touches(7, 0, &[a]).is_empty());
         assert!(android_touches(8, 0, &[a]).is_empty());
+    }
+
+    #[test]
+    fn android_reports_companion_movement_before_a_pinch_begins_or_ends() {
+        let mut touches = AndroidTouches::default();
+        let a = |x| (47, Point::new(x, 10.));
+        let b = |x| (12, Point::new(x, 10.));
+        touches.update(0, 0, [a(5.)].into_iter());
+        let began = touches.update(5, 0, [b(80.), a(20.)].into_iter());
+        assert_eq!(began.len(), 2);
+        assert_eq!(
+            (began[0].id, began[0].phase, began[0].position),
+            (47, TouchPhase::Moved, a(20.).1)
+        );
+        assert_eq!((began[1].id, began[1].phase), (12, TouchPhase::Started));
+        // No MOVE packet between the two. The fingers are now 180 px
+        // apart, three times the starting distance of 60.
+        let ended = touches.update(6, 0, [a(-40.), b(140.)].into_iter());
+        assert_eq!(ended.len(), 2);
+        assert_eq!(
+            (ended[0].id, ended[0].phase, ended[0].position),
+            (12, TouchPhase::Moved, b(140.).1)
+        );
+        assert_eq!(
+            (ended[1].id, ended[1].phase, ended[1].position),
+            (47, TouchPhase::Ended, a(-40.).1)
+        );
+        assert_eq!(touches.previous, [b(140.)]);
+        touches.update(3, 0, [b(140.)].into_iter());
+        assert!(touches.previous.is_empty());
     }
 
     #[test]

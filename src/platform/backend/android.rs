@@ -1824,6 +1824,7 @@ struct Loop<'h> {
     exiting: bool,
     /// The pointer (touch) id being followed, and the button it pressed.
     pointer: Option<(i32, PointerButton)>,
+    touches: input::AndroidTouches,
     /// The mouse buttons held (`AMotionEvent_getButtonState` bits).
     mouse_buttons: i32,
     /// The activity is paused (in the background).
@@ -2402,12 +2403,12 @@ impl Loop<'_> {
         // pointer events the first finger also makes.
         if !mouse {
             let n = unsafe { AMotionEvent_getPointerCount(event) };
-            let pointers: Vec<(i32, Point)> = (0..n)
-                .map(|i| (unsafe { AMotionEvent_getPointerId(event, i) }, at(i)))
-                .collect();
-            for touch in input::android_touches(action, index, &pointers) {
+            let pointers = (0..n).map(|i| (unsafe { AMotionEvent_getPointerId(event, i) }, at(i)));
+            let mut touches = std::mem::take(&mut self.touches);
+            for &touch in touches.update(action, index, pointers) {
                 self.deliver(Event::Touch(touch));
             }
+            self.touches = touches;
         }
         // A mouse's buttons, each pressed and released on its own (the
         // middle and side buttons too), from the changes in its button state.
@@ -2604,6 +2605,7 @@ where
         handler: &mut handler,
         exiting: false,
         pointer: None,
+        touches: input::AndroidTouches::default(),
         mouse_buttons: 0,
         background: false,
         occluded: false,
