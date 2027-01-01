@@ -8,8 +8,8 @@ mod loader;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use loader::build_done;
 pub use loader::{ImageLoader, ImageRequest, ImageState, LoaderStats};
+pub(crate) use loader::{MemoImage, build_done, window_closed};
 
 use std::sync::{Arc, OnceLock};
 
@@ -153,6 +153,12 @@ impl<'a> RemoteImage<'a> {
             now: cx.frame_time(),
         };
         let look = shared.show(self.key, &at);
+        // A placeholder, failure or fade can change on the next build
+        // with identical app state. A stable picture can be reused.
+        cx.observe_image(|| match &look {
+            Look::Shown(pixels) => Some(MemoImage::new(shared, self.key, pixels, cx.scale_hint())),
+            _ => None,
+        });
         let theme = *cx.theme();
         let frame = Frame {
             width: self.width,

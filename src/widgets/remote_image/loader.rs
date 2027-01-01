@@ -113,7 +113,8 @@ enum Source {
 ///   if it comes back. A load under way runs to its end, and its picture is
 ///   kept: [`ImageRequest::is_cancelled`] tells an app's own load it may
 ///   stop. Pictures in a [memoized](crate::core::Cx::memo) part of the view
-///   aren't seen as shown when the part is reused: don't memoize them.
+///   stay visible while the subtree is reused. Closing a window releases
+///   the pictures that only that window showed.
 /// - **The cache.** Decoded pictures are kept up to
 ///   [`cache_bytes`](Self::cache_bytes) (64 MB by default; 4 bytes a
 ///   pixel), the least recently shown let go of first, never one on screen:
@@ -475,13 +476,70 @@ thread_local! {
 /// drops the queued loads that neither it nor another window's last build
 /// showed. The app calls it once the view is built.
 pub(crate) fn build_done(window: WindowId, build: u64) {
+    for_each_loader(|shared| shared.build_done(window, build));
+}
+
+/// A pane goes away without another build. Release only its claims,
+/// even if it was the last visible window and the app keeps running.
+pub(crate) fn window_closed(window: WindowId) {
+    for_each_loader(|shared| shared.window_closed(window));
+}
+
+fn for_each_loader(mut visit: impl FnMut(&Shared)) {
     let loaders: Vec<Arc<Shared>> = LOADERS.with(|l| {
         let mut l = l.borrow_mut();
         l.retain(|w| w.strong_count() > 0);
         l.iter().filter_map(Weak::upgrade).collect()
     });
     for shared in loaders {
-        shared.build_done(window, build);
+        visit(&shared);
+    }
+}
+
+/// A ready image inside a memoized subtree. Reuse only while the cache
+/// holds the same pixels at the same display scale. Neither the loader
+/// nor a removed picture should be kept alive by this observation.
+#[derive(Clone, Debug)]
+pub(crate) struct MemoImage {
+    loader: Weak<Shared>,
+    key: Arc<str>,
+    pixels: Weak<Pixmap>,
+    scale: f64,
+}
+
+impl MemoImage {
+    pub(super) fn new(loader: &Arc<Shared>, key: &str, pixels: &Arc<Pixmap>, scale: f64) -> Self {
+        Self {
+            loader: Arc::downgrade(loader),
+            key: Arc::from(key),
+            pixels: Arc::downgrade(pixels),
+            scale,
+        }
+    }
+
+    pub(crate) fn reuse(&self, window: WindowId, build: u64, scale: f64) -> bool {
+        if scale != self.scale {
+            return false;
+        }
+        let Some(loader) = self.loader.upgrade() else {
+            return false;
+        };
+        let mut cache = loader.lock();
+        if cache.closed {
+            return false;
+        }
+        let Some(entry) = cache.entries.get_mut(&self.key) else {
+            return false;
+        };
+        if entry
+            .shown
+            .as_ref()
+            .is_none_or(|shown| Arc::as_ptr(&shown.pixmap) != self.pixels.as_ptr())
+        {
+            return false;
+        }
+        entry.visit(window, build);
+        true
     }
 }
 
@@ -543,6 +601,14 @@ impl Entry {
             waited: false,
             fade_from: None,
         }
+    }
+
+    fn visit(&mut self, window: WindowId, build: u64) {
+        match self.seen.iter_mut().find(|(w, _)| *w == window) {
+            Some(seen) => seen.1 = build,
+            None => self.seen.push((window, build)),
+        }
+        self.last_seen = self.last_seen.max(build);
     }
 
     /// Shown by a window's last complete build (or the one under way, or
@@ -672,6 +738,15 @@ impl Cache {
             return;
         }
         *last = build;
+        self.prune(window, Some(build));
+    }
+
+    fn window_closed(&mut self, window: WindowId) {
+        self.builds.remove(&window);
+        self.prune(window, None);
+    }
+
+    fn prune(&mut self, window: WindowId, build: Option<u64>) {
         let Cache {
             entries,
             builds,
@@ -680,7 +755,8 @@ impl Cache {
         } = self;
         entries.retain(|_, e| {
             // Older builds of this window say nothing any more.
-            e.seen.retain(|(w, b)| *w != window || *b >= build);
+            e.seen
+                .retain(|(w, b)| *w != window || build.is_some_and(|last| *b >= last));
             if !matches!(e.job, Job::Queued(_)) || e.visible(builds) {
                 return true;
             }
@@ -913,6 +989,10 @@ impl Shared {
         self.lock().build_done(window, build);
     }
 
+    pub(super) fn window_closed(&self, window: WindowId) {
+        self.lock().window_closed(window);
+    }
+
     /// A build shows `key`: queue it if it's new (or shown larger than it
     /// was decoded), and say how it looks.
     pub(crate) fn show(self: &Arc<Self>, key: &str, at: &Showing) -> Look {
@@ -931,11 +1011,7 @@ impl Shared {
         let Some(entry) = c.entries.get_mut(key) else {
             return Look::Waiting;
         };
-        match entry.seen.iter_mut().find(|(w, _)| *w == at.window) {
-            Some(seen) => seen.1 = at.build,
-            None => entry.seen.push((at.window, at.build)),
-        }
-        entry.last_seen = entry.last_seen.max(at.build);
+        entry.visit(at.window, at.build);
         match (&entry.shown, entry.job) {
             // Not started: decode it for the largest showing.
             (None, Job::Queued(_)) => entry.want = entry.want.merge(at.want),

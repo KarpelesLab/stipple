@@ -609,3 +609,82 @@ fn a_tap_on_a_failed_picture_retries_it() {
     assert_eq!(middle(&app.render_once()), GREEN);
     crate::anim::set_reduced_motion(None);
 }
+
+#[test]
+fn closing_the_last_preview_releases_pixels_and_queued_work() {
+    let (loader, asked) = gated(1);
+    let loader = loader.cache_bytes(0);
+    let mut screen = Screen::new(&loader);
+    screen.show(&["both"]);
+    next_fetch(&asked).1.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    assert!(matches!(landed(&loader, "both"), ImageState::Ready(_)));
+
+    let other = WindowId(8);
+    let shared = loader.shared();
+    let at = Showing {
+        window: other,
+        build: 2,
+        want: Want::default(),
+        now: Duration::ZERO,
+    };
+    shared.show("both", &at);
+    shared.show("loading", &at);
+    let (_, reply) = next_fetch(&asked);
+    shared.show("queued", &at);
+    shared.build_done(other, 2);
+    shared.window_closed(WindowId::PRIMARY);
+    assert_eq!(loader.stats().images, 1);
+    assert_eq!(loader.stats().queued, 1);
+    shared.window_closed(other);
+    assert_eq!(loader.stats().decoded_bytes, 0);
+    assert_eq!(loader.stats().queued, 0);
+    assert_eq!(loader.stats().cancelled, 1);
+    reply.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    assert_eq!(landed(&loader, "loading"), ImageState::NotLoaded);
+}
+
+#[test]
+fn a_memoized_picture_arrives_stays_visible_and_can_be_reloaded() {
+    let (loader, asked) = gated(1);
+    let loader = loader.cache_bytes(0).fade(Duration::ZERO);
+    let builds = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let count = builds.clone();
+    let mut app = App::new(
+        Thumbs {
+            loader,
+            retry: false,
+        },
+        move |s: &Thumbs, cx: &mut Cx<Thumbs>| {
+            cx.memo("card", (), |cx| {
+                cx.memo("thumbnail", (), |cx| {
+                    count.set(count.get() + 1);
+                    remote_image(&s.loader, "thumb")
+                        .width(40.0)
+                        .height(40.0)
+                        .placeholder(RED)
+                        .view(cx)
+                })
+            })
+        },
+    )
+    .no_font()
+    .logical_size(Size::new(40.0, 40.0));
+    assert_eq!(middle(&app.render_once()), RED_PX);
+    let (_, reply) = next_fetch(&asked);
+    app.state_mut();
+    assert_eq!(middle(&app.render_once()), RED_PX);
+    reply.send(Ok(GREEN_PNG.to_vec())).unwrap();
+    arrive(&mut app);
+    assert_eq!(middle(&app.render_once()), GREEN);
+    let settled = builds.get();
+    for _ in 0..3 {
+        app.state_mut();
+        assert_eq!(middle(&app.render_once()), GREEN);
+        assert_eq!(builds.get(), settled, "the ready image was rebuilt");
+        assert_eq!(app.state().loader.stats().images, 1);
+    }
+    app.state_mut().loader.remove("thumb");
+    assert_eq!(middle(&app.render_once()), RED_PX);
+    assert!(builds.get() > settled);
+    assert_eq!(next_fetch(&asked).0, "thumb");
+}

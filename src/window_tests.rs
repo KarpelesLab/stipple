@@ -1341,3 +1341,36 @@ fn an_untargeted_alert_still_opens_in_the_first_reopened_window() {
         run.send(native, Event::CloseRequested);
     }
 }
+
+#[test]
+fn closing_a_window_stops_marking_remote_images_as_visible() {
+    use crate::widgets::{ImageLoader, remote_image};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let loader =
+        ImageLoader::from_requests(move |request| tx.send(request).unwrap()).cache_bytes(0);
+    let app = App::new(
+        loader.clone(),
+        |_: &ImageLoader, _: &mut Cx<ImageLoader>| crate::widgets::spacer(),
+    )
+    .no_font();
+    let handle = app.handle();
+    let mut run = run(app);
+    let id = handle.open_window(
+        WindowAttributes::new()
+            .title("Preview")
+            .layout_limits(false),
+        |s: &ImageLoader, cx: &mut Cx<ImageLoader>| remote_image(s, "preview").view(cx),
+    );
+    run.wake();
+    run.send(101, Event::RedrawRequested);
+    let request = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert!(!request.is_cancelled());
+    handle.close_window(id);
+    run.wake();
+    assert_eq!(handle.windows(), [WindowId::PRIMARY]);
+    run.send(100, Event::RedrawRequested);
+    assert!(
+        request.is_cancelled(),
+        "a closed window still wants its picture"
+    );
+}

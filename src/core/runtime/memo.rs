@@ -39,6 +39,7 @@ use crate::geometry::{Rect, Size, Vec2};
 use crate::layout::LayoutDirection;
 use crate::platform::WindowInfo;
 use crate::style::Theme;
+use crate::widgets::MemoImage;
 
 /// What memoized subtrees and derived values a window kept from its last
 /// build (see [`Cx::memo`] and [`Cx::derive`]). Opaque: the app hands it from
@@ -108,6 +109,7 @@ struct Reads {
     /// Memoized subtrees and derived values inside it (kept with it).
     nested: Vec<u64>,
     values: Vec<u64>,
+    images: Vec<MemoImage>,
     volatile: bool,
 }
 
@@ -127,6 +129,7 @@ impl Reads {
         }
         self.nested.extend_from_slice(&inner.nested);
         self.values.extend_from_slice(&inner.values);
+        self.images.extend_from_slice(&inner.images);
         self.volatile |= inner.volatile;
     }
 }
@@ -266,6 +269,14 @@ fn hash_of(salt: u32, value: impl Hash) -> u64 {
 }
 
 impl<S> Cx<'_, S> {
+    /// Record a remote image only when building a memoized subtree.
+    pub(crate) fn observe_image(&self, image: impl FnOnce() -> Option<MemoImage>) {
+        self.memo.record(|r| match image() {
+            Some(image) => r.images.push(image),
+            None => r.volatile = true,
+        });
+    }
+
     /// A part of the view built again only when `deps` change: the element
     /// `build` returns is kept under `key`, and while `deps` hash the same as
     /// when it was built, later builds return it without calling `build`.
@@ -280,6 +291,10 @@ impl<S> Cx<'_, S> {
     /// [`window_info`](Cx::window_info)) are tracked for it. Its handlers too
     /// are the ones built with those deps, so they must not capture anything
     /// else that changes.
+    ///
+    /// A [remote image](crate::widgets::remote_image) is tracked while
+    /// the subtree is reused. Loading, failed and fading images rebuild
+    /// with the view so that arrival, retries and fades are visible.
     ///
     /// A kept subtree is reused only where its ids come out the same: when
     /// everything built before it registered as many handlers of each kind as
@@ -478,6 +493,11 @@ impl<S> Cx<'_, S> {
         if !there {
             return None;
         }
+        for image in &entry.reads.images {
+            if !image.reuse(self.window, self.build, self.window_info.scale.get()) {
+                return None;
+            }
+        }
         take(&mut prev.taps, a.taps, b.taps, &mut self.taps);
         take(&mut prev.keys, a.keys, b.keys, &mut self.keys);
         take(
@@ -537,10 +557,8 @@ impl<S> Cx<'_, S> {
         self.memo
             .values_used
             .extend(entry.reads.values.iter().copied());
-        let reads = entry.reads.clone();
-        let element = entry.element.clone();
-        self.memo.record(|r| r.absorb(&reads));
-        Some(element)
+        self.memo.record(|r| r.absorb(&entry.reads));
+        Some(entry.element.clone())
     }
 
     /// Seed the memo cache from the previous build (see [`Cx::memo`]).

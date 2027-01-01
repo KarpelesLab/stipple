@@ -5238,6 +5238,7 @@ impl<S: 'static> App<S> {
             window.set_pointer_lock(false);
         }
         self.panes.remove(idx);
+        crate::widgets::remote_images_closed(id);
         surfaces.remove(idx);
         if let Some(first) = self.panes.first_mut() {
             first.primary = true;

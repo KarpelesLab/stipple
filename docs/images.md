@@ -321,9 +321,15 @@ blocking fetch runs to its end and its picture is kept, so scrolling back
 shows it at once; `ImageRequest::is_cancelled` tells an app's own load
 that nothing shows its picture any more, and it may stop.
 
-The loader learns what's shown from the views that build its pictures, so
-a picture in a [memoized](performance.md#memoized-subtrees-cxmemo) part of the view (`Cx::memo`)
-isn't seen as shown while the part is reused: don't memoize them.
+Closing a window releases its pictures from the visible set. If a second
+window shows the same key, the request stays active until both let go.
+
+[Memoized subtrees](performance.md#memoized-subtrees-cxmemo) can contain
+remote images. While an image loads, fades in or shows an error, the
+subtree rebuilds with the view. Once the image settles, the subtree can
+be reused and the picture still counts as visible. Removing the key from
+the loader invalidates that cached view at the next build. Include the
+image key in the memo dependencies if it can change.
 
 ### The cache
 
