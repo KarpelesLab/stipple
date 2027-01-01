@@ -1319,6 +1319,19 @@ struct CharBox {
     level: u8,
 }
 
+/// A continuous piece of selected text on one display line, in one
+/// writing direction. See [`TextLayout::selection_fragments`].
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SelectionFragment {
+    /// The byte range in the original string, in logical order.
+    pub range: Range<usize>,
+    /// The highlight within the text box, in logical pixels.
+    pub rect: Rect,
+    /// Whether the start of this fragment is on its right edge.
+    pub rtl: bool,
+}
+
 impl TextLayout<'_> {
     /// Set the width right-to-left lines are aligned against (normally the
     /// width of the box the text is drawn in). Defaults to the widest line.
@@ -1648,6 +1661,31 @@ impl TextLayout<'_> {
         carets[v]
     }
 
+    /// The byte range of the grapheme cluster under `point`, relative to
+    /// the text box. Returns `None` outside the laid-out glyph advances.
+    /// For the nearest insertion point, use [`index_at`](Self::index_at).
+    pub fn character_range_at(&self, point: Point) -> Option<Range<usize>> {
+        let li = self.lines.iter().rposition(|l| l.top <= point.y)?;
+        let line = &self.lines[self.segment_near(li, point.x)];
+        if point.y >= line.top + line.height {
+            return None;
+        }
+        self.char_boxes(line)
+            .into_iter()
+            .find(|c| point.x >= c.left && point.x < c.right)
+            .map(|c| c.start..c.end)
+    }
+
+    /// The selected byte range split at line breaks and changes of
+    /// writing direction. Fragments are in visual order within each
+    /// line, followed by any selected line break. Use the logical ranges
+    /// to locate the selection handles.
+    pub fn selection_fragments(&self, start: usize, end: usize) -> Vec<SelectionFragment> {
+        let mut out = Vec::new();
+        self.visit_selection(start, end, true, |fragment| out.push(fragment));
+        out
+    }
+
     /// The rectangles that highlight the selected byte range `[start, end)`,
     /// relative to the text box: one or more per line, since in mixed-direction
     /// text a logical range can be visually discontiguous. A selection that
@@ -1655,42 +1693,77 @@ impl TextLayout<'_> {
     /// the line's visual end.
     pub fn selection_rects(&self, start: usize, end: usize) -> Vec<Rect> {
         let mut out = Vec::new();
+        self.visit_selection(start, end, false, |fragment| out.push(fragment.rect));
+        out
+    }
+
+    fn visit_selection(
+        &self,
+        start: usize,
+        end: usize,
+        directional: bool,
+        mut emit: impl FnMut(SelectionFragment),
+    ) {
         if end <= start {
-            return out;
+            return;
         }
         for line in &self.lines {
             if line.range.end < start || line.range.start >= end {
                 continue;
             }
-            let mut spans: Vec<(f64, f64)> = self
-                .char_boxes(line)
-                .into_iter()
-                .filter(|c| c.start >= start && c.end <= end)
-                .map(|c| (c.left, c.right))
-                .collect();
-            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut merged: Vec<(f64, f64)> = Vec::new();
-            for (l, r) in spans {
-                match merged.last_mut() {
-                    Some(last) if l <= last.1 + 0.5 => last.1 = last.1.max(r),
-                    _ => merged.push((l, r)),
+            // char_boxes is already in visual order. Merge directly into
+            // one pending span instead of sorting and allocating two more
+            // vectors per line. A plain highlight can join touching runs
+            // across a direction change.
+            let mut span: Option<SelectionFragment> = None;
+            for c in self.char_boxes(line) {
+                if c.start < start || c.end > end {
+                    continue;
                 }
-            }
-            // Hint a selected line break with a narrow mark at the line's end.
-            let breaks = self.text.as_bytes().get(line.range.end) == Some(&b'\n');
-            if breaks && end > line.range.end {
-                let lx = self.line_x(line);
-                merged.push(if line.rtl {
-                    (lx - 6.0, lx)
-                } else {
-                    (lx + line.width, lx + line.width + 6.0)
+                let rtl = c.level % 2 == 1;
+                if let Some(last) = &mut span
+                    && c.left <= last.rect.max_x() + 0.5
+                    && (!directional
+                        || (last.rtl == rtl
+                            && if rtl {
+                                c.end == last.range.start
+                            } else {
+                                c.start == last.range.end
+                            }))
+                {
+                    last.range = last.range.start.min(c.start)..last.range.end.max(c.end);
+                    let x = last.rect.min_x().min(c.left);
+                    last.rect = Rect::from_xywh(
+                        x,
+                        line.top,
+                        last.rect.max_x().max(c.right) - x,
+                        line.height,
+                    );
+                    continue;
+                }
+                if let Some(last) = span.take() {
+                    emit(last);
+                }
+                span = Some(SelectionFragment {
+                    range: c.start..c.end,
+                    rect: Rect::from_xywh(c.left, line.top, c.right - c.left, line.height),
+                    rtl,
                 });
             }
-            for (l, r) in merged {
-                out.push(Rect::from_xywh(l, line.top, r - l, line.height));
+            if let Some(last) = span {
+                emit(last);
+            }
+            // Hint a selected line break with a narrow mark at the line's end.
+            let at = line.range.end;
+            if self.text.as_bytes().get(at) == Some(&b'\n') && end > at {
+                let x = self.line_x(line) + if line.rtl { -6.0 } else { line.width };
+                emit(SelectionFragment {
+                    range: at..at + 1,
+                    rect: Rect::from_xywh(x, line.top, 6.0, line.height),
+                    rtl: line.rtl,
+                });
             }
         }
-        out
     }
 }
 
@@ -3220,6 +3293,45 @@ mod tests {
         // A left-to-right-only range is one rectangle.
         assert_eq!(layout.selection_rects(0, 3).len(), 1);
         assert!(layout.selection_rects(3, 3).is_empty());
+    }
+
+    #[test]
+    fn directional_fragments_and_hit_testing_agree_at_both_edges() {
+        let Some(font) = hebrew_font() else { return };
+        let text = "abc אבג\nA\u{301}!";
+        let layout = font.layout(text, 16.0, TextDirection::Auto, None);
+        let spans = layout.selection_fragments(0, text.len());
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| (&text[s.range.clone()], s.rtl))
+                .collect::<Vec<_>>(),
+            [
+                ("abc ", false),
+                ("אבג", true),
+                ("\n", false),
+                ("A\u{301}!", false)
+            ]
+        );
+        for (span, first, last) in [
+            (&spans[0], "a", " "),
+            (&spans[1], "ג", "א"),
+            (&spans[3], "A\u{301}", "!"),
+        ] {
+            for (x, expected) in [
+                (span.rect.min_x() + 0.1, first),
+                (span.rect.max_x() - 0.1, last),
+            ] {
+                let range = layout
+                    .character_range_at(Point::new(x, span.rect.min_y() + 0.1))
+                    .unwrap();
+                assert_eq!(&text[range], expected);
+            }
+        }
+        assert_eq!(layout.character_range_at(Point::new(-1.0, 0.0)), None);
+        assert_eq!(layout.character_range_at(Point::new(3.0, 500.0)), None);
+        assert_eq!(layout.character_range_at(Point::new(3.0, -1.0)), None);
+        assert_eq!(layout.selection_rects(0, text.find('\n').unwrap()).len(), 1);
     }
 
     #[test]

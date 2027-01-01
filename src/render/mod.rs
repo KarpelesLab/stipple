@@ -93,7 +93,9 @@ pub use surface::{Pixmap, Surface};
 pub(crate) fn text_styling(font: &Font, size: f64) -> text::Styling {
     text::Styling::plain(font, size)
 }
-pub use text::{Ellipsis, Font, FontError, TextLayout, TextOutline, TextPaint, TextShadow};
+pub use text::{
+    Ellipsis, Font, FontError, SelectionFragment, TextLayout, TextOutline, TextPaint, TextShadow,
+};
 pub use yuv::{YuvFormat, YuvImage, YuvPlaneMut};
 
 /// Low-level conversions to `oxideav-core` coordinate types. Exposed for

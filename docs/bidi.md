@@ -100,6 +100,11 @@ text.
 `Font::layout(text, size, direction, max_width)` returns a `TextLayout`, the
 same layout the widgets use. Draw it with `Scene::fill_layout`, and use
 `caret_position`, `index_at` and `selection_rects` for a custom editor.
+For a link or annotation, `character_range_at(point)` gives the UTF-8
+byte range of the grapheme under the pointer and returns `None` in the
+margin. For selection handles, `selection_fragments(start, end)` keeps
+each run's byte range, rectangle and direction. The start of an RTL
+fragment is on its right edge. Coordinates are local to the text box.
 `Scene::fill_text` lays text out with `TextDirection::Auto`. In a mirrored
 layout, use `Font::layout_in(text, size, max_width, LayoutDirection::Rtl)` to get the same
 alignment the widgets get (see below).
