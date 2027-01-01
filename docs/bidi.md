@@ -100,6 +100,19 @@ text.
 `Font::layout(text, size, direction, max_width)` returns a `TextLayout`, the
 same layout the widgets use. Draw it with `Scene::fill_layout`, and use
 `caret_position`, `index_at` and `selection_rects` for a custom editor.
+A `TextLayout` also exposes line geometry for editors. `line_of(byte)`
+finds the caret's display line, including at a soft wrap. `line_at(point)`
+picks a line by height and, in flowed text, the nearest segment across
+the line. It returns `None` above and below the text or in a vertical
+gap. `line_bounds(line)` includes alignment and flow offsets. Add
+`line_ascent(line)` to the top of that rectangle to find the baseline.
+`line_width(line)` and `line_height(line)` give the two dimensions.
+
+Keep the layout across pointer moves or selection changes when the
+text and its layout stay the same. Hit testing lazily records cluster
+positions for the lines visited. Changing `align_width` moves the
+results with the text.
+
 For a link or annotation, `character_range_at(point)` gives the UTF-8
 byte range of the grapheme under the pointer and returns `None` in the
 margin. For selection handles, `selection_fragments(start, end)` keeps

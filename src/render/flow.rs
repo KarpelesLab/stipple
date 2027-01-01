@@ -1610,6 +1610,7 @@ impl Styling {
             ascent = ascent.max(a);
             descent = descent.max(d);
             lines.push(LayoutLine {
+                hits: Default::default(),
                 range: p.start + r.start..p.start + r.end,
                 rtl: p.levels.base == 1,
                 width: runs.iter().map(|r| r.width).sum(),

@@ -26,7 +26,7 @@ use core::fmt;
 use core::ops::Range;
 use oxideav_core::{Group, LineJoin, Node, Paint, Stroke, Transform2D};
 use oxideav_scribe::{Face, Shaper};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A shapeable font: a family (its regular, bold, italic … faces) drawn in
 /// one [`FontStyle`], with the fonts it falls back to for characters it
@@ -916,6 +916,7 @@ impl Styling {
                     })
                 };
                 lines.push(LayoutLine {
+                    hits: OnceLock::new(),
                     range: start + range.start..start + range.end,
                     rtl: levels.base == 1,
                     width: runs.iter().map(|r| r.width).sum(),
@@ -1253,6 +1254,8 @@ pub struct TextLayout<'a> {
 /// line band, beside or between the shapes it flows around.
 #[derive(Clone, Debug)]
 pub(super) struct LayoutLine {
+    /// Draw-only layouts pay no allocation per line for hit testing.
+    pub(super) hits: OnceLock<Box<LineHits>>,
     /// Byte range in the layout's text, without the `\n` or the space the
     /// line wrapped at.
     pub(super) range: Range<usize>,
@@ -1319,6 +1322,59 @@ struct CharBox {
     level: u8,
 }
 
+/// Cluster positions are relative to the line, so aligning an already
+/// queried layout to a new width needs no invalidation.
+#[derive(Clone, Debug)]
+pub(super) struct LineHits {
+    boxes: Vec<CharBox>,
+    ordered: bool,
+    stops: OnceLock<CaretStops>,
+}
+
+#[derive(Clone, Debug)]
+struct CaretStops {
+    visual: Vec<VisualChar>,
+    indices: Vec<usize>,
+    increasing: bool,
+}
+
+impl LineHits {
+    fn at(&self, x: f64, origin: f64) -> Option<usize> {
+        if self.ordered {
+            let i = self.boxes.partition_point(|c| origin + c.right <= x);
+            let c = self.boxes.get(i)?;
+            return (x >= origin + c.left && x < origin + c.right).then_some(i);
+        }
+        self.boxes
+            .iter()
+            .position(|c| x >= origin + c.left && x < origin + c.right)
+    }
+
+    fn stops(&self, start: usize) -> &CaretStops {
+        self.stops.get_or_init(|| {
+            let visual: Vec<_> = self
+                .boxes
+                .iter()
+                .map(|c| VisualChar {
+                    start: c.start,
+                    end: c.end,
+                    level: c.level,
+                })
+                .collect();
+            let indices = boundary_carets(&visual, start);
+            let increasing =
+                self.boxes.iter().enumerate().all(|(i, c)| {
+                    indices[i] == c.start && indices[i + 1] == c.end && c.start < c.end
+                });
+            CaretStops {
+                visual,
+                indices,
+                increasing,
+            }
+        })
+    }
+}
+
 /// A continuous piece of selected text on one display line, in one
 /// writing direction. See [`TextLayout::selection_fragments`].
 #[derive(Clone, Debug, PartialEq)]
@@ -1356,7 +1412,7 @@ impl TextLayout<'_> {
     }
 
     /// How wide display line `line` is.
-    pub(crate) fn line_width(&self, line: usize) -> f64 {
+    pub fn line_width(&self, line: usize) -> f64 {
         self.lines.get(line).map_or(0.0, |l| l.width)
     }
 
@@ -1420,10 +1476,21 @@ impl TextLayout<'_> {
         }
     }
 
-    /// The boxes of a line's clusters, in visual (left-to-right) order,
-    /// positioned within the text box.
+    /// The boxes in visual order, relative to the start of the line.
+    fn hits<'a>(&self, line: &'a LayoutLine) -> &'a LineHits {
+        line.hits.get_or_init(|| {
+            let boxes = self.char_boxes(line);
+            let ordered = boxes.iter().all(|c| c.left <= c.right)
+                && boxes.windows(2).all(|w| w[0].right <= w[1].left);
+            Box::new(LineHits {
+                boxes,
+                ordered,
+                stops: OnceLock::new(),
+            })
+        })
+    }
+
     fn char_boxes(&self, line: &LayoutLine) -> Vec<CharBox> {
-        let lx = self.line_x(line);
         let mut out = Vec::new();
         for run in &line.runs {
             let text = &self.text[run.range.clone()];
@@ -1441,8 +1508,8 @@ impl TextLayout<'_> {
                 out.push(CharBox {
                     start: run.range.start + start,
                     end: run.range.start + end,
-                    left: lx + left,
-                    right: lx + right,
+                    left,
+                    right,
                     level: run.level,
                 });
                 start = end;
@@ -1453,23 +1520,6 @@ impl TextLayout<'_> {
             }
         }
         out
-    }
-
-    /// A line's character boxes in visual order and the caret position (a
-    /// byte index) at each boundary between them; see
-    /// [`boundary_carets`](crate::render::bidi::boundary_carets).
-    fn caret_stops(&self, line: &LayoutLine) -> (Vec<CharBox>, Vec<VisualChar>, Vec<usize>) {
-        let boxes = self.char_boxes(line);
-        let vis: Vec<VisualChar> = boxes
-            .iter()
-            .map(|c| VisualChar {
-                start: c.start,
-                end: c.end,
-                level: c.level,
-            })
-            .collect();
-        let carets = boundary_carets(&vis, line.range.start);
-        (boxes, vis, carets)
     }
 
     /// Each cluster of a run, in logical order: where it ends in `text`
@@ -1490,14 +1540,15 @@ impl TextLayout<'_> {
         }
         let mut out: Vec<(usize, f64)> = Vec::with_capacity(ends.len());
         if run.glyphs.len() == text.chars().count() {
-            let mut glyphs: Vec<f64> = run.glyphs.iter().map(|g| g.x_advance as f64).collect();
-            if run.rtl {
-                glyphs.reverse();
-            }
             let mut k = 0;
             let mut width = 0.0;
-            for ((i, c), adv) in text.char_indices().zip(glyphs) {
-                width += adv;
+            for (pos, (i, c)) in text.char_indices().enumerate() {
+                let g = if run.rtl {
+                    run.glyphs.len() - 1 - pos
+                } else {
+                    pos
+                };
+                width += f64::from(run.glyphs[g].x_advance);
                 if i + c.len_utf8() == ends[k] {
                     out.push((ends[k], width));
                     width = 0.0;
@@ -1556,16 +1607,37 @@ impl TextLayout<'_> {
     /// with no space to break at (Japanese, a word cut to fit), the end of
     /// the line and the start of the next are one position: the caret is
     /// drawn at the start of the next.
-    pub(crate) fn line_of(&self, index: usize) -> usize {
+    pub fn line_of(&self, index: usize) -> usize {
         let li = self
             .lines
-            .iter()
-            .position(|l| index <= l.range.end)
-            .unwrap_or(self.lines.len().saturating_sub(1));
+            .partition_point(|l| l.range.end < index)
+            .min(self.lines.len().saturating_sub(1));
         match self.lines.get(li + 1) {
             Some(next) if next.range.start == index && next.range.end > index => li + 1,
             _ => li,
         }
+    }
+
+    /// The bounds of the text on a display line, including its alignment
+    /// and the position of its segment in flowed text. An empty line has
+    /// zero width and its normal line height.
+    pub fn line_bounds(&self, line: usize) -> Option<Rect> {
+        self.lines
+            .get(line)
+            .map(|l| Rect::from_xywh(self.line_x(l), l.top, l.width, l.height))
+    }
+
+    /// The display line at a point inside the layout, choosing the
+    /// nearest segment horizontally for text flowed around an object.
+    /// Returns `None` above, below or in a vertical gap between lines.
+    pub fn line_at(&self, point: Point) -> Option<usize> {
+        let li = self
+            .lines
+            .partition_point(|l| l.top <= point.y)
+            .checked_sub(1)?;
+        let li = self.segment_near(li, point.x);
+        let line = &self.lines[li];
+        (point.y < line.top + line.height).then_some(li)
     }
 
     /// The height of display line `line` (0 past the last).
@@ -1576,8 +1648,7 @@ impl TextLayout<'_> {
     /// How far display line `line`'s baseline is below its top: the most
     /// any of its runs (a fallback font's included) reaches above it (0
     /// past the last).
-    #[cfg_attr(not(feature = "ass"), allow(dead_code))]
-    pub(crate) fn line_ascent(&self, line: usize) -> f64 {
+    pub fn line_ascent(&self, line: usize) -> f64 {
         self.lines.get(line).map_or(0.0, |l| l.ascent)
     }
 
@@ -1595,19 +1666,29 @@ impl TextLayout<'_> {
         let Some(line) = self.lines.get(li) else {
             return Point::new(0.0, 0.0);
         };
-        let (boxes, vis, carets) = self.caret_stops(line);
-        // Inside a cluster (an index from outside the layout): at its end.
-        let index = boxes
-            .iter()
-            .find(|b| b.start < index && index < b.end)
-            .map_or(index, |b| b.end);
-        let v = caret_boundary(&vis, &carets, index);
+        let hits = self.hits(line);
+        let boxes = &hits.boxes;
+        let stops = hits.stops(line.range.start);
+        // A byte inside a cluster belongs at its end. For a contiguous
+        // left-to-right line, one lower bound handles both cases.
+        let v = if stops.increasing
+            && (line.range.start..=line.range.end).contains(&index)
+            && stops.indices.last() == Some(&line.range.end)
+        {
+            stops.indices.partition_point(|&i| i < index)
+        } else {
+            let index = boxes
+                .iter()
+                .find(|b| b.start < index && index < b.end)
+                .map_or(index, |b| b.end);
+            caret_boundary(&stops.visual, &stops.indices, index)
+        };
         let x = match (boxes.get(v), boxes.last()) {
             (Some(b), _) => b.left,
             (None, Some(b)) => b.right,
-            (None, None) => self.line_x(line),
+            (None, None) => 0.0,
         };
-        Point::new(x, line.top)
+        Point::new(self.line_x(line) + x, line.top)
     }
 
     /// The caret position (a byte index) nearest `point`, relative to the text
@@ -1620,31 +1701,34 @@ impl TextLayout<'_> {
         }
         let li = self
             .lines
-            .iter()
-            .rposition(|l| l.top <= point.y)
-            .unwrap_or(0);
+            .partition_point(|l| l.top <= point.y)
+            .saturating_sub(1);
         let li = self.segment_near(li, point.x);
         let line = &self.lines[li];
-        let (boxes, _, carets) = self.caret_stops(line);
+        let hits = self.hits(line);
+        let boxes = &hits.boxes;
+        let carets = &hits.stops(line.range.start).indices;
         let x = point.x;
+        let origin = self.line_x(line);
         let n = boxes.len();
         let v = match (boxes.first(), boxes.last()) {
-            (Some(first), _) if x < first.left => 0,
-            (_, Some(last)) if x >= last.right => n,
+            (Some(first), _) if x < origin + first.left => 0,
+            (_, Some(last)) if x >= origin + last.right => n,
             (Some(_), Some(_)) => {
                 // The box under the pointer, or in a gap between boxes that
                 // don't quite touch, the nearest one.
-                let k = boxes
-                    .iter()
-                    .position(|c| x >= c.left && x < c.right)
-                    .unwrap_or_else(|| {
-                        let dist = |c: &CharBox| (c.left - x).abs().min((c.right - x).abs());
-                        (0..n)
-                            .min_by(|&a, &b| dist(&boxes[a]).total_cmp(&dist(&boxes[b])))
-                            .unwrap_or(0)
-                    });
+                let k = hits.at(x, origin).unwrap_or_else(|| {
+                    let dist = |c: &CharBox| {
+                        (origin + c.left - x)
+                            .abs()
+                            .min((origin + c.right - x).abs())
+                    };
+                    (0..n)
+                        .min_by(|&a, &b| dist(&boxes[a]).total_cmp(&dist(&boxes[b])))
+                        .unwrap_or(0)
+                });
                 let c = &boxes[k];
-                if x < (c.left + c.right) / 2.0 {
+                if x < ((origin + c.left) + (origin + c.right)) / 2.0 {
                     k
                 } else {
                     k + 1
@@ -1665,15 +1749,10 @@ impl TextLayout<'_> {
     /// the text box. Returns `None` outside the laid-out glyph advances.
     /// For the nearest insertion point, use [`index_at`](Self::index_at).
     pub fn character_range_at(&self, point: Point) -> Option<Range<usize>> {
-        let li = self.lines.iter().rposition(|l| l.top <= point.y)?;
-        let line = &self.lines[self.segment_near(li, point.x)];
-        if point.y >= line.top + line.height {
-            return None;
-        }
-        self.char_boxes(line)
-            .into_iter()
-            .find(|c| point.x >= c.left && point.x < c.right)
-            .map(|c| c.start..c.end)
+        let line = &self.lines[self.line_at(point)?];
+        let hits = self.hits(line);
+        let c = &hits.boxes[hits.at(point.x, self.line_x(line))?];
+        Some(c.start..c.end)
     }
 
     /// The selected byte range split at line breaks and changes of
@@ -1707,19 +1786,23 @@ impl TextLayout<'_> {
         if end <= start {
             return;
         }
-        for line in &self.lines {
-            if line.range.end < start || line.range.start >= end {
-                continue;
+        let first = self.lines.partition_point(|line| line.range.end < start);
+        for line in &self.lines[first..] {
+            if line.range.start >= end {
+                break;
             }
             // char_boxes is already in visual order. Merge directly into
             // one pending span instead of sorting and allocating two more
             // vectors per line. A plain highlight can join touching runs
             // across a direction change.
             let mut span: Option<SelectionFragment> = None;
-            for c in self.char_boxes(line) {
+            let origin = self.line_x(line);
+            for mut c in self.hits(line).boxes.iter().copied() {
                 if c.start < start || c.end > end {
                     continue;
                 }
+                c.left += origin;
+                c.right += origin;
                 let rtl = c.level % 2 == 1;
                 if let Some(last) = &mut span
                     && c.left <= last.rect.max_x() + 0.5
@@ -3306,6 +3389,74 @@ mod tests {
         // A left-to-right-only range is one rectangle.
         assert_eq!(layout.selection_rects(0, 3).len(), 1);
         assert!(layout.selection_rects(3, 3).is_empty());
+    }
+
+    #[test]
+    fn hit_testing_is_lazy_and_realignment_preserves_cluster_positions() {
+        let Some(font) = hebrew_font() else { return };
+        let text = "שלום 123\nA\u{301}B\n";
+        let layout = font
+            .layout(text, 16.0, TextDirection::Auto, None)
+            .align_width(200.);
+        assert!(layout.lines.iter().all(|l| l.hits.get().is_none()));
+        let bounds = layout.line_bounds(0).unwrap();
+        let p = Point::new(bounds.max_x() - 0.5, bounds.min_y() + 1.0);
+        assert_eq!(layout.line_at(p), Some(0));
+        assert_eq!(layout.line_width(0), bounds.width());
+        assert!(layout.line_ascent(0) > 0.0);
+        assert_eq!(layout.character_range_at(p), Some(0..2));
+        let first = layout.lines[0].hits.get().unwrap();
+        assert!(first.stops.get().is_none());
+        assert_eq!(layout.index_at(p), 0);
+        assert!(first.stops.get().is_some());
+        assert!(layout.lines[1].hits.get().is_none());
+        let fragments = layout.selection_fragments(0, 2);
+        let layout = layout.align_width(300.);
+        let q = Point::new(p.x + 100., p.y);
+        assert_eq!(layout.character_range_at(p), None);
+        assert_eq!(layout.character_range_at(q), Some(0..2));
+        assert_eq!(layout.index_at(q), 0);
+        assert!((layout.caret_position(0).x - 300.).abs() < 0.01);
+        assert!(
+            (layout.selection_fragments(0, 2)[0].rect.min_x() - fragments[0].rect.min_x() - 100.)
+                .abs()
+                < 0.01
+        );
+        let a = text.find('A').unwrap();
+        assert_eq!(layout.line_of(a), 1);
+        assert_eq!(layout.caret_position(a + 1), layout.caret_position(a + 3));
+        assert_eq!(layout.line_of(text.len()), 2);
+        assert_eq!(layout.line_bounds(2).unwrap().width(), 0.);
+        assert_eq!(layout.line_bounds(3), None);
+        assert_eq!(layout.line_at(Point::new(0., -1.)), None);
+        assert_eq!(layout.line_at(Point::new(0., layout.size().height)), None);
+    }
+
+    #[test]
+    fn indexed_line_queries_agree_with_a_scan_including_empty_lines_and_wraps() {
+        let Some(font) = Font::system_default() else {
+            return;
+        };
+        let text = "a\n\nThis is wrapped text with averylongword.\n".repeat(35);
+        let layout = font.layout(&text, 14., TextDirection::Auto, Some(55.0));
+        for index in 0..=text.len() + 1 {
+            let li = layout
+                .lines
+                .iter()
+                .position(|l| index <= l.range.end)
+                .unwrap_or(layout.line_count() - 1);
+            let next = layout
+                .lines
+                .get(li + 1)
+                .is_some_and(|l| l.range.start == index && l.range.end > index);
+            assert_eq!(layout.line_of(index), li + usize::from(next));
+        }
+        for (i, l) in layout.lines.iter().enumerate() {
+            assert_eq!(
+                layout.line_at(Point::new(-100., l.top + l.height * 0.5)),
+                Some(i)
+            );
+        }
     }
 
     #[test]
