@@ -581,8 +581,10 @@ mod tests {
             let mut worst = 0;
             for (p, q) in a
                 .as_bytes()
-                .chunks_exact(4)
-                .zip(b.as_bytes().chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.as_bytes().as_chunks::<4>().0.iter())
             {
                 peak = peak.max(p[0]);
                 worst = worst.max(p[0].abs_diff(q[0]));

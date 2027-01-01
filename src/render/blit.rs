@@ -38,6 +38,8 @@
 //! [`Scene::push_blend`]: crate::render::Scene::push_blend
 //! [`Scene::draw_image_region`]: crate::render::Scene::draw_image_region
 
+mod rounded;
+
 use crate::geometry::Rect;
 use crate::render::blend::{Mix, with_mix};
 use crate::render::glyph_mask;
@@ -116,6 +118,12 @@ fn intersect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
 
 fn empty(r: [i32; 4]) -> bool {
     r[2] <= r[0] || r[3] <= r[1]
+}
+
+/// The fraction of the unit interval at device pixel `i` inside [lo, hi].
+fn overlap(i: i32, lo: f32, hi: f32) -> f32 {
+    let at = i as f32;
+    (hi.min(at + 1.0) - lo.max(at)).clamp(0.0, 1.0)
 }
 
 fn round_rect(b: Bounds) -> [i32; 4] {
@@ -431,29 +439,44 @@ impl<'a> Compositor<'a> {
         }
     }
 
-    /// Fill `p` directly if it is a solid rect on device-pixel edges.
+    /// Fill an upright solid rectangle directly. Only edge pixels need
+    /// antialiasing, even when a whole page is sliding across the screen.
     fn fill(&mut self, p: &PathNode, t: &Transform2D, clip: [i32; 4]) -> bool {
         let (Some(Paint::Solid(c)), None) = (&p.fill, &p.stroke) else {
             return false;
         };
-        if !upright(t) || !lower::is_rect(&p.path) {
+        if !upright(t) {
             return false;
+        }
+        if !lower::is_rect(&p.path) {
+            return self.rounded(p, t, clip, *c);
         }
         let Some(b) = lower::path_bounds(&p.path) else {
             return false;
         };
-        let d = lower::map_bounds(t, b);
-        let r = round_rect(d);
-        if (0..4).any(|i| (d[i] - r[i] as f32).abs() > 1e-3) {
-            return false;
-        }
-        let r = intersect(r, clip);
-        if empty(r) || c.a == 0 {
+        let [left, top, right, bottom] = lower::map_bounds(t, b);
+        let r = intersect(
+            [
+                left.floor() as i32,
+                top.floor() as i32,
+                right.ceil() as i32,
+                bottom.ceil() as i32,
+            ],
+            clip,
+        );
+        if empty(r) || c.a == 0 || right <= left || bottom <= top {
             return true;
         }
         // A solid background replaces every pixel, including pending
         // paths. Skip both the raster pass and the initial clear.
-        if r == self.target && c.a == 255 && self.mode == BlendMode::Normal {
+        if r == self.target
+            && c.a == 255
+            && self.mode == BlendMode::Normal
+            && left <= 0.0
+            && top <= 0.0
+            && right >= r[2] as f32
+            && bottom >= r[3] as f32
+        {
             self.pending.clear();
             self.pending_bounds = None;
             self.fresh = false;
@@ -461,23 +484,32 @@ impl<'a> Compositor<'a> {
             self.flush();
             self.start();
         }
+        // Clamp to the clip first. For a box narrower than one pixel both
+        // edges belong to the same column, which is blended only once.
+        let n = (r[2] - r[0]) as usize;
+        let first = overlap(r[0], left, right);
+        let last = overlap(r[2] - 1, left, right);
+        let start = usize::from(first < 1.0);
+        let end = (n - usize::from(last < 1.0)).max(start);
         let stride = self.out.stride();
-        let px = [c.r, c.g, c.b, c.a];
         let mode = self.mode;
         let buf = self.out.as_bytes_mut();
         for y in r[1]..r[3] {
-            let row =
-                &mut buf[y as usize * stride + r[0] as usize * 4..][..(r[2] - r[0]) as usize * 4];
-            if mode != BlendMode::Normal {
-                with_mix!(mode, Over, fill_row(row, px));
-            } else if c.a == 255 {
-                for d in row.as_chunks_mut::<4>().0 {
-                    d.copy_from_slice(&px);
-                }
+            let row = &mut buf[y as usize * stride + r[0] as usize * 4..][..n * 4];
+            let alpha = overlap(y, top, bottom) * c.a as f32;
+            let pixel = |coverage: f32| [c.r, c.g, c.b, (coverage * alpha).round() as u8];
+            if start > 0 {
+                with_mix!(mode, Over, fill_row(&mut row[..4], pixel(first)));
+            }
+            if end < n {
+                with_mix!(mode, Over, fill_row(&mut row[end * 4..], pixel(last)));
+            }
+            let middle = &mut row[start * 4..end * 4];
+            let px = pixel(1.0);
+            if mode == BlendMode::Normal && px[3] == 255 {
+                middle.as_chunks_mut::<4>().0.fill(px);
             } else {
-                for d in row.as_chunks_mut::<4>().0 {
-                    blend(d, c.r as u32, c.g as u32, c.b as u32, c.a as u32);
-                }
+                with_mix!(mode, Over, fill_row(middle, px));
             }
         }
         true

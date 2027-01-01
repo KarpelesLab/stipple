@@ -266,6 +266,43 @@ mod tests {
     }
 
     #[test]
+    fn fractional_rectangles_cover_only_the_intersection_with_each_pixel() {
+        use crate::render::ImageOptions;
+        use std::sync::Arc;
+        let transparent = Arc::new(Pixmap::new(PhysicalSize::new(1, 1)));
+        let pixel = Rect::from_xywh(0.0, 0.0, 1.0, 1.0);
+        let r = SoftwareRenderer::new().background(Color::rgb(24, 64, 112));
+        for (x, y, w, h) in [
+            (3.25, 4.5, 0.5, 0.25),
+            (3.9, 0.25, 0.5, 8.0),
+            (-1.5, 3.75, 16.0, 7.0),
+            (3.5, 5.0, 15.125, 0.75),
+            (0.5, 0.5, 19.0, 19.0),
+            (-0.75, -0.25, 22.0, 24.0),
+        ] {
+            for alpha in [85, 255] {
+                let mut s = Scene::new(Size::new(20.0, 20.0));
+                s.fill_round_rect(Rect::from_xywh(1.0, 1.0, 18.0, 18.0), 3.0, Color::WHITE);
+                s.fill_rect(Rect::from_xywh(x, y, w, h), Color::rgba(246, 92, 45, alpha));
+                let reference = r.render(s.clone(), ScaleFactor::IDENTITY);
+                s.draw_image_region(pixel, pixel, &transparent, &ImageOptions::new());
+                let got = r.render(s, ScaleFactor::IDENTITY);
+                let worst = got
+                    .as_bytes()
+                    .iter()
+                    .zip(reference.as_bytes())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(
+                    worst <= 3,
+                    "rect {x},{y} {w}x{h}, alpha {alpha}: off by {worst}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hidpi_scale_doubles_resolution() {
         let scene = Scene::new(Size::new(100.0, 80.0));
         let pm = SoftwareRenderer::new().render(scene, ScaleFactor::new(2.0));
