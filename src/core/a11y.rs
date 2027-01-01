@@ -669,7 +669,7 @@ fn build(node: &LayoutNode, cx: &Ctx<'_>, at: Option<(ElementKey, usize)>) -> Ac
         // An empty field lays out a single space to keep its line's height
         // (`widgets::text_field`), or its placeholder; a screen reader should
         // read it as empty, not as "space" or as if the hint were typed.
-        if role == Role::TextField && (name == " " || shows_placeholder(node)) {
+        if !labelled && role == Role::TextField && (name == " " || shows_placeholder(node)) {
             name.clear();
         }
         if !labelled && matches!(role, Role::TextField | Role::SpinButton) {

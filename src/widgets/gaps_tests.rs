@@ -246,6 +246,72 @@ fn a_swipe_action_shows_its_icon_alone_and_follows_the_rows_corners() {
     crate::anim::set_reduced_motion(None);
 }
 
+#[test]
+fn empty_fields_keep_their_label_separate_from_the_hint() {
+    let mut app = App::new(
+        TextInput::default(),
+        |s: &TextInput, cx: &mut Cx<TextInput>| {
+            column(vec![
+                text_field(cx, s, |s| s)
+                    .placeholder("https://…")
+                    .a11y_label("Link"),
+                text_field(cx, s, |s| s).placeholder("Hint"),
+            ])
+        },
+    )
+    .no_font();
+    let field = app.find(Role::TextField, "Link").unwrap();
+    assert_eq!(field.placeholder.as_deref(), Some("https://…"));
+    assert_eq!(
+        app.find(Role::TextField, "")
+            .unwrap()
+            .placeholder
+            .as_deref(),
+        Some("Hint")
+    );
+    assert!(app.focus_next());
+    app.type_text("example");
+    assert!(app.find(Role::TextField, "Link").is_some());
+    assert!(app.find(Role::TextField, "example").is_some());
+}
+
+#[test]
+fn segmented_tabs_expose_selection_and_navigate_as_one_stop() {
+    let mut app = App::new(0usize, |s: &usize, cx: &mut Cx<usize>| {
+        column(vec![tabs(
+            cx,
+            &["Videos", "Playlists", "About"],
+            *s,
+            |s, i| *s = i,
+        )])
+    })
+    .no_font();
+    let list = app.find(Role::TabList, "").unwrap();
+    assert_eq!(list.children.len(), 3);
+    for (i, cell) in list.children.iter().enumerate() {
+        assert_eq!(cell.role, Role::Tab);
+        assert_eq!(cell.selected, i == 0);
+        assert_eq!(cell.position, Some(crate::core::AccessPosition::new(i, 3)));
+    }
+    assert!(app.focus_next());
+    for (key, i) in [
+        (KeyInput::Right, 1),
+        (KeyInput::Left, 0),
+        (KeyInput::End, 2),
+        (KeyInput::Home, 0),
+    ] {
+        assert!(app.press_key(key));
+        assert_eq!(*app.state(), i);
+        assert!(
+            app.find(Role::Tab, &list.children[i].name)
+                .unwrap()
+                .selected
+        );
+    }
+    assert!(app.click(Role::Tab, "Playlists"));
+    assert_eq!(*app.state(), 1);
+}
+
 // --- equal tabs ---------------------------------------------------------------
 
 #[test]
@@ -266,7 +332,7 @@ fn equal_tabs_share_the_width_whatever_their_labels() {
         .logical_size(Size::new(360.0, 100.0));
         let widths: Vec<f64> = ["2D", "Stacked view"]
             .iter()
-            .map(|n| app.find(Role::Button, n).expect(n).bounds.width())
+            .map(|n| app.find(Role::Tab, n).expect(n).bounds.width())
             .collect();
         widths
     };

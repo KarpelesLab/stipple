@@ -1734,6 +1734,9 @@ pub fn swatch(color: Color, size: f64, radius: f64) -> Element {
 /// its own index); a plain closure capturing `Copy`/`Clone` data satisfies this.
 /// Each tab is as wide as its label (the strip's spare width shared out);
 /// build a [`Tabs`] for equal tabs filling the width.
+/// The strip is one keyboard stop. Left and Right move along the tabs,
+/// Home and End select the first and last. Screen readers see a
+/// [`Role::TabList`] with the selected [`Role::Tab`] marked.
 pub fn tabs<S>(
     cx: &mut Cx<S>,
     labels: &[&str],
@@ -1857,7 +1860,11 @@ fn tab_strip<S>(
             let on = on_select.clone();
             let label = Element::text(*text, theme.typography.body, ink)
                 .transition_for(AnimProp::TextColor, state);
-            cell(label).on_tap(cx, move |s| on(s, i))
+            cell(label)
+                .on_tap(cx, move |s| on(s, i))
+                .role(Role::Tab)
+                .selected(i == selected)
+                .a11y_position(i, labels.len())
         })
         .collect();
     // The indicator is one element, wherever it is: keyed (by this strip's
@@ -1896,7 +1903,17 @@ fn tab_strip<S>(
                 .transition_for(AnimProp::Border, state)
         })
         .collect();
-    Element::layers(vec![row(fills), row(indicator), row(labels_row)])
+    let mut strip = row(labels_row).role(Role::TabList);
+    let n = labels.len();
+    let rtl = theme.layout_direction.is_rtl();
+    if n > 0 {
+        strip = strip.on_key(cx, move |s, key| {
+            if let Some(i) = navigation::step(key, selected, n, rtl, false) {
+                on_select(s, i);
+            }
+        });
+    }
+    Element::layers(vec![row(fills), row(indicator), strip])
 }
 
 /// A progress bar: a track with a primary-filled portion for `fraction` (0..=1).

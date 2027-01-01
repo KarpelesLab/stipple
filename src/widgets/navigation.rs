@@ -408,9 +408,15 @@ fn container(theme: &Theme) -> Color {
 
 /// The next selection for key `k` from `selected` of `n`, along the bar
 /// (← →, mirrored when `rtl`) or the rail (↑ ↓).
-fn step(k: &KeyInput, selected: usize, n: usize, rtl: bool, vertical: bool) -> Option<usize> {
-    let next = (selected + 1 < n).then_some(selected + 1);
-    let prev = selected.checked_sub(1);
+pub(super) fn step(
+    k: &KeyInput,
+    selected: usize,
+    n: usize,
+    rtl: bool,
+    vertical: bool,
+) -> Option<usize> {
+    let next = selected.checked_add(1).filter(|&i| i < n);
+    let prev = selected.checked_sub(1).filter(|&i| i < n);
     match k {
         KeyInput::Up if vertical => prev,
         KeyInput::Down if vertical => next,
