@@ -321,14 +321,17 @@ impl Program {
     ) -> Result<Self, String> {
         unsafe {
             let vs = compile(GL_VERTEX_SHADER, vs_src)?;
-            // `#extension` lines go before everything else.
+            // Request GLSL ES 1.00 explicitly. Without #version, NVIDIA
+            // 595.99.02 leaves GL_FRAGMENT_PRECISION_HIGH undefined even
+            // on ES 3.2, so PQ tone mapping loses precision. Extensions
+            // must follow the version and precede the precision declaration.
             let ext_end: usize = fs_body
                 .split_inclusive('\n')
                 .take_while(|l| l.starts_with("#extension"))
                 .map(str::len)
                 .sum();
             let (ext, body) = fs_body.split_at(ext_end);
-            let src = format!("{ext}{PRECISION}{body}\0");
+            let src = format!("#version 100\n{ext}{PRECISION}{body}\0");
             let fs = compile(GL_FRAGMENT_SHADER, src.as_bytes())?;
             let id = glCreateProgram();
             glAttachShader(id, vs);
