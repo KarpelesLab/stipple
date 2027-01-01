@@ -83,7 +83,10 @@ class Target:
 
     def artifact(self, target_dir, triple, profile, cdylib):
         """The built file: `lib<name>.so` for a cdylib, else the executable."""
-        d = Path(target_dir) / triple / profile
+        # Cargo shares the built-in profile directories. Named profiles
+        # have their own, even when they inherit from dev or release.
+        directory = {"dev": "debug", "test": "debug", "bench": "release"}.get(profile, profile)
+        d = Path(target_dir) / triple / directory
         if self.kind == "example":
             d = d / "examples"
         if cdylib:

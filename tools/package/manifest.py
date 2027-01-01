@@ -147,12 +147,17 @@ class Manifest:
         self.name = d.pop("name", None) or package.get("name") or self.id
         self.version = str(d.pop("version", None) or package.get("version") or "1.0")
         build = d.pop("build", 1)
-        if os.environ.get("STIPPLE_BUILD_NUMBER"):
-            build = os.environ["STIPPLE_BUILD_NUMBER"]
-        try:
-            self.build = int(build)
-        except (TypeError, ValueError):
+        override = os.environ.get("STIPPLE_BUILD_NUMBER")
+        if override:
+            if not re.fullmatch("[0-9]+", override):
+                raise ManifestError("STIPPLE_BUILD_NUMBER: expected decimal digits")
+            digits = override.lstrip("0")
+            if len(digits) > 10:
+                raise ManifestError("STIPPLE_BUILD_NUMBER: must be at most 2100000000")
+            build = int(digits or "0")
+        if type(build) is not int:
             raise ManifestError(f"build: {build!r} isn't a whole number")
+        self.build = build
         if not 1 <= self.build <= 2100000000:
             raise ManifestError("build: must be between 1 and 2100000000")
         self.icon = self._path(d.pop("icon", None), "icon")
@@ -299,9 +304,11 @@ class Manifest:
         self.android_target_sdk = int(d.pop("target-sdk", ANDROID_TARGET_SDK))
         if self.android_min_sdk < 21:
             raise ManifestError("android.min-sdk: Stipple needs 21 or later")
-        self.android_abis = list(d.pop("abis", ["arm64-v8a", "armeabi-v7a", "x86_64"]))
+        self.android_abis = d.pop("abis", ["arm64-v8a", "armeabi-v7a", "x86_64"])
+        if not isinstance(self.android_abis, list) or not self.android_abis:
+            raise ManifestError("android.abis: expected a nonempty array of supported ABIs")
         for abi in self.android_abis:
-            if abi not in ANDROID_ABIS:
+            if not isinstance(abi, str) or abi not in ANDROID_ABIS:
                 raise ManifestError(
                     f"android.abis: {abi!r} isn't one of {', '.join(ANDROID_ABIS)}"
                 )

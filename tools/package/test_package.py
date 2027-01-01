@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import android  # noqa: E402
@@ -58,6 +59,23 @@ class ManifestTests(unittest.TestCase):
                 data = {"id": "com.example.app"}
                 data.update(bad)
                 Manifest(data, Path("."), PACKAGE)
+
+    @mock.patch.dict(os.environ, {"STIPPLE_BUILD_NUMBER": ""})
+    def test_integer_build_and_decimal_override(self):
+        for bad in (5.9, 5.0, True, "5", float("inf"), None):
+            with self.subTest(build=bad), self.assertRaisesRegex(ManifestError, "build"):
+                manifest(build=bad)
+        for bad in ("5.9", "+5", "1_2", "0", " 5", "2100000001", "7" * 5000):
+            os.environ["STIPPLE_BUILD_NUMBER"] = bad
+            with self.subTest(override=bad), self.assertRaises(ManifestError):
+                manifest()
+        os.environ["STIPPLE_BUILD_NUMBER"] = "00042"
+        self.assertEqual(manifest(build=1).build, 42)
+
+    def test_requires_an_array_with_at_least_one_supported_abi(self):
+        for bad in ([], "arm64-v8a", [None], [[]], 42, None):
+            with self.subTest(abis=bad), self.assertRaisesRegex(ManifestError, "android.abis"):
+                manifest(android={"abis": bad})
 
     def test_permissions_and_usage(self):
         m = manifest(
@@ -1038,7 +1056,6 @@ class IosExtensionTests(unittest.TestCase):
 class XcodeSigningTests(unittest.TestCase):
     def test_signing_through_xcode_needs_a_team_and_no_identity(self):
         import os
-        from unittest import mock
 
         with mock.patch.dict(os.environ, {"STIPPLE_IOS_TEAM_ID": "ABCDE12345"}, clear=True):
             self.assertTrue(ios.xcode_signing())
@@ -1103,6 +1120,26 @@ class XcodeSigningTests(unittest.TestCase):
             self.assertEqual(props["CFBundleVersion"], "7")
             self.assertEqual(props["Team"], "ABCDE12345")
             self.assertEqual(info["ArchiveVersion"], 2)
+
+
+class TargetTests(unittest.TestCase):
+    def test_profile_directories_for_bins_libs_and_examples(self):
+        for kind, name, rel in (
+            ("bin", "my-app", "my-app"),
+            ("lib", "my-app", "libmy_app.so"),
+            ("example", "demo", "examples/demo"),
+        ):
+            package = dict(PACKAGE, targets=[{"name": name, "kind": [kind]}])
+            target = Target(package, kind, name)
+            for profile, directory in (
+                ("dev", "debug"), ("test", "debug"), ("bench", "release"),
+                ("release", "release"), ("small", "small")
+            ):
+                with self.subTest(kind=kind, profile=profile):
+                    self.assertEqual(
+                        target.artifact("target", "triple", profile, cdylib=kind == "lib"),
+                        Path("target") / "triple" / directory / rel,
+                    )
 
 
 class LinuxTests(unittest.TestCase):
@@ -1193,7 +1230,6 @@ class LinuxTests(unittest.TestCase):
 class InstalledToolTests(unittest.TestCase):
     def test_the_installed_binary_is_the_helper_only_for_its_own_release(self):
         import os
-        from unittest import mock
 
         import common
 

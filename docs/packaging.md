@@ -40,9 +40,13 @@ app's dependencies. (Within a checkout of the repository,
 `tools/package/cargo-stipple` runs as it is.)
 
 The results go to `target/stipple-package/<platform>/` (or `--out DIR`).
-`--build N` sets the build number (or `STIPPLE_BUILD_NUMBER`, for CI),
-`--features`, `--profile` and `-v` (print each command) do what they say;
-`android --abi x86_64` (repeatable) builds only that ABI, for an emulator.
+Use a TOML integer from 1 to 2100000000 for `build`. Override it with
+`--build N` or decimal digits in `STIPPLE_BUILD_NUMBER` in CI.
+The default Cargo profile is `release`. Use `--profile dev` for a debug
+build or pass the name of a custom profile. `--features` selects Cargo
+features and `-v` prints each command. Android requires at least one
+supported ABI. Pass `android --abi x86_64` to build for an emulator, or
+repeat `--abi` to include several targets.
 Stipple's own examples have their manifests in separate files, given with
 `--config`: [`examples/androiddemo/package.toml`](../examples/androiddemo/package.toml)
 and [`examples/touchdemo/package.toml`](../examples/touchdemo/package.toml).
