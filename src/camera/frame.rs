@@ -59,8 +59,9 @@ impl<'a> Plane<'a> {
     /// The byte at pixel (`x`, `y`), if inside the data.
     #[inline]
     pub fn at(&self, x: usize, y: usize) -> Option<u8> {
+        let row = y.checked_mul(self.row_stride)?;
         self.data
-            .get(y * self.row_stride + x * self.pixel_stride)
+            .get(row.checked_add(x.checked_mul(self.pixel_stride)?)?)
             .copied()
     }
 }
@@ -146,41 +147,80 @@ impl Frame<'_> {
         if w == 0 || h == 0 || uw == 0 || uh == 0 {
             return Pixmap::from_rgba8(PhysicalSize::new(ow as u32, oh as u32), data);
         }
-        // Which upright column each output column samples (mirrored if so).
-        let cols: Vec<usize> = (0..ow)
-            .map(|ox| {
-                let ux = (ox * uw / ow).min(uw - 1);
-                if self.mirrored { uw - 1 - ux } else { ux }
-            })
-            .collect();
+        // Rotation exchanges the two strides and reverses one or both
+        // axes. Compute offsets once per output column and row. The inner
+        // loop then works the same way for every orientation, including
+        // interleaved chroma with different strides from the luma.
+        let sideways = matches!(self.rotation, 90 | 270);
+        let reverse_x = self.mirrored ^ matches!(self.rotation, 90 | 180);
+        let reverse_y = matches!(self.rotation, 180 | 270);
+        let coordinate = |i: usize, n: usize, m: usize, reverse: bool| {
+            let pos = (i as u64 * n as u64 / m as u64) as usize;
+            if reverse { n - 1 - pos } else { pos }
+        };
+        let columns = (0..ow).map(|x| coordinate(x, uw, ow, reverse_x));
+        let rows = (0..oh).map(|y| coordinate(y, uh, oh, reverse_y));
         let empty = Plane::new(&[], 0, 1);
         let p0 = self.planes.first().copied().unwrap_or(empty);
-        let pu = self.planes.get(1).copied().unwrap_or(empty);
-        let pv = self.planes.get(2).copied().unwrap_or(empty);
-        for oy in 0..oh {
-            let uy = (oy * uh / oh).min(uh - 1);
-            let row = &mut data[oy * ow * 4..(oy + 1) * ow * 4];
-            for (px, &ux) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
-                let (sx, sy) = match self.rotation {
-                    90 => (uy, h - 1 - ux),
-                    180 => (w - 1 - ux, h - 1 - uy),
-                    270 => (w - 1 - uy, ux),
-                    _ => (ux, uy),
-                };
-                match self.format {
-                    FrameFormat::Rgba => {
-                        let i = sy * p0.row_stride + sx * p0.pixel_stride;
-                        if let Some(s) = p0.data.get(i..i + 4) {
-                            px.copy_from_slice(s);
+        let strides = |p: Plane<'_>| {
+            if sideways {
+                (p.row_stride, p.pixel_stride)
+            } else {
+                (p.pixel_stride, p.row_stride)
+            }
+        };
+        let (dx, dy) = strides(p0);
+        match self.format {
+            FrameFormat::Rgba => {
+                let cols: Vec<_> = columns.map(|x| x.saturating_mul(dx)).collect();
+                for (row, y) in data.chunks_exact_mut(ow * 4).zip(rows) {
+                    let src = p0.data.get(y.saturating_mul(dy)..).unwrap_or_default();
+                    if dx == 4 && !reverse_x && ow == uw && src.len() >= row.len() {
+                        row.copy_from_slice(&src[..row.len()]);
+                        for px in row.as_chunks_mut::<4>().0 {
+                            px[3] = 255;
+                        }
+                        continue;
+                    }
+                    for (px, &x) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+                        if let Some(s) = src.get(x..).and_then(|s| s.first_chunk::<4>()) {
+                            *px = *s;
                             px[3] = 255;
                         }
                     }
-                    FrameFormat::Yuv420 => {
-                        let y = p0.at(sx, sy).unwrap_or(0);
-                        let u = pu.at(sx / 2, sy / 2).unwrap_or(128);
-                        let v = pv.at(sx / 2, sy / 2).unwrap_or(128);
-                        let [r, g, b] = yuv_to_rgb(y, u, v);
-                        px.copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+            FrameFormat::Yuv420 => {
+                let pu = self.planes.get(1).copied().unwrap_or(empty);
+                let pv = self.planes.get(2).copied().unwrap_or(empty);
+                let (ux, uy) = strides(pu);
+                let (vx, vy) = strides(pv);
+                let cols: Vec<_> = columns
+                    .map(|x| {
+                        (
+                            x.saturating_mul(dx),
+                            (x / 2).saturating_mul(ux),
+                            (x / 2).saturating_mul(vx),
+                        )
+                    })
+                    .collect();
+                for (row, y) in data.chunks_exact_mut(ow * 4).zip(rows) {
+                    let luma = p0.data.get(y.saturating_mul(dy)..).unwrap_or_default();
+                    let u = pu
+                        .data
+                        .get((y / 2).saturating_mul(uy)..)
+                        .unwrap_or_default();
+                    let v = pv
+                        .data
+                        .get((y / 2).saturating_mul(vy)..)
+                        .unwrap_or_default();
+                    for (px, &(ix, iu, iv)) in row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
+                        let [r, g, b] = yuv_to_rgb(
+                            luma.get(ix).copied().unwrap_or(0),
+                            u.get(iu).copied().unwrap_or(128),
+                            v.get(iv).copied().unwrap_or(128),
+                        );
+                        *px = [r, g, b, 255];
                     }
                 }
             }
@@ -362,6 +402,74 @@ mod tests {
             vec![100, 110, 120, 130, 0, 10, 20, 30]
         );
         assert_eq!(f.luma().unwrap().at(3, 1), Some(130));
+    }
+
+    #[test]
+    fn plane_coordinates_outside_the_address_space_are_absent() {
+        let p = Plane::new(&[1, 2, 3, 4], 2, 2);
+        assert_eq!(p.at(usize::MAX / 2 + 1, 0), None);
+        assert_eq!(p.at(0, usize::MAX / 2 + 1), None);
+        assert_eq!(p.at(1, usize::MAX / 2), None);
+    }
+
+    #[test]
+    fn converted_pixels_match_frame_coordinates_with_padding_and_odd_sizes() {
+        let bytes = (0..192).map(|x| (x * 17 + x / 3) as u8).collect::<Vec<_>>();
+        let yuv = [
+            Plane::new(&bytes, 9, 1),
+            Plane::new(&bytes[32..], 7, 2),
+            Plane::new(&bytes[64..], 5, 1),
+        ];
+        let rgba = [Plane::new(&bytes, 24, 4)];
+        for (format, planes) in [
+            (FrameFormat::Yuv420, &yuv[..]),
+            (FrameFormat::Rgba, &rgba[..]),
+        ] {
+            for rotation in [0, 90, 180, 270] {
+                for mirrored in [false, true] {
+                    let f = Frame {
+                        size: PhysicalSize::new(5, 3),
+                        format,
+                        planes,
+                        timestamp: Duration::ZERO,
+                        rotation,
+                        mirrored,
+                    };
+                    let up = f.upright_size();
+                    for out in [up, PhysicalSize::new(3, 2), PhysicalSize::new(8, 7)] {
+                        let pix = f.convert(out);
+                        for (i, px) in pix.as_bytes().as_chunks::<4>().0.iter().enumerate() {
+                            let (w, h) = (out.width as usize, out.height as usize);
+                            let x = (i % w) * up.width as usize / w;
+                            let y = (i / w) * up.height as usize / h;
+                            let x = if mirrored {
+                                up.width as usize - 1 - x
+                            } else {
+                                x
+                            };
+                            let (x, y) = match rotation {
+                                90 => (y, 2 - x),
+                                180 => (4 - x, 2 - y),
+                                270 => (4 - y, x),
+                                _ => (x, y),
+                            };
+                            let [r, g, b] = match format {
+                                FrameFormat::Yuv420 => yuv_to_rgb(
+                                    yuv[0].at(x, y).unwrap(),
+                                    yuv[1].at(x / 2, y / 2).unwrap(),
+                                    yuv[2].at(x / 2, y / 2).unwrap(),
+                                ),
+                                FrameFormat::Rgba => {
+                                    let i = 24 * y + 4 * x;
+                                    [bytes[i], bytes[i + 1], bytes[i + 2]]
+                                }
+                            };
+                            assert_eq!(*px, [r, g, b, 255]);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
