@@ -26,7 +26,7 @@
 # Exit status 0 when TalkBack's focus stopped on a plain label (the window's
 # text gets stops of its own, not folded into one item) and reached "Tap me",
 # and its click reached the app; 1 when a check failed, 3 when there is no
-# TalkBack (or no uinput). Both services are turned off at the end.
+# TalkBack (or no uinput). The original services are restored at the end.
 set -uo pipefail
 
 probe="${1:?usage: test-talkback.sh a11yprobe.apk [log-dir]}"
@@ -38,11 +38,8 @@ mkdir -p "$out"
 
 plog() { adb logcat -d -s a11yprobe:I 2>/dev/null || true; }
 applog() { adb logcat -d -s stipple:I 2>/dev/null || true; }
-disable() {
-  adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
-  adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
-  adb shell settings put secure touch_exploration_enabled 0 >/dev/null 2>&1 || true
-}
+source "$(dirname "${BASH_SOURCE[0]}")/service-settings.sh" || exit 1
+
 top() { adb shell dumpsys activity activities | grep -m1 -E 'mResumedActivity|topResumedActivity' | tr -d '\r'; }
 # What is on screen and where TalkBack's focus is, for the log: the windows
 # (`uiautomator dump` doesn't work with TalkBack on), the resumed activity,
@@ -61,7 +58,7 @@ finish() {
   adb logcat -d 2>/dev/null | grep -iE 'talkback|accessibility|a11yprobe' | tail -300 > "$out/talkback-logcat.log" || true
   adb shell dumpsys accessibility > "$out/talkback-dumpsys-accessibility.log" 2>/dev/null || true
   adb exec-out screencap -p > "$out/android-talkback.png" 2>/dev/null || true
-  disable
+  stipple_restore_services || exit 1
 }
 trap finish EXIT
 # The focus events so far, as "text;text;...".
@@ -154,8 +151,7 @@ adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS 2>/dev/null || t
 adb shell pm grant "$talkback" android.permission.POST_NOTIFICATIONS 2>/dev/null || true
 adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null
 sleep 3
-adb shell settings put secure enabled_accessibility_services "$services"
-adb shell settings put secure accessibility_enabled 1
+stipple_enable_services "$services" || exit 1
 for i in $(seq 1 30); do
   plog | grep -q "probe watching" && break
   sleep 1

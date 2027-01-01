@@ -9,8 +9,8 @@
 # `settings put secure enabled_accessibility_services`; once connected it
 # walks the app's window, moves accessibility focus through each node it
 # would read, clicks "Tap me", sets the field's text and scrolls the list.
-# This checks what it saw, and that the app got each action. The service is
-# turned off again at the end.
+# This checks what it saw, and that the app got each action. The original
+# accessibility services are restored at the end.
 set -euo pipefail
 
 probe="${1:?usage: test-probe.sh a11yprobe.apk [screenshot-dir]}"
@@ -39,18 +39,15 @@ fail() {
   echo "a11y probe: $*" >&2
   exit 1
 }
-disable() {
-  adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
-  adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
-}
-trap disable EXIT
+source "$(dirname "${BASH_SOURCE[0]}")/service-settings.sh" || exit 1
+
+trap 'stipple_restore_services || exit 1' EXIT
 
 adb install -r "$probe" || { adb uninstall org.stipple.a11yprobe && adb install "$probe"; }
 adb logcat -c
 adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null
 sleep 3
-adb shell settings put secure enabled_accessibility_services "$service"
-adb shell settings put secure accessibility_enabled 1
+stipple_enable_services "$service" || exit 1
 wait_for plog "probe connected" 30
 wait_for plog "probe done" 120
 sleep 1

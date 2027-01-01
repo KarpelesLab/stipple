@@ -35,8 +35,8 @@
 # The strip offers the directional scroll actions it can go (scroll right
 # at its start, left at its end, both in the middle; the list scroll down
 # at its start), and ACTION_SCROLL_RIGHT, then ACTION_SCROLL_LEFT, on it
-# scroll it a page on and back, its bar with it. The service is turned off
-# again at the end.
+# scroll it a page on and back, its bar with it. The original accessibility
+# services are restored at the end.
 set -euo pipefail
 
 probe="${1:?usage: test-scrollbar.sh a11yprobe.apk [screenshot-dir]}"
@@ -69,18 +69,15 @@ fail() {
   adb exec-out screencap -p > "$shots/android-a11y-scrollbar.png" || true
   exit 1
 }
-disable() {
-  adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
-  adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
-}
-trap disable EXIT
+source "$(dirname "${BASH_SOURCE[0]}")/service-settings.sh" || exit 1
+
+trap 'stipple_restore_services || exit 1' EXIT
 
 adb install -r "$probe" >/dev/null || { adb uninstall org.stipple.a11yprobe >/dev/null && adb install "$probe" >/dev/null; }
 adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null
 sleep 2
 adb logcat -c
-adb shell settings put secure enabled_accessibility_services "$service"
-adb shell settings put secure accessibility_enabled 1
+stipple_enable_services "$service" || exit 1
 wait_for plog "menu connected" 30 >/dev/null || fail "the Menu service didn't connect"
 sleep 1
 sdk="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"

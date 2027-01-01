@@ -17,8 +17,8 @@
 # A list glides only with animations on (reduced motion has none, and CI's
 # emulators run with animator_duration_scale at 0): the scale is set to 1
 # for the check, which the app reads as it comes back from Home, and put
-# back at the end (the app sent Home and back again to read it), the
-# service turned off again.
+# back at the end (the app sent Home and back again to read it). The
+# previous accessibility services are restored as well.
 set -euo pipefail
 
 probe="${1:?usage: test-fling.sh a11yprobe.apk [screenshot-dir] [tries]}"
@@ -45,9 +45,10 @@ wait_for() {
   return 1
 }
 scale="$(adb shell settings get global animator_duration_scale | tr -d '\r')"
+source "$(dirname "${BASH_SOURCE[0]}")/service-settings.sh" || exit 1
 disable() {
-  adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
-  adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
+  local failed=0
+  stipple_restore_services || failed=1
   if [ -n "$scale" ] && [ "$scale" != null ]; then
     adb shell settings put global animator_duration_scale "$scale" >/dev/null 2>&1 || true
   else
@@ -57,6 +58,7 @@ disable() {
   adb shell input keyevent KEYCODE_HOME >/dev/null 2>&1 || true
   sleep 2
   adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null 2>&1 || true
+  [ "$failed" = 0 ] || exit 1
 }
 trap disable EXIT
 
@@ -67,8 +69,7 @@ sleep 2
 adb shell am start -W -n "$pkg/android.app.NativeActivity" >/dev/null
 sleep 2
 adb logcat -c
-adb shell settings put secure enabled_accessibility_services "$service"
-adb shell settings put secure accessibility_enabled 1
+stipple_enable_services "$service" || exit 1
 wait_for plog "menu connected" 30 >/dev/null || { echo "a11y fling: the Menu service didn't connect" >&2; exit 1; }
 sleep 1
 

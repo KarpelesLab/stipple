@@ -1137,6 +1137,12 @@ the node with the pointer, brought into view first when it is scrolled out
 of it, where the UI thread finds it as it takes the action (see
 [above](#scrolling)). See [the Android page](platforms/android.md#accessibility).
 
+Use a dedicated emulator for these tests. Start ordinary touch tests with
+TalkBack off because touch exploration changes how Android delivers gestures
+such as pinches. The scripts that enable a probe or TalkBack temporarily
+replace the enabled services and restore the previous list, accessibility
+state and touch exploration setting on exit, including after a failed check.
+
 **CI** (`visual-android`): a small accessibility service stands in for
 TalkBack in the checks TalkBack can't be scripted for:
 `.github/a11y/android` (built with javac, d8 and aapt like the app, no

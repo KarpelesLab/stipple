@@ -526,6 +526,10 @@ sleep 2
 # toolbar's window isn't the active one).
 a11y_probe="${STIPPLE_A11Y_PROBE:-}"
 clip_probe="${STIPPLE_CLIP_PROBE:-}"
+if [ -n "$a11y_probe" ]; then
+  source "$(dirname "${BASH_SOURCE[0]}")/../../.github/a11y/android/service-settings.sh" || exit 1
+  trap 'stipple_restore_services || exit 1' EXIT
+fi
 plog() { adb logcat -d -s a11yprobe:I 2>/dev/null || true; }
 wait_quiet() {
   local i
@@ -545,8 +549,9 @@ wait_probe() {
   return 1
 }
 menu_off() {
-  adb shell settings put secure enabled_accessibility_services '""' >/dev/null 2>&1 || true
-  adb shell settings put secure accessibility_enabled 0 >/dev/null 2>&1 || true
+  if [ -n "$a11y_probe" ]; then
+    stipple_restore_services || exit 1
+  fi
 }
 # The word the long press selects in "Stipple日本!": a Latin word ends
 # where the Han text after it begins (UAX #29), so the press, on the Latin
@@ -557,9 +562,7 @@ edit_menu_check() {
   if [ -n "$a11y_probe" ]; then
     install_apk -r "$a11y_probe" >/dev/null \
       || { adb uninstall org.stipple.a11yprobe >/dev/null; install_apk "$a11y_probe" >/dev/null; }
-    adb shell settings put secure enabled_accessibility_services \
-      org.stipple.a11yprobe/org.stipple.a11yprobe.Menu
-    adb shell settings put secure accessibility_enabled 1
+    stipple_enable_services org.stipple.a11yprobe/org.stipple.a11yprobe.Menu || return 1
     wait_probe "menu connected" 30 || { echo "the Menu accessibility service didn't connect" >&2; return 1; }
   fi
   adb shell uiautomator dump /sdcard/stipple-ui.xml >/dev/null 2>&1 || return 1
