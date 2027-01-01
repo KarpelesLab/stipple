@@ -66,9 +66,8 @@
 //! MPEG-2 clip in a whole MP4 file (`ffmpeg -i bars-mpeg2.mkv -c copy
 //! bars-mpeg2.mp4`).
 //!
-//! Every test here is on trial (`#[ignore]`d, so the steps that run all of
-//! `video::` skip them): CI's on-trial steps run them with `--ignored`
-//! until they have passed on the runners.
+//! The ordinary video suite runs the stream tests with and without
+//! the optional software codecs and compressed audio.
 
 use super::mp4box;
 use super::stream::audio;
@@ -241,7 +240,6 @@ fn assert_played(frames: &[VideoFrame], first: u128, last: u128) {
 }
 
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn clips_cut_into_segments_where_their_fragments_start() {
     let c = cut(MPEG2);
     let at: Vec<u128> = c.segments.iter().map(|s| s.0.as_millis()).collect();
@@ -264,7 +262,6 @@ fn clips_cut_into_segments_where_their_fragments_start() {
 /// What Media Source Extensions are told: the RFC 6381 codecs of an init
 /// segment's tracks, and a segment's decode time.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn init_segments_name_their_codecs() {
     let codecs = |file: &[u8]| -> Vec<Option<String>> {
         mp4box::init_tracks(file)
@@ -308,7 +305,6 @@ fn init_segments_name_their_codecs() {
 /// A segment cut from a file whose `tfhd`s state their offsets (in the
 /// file) gets its `moof`'s new place there.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_stated_base_offset_follows_the_segment() {
     // A moof (mfhd, then a traf with a tfhd stating a base offset of
     // 5000) and an empty mdat.
@@ -345,7 +341,6 @@ fn a_stated_base_offset_follows_the_segment() {
 
 /// The spans fed, what's asked for, and where segments go.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn spans_needs_and_the_timeline() {
     let s = |a: u64, b: u64| (ms(a).as_nanos() as i64, ms(b).as_nanos() as i64);
     let t = |a: u64| ms(a).as_nanos() as i64;
@@ -399,7 +394,6 @@ fn spans_needs_and_the_timeline() {
 }
 
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_fed_stream_plays_its_segments_in_order() {
     let c = cut(MPEG2);
     let (video, feed) = Video::open_stream(
@@ -432,7 +426,6 @@ fn a_fed_stream_plays_its_segments_in_order() {
 }
 
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_stream_waits_for_data_and_asks_for_it() {
     let c = cut(MPEG2);
     let (video, feed) = Video::open_stream(
@@ -497,7 +490,6 @@ fn a_stream_waits_for_data_and_asks_for_it() {
 }
 
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_seek_where_nothing_is_fed_asks_for_it_and_lands_when_it_comes() {
     let c = cut(MPEG2);
     let (video, feed) =
@@ -555,7 +547,6 @@ fn a_seek_where_nothing_is_fed_asks_for_it_and_lands_when_it_comes() {
 /// Another rendition from a segment on: a new decoder for it, the frames
 /// in order across, at its size.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn another_rendition_switches_the_decoder_where_its_segments_begin() {
     let (big, small) = (cut(MPEG2), cut(MPEG2_SMALL));
     let (video, feed) = Video::open_stream(
@@ -604,7 +595,6 @@ fn another_rendition_switches_the_decoder_where_its_segments_begin() {
 /// A fed segment over others (a better rendition fed again ahead of
 /// playback) takes their place.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_segment_fed_again_takes_the_place_of_the_last() {
     let (big, small) = (cut(MPEG2), cut(MPEG2_SMALL));
     let (video, feed) =
@@ -634,7 +624,6 @@ fn a_segment_fed_again_takes_the_place_of_the_last() {
 }
 
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn what_isnt_a_stream_is_refused() {
     let c = cut(MPEG2);
     let (_video, feed) = Video::open_stream(StreamOptions::new(), VideoOptions::new()).unwrap();
@@ -671,7 +660,6 @@ fn what_isnt_a_stream_is_refused() {
 /// A media segment cut short (a fetch that failed midway) is refused, and
 /// read whole when it comes again.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_segment_cut_short_is_refused() {
     let c = cut(MPEG2);
     let (video, feed) =
@@ -787,7 +775,6 @@ fn part(samples: &[f32], from: f64, to: f64) -> &[f32] {
 /// The sound as segments of its own: it plays from the first frame, and
 /// the picture follows it.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn separate_sound_plays_with_the_picture() {
     let rig = Rig::new(
         StreamOptions::new().duration(ms(1000)).separate_audio(true),
@@ -869,7 +856,6 @@ fn resuming_from_buffering_starts_sound_before_waking_the_view() {
 /// The sound runs out of what was fed: the picture waits with it, the app
 /// is asked, and both go on once it's fed.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_separate_sound_that_runs_out_holds_the_picture() {
     // (Playback goes on once 0.3 s is fed past where it waits.)
     let rig = Rig::new(
@@ -957,7 +943,6 @@ fn a_separate_sound_that_runs_out_holds_the_picture() {
 /// The sound's init segment again between two segments (another audio
 /// rendition): a new decoder takes over, the sound goes on.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn another_sound_rendition_goes_on_without_a_gap() {
     let rig = Rig::new(
         StreamOptions::new().duration(ms(1000)).separate_audio(true),
@@ -1006,7 +991,6 @@ fn another_sound_rendition_goes_on_without_a_gap() {
 /// where its segments begin.
 #[cfg(all(feature = "av1", feature = "h264"))]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_rendition_of_another_codec() {
     let av1 = cut(include_bytes!("testdata/bars-av1.mp4"));
     let h264 = cut(include_bytes!("testdata/bars-h264-frag.mp4"));
@@ -1044,7 +1028,6 @@ fn a_rendition_of_another_codec() {
 /// AAC as the separate sound (the `audio` feature's decoder).
 #[cfg(feature = "audio")]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_separate_aac_sound_plays_with_the_picture() {
     let rig = Rig::new(
         StreamOptions::new().duration(ms(1000)).separate_audio(true),
@@ -1094,7 +1077,6 @@ fn set_language(init: &mut [u8], code: [u8; 3]) {
 /// A stream's sound is the rendition fed: its audio track is that one, as
 /// its init segment describes it, and switching is feeding another.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_streams_audio_track_is_the_rendition_fed() {
     let audio = Audio::offline(RATE);
     let (video, feed) = Video::open_stream_with_audio(
@@ -1236,7 +1218,6 @@ fn assert_same_pictures(got: &[Packet], want: &[Packet], units: impl Fn(&[u8]) -
 
 /// What Annex B splits into, and what an ADTS header says.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn annex_b_units_and_adts_headers() {
     // (A unit never ends in a zero: one before a start code is its.)
     let es = [
@@ -1329,7 +1310,6 @@ fn adts_frames(mut es: &[u8]) -> Vec<&[u8]> {
 /// the MP4 file's does, the same for both segments, and the file's samples
 /// at their times.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn ts_segments_remux_into_fragmented_mp4() {
     let r = remux_all(&TS_H264, BOTH);
     // The same settings: the init segment is fed once.
@@ -1386,7 +1366,6 @@ fn ts_segments_remux_into_fragmented_mp4() {
 /// (its parameter sets; the encoder's SEI stays in the IRAP samples it came
 /// with), and the file's samples.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn hevc_ts_segments_remux_into_fragmented_mp4() {
     let r = remux_all(&TS_HEVC, BOTH);
     assert_eq!(r[0].init, r[1].init);
@@ -1419,7 +1398,6 @@ fn hevc_ts_segments_remux_into_fragmented_mp4() {
 /// A segment without parameter sets of its own is written with the last
 /// segment's: the same init segment, the same samples as when it has them.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_ts_segment_without_parameter_sets_has_the_last_ones() {
     let first = ts::remux(Arc::from(TS_H264[0]), BOTH, None, None, 1).unwrap();
     let (video, audio) = (first.video.as_ref(), first.audio.as_ref());
@@ -1437,7 +1415,6 @@ fn a_ts_segment_without_parameter_sets_has_the_last_ones() {
 /// A track takes the streams that are its own: the sound's segments their
 /// sound alone, the picture's (its sound separate) their picture alone.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_tracks_ts_segments_give_it_its_own_streams() {
     let sound = Want {
         video: false,
@@ -1466,7 +1443,6 @@ fn a_tracks_ts_segments_give_it_its_own_streams() {
 }
 
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn what_isnt_a_ts_segment_is_refused() {
     let (_video, feed) = Video::open_stream(StreamOptions::new(), VideoOptions::new()).unwrap();
     // A fragmented MP4 segment, and too little to be anything.
@@ -1495,7 +1471,6 @@ fn what_isnt_a_ts_segment_is_refused() {
 /// `EXT-X-MAP`): the picture and its sound play together.
 #[cfg(all(feature = "h264", feature = "audio"))]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn ts_segments_play_with_their_sound() {
     let rig = Rig::new(StreamOptions::new(), VideoOptions::new().hardware(false));
     // The first segment's first picture decodes at 0 on the timeline, and
@@ -1550,7 +1525,6 @@ fn ts_segments_play_with_their_sound() {
 /// HEVC in MPEG-TS segments plays, a frame per picture, in order.
 #[cfg(feature = "hevc")]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn hevc_ts_segments_play() {
     let (video, feed) = Video::open_stream(
         StreamOptions::new(),
@@ -1640,7 +1614,6 @@ fn dts(p: &[Packet]) -> Vec<i64> {
 /// The ID3 tags of packed audio: HLS's timestamp among other frames, in
 /// ID3v2.4 and v2.3, its 33 bits taken; an ID3v1 tag at the end left out.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn packed_audio_is_timed_by_its_id3_tag() {
     let tagged = packed(126_000, b"frames");
     assert_eq!(audio::packed(&tagged), (Some(126_000), &b"frames"[..]));
@@ -1674,7 +1647,6 @@ fn packed_audio_is_timed_by_its_id3_tag() {
 /// MPEG-TS is (the same init segment), timed from its ID3 tag; and what
 /// isn't to be taken.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn packed_audio_remuxes_into_fragmented_mp4() {
     let ts_sound = |ts: &[u8]| ts::remux(Arc::from(ts), SOUND, None, None, 1).unwrap();
     // (Each from 1.4 s.)
@@ -1747,7 +1719,6 @@ fn packed_audio_remuxes_into_fragmented_mp4() {
 /// where the second starts) are split into the blocks: the same samples as
 /// a block a frame.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn adts_frames_of_several_blocks_are_split() {
     let frames = adts_frames(ES_AAC);
     assert_eq!(frames.len(), 17);
@@ -1777,7 +1748,6 @@ const PCE_ASC: &[u8] = b"\x14\x00\x06\x04\x00\x00\x00\x0cLavc63.1.101";
 /// into the AudioSpecificConfig (as ffmpeg's MP4 muxer has it) and out of
 /// the first sample; a segment without one has the last one's settings.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn an_adts_program_config_element_goes_into_the_audio_specific_config() {
     let r = ts::remux(packed(126_000, ES_AAC_PCE).into(), SOUND, None, None, 1).unwrap();
     let config = r.audio.clone().unwrap();
@@ -1812,7 +1782,6 @@ fn an_adts_program_config_element_goes_into_the_audio_specific_config() {
 /// channel map of Lrs/Rrs) after each: an access unit of six blocks is three
 /// of each, and its `dec3` says the dependent substream.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn eac3_frames_go_into_access_units_of_six_blocks() {
     // 64 bytes each: 48 kHz, two blocks, 2/0, bsid 16; the dependent one
     // with its channel map.
@@ -1841,7 +1810,6 @@ fn eac3_frames_go_into_access_units_of_six_blocks() {
 /// 16 kHz), the MP4 file's frames, 576 samples apart from the first's
 /// time.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn mp3_in_ts_segments_remuxes_into_fragmented_mp4() {
     let r = remux_all(&TS_MP3, BOTH);
     assert_eq!(r[0].init, r[1].init);
@@ -1876,7 +1844,6 @@ fn mp3_in_ts_segments_remuxes_into_fragmented_mp4() {
 /// 64 kbit/s), each access unit (a sync frame of six blocks) a sample of
 /// 1536.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn ac3_and_eac3_in_ts_segments_remux_into_fragmented_mp4() {
     let r = remux_all(&[TS_AC3], BOTH);
     let tracks = mp4box::init_tracks(&r[0].init).unwrap();
@@ -1921,7 +1888,6 @@ fn ac3_and_eac3_in_ts_segments_remux_into_fragmented_mp4() {
 /// MPEG-2 in MPEG-TS remuxed: an `mp4v` entry whose sequence header is
 /// ffmpeg's in the fragmented clip, and that clip's samples.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn mpeg2_ts_segments_remux_into_fragmented_mp4() {
     let r = remux_all(&TS_MPEG2, BOTH);
     assert!(r.windows(2).all(|w| w[0].init == w[1].init));
@@ -1949,7 +1915,6 @@ fn mpeg2_ts_segments_remux_into_fragmented_mp4() {
 /// MPEG-2 in MPEG-TS segments plays in software everywhere, and the small
 /// rendition's segments switch the decoder where they begin.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn mpeg2_ts_segments_play_and_switch_rendition() {
     let (video, feed) = Video::open_stream(
         StreamOptions::new().duration(ms(1000)),
@@ -1989,7 +1954,6 @@ fn mpeg2_ts_segments_play_and_switch_rendition() {
 /// own segments, beside the MPEG-2 picture's.
 #[cfg(feature = "audio")]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn ac3_ts_segments_play_with_their_sound() {
     let rig = Rig::new(StreamOptions::new(), VideoOptions::new());
     rig.feed.video().ts_segment(Duration::ZERO, TS_AC3).unwrap();
@@ -2059,7 +2023,6 @@ const ES_EAC3_51: &[u8] = include_bytes!("../audio/testdata/sine440-5.1.ec3");
 /// one they fold down, L + C/√2 + Ls/√2 on the left, the LFE dropped.
 #[cfg(feature = "audio")]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn a_streams_surround_sound_plays_on_its_own_channels_or_folded_down() {
     use crate::audio::{Order, Speakers};
     let five_one = Speakers::new(&Order::Wave.positions(6)).unwrap();
@@ -2125,7 +2088,6 @@ fn a_streams_surround_sound_plays_on_its_own_channels_or_folded_down() {
 /// silent), and the sound's own segments of E-AC-3 are refused.
 #[cfg(not(feature = "audio"))]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn ac3_is_silent_without_the_audio_feature_and_its_picture_plays() {
     let (video, feed) =
         Video::open_stream(StreamOptions::new(), VideoOptions::new().autoplay(true)).unwrap();
@@ -2186,7 +2148,6 @@ impl FeedBackend for NoAc3 {
 /// Where the backend refuses the picture's init segment for its sound, the
 /// picture goes on without it, its init segment fed once.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn sound_the_backend_refuses_is_left_out_of_the_picture() {
     let backend = NoAc3::default();
     let feed = TsFeed::default();
@@ -2218,7 +2179,6 @@ fn sound_the_backend_refuses_is_left_out_of_the_picture() {
 /// its first frame at 0 (its edit list taking the B-frame's delay off) to
 /// its last.
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn mpeg2_in_an_mp4_file_plays() {
     let clip: &[u8] = include_bytes!("testdata/bars-mpeg2.mp4");
     let video = Video::open(clip, VideoOptions::new()).unwrap();
@@ -2249,7 +2209,6 @@ fn mpeg2_in_an_mp4_file_plays() {
 /// decoder).
 #[cfg(all(feature = "h264", feature = "audio"))]
 #[test]
-#[ignore = "on trial: CI's on-trial steps run it"]
 fn mp3_ts_segments_play_with_their_sound() {
     let rig = Rig::new(StreamOptions::new(), VideoOptions::new().hardware(false));
     rig.start(ms(200));

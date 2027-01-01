@@ -1560,12 +1560,12 @@ CPU elsewhere, and the CPU is always the fallback.
   driver), and the H.264 tests skip where the decoder won't open, at the
   start or at a seek (300 loaded runs passed before and after; with the
   driver limited to two decoders, 100 of 100 failed before and none
-  after). Left: the software decoders and AAC to pass on CI (on trial),
-  VA-API's HEVC, AV1 and VP9 to run on a GPU, AV1 and VP9 through VideoToolbox, Media
-  Foundation and `MediaCodec` to run where they decode, the handover to
-  software seen with a real platform decoder refusing a stream, and the sound to be heard, and its
-  latency checked, on devices; DXVA, a phone's hardware decoder and HEVC
-  to run on devices.*
+  after). CI requires the software decoders and AAC checks.
+  Device checks remain for HEVC, AV1 and VP9 on VA-API, AV1 and VP9
+  through VideoToolbox, Media Foundation and `MediaCodec`, DXVA, HEVC on
+  devices and a phone's hardware decoder. Also verify audio and latency
+  on devices, and the handover to software when a real platform decoder
+  refuses a stream.*
 - 🚧 Video streams the app feeds (#116, for #120's HLS client).
   *`Video::open_stream(StreamOptions, VideoOptions)` → the `Video` and a
   `VideoFeed`: each track's init and media segments (fragmented MP4,
@@ -1600,7 +1600,8 @@ CPU elsewhere, and the CPU is always the fallback.
   samples against ffmpeg's MP4, H.264 with its AAC or MP3, HEVC and
   MPEG-2 played in software, MPEG-2 in MP4 played),
   `examples/videostream`'s self-test (with an MPEG-TS pass) and a
-  headless-Chrome check, all on trial on CI; nothing run yet. AC-3 and
+  headless-Chrome check. CI requires the native stream tests and the
+  offscreen self-test. AC-3 and
   E-AC-3 decode natively with the `audio` feature (`oxideav-ac3`). Left:
   ADTS frames of several blocks without a CRC, demuxed packets fed
   directly. See

@@ -904,13 +904,13 @@ Opus, Vorbis, MP3 and FLAC. A stream the app feeds segment by segment
 sound in them or as a rendition of its own) plays the same way natively,
 and through Media Source Extensions on the web: it asks for what's
 missing, says `Buffering` while it waits, and switches rendition at a new
-init segment (its tests and `videostream`'s self-test on trial on CI, not
-run yet). Run on macOS (VideoToolbox, Metal, the
+init segment. CI requires the stream tests and `videostream`'s self-test.
+Run on macOS (VideoToolbox, Metal, the
 MPEG-2 decoder), on Linux with NVIDIA's VA-API driver (H.264), on CI's
 Windows runner (Media Foundation in software, Direct3D 11 on WARP drawing
 the frames) and the API 34 emulator (MediaCodec, GLES drawing the
 buffers; required); CI runs the MPEG-2 tests on Linux, and the H.264,
-HEVC and AV1 software decoders and AAC there on trial (VA-API's HEVC and
+HEVC, VP9 and AV1 software decoders and AAC there (VA-API's HEVC and
 AV1 are compile-checked only); iOS and the web glue are compile-checked.
 See [video.md](video.md).
 

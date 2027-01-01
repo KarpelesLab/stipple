@@ -1012,9 +1012,9 @@ their text given to screen readers and shown by a `video_view`, the
 app's fonts put after the file's, and read as cues (the dialogue alone)
 and typeset again with `set_typeset_tracks`; with the `video` feature
 alone, `src/video/subtitles/tests.rs` reads it as cues. They run on CI
-(`cargo test --lib --features video,ass video::typeset`, on trial); not
-run yet when this was written. No real script or font of a release has
-been drawn yet.
+(`cargo test --lib --features video,ass -- video::typeset video::subtitles`).
+The fixtures use generated fonts and scripts. Real release files still
+need testing.
 
 ## What plays where
 
@@ -1914,9 +1914,9 @@ remuxed into fragmented MP4 a fragment per GOP: segments from 0, 0.4 and
   segments refused; MPEG-2 in a whole MP4 file (`bars-mpeg2.mp4`) played
   from 0 to its last frame.
 
-They're on trial (`#[ignore]`d, so the steps that run all of `video::`
-skip them): CI's `check` job runs them with `--ignored` (the `video`
-feature, then the codecs and AAC), then `videostream --selftest`, which
+CI runs the stream tests and playback rate tests with the regular
+`video::` suite, both with and without the optional software codecs
+and AAC. The separate `videostream --selftest` check
 plays its 30 s stream off screen and muted: the first frame in the window,
 across a discontinuity, the small rendition's frames, a seek to 12.3 s
 where nothing was fed, a network stall waited through; then its MPEG-TS
@@ -1926,43 +1926,15 @@ job opens `videostream` in headless Chrome and checks its `<video>`'s
 `MediaSource` is fed from the start, has the stream's duration, plays past
 1.5 s and on from a seek to 12.3 s (`.github/scripts/video-stream-web.py`).
 
-CI's first run of them (the `video` feature, then the codecs and AAC) had
-the segments in order, a segment fed over others, the base offset, a
-rendition switch of the picture's decoder, the codec names, the separate
-PCM sound, the timeline's unit test, the refused input and a rendition of
-another codec pass, and five fail; what was changed for each, not run
-again when this was written:
-
-- a seek to 0.85 s of a 1 s stream wasn't asked for: nothing within 200 ms
-  of the end was, the slack meant for a last segment that ends a little
-  short of the duration. A position not fed is now asked for up to the
-  end.
-- the picture waiting short of where the test said (at least 0.3 s; the
-  message didn't say where). Its decoder may hold a frame or two back
-  until the next segment's come, so the position can be short of the end
-  of what's fed by more than `ahead`, and then what follows was never
-  asked for. Playback that waits now asks at once for what each track it
-  waits for is missing (from where the picture's reader ran out, from
-  where the sound did), and the test takes any position before the end of
-  what's fed, saying which frames were shown.
-- the separate sound run out with more never asked for (why isn't known
-  for sure: the asking went by the picture's position only, which the
-  sound may have run ahead of): now it's asked at once, from where the
-  sound is.
-- a rendition switch of the sound waiting for the frame at 0.8 s after
-  0.8 s of sound from 0.1 s: the frame due then is the one at 0.9 s.
-- the separate AAC sound mostly silent at the start: an offline render in
-  the tests outran the thread decoding it (AAC decodes slowly in a debug
-  build), and the voice played silence where nothing was written yet. As
-  music's decoder already is, the stream sound's thread is now waited for
-  by an offline render while it says it has more to write.
-
-The failure messages now say the status, the position, what's fed and
-what was asked for.
+The regression tests check that the player requests missing segments
+even near the end of a stream or when the decoder holds back a frame.
+They exercise audio that runs ahead of the picture and an offline mixer
+that can run faster than the decoder. After buffering, the player starts
+or resumes the sound before notifying views that it is playing.
 
 ```sh
-cargo test --features video video::stream_tests -- --ignored
-cargo test --features video,audio,h264,hevc,av1,vp9 video::stream_tests -- --ignored
+cargo test --features video video::stream_tests
+cargo test --features video,audio,h264,hevc,av1,vp9 video::stream_tests
 cargo run --example videostream --features video -- --selftest
 ```
 
@@ -1981,16 +1953,11 @@ with ffmpeg's own decode (a mean difference of at most 6 of 255, at most
 checks each sound's rate, channels, length and pitch as a video plays it
 and as `Sound::decode` reads it. It prints each decoder's speed.
 
-Run so far: all of the above on an Apple M5 Max (macOS: VideoToolbox, the
-software decoder, Metal and the software renderer), before the H.264, HEVC
-and AV1 software decoders and AAC, the playback rate and the audio tracks
-(their tests compile-checked only when this was written: CI's to run, the
-stream's among the on-trial ones), the VP9 software decoder and the
-handover from a platform decoder that refuses the stream (compile-checked
-only, likewise); those, and the ffmpeg clips, are CI's
-alone (the `check` job's "on trial" steps and the `video-codecs` job, on
-trial until they have passed there; not yet run when this was written). CI runs the MPEG-2 tests
-and the self-test on Linux; on its Windows runner (required, the
+Linux CI requires the committed codec fixtures, streamed playback,
+the offscreen player checks and the generated FFmpeg clips. The last
+test runs separately in release mode because it needs an external
+fixture directory. MPEG-2, VideoToolbox and Metal have also been
+exercised on an Apple M5 Max. On the Windows runner (the
 `visual-windows` job) Media Foundation decodes the H.264 clip in software
 (the runner has only WARP) and Direct3D 11 on WARP draws its shared
 textures; on the API 34 emulator (required, `gpu-android`, through

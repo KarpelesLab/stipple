@@ -92,21 +92,14 @@ jobs:
         run: cargo run --example listgestures -- --selftest
       - name: todo selftest (the getting-started app, driven headless)
         run: cargo run --example todo -- --selftest target/todo.png
-      # Pictures that arrive later (widgets::remote_image) against a pretend
-      # server: placeholders, arrival, a failure retried, and a fling that
-      # drops the loads it scrolled past. On trial: non-blocking
-      # (continue-on-error) until it has passed on the runner.
-      - name: imagefeed selftest (pictures that arrive later; on trial)
-        continue-on-error: true
-        run: |
-          cargo run --example imagefeed -- --selftest target/imagefeed.png \
-            || { echo "::error title=imagefeed (on trial)::the selftest failed"; exit 1; }
+      # Delayed pictures against a pretend server, including a retry and
+      # cancellation of loads the list flung past.
+      - name: imagefeed selftest
+        run: cargo run --example imagefeed -- --selftest target/imagefeed.png
       - name: clippy (audio feature)
         run: cargo clippy --all-targets --features audio -- -D warnings
-      # (Not the AAC and AC-3 decoding tests yet: on trial in the step after
-      # the video ones.)
       - name: test (audio feature)
-        run: "cargo test --features audio audio:: -- --skip aac_tests --skip ac3_tests"
+        run: "cargo test --features audio audio::"
       - name: audiodemo selftest (no sound card, the null output)
         run: STIPPLE_AUDIO=null cargo run --example audiodemo -- --selftest --expect-backend null
       # A stream the app writes (Audio::play_stream): held, then its clock
@@ -135,33 +128,10 @@ jobs:
         run: cargo clippy --all-targets --features video,ass -- -D warnings
       - name: test (ASS typeset over the picture)
         run: cargo test --lib --features video,ass -- video::typeset video::subtitles
-      # The picture following the sound at a playback rate, across a pause
-      # and a change of rate (src/video/sound_tests.rs). On trial: it
-      # doesn't fail the job.
-      - name: test (a video's sound at a playback rate; on trial)
-        continue-on-error: true
-        run: |
-          cargo test --lib --features video video::sound_tests -- --ignored \
-            || { echo "::error title=video sound at a rate (on trial)::the playback-rate test failed"; exit 1; }
-      # Video::open_stream: the committed clips cut into init and media
-      # segments and fed (src/video/stream_tests.rs: playing them, buffering
-      # and asking for more, a seek to where nothing is fed, a rendition
-      # switch, a segment fed over others, the separate sound on an offline
-      # mixer running out and going on, an audio rendition switch), then
-      # videostream's self-test off screen (a 30 s stream fetched as it
-      # asks: a discontinuity, the small rendition, a seek, a network
-      # stall). On trial (the tests are #[ignore]d until then): they don't
-      # fail the job.
-      - name: test (streams fed segment by segment; on trial)
-        continue-on-error: true
-        run: |
-          cargo test --lib --features video video::stream_tests -- --ignored \
-            || { echo "::error title=video streams (on trial)::the stream tests failed"; exit 1; }
-      - name: videostream selftest (a stream fed as it asks, off-screen; on trial)
-        continue-on-error: true
-        run: |
-          STIPPLE_AUDIO=null cargo run --example videostream --features video -- --selftest \
-            || { echo "::error title=videostream (on trial)::the selftest failed"; exit 1; }
+      # The video:: tests above include timing, the offline mixer and
+      # streams. Also exercise switching renditions and seeking in the app.
+      - name: videostream selftest (a stream fed as it asks, off-screen)
+        run: STIPPLE_AUDIO=null cargo run --example videostream --features video -- --selftest
       # oxideav's software decoders (the h264, hevc, av1 and vp9 features) and
       # AAC sound (the audio feature): the committed clips decoded frame by frame
       # (src/video/tests.rs) and their sound tracks, AAC-LC and HE-AAC in MP4,
@@ -169,24 +139,13 @@ jobs:
       # and src/audio/decode.rs's aac_tests for play_music's M4A and ADTS and
       # ac3_tests for AC-3's and E-AC-3's elementary streams); then
       # the player with the H.264 clip decoded in software. The runner has no
-      # VA-API: every codec goes to software. The tests and the selftest are
-      # on trial until they have passed on the runner: they don't fail the job.
+      # VA-API device, so every codec goes to software.
       - name: clippy (video codecs and AAC)
         run: cargo clippy --all-targets --features video,audio,h264,hevc,av1,vp9 -- -D warnings
-      - name: test (H.264, HEVC, AV1 and VP9 in software, AAC sound; on trial)
-        continue-on-error: true
-        run: |
-          cargo test --lib --features video,audio,h264,hevc,av1,vp9 -- video:: aac_tests ac3_tests \
-            || { echo "::error title=video codecs (on trial)::the software decoders' or AAC's tests failed"; exit 1; }
+      - name: test (software codecs, streamed playback, AAC and AC-3)
+        run: "cargo test --lib --features video,audio,h264,hevc,av1,vp9 -- video:: aac_tests ac3_tests"
       - name: videoplayer selftest (H.264 decoded in software, off-screen)
         run: STIPPLE_AUDIO=null cargo run --example videoplayer --features video,audio,h264,hevc,av1,vp9 -- --selftest
-      # The stream tests again with the codecs: AAC as the separate sound,
-      # an AV1 rendition followed by an H.264 one.
-      - name: test (streams with the codecs and AAC; on trial)
-        continue-on-error: true
-        run: |
-          cargo test --lib --features video,audio,h264,hevc,av1,vp9 video::stream_tests -- --ignored \
-            || { echo "::error title=video streams (on trial)::the stream tests with the codecs failed"; exit 1; }
       - name: gamedemo selftest (a seeded game played by script, its score and saves checked)
         run: STIPPLE_AUDIO=null cargo run --example gamedemo -- --selftest
       # The runners have no sound card: ALSA's dummy driver (a card that plays
@@ -194,9 +153,7 @@ jobs:
       # PipeWire (a null sink, driven in real time) as ALSA's `default`
       # through its ALSA plugin, as in the static-linux job. The runners'
       # Azure and AWS kernels have had no snd-dummy, nor a
-      # linux-modules-extra package for it. audiostream's selftest (a stream
-      # the app writes, its clock less ALSA's latency) runs after audiodemo's
-      # on trial: its failure is an error annotation, not the step's.
+      # linux-modules-extra package for it.
       - name: audiodemo selftest (ALSA through libasound)
         run: |
           bash .github/scripts/apt-update.sh -qq
@@ -259,11 +216,9 @@ jobs:
   # sound, and HE-AAC and HE-AAC v2 from fdkaac where it installs, at the
   # decoder's rate and channels, the right length and pitch, as a video
   # plays it and as play_music reads M4A and ADTS. The runner has no VA-API.
-  # On trial until it has passed on the runner: it doesn't fail the run.
   video-codecs:
-    name: Video in software (ffmpeg's clips; on trial)
+    name: Video in software (ffmpeg's clips)
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -279,8 +234,7 @@ jobs:
       - name: Decode them (release)
         run: |
           STIPPLE_VIDEO_CLIPS="$RUNNER_TEMP/clips" cargo test --release --lib \
-            --features video,audio,h264,hevc,av1,vp9 clips_made_by_ffmpeg_decode -- --ignored --nocapture \
-            || { echo "::error title=video codecs (on trial)::ffmpeg's clips didn't all decode right"; exit 1; }
+            --features video,audio,h264,hevc,av1,vp9 clips_made_by_ffmpeg_decode -- --ignored --nocapture
 
   # Gamepads on Linux: a virtual pad made through uinput
   # (.github/scripts/uinput-gamepad.py) must show up in `gamepaddemo --list`,
