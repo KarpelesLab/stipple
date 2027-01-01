@@ -46,7 +46,11 @@ nothing):
 Pick the language to show with `locale::negotiate(&preferred, &shipped)`: the
 first preferred language with an exact match, else one matching on the
 language and script, else on the language alone (`fr-CA` gets `fr`, `zh-TW`
-gets `zh-Hant`). It returns `None` when nothing matches: fall back to the
+gets `zh-Hant`). Chinese region tags on both sides imply a script. Hong
+Kong, Macau and Taiwan use Traditional Chinese, so a user in Hong Kong
+gets the Taiwan translation when the choices are zh-CN and zh-TW.
+An explicit script always wins over a regional default.
+When nothing matches, fall back to the
 app's own language.
 
 An app with a language setting of its own calls

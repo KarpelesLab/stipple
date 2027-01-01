@@ -402,3 +402,23 @@ fn rtl_languages() {
     assert!(Locale::new("he-IL").layout_direction().is_rtl());
     assert!(!Locale::new("fr").layout_direction().is_rtl());
 }
+
+#[test]
+fn negotiation_infers_chinese_scripts_on_both_sides() {
+    for regional in [["zh-CN", "zh-TW"], ["zh-TW", "zh-CN"]] {
+        for tag in ["zh-HK", "zh-MO", "zh-Hant", "zh-Hant-CN"] {
+            assert_eq!(negotiate(&[tag], &regional), Some("zh-TW"));
+        }
+        for tag in ["zh-SG", "zh-Hans", "zh-Hans-TW"] {
+            assert_eq!(negotiate(&[tag], &regional), Some("zh-CN"));
+        }
+    }
+    let shipped = ["zh", "zh-Hant", "zh-TW", "zh-Hant-HK", "zh-HK"];
+    assert_eq!(negotiate(&["zh-HK"], &shipped), Some("zh-HK"));
+    assert_eq!(negotiate(&["zh-Hant-HK"], &shipped), Some("zh-Hant-HK"));
+    assert_eq!(negotiate(&["zh-Hant-TW"], &shipped), Some("zh-TW"));
+    assert_eq!(negotiate(&["zh-MO"], &shipped), Some("zh-Hant"));
+    assert_eq!(negotiate(&["zh-HK"], &["zh", "zh-TW"]), Some("zh-TW"));
+    assert_eq!(negotiate(&["zh-HK"], &["zh", "zh-CN"]), Some("zh"));
+    assert_eq!(negotiate(&["zh-HK", "en"], &["zh-CN", "en"]), Some("en"));
+}

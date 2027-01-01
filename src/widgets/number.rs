@@ -29,15 +29,22 @@ pub struct NumberInput {
     min: f64,
     max: f64,
     step: f64,
-    /// Digits after the decimal point; `None` follows the step's.
+    /// Decimals needed by the step and both endpoints, computed on configuration.
+    auto_digits: usize,
+    /// An explicit precision overrides the automatic precision.
     precision: Option<usize>,
     buffer: EditBuffer,
 }
 
-/// Digits after the decimal point in `step`'s shortest form (at most 10).
-fn decimals_of(step: f64) -> usize {
-    let s = format!("{step}");
-    s.split_once('.').map_or(0, |(_, frac)| frac.len().min(10))
+/// Digits in the shortest decimal representation, up to the supported
+/// precision. Avoid allocating for the usual integer steps and bounds.
+fn decimals_of(n: f64) -> usize {
+    if n.fract() == 0.0 {
+        return 0;
+    }
+    n.to_string()
+        .split_once('.')
+        .map_or(0, |(_, frac)| frac.len().min(15))
 }
 
 impl NumberInput {
@@ -48,6 +55,7 @@ impl NumberInput {
             min: f64::MIN,
             max: f64::MAX,
             step: 1.0,
+            auto_digits: 0,
             precision: None,
             buffer: EditBuffer::new(),
         };
@@ -56,7 +64,10 @@ impl NumberInput {
     }
 
     /// Limit the value to `min..=max` (swapped if reversed).
+    /// A non-finite bound leaves that side unbounded.
     pub fn range(mut self, min: f64, max: f64) -> Self {
+        let min = if min.is_finite() { min } else { f64::MIN };
+        let max = if max.is_finite() { max } else { f64::MAX };
         let (min, max) = if min <= max { (min, max) } else { (max, min) };
         self.min = min;
         self.max = max;
@@ -65,7 +76,8 @@ impl NumberInput {
     }
 
     /// Step by `step` (its absolute value; zero or not finite keeps the
-    /// current step). The text shows as many decimals as the step has, unless
+    /// current step). The text uses enough decimals for the step and both
+    /// bounds (up to 15), unless
     /// set with [`precision`](Self::precision).
     pub fn step(mut self, step: f64) -> Self {
         if step.is_finite() && step != 0.0 {
@@ -76,6 +88,7 @@ impl NumberInput {
     }
 
     /// Show and round to `digits` digits after the decimal point.
+    /// A clamped endpoint that needs more digits is shown exactly.
     pub fn precision(mut self, digits: usize) -> Self {
         self.precision = Some(digits.min(15));
         self.reset();
@@ -108,12 +121,15 @@ impl NumberInput {
     }
 
     fn digits(&self) -> usize {
-        self.precision.unwrap_or_else(|| decimals_of(self.step))
+        self.precision.unwrap_or(self.auto_digits)
     }
 
     /// `v` clamped to the range and rounded to the precision.
     fn normalize(&self, v: f64) -> f64 {
         let v = if v.is_finite() { v } else { self.value };
+        if v <= self.min || v >= self.max {
+            return v.clamp(self.min, self.max);
+        }
         let scale = 10f64.powi(self.digits() as i32);
         let rounded = (v * scale).round() / scale;
         let v = if rounded.is_finite() { rounded } else { v };
@@ -121,18 +137,27 @@ impl NumberInput {
     }
 
     fn format(&self) -> String {
-        let s = format!("{:.*}", self.digits(), self.value);
-        // Don't show "-0".
-        if self.value == 0.0 && s.starts_with('-') {
-            s[1..].to_string()
-        } else {
-            s
+        let value = if self.value == 0.0 { 0.0 } else { self.value };
+        let text = format!("{:.*}", self.digits(), value);
+        // A user-selected precision or an extremely small bound can put
+        // the displayed value outside the range, even in a fresh field.
+        if (self.min != f64::MIN || self.max != f64::MAX)
+            && let Ok(shown) = text.parse::<f64>()
+            && (shown < self.min
+                || shown > self.max
+                || ((value == self.min || value == self.max) && shown != value))
+        {
+            return value.to_string();
         }
+        text
     }
 
     /// After a builder: clamp the value (without rounding it, so the order of
     /// `range`, `step` and `precision` doesn't matter) and rewrite the text.
     fn reset(&mut self) {
+        self.auto_digits = decimals_of(self.step)
+            .max(decimals_of(self.min))
+            .max(decimals_of(self.max));
         self.value = self.value.clamp(self.min, self.max);
         self.buffer = EditBuffer::from_text(self.format());
     }
@@ -341,6 +366,40 @@ mod tests {
         // Builders keep the value whatever their order.
         let o = NumberInput::new(0.8).range(0.0, 1.0).step(0.05);
         assert_eq!((o.value(), o.text()), (0.8, "0.80"));
+    }
+
+    #[test]
+    fn fractional_endpoints_stay_exact_and_valid() {
+        let mut n = NumberInput::new(0.0).range(0.25, 9.75);
+        for requested in [-1.0, 0.0, 0.25] {
+            n.set_value(requested);
+            assert_eq!((n.value(), n.text()), (0.25, "0.25"));
+            assert!(n.is_valid());
+        }
+        n.increment();
+        assert_eq!((n.value(), n.text()), (1.25, "1.25"));
+        n.set_value(10.0);
+        assert_eq!((n.value(), n.text()), (9.75, "9.75"));
+        n = n.precision(0);
+        assert!(n.is_valid());
+        assert_eq!(n.text(), "9.75");
+        n.set_value(0.0);
+        n.commit();
+        assert_eq!((n.value(), n.text()), (0.25, "0.25"));
+        for (min, max) in [(0.8, 0.9), (-0.45, -0.2), (1e-18, 1e-17)] {
+            let n = NumberInput::new(min).precision(0).range(min, max);
+            assert!(n.is_valid());
+            assert_eq!(n.text().parse::<f64>(), Ok(min));
+        }
+    }
+
+    #[test]
+    fn non_finite_bounds_leave_that_side_open() {
+        let n = NumberInput::new(3.0).range(f64::NAN, 2.0);
+        assert_eq!((n.min(), n.value()), (f64::MIN, 2.0));
+        let n = n.range(f64::INFINITY, f64::NEG_INFINITY);
+        assert_eq!((n.min(), n.max()), (f64::MIN, f64::MAX));
+        assert!(n.is_valid());
     }
 
     #[test]

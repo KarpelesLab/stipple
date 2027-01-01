@@ -808,35 +808,35 @@ pub fn negotiate<'a, T: AsRef<str>>(preferred: &[T], available: &[&'a str]) -> O
     let avail: Vec<(Tag, &'a str)> = available.iter().map(|a| (Tag::parse(a), *a)).collect();
     for want in preferred {
         let want = Tag::parse(want.as_ref());
-        let script = want.script.clone().or_else(|| implied_script(&want));
-        // Exact language, script and region; then language and script, or
-        // language and region; then the language alone.
+        let script = effective_script(&want);
+        // Prefer an exact tag, then the same script and region, then
+        // the script alone. A bare language remains a fallback when
+        // there is no regional translation in the preferred script.
         let found = avail
             .iter()
-            .find(|(t, _)| {
-                t.language == want.language && t.region == want.region && t.script == want.script
+            .filter(|(t, _)| t.language == want.language)
+            .filter_map(|entry @ (t, _)| {
+                let rank = if t.region == want.region && t.script == want.script {
+                    0
+                } else if script.is_some() && effective_script(t) == script {
+                    if t.region == want.region {
+                        1
+                    } else if t.region.is_none() && t.script.is_some() {
+                        2
+                    } else {
+                        3
+                    }
+                } else if t.script.is_none() && t.region.is_none() {
+                    4
+                } else if script.is_none() || effective_script(t).is_none() {
+                    5
+                } else {
+                    return None;
+                };
+                Some((rank, entry))
             })
-            .or_else(|| {
-                avail.iter().find(|(t, _)| {
-                    t.language == want.language
-                        && t.script.is_some()
-                        && (t.script == script)
-                        && (t.region.is_none() || t.region == want.region)
-                })
-            })
-            .or_else(|| {
-                avail.iter().find(|(t, _)| {
-                    t.language == want.language
-                        && t.region.is_none()
-                        && (t.script.is_none() || t.script == script)
-                })
-            })
-            .or_else(|| {
-                avail.iter().find(|(t, _)| {
-                    t.language == want.language
-                        && (t.script.is_none() || script.is_none() || t.script == script)
-                })
-            });
+            .min_by_key(|(rank, _)| *rank)
+            .map(|(_, entry)| entry);
         if let Some((_, a)) = found {
             return Some(a);
         }
@@ -844,15 +844,14 @@ pub fn negotiate<'a, T: AsRef<str>>(preferred: &[T], available: &[&'a str]) -> O
     None
 }
 
-/// The script a tag implies without saying: Traditional Chinese in Taiwan,
-/// Hong Kong and Macau, Simplified elsewhere.
-fn implied_script(t: &Tag) -> Option<String> {
-    (t.language == "zh").then(|| {
-        match t.region.as_deref() {
+/// An explicit script takes precedence. Without one, Taiwan, Hong Kong
+/// and Macau use Traditional Chinese, other Chinese locales Simplified.
+fn effective_script(t: &Tag) -> Option<&str> {
+    t.script.as_deref().or_else(|| {
+        (t.language == "zh").then_some(match t.region.as_deref() {
             Some("TW" | "HK" | "MO") => "Hant",
             _ => "Hans",
-        }
-        .to_string()
+        })
     })
 }
 
@@ -1029,8 +1028,7 @@ pub(crate) fn builtin_in(language: &str, hant: bool, what: Builtin) -> &'static 
 pub(crate) fn builtin(what: Builtin) -> &'static str {
     let first = crate::platform::preferred_languages();
     let tag = Tag::parse(first.first().map_or("en", String::as_str));
-    let script = tag.script.clone().or_else(|| implied_script(&tag));
-    let hant = script.as_deref() == Some("Hant");
+    let hant = effective_script(&tag) == Some("Hant");
     builtin_in(&tag.language, hant, what)
 }
 
