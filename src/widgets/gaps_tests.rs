@@ -312,6 +312,87 @@ fn segmented_tabs_expose_selection_and_navigate_as_one_stop() {
     assert_eq!(*app.state(), 1);
 }
 
+#[test]
+fn popup_lists_anchor_inside_a_dialog_and_take_the_click() {
+    #[derive(Default)]
+    struct Form {
+        fruit: Select,
+        city: ComboBox,
+        dismissed: bool,
+    }
+    crate::anim::set_reduced_motion(Some(true));
+    let mut app = App::new(Form::default(), |s: &Form, cx: &mut Cx<Form>| {
+        let content = column(vec![
+            select(cx, &["Apple", "Pear"], &s.fruit, |s| &mut s.fruit),
+            combo_box(cx, &s.city, &["Paris", "Lyon"], |s| &mut s.city),
+        ]);
+        super::dialog(cx, "Edit", |s| s.dismissed = true)
+            .child(content)
+            .open(cx);
+        column(vec![])
+    })
+    .no_font()
+    .logical_size(Size::new(800.0, 700.0));
+    let combo = app.find(Role::ComboBox, "—").unwrap().bounds;
+    assert!(app.click_at(combo.center()));
+    let list = app.find(Role::List, "").unwrap().bounds;
+    assert!(list.min_x() > 0.0 && list.min_y() >= combo.max_y());
+    assert!(app.click(Role::ListItem, "Pear"));
+    assert_eq!(app.state().fruit.selected(), Some(1));
+    assert!(!app.state().dismissed);
+    app.state_mut().city.open();
+    let field = app.find(Role::TextField, "").unwrap().bounds;
+    let list = app.find(Role::List, "").unwrap().bounds;
+    assert!(list.min_x() > 0.0 && list.min_y() >= field.max_y());
+    assert!(app.click(Role::ListItem, "Paris"));
+    assert_eq!(app.state().city.text(), "Paris");
+    assert!(!app.state().dismissed);
+    crate::anim::set_reduced_motion(None);
+}
+
+#[test]
+fn an_apps_button_can_anchor_a_popup_in_a_modal() {
+    let mut app = App::new(false, |open: &bool, cx: &mut Cx<bool>| {
+        let more = button(cx, "More").on_tap(cx, |s| *s = true);
+        if *open {
+            let id = more.anchor_id().unwrap();
+            let popup = button(cx, "Done").on_tap(cx, |s| *s = false);
+            cx.overlay(OverlaySpec::new(popup, Anchor::Below(id)));
+        }
+        cx.overlay(OverlaySpec::new(column(vec![more]), Anchor::Center).modal(true));
+        column(vec![])
+    })
+    .no_font()
+    .logical_size(Size::new(400.0, 300.0));
+    let more = app.find(Role::Button, "More").unwrap().bounds;
+    assert!(app.click_at(more.center()));
+    let popup = app.find(Role::Button, "Done").unwrap().bounds;
+    assert_eq!(popup.min_x(), more.min_x());
+    assert!(popup.min_y() >= more.max_y());
+    assert!(app.click_at(popup.center()));
+    assert!(!*app.state());
+}
+
+#[test]
+fn narrow_select_reserves_space_for_the_arrow_and_keeps_its_name() {
+    let Some(font) = Font::system_default() else {
+        return;
+    };
+    const NAME: &str = "An option much wider than the button";
+    let mut app = App::new(Select::new(Some(0)), |s: &Select, cx: &mut Cx<Select>| {
+        column(vec![select(cx, &[NAME], s, |s| s).width(110.0)])
+    })
+    .font(font)
+    .logical_size(Size::new(320.0, 200.0));
+    let button = app.find(Role::ComboBox, NAME).unwrap();
+    let children = &app.panes[0].tree.as_ref().unwrap().children[0].children;
+    assert!(children[0].bounds.max_x() <= children[2].bounds.min_x());
+    assert!(children[2].bounds.max_x() <= button.bounds.max_x());
+    assert!(
+        matches!(&children[0].content, NodeContent::Text{style,..} if style.ellipsis().is_some())
+    );
+}
+
 // --- equal tabs ---------------------------------------------------------------
 
 #[test]

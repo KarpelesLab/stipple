@@ -261,7 +261,8 @@ fn next_match<T: AsRef<str>>(options: &[T], from: usize, typed: &str) -> Option<
 /// sight; a [searchable](Select::searchable) one has a field at its top that
 /// filters it. Its width is 200 logical px unless a column stretches it, as a
 /// [`text_field`](super::text_field)'s is; `.width(..)` sets another (the
-/// list is at least as wide as the button).
+/// list is at least as wide as the button). A long value ends in an
+/// ellipsis on the button and keeps its full accessible name.
 ///
 /// `field` is an accessor returning the [`Select`] inside the app state. Read
 /// the choice back with [`Select::selected`]; [`on_change`](Element::on_change)
@@ -399,7 +400,7 @@ pub fn select<S: 'static, T: AsRef<str>>(
         None => ("\u{2014}".to_string(), p.text_muted),
     };
     let body = vec![
-        Element::text(text, theme.typography.body, ink),
+        Element::text(text, theme.typography.body, ink).ellipsis(crate::render::Ellipsis::End),
         super::spacer(),
         Element::text("\u{25BE}", theme.typography.body, p.text_muted),
     ];

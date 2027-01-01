@@ -950,6 +950,25 @@ impl Element {
         self
     }
 
+    /// This element's tap action for anchoring an overlay below or beside
+    /// it. Returns `None` without a tap action. Read it again each build
+    /// after attaching [`on_tap`](Self::on_tap).
+    ///
+    /// ```
+    /// use stipple::prelude::*;
+    /// use stipple::core::{Anchor, OverlaySpec};
+    /// fn view(open: &bool, cx: &mut Cx<bool>) -> Element {
+    ///     let more = button(cx, "More").on_tap(cx, |open| *open = !*open);
+    ///     if *open && let Some(id) = more.anchor_id() {
+    ///         cx.overlay(OverlaySpec::new(label(cx, "Settings"), Anchor::Below(id)));
+    ///     }
+    ///     more
+    /// }
+    /// ```
+    pub fn anchor_id(&self) -> Option<ActionId> {
+        self.action
+    }
+
     /// Route secondary (right) clicks on this element, and long presses on a
     /// touch screen, to `handler`, which runs against the app state and
     /// receives the click position in logical pixels —

@@ -312,6 +312,8 @@ pub enum Anchor {
     /// Drop the overlay just below the element carrying this tap action (a
     /// select's option list under its button), at least as wide as it. It
     /// flips above when there's no room below, and is kept inside the window.
+    /// Use [`Element::anchor_id`] to anchor to a button. When the button
+    /// lives in another overlay, that overlay is laid out first.
     /// Falls back to the window's top-left when no such element is laid out.
     Below(ActionId),
     /// [`Below`](Self::Below) the element with this keyboard focus (a combo
@@ -324,7 +326,7 @@ pub enum Anchor {
     /// top-aligned with it (a submenu beside its item), or to its left when
     /// there's no room on the right. Kept inside the window. Falls back to the
     /// window's top-left when no such element is laid out (in the main tree or
-    /// an earlier overlay).
+    /// another overlay).
     RightOf(ActionId),
     /// Place the overlay against the window's edges: `horizontal` and
     /// `vertical` pick start, center or end (`Stretch` counts as start), inset
@@ -343,6 +345,23 @@ pub enum Anchor {
         vertical: Align,
         insets: crate::geometry::Insets,
     },
+}
+
+impl Anchor {
+    fn targets(self, el: &Element) -> bool {
+        use crate::core::element::ElementKind;
+        let here = match self {
+            Self::Below(id) | Self::RightOf(id) => el.action == Some(id),
+            Self::BelowFocus(id) => el.focus == Some(id),
+            _ => return false,
+        };
+        here || match &el.kind {
+            ElementKind::Stack { children, .. }
+            | ElementKind::Grid { children, .. }
+            | ElementKind::Layers { children, .. } => children.iter().any(|c| self.targets(c)),
+            _ => false,
+        }
+    }
 }
 
 /// A floating layer drawn above the main tree — a menu, popover, tooltip, or
@@ -1481,7 +1500,23 @@ impl<'a, S> Cx<'a, S> {
     /// Take the overlays declared this frame (the app lays them out + paints them
     /// on top). Call before [`into_handlers`](Cx::into_handlers).
     pub(crate) fn take_overlays(&mut self) -> Vec<OverlaySpec> {
-        std::mem::take(&mut self.overlays)
+        // A widget declares its popup as it is built. Its containing
+        // dialog may therefore be registered *after* the popup. Lay out
+        // owners first so their children paint and hit-test above them.
+        let mut layers = std::mem::take(&mut self.overlays);
+        for i in 0..layers.len().saturating_sub(1) {
+            let pending = &mut layers[i..];
+            let Some(next) = pending.iter().position(|layer| {
+                !pending
+                    .iter()
+                    .any(|owner| layer.anchor.targets(&owner.content))
+            }) else {
+                // Cyclic anchors cannot all be placed. Keep declaration order.
+                break;
+            };
+            pending[..=next].rotate_right(1);
+        }
+        layers
     }
 
     /// The overlays declared so far this frame, in order.

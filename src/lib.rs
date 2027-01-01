@@ -1869,8 +1869,10 @@ impl<S: 'static> Pane<S> {
                         None => Point::new(0.0, 0.0),
                     },
                     Anchor::Below(_) | Anchor::BelowFocus(_) => match match spec.anchor {
-                        Anchor::BelowFocus(id) => crate::core::find_focus(&roots[0], id),
-                        Anchor::Below(id) => find_action(&roots[0], id),
+                        Anchor::BelowFocus(id) => {
+                            roots.iter().find_map(|r| crate::core::find_focus(r, id))
+                        }
+                        Anchor::Below(id) => roots.iter().find_map(|r| find_action(r, id)),
                         _ => None,
                     } {
                         Some(node) => {
