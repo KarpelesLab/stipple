@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.17](https://github.com/KarpelesLab/stipple/compare/v0.0.16...v0.0.17) - 2027-01-01
+
+### Added
+
+- *(camera)* list Linux webcam names and let the demo select one without probing on every redraw
+- *(images)* honor EXIF orientation for files and reduced JPEG thumbnails
+- *(images)* play GIF, APNG and WebP on demand and decode still previews once
+- *(runtime)* schedule timed view redraws without continuous animation
+- *(image)* transfer owned RGBA frames without copies and validate padded rows
+- *(font)* check joined emoji support and report the Android API level
+- *(android)* report cursor anchors for keyboard candidate placement
+- *(ios)* map UIKit selections and touches through the focused text layout
+- *(text)* hit test graphemes and expose directional selection fragments
+- *(android)* supply bounded extracted text and monitor keyboard updates
+- *(android)* track keyboard selections during composition and honor cursor offsets
+- *(camera)* capture Linux webcams through libv4l2 and respect frame colorimetry
+- *(images)* prefetch thumbnails, refresh in place and trim unused caches
+- *(ios)* report focus across interruptions and key window changes
+- *(packaging)* stage relocatable Linux assets and discover them from the executable
+- *(images)* track memoized views and release cache entries on window close
+- *(timers)* support conditional repeats and cancellation inside callbacks
+
+### Fixed
+
+- *(android)* apply companion touch movement before pinch boundaries and reuse input buffers
+- *(memo)* resume nested animated views when reduced motion turns off
+- *(android)* initialize clipboard on the main thread and support native edit menus from API 23
+- *(instance)* release the Unix launch lock even when a descriptor is duplicated
+- *(video)* start or resume stream audio before reporting playback
+- *(ime)* align candidate windows and preedit underlines with shaped text
+- *(camera)* preserve restart failures and allow detaching frame callbacks
+- *(packaging)* find built-in Cargo profiles and validate build numbers and ABIs
+- *(inputs)* preserve fractional endpoints and infer scripts for regional translations
+- *(editing)* preserve rejected selections, CRLF boundaries and Markdown heading text
+- *(windows)* reset held navigation and follow the live primary window
+- *(text-view)* keep streamed selections valid and batch log trimming
+- *(build)* align the media stack on oxideav-core 0.3 and exercise fresh consumers in CI
+
+### Other
+
+- use the published lockfile for Stipple 0.0.16 API checks
+- resolve tag names to normal
+- *(layout)* reuse unconstrained label sizes for overflow checks and different parent widths
+- *(android)* restore accessibility services and touch exploration after device checks
+- compile navigation, game input and web examples and verify tutorial excerpts
+- *(text)* shape left-to-right paragraphs without bidi indexing and reordering
+- *(images)* share thumbnail decoding and speed up alpha-aware half-size previews
+- *(images)* include the generated APNG despite the screenshot ignore rule
+- *(render)* reuse software frames and blit translated sprites by row
+- *(text)* cache cluster positions and expose display line geometry
+- *(render)* convert borrowed YUV planes directly and reuse RGBA buffers
+- *(text)* reuse glyph masks and atlas entries for ordinary labels
+- require image loading, playback, stream and software codec checks
+- *(camera)* precompute preview sampling offsets and copy packed rows
+- *(render)* cache rounded box coverage and antialias rectangle edges directly
+- *(render)* keep sprite and glyph blits inside clipped translucent layers
+- *(render)* reuse rasterizer buffers and move pending nodes into frames
+- *(accessibility)* share alert matching and skip old trees without new announcements
+- compile standalone guides in CI and update platform and renderer coverage
+
 ## [0.0.16](https://github.com/KarpelesLab/stipple/compare/stipple-v0.0.15...stipple-v0.0.16) - 2026-12-27
 
 ### Added

@@ -2,7 +2,7 @@
 name = "stipple"
 description = "Stipple: a cross-platform, self-drawn UI toolkit in Rust."
 # Bumped by release-plz (release-plz.toml).
-version = "0.0.16"
+version = "0.0.17"
 edition = "2024"
 # The oxideav stack needs rustc 1.95.
 rust-version = "1.95"
