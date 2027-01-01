@@ -5901,8 +5901,8 @@ pub mod prelude {
     pub use crate::platform::{WindowAttributes, WindowId, WindowInfo};
     pub use crate::render::Ellipsis;
     pub use crate::render::{
-        BlendMode, Canvas, Color, Font, GlyphRun, ImageFit, Path, Pixmap, StrokeStyle, Svg,
-        TextDirection,
+        AnimatedImage, BlendMode, Canvas, Color, Font, GlyphRun, ImageFit, Path, Pixmap,
+        StrokeStyle, Svg, TextDirection,
     };
     pub use crate::render::{Decoration, FontStyle, FontWeight, TextPaint, UnderlineStyle};
     pub use crate::render::{FloatImage, FlowItem, FlowOptions, FlowShape, TextFlow, WrapSide};
@@ -5929,7 +5929,7 @@ pub mod prelude {
         TreeState, VirtualList, table, tree, virtual_list,
     };
     pub use crate::widgets::{ComboBox, combo_box};
-    pub use crate::widgets::{ImageLoader, image, remote_image, svg};
+    pub use crate::widgets::{ImageLoader, animated_image, image, remote_image, svg};
     pub use crate::widgets::{
         NavBadge, NavIcon, NavItem, NavLook, NavigationBar, navigation_bar, navigation_rail,
         page_stack, safe_area,

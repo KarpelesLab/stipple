@@ -416,6 +416,13 @@ impl Assets {
         crate::render::Pixmap::decode(&self.read(path)?).map_err(|e| AssetError::decode(path, e))
     }
 
+    /// All frames of the image at `path`, ready for
+    /// [`animated_image`](crate::widgets::animated_image).
+    pub fn animated_image(&self, path: &str) -> Result<crate::render::AnimatedImage, AssetError> {
+        crate::render::AnimatedImage::decode(&self.read(path)?)
+            .map_err(|e| AssetError::decode(path, e))
+    }
+
     /// The SVG at `path`, parsed ([`Svg::parse`](crate::render::Svg::parse)).
     pub fn svg(&self, path: &str) -> Result<crate::render::Svg, AssetError> {
         crate::render::Svg::parse(&self.read(path)?).map_err(|e| AssetError::decode(path, e))

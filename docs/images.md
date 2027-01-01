@@ -1,6 +1,6 @@
 # Images and SVG
 
-The `image` and `svg` widgets show bitmaps and vector graphics. Everything is
+Use `image` for a bitmap, `animated_image` for playback and `svg` for vector graphics. Everything is
 decoded by the [`oxideav`](https://github.com/OxideAV) stack, the same pure-Rust
 media stack Stipple renders with; Stipple uses no other image library.
 
@@ -46,10 +46,10 @@ thread with `AppHandle::load_asset`; see
 
 | Format | Crate | Notes |
 |---|---|---|
-| PNG, APNG | `oxideav-png` | APNG shows its first frame |
+| PNG, APNG | `oxideav-png` | stills and animation |
 | JPEG | `oxideav-mjpeg` | baseline, progressive, lossless, arithmetic |
-| GIF | `oxideav-gif` | first frame |
-| WebP | `oxideav-webp` | lossy and lossless; first frame |
+| GIF | `oxideav-gif` | stills and animation |
+| WebP | `oxideav-webp` | lossy and lossless, stills and animation |
 | BMP | `oxideav-bmp` | |
 | SVG, SVGZ | `oxideav-svg` | rasterized by `oxideav-raster` |
 
@@ -64,6 +64,50 @@ SVG support is what `oxideav-svg` parses: shapes, paths, gradients, transforms,
 resolver is installed in `oxideav-svg`. In the current release a gradient in
 `objectBoundingBox` units (the default) draws as a flat color; give gradients
 `gradientUnits="userSpaceOnUse"` and absolute coordinates.
+
+## Animated images
+
+Decode once, then keep the animation in state. The widget takes the
+same size, fit and corner options as `image`. This example starts at the
+first frame of the app's [animation timeline](animation.md).
+
+```rust,no_run
+use std::time::Duration;
+use stipple::prelude::*;
+
+let clip = stipple::platform::assets().animated_image("loading.webp")?;
+App::new(clip, |clip, cx| {
+    animated_image(cx, clip, Duration::ZERO).width(96.0)
+}).run();
+# Ok::<(), stipple::platform::AssetError>(())
+```
+
+To start later or replay, save `stipple::anim::now()` in the event handler
+and pass that time in place of `Duration::ZERO`. The widget requests a
+[delayed frame](animation.md) at each change and skips ahead if it
+misses a frame. It holds the last picture when finished, or shows the
+first under reduced motion. A still image requests no redraws.
+
+- `AnimatedImage::decode(bytes)` reads GIF, APNG and WebP frame delays
+  and play counts. A zero or missing delay lasts 100 ms. The default is
+  one play when the file has no count. Use `set_plays(0)` to repeat
+  forever or `set_plays(2)` to play twice.
+- `AnimatedImage::from_frames` accepts pairs of `Arc<Pixmap>` and
+  `Duration` for a sequence you already have. All frames must have the
+  same dimensions.
+- To scrub or pause, display `image(clip.frame_at(elapsed))`. Use
+  `frame_index_at(elapsed)` for the current index, `next_frame_in(elapsed)`
+  for the time left until a change and `duration()` for one play.
+
+Every frame is a complete canvas in memory. A hundred 320 × 200 frames
+take about 25.6 MB of RGBA pixels. `AnimatedImage::decode_limited(bytes,
+8_000_000)` rejects files with over eight million pixels across all
+frames. The limit counts pixels, so allow extra memory for decoding
+and GPU textures. For larger or longer clips, see [video](video.md).
+
+For a still preview, `Pixmap::decode` stops after one frame, as do
+`assets().image` and `remote_image`. `Pixmap::decode_limited(bytes, n)`
+applies the pixel budget to just that frame.
 
 ## Frames from the rest of the stack
 
@@ -479,11 +523,10 @@ they're shown at, and their cache is bounded in bytes: see
 - On the GPU path (`App::render_with` with `stipple::gpu`), each bitmap is a
   texture cached by its `Arc`, so keeping the `Arc` also saves the upload. See
   [gpu.md](gpu.md).
-- A `YuvImage` is 4:2:0 only (not 4:2:2 or 4:4:4). An HDR picture is
-  tone mapped to SDR from the peak it says (a nominal 1000 cd/m² where it
-  says none; dynamic metadata, Dolby Vision's or HDR10+'s, isn't taken),
-  and drawn as SDR on an HDR display too.
-- Animated GIF / APNG / WebP show their first frame.
+- A `YuvImage` accepts 4:2:0. By default HDR pictures are tone mapped to
+  SDR using their declared peak or a nominal 1000 cd/m². See
+  [HDR output](video.md#hdr-output) for the platforms and GPU paths that
+  support an HDR window.
 - A JPEG's EXIF orientation isn't applied (by `Pixmap::decode` nor by a
   remote image).
 - A remote image's cache counts the decoded pictures, not the textures the

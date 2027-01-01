@@ -23,6 +23,7 @@
 
 #![forbid(unsafe_code)]
 
+mod animated_image;
 pub(crate) mod bidi;
 pub(crate) mod blend;
 mod blit;
@@ -55,6 +56,7 @@ mod text;
 pub(crate) mod words;
 mod yuv;
 
+pub use animated_image::AnimatedImage;
 pub use bidi::TextDirection;
 pub use blend::BlendMode;
 pub use canvas::{Canvas, CanvasPaint};

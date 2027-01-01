@@ -1111,10 +1111,14 @@ abstraction is frozen at the end of Phase 2.
   *Tests (`src/widgets/remote_image/tests.rs`): the transitions, eviction,
   cancellation and order, the request form, decoding at size, and
   software-rendered frames (placeholder, picture, fade, a tap retrying);
-  `examples/imagefeed --selftest` off-screen, with a pretend server. Not
-  done: prefetching beyond the list's overscan, a load under way stopped
-  for a blocking fetch, a closed window's last build still counting as on
-  screen, EXIF orientation.*
+  `examples/imagefeed --selftest` off-screen, with a pretend server.
+  The app can prefetch beyond the list's overscan, refresh an image or
+  trim the cache. Closing a window releases its visible keys. A blocking
+  fetch already in progress still runs to completion.*
+- ✅ **Animated bitmaps**: `AnimatedImage` and `animated_image` play GIF,
+  APNG and WebP with per-frame delays and the file's repeat count.
+  The view wakes at frame changes. Still previews stop after one frame.
+  See [animated images](docs/images.md#animated-images).
 - ✅ **YUV pictures an app decodes itself** (#120): an app's own video
   decoder hands its frames over as YUV, drawn without a CPU conversion on
   the GPU. *`YuvImage` (I420, NV12, I010, P010; strides; BT.601, BT.709 or

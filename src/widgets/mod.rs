@@ -391,6 +391,34 @@ pub fn image(source: impl Into<ImageSource>) -> Element {
     Element::image(source)
 }
 
+/// Show an [`AnimatedImage`](crate::render::AnimatedImage) started at
+/// `started` on the [`Cx::frame_time`] timeline. The picture changes
+/// at its own frame rate. Before the start or with reduced motion,
+/// this shows the first picture. Size and fit it like [`image`].
+///
+/// ```
+/// use stipple::prelude::*;
+/// use std::time::Duration;
+/// fn view(spinner: &AnimatedImage, cx: &mut Cx<AnimatedImage>) -> Element {
+///     animated_image(cx, spinner, Duration::ZERO).width(64.0)
+/// }
+/// ```
+pub fn animated_image<S>(
+    cx: &mut Cx<S>,
+    animation: &crate::render::AnimatedImage,
+    started: std::time::Duration,
+) -> Element {
+    let now = cx.frame_time();
+    if cx.reduced_motion() {
+        return image(animation.frame_at(std::time::Duration::ZERO));
+    }
+    let (picture, next) = animation.sample(now.saturating_sub(started));
+    if let Some(delay) = next {
+        cx.request_frame_at(now.max(started).saturating_add(delay));
+    }
+    image(picture)
+}
+
 /// An SVG document, rasterized at the physical size it's shown at so it stays
 /// sharp at any scale. Sized like [`image`].
 pub fn svg(doc: &Arc<Svg>) -> Element {

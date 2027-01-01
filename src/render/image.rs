@@ -13,6 +13,7 @@
 use crate::geometry::{PhysicalSize, Rect, Size};
 use crate::render::{Pixmap, Scene, YuvImage};
 use oxideav_core::{PixelFormat, RuntimeContext, VectorFrame, VideoFrame, VideoPlane, ViewBox};
+use oxideav_image::OpenOptions;
 use oxideav_raster::{AspectRatioAlign, MeetOrSlice, PreserveAspectRatio, Renderer};
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -93,7 +94,8 @@ impl Pixmap {
     /// Decode an image file held in memory into a straight-alpha RGBA pixmap,
     /// sniffing the format through the `oxideav` registry (see
     /// [`image_formats`] for the formats). Animated formats yield their first
-    /// frame; images without alpha decode fully opaque.
+    /// frame. Use [`AnimatedImage`](super::AnimatedImage) for playback.
+    /// Images without alpha decode fully opaque.
     ///
     /// ```
     /// # use stipple::render::{ImageError, Pixmap};
@@ -106,8 +108,36 @@ impl Pixmap {
     /// [`decode`](Pixmap::decode) through a caller-built `oxideav` registry, for
     /// formats beyond the built-in set.
     pub fn decode_with(formats: &RuntimeContext, bytes: &[u8]) -> Result<Pixmap, ImageError> {
-        let file = oxideav_image::decode_bytes(formats, bytes)?;
-        Self::from_oxideav_image(file.primary())
+        Self::decode_primary(formats, bytes, OpenOptions::new())
+    }
+
+    /// Decode only the first picture as in [`Self::decode`], rejecting
+    /// an image larger than `max_pixels` (width times height).
+    pub fn decode_limited(bytes: &[u8], max_pixels: u64) -> Result<Self, ImageError> {
+        Self::decode_primary(
+            image_formats(),
+            bytes,
+            OpenOptions::new().with_max_pixels(max_pixels),
+        )
+    }
+
+    fn decode_primary(
+        formats: &RuntimeContext,
+        bytes: &[u8],
+        options: OpenOptions,
+    ) -> Result<Self, ImageError> {
+        let file = oxideav_image::decode_bytes_with(formats, bytes, &options.with_max_frames(1))?;
+        Self::from_decoded(file.into_primary())
+    }
+
+    pub(super) fn from_decoded(image: oxideav_image::Image) -> Result<Self, ImageError> {
+        if image.format() == PixelFormat::Rgba {
+            let size = PhysicalSize::new(image.width(), image.height());
+            Self::from_owned_video_frame(image.into_video_frame().0, size, PixelFormat::Rgba)
+        } else {
+            // The original image carries colour and palette metadata.
+            Self::from_oxideav_image(&image)
+        }
     }
 
     /// Convert a decoded `oxideav-image` picture (any pixel layout the stack
