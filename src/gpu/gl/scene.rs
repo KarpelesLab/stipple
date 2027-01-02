@@ -767,15 +767,21 @@ impl State {
     unsafe fn make_current_offscreen(&mut self) -> bool {
         unsafe { make_current_offscreen(self.dpy, self.config, self.ctx, &mut self.idle) }
     }
+}
 
-    /// Let go of the context (and everything made in it) and its window
-    /// surfaces; the display stays, as other users may share it.
-    unsafe fn destroy(mut self) {
+impl Drop for State {
+    // Release the thread's context both when switching displays and when
+    // the thread ends. Leaving it to the display's exit handler can crash
+    // Android's EGL emulator after its context lock has been destroyed.
+    fn drop(&mut self) {
         unsafe {
             self.externals.clear(self.dpy);
             #[cfg(target_os = "linux")]
             self.wayland.close();
-            eglMakeCurrent(self.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            // Another EGL user may have made its own context current.
+            if eglGetCurrentContext() == self.ctx {
+                eglMakeCurrent(self.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            }
             for &s in self.windows.values() {
                 eglDestroySurface(self.dpy, s);
             }
@@ -785,7 +791,9 @@ impl State {
             eglDestroyContext(self.dpy, self.ctx);
         }
     }
+}
 
+impl State {
     /// The programs and buffers, in the current context.
     unsafe fn build(
         dpy: EGLDisplay,
@@ -2108,9 +2116,7 @@ fn with_window<T>(
                 .as_ref()
                 .is_some_and(|s| s.native == native && hdr::wants_no_config(s, layer, extended));
             if no_config || slot.as_ref().is_none_or(|s| s.native != native) {
-                if let Some(old) = slot.take() {
-                    old.destroy();
-                }
+                *slot = None;
                 let hdr = extended && hdr::may_extend(layer);
                 let (mut state, surface) = State::on_window(layer, hdr).map_err(|e| {
                     if alpha::layer_alpha(layer) {

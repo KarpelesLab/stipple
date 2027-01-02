@@ -157,7 +157,9 @@ android() {
   [ -x "$linker" ] || { echo "gpu-mobile: no NDK linker at $linker" >&2; exit 1; }
   export "CARGO_TARGET_$(echo "$target" | tr 'a-z-' 'A-Z_')_LINKER=$linker"
   echo "gpu-mobile: $("$adb" shell getprop ro.product.model | tr -d '\r') ($abi, API $("$adb" shell getprop ro.build.version.sdk | tr -d '\r'))" >&2
-  local dir=/data/local/tmp/stipple-gpu
+  # Collect the frames and logs even on failure. Check the exit status too:
+  # an EGL shutdown crash can follow a passing test summary.
+  local dir=/data/local/tmp/stipple-gpu status=0
   "$adb" shell "rm -rf $dir && mkdir -p $dir"
   case "$what" in
     corpus)
@@ -170,12 +172,16 @@ android() {
       "$adb" shell "cd $dir && chmod 755 stipple-tests && mkdir -p dump && \
         STIPPLE_REQUIRE_GPU=1 STIPPLE_GPU_DUMP=$dir/dump TMPDIR=$dir \
         ./stipple-tests gpu:: app_gpu --nocapture --test-threads 1" 2>&1 \
-        | tee "$work/corpus.log" || true
+        | tee "$work/corpus.log" || status=$?
       if [ -n "${STIPPLE_GPU_DUMP:-}" ]; then
         mkdir -p "$STIPPLE_GPU_DUMP"
         "$adb" pull "$dir/dump/." "$STIPPLE_GPU_DUMP" >/dev/null || true
       fi
       "$adb" shell "rm -rf $dir" || true
+      if ((status != 0)); then
+        echo "gpu-mobile: the $api corpus exited with status $status" >&2
+        return "$status"
+      fi
       check_corpus "$work/corpus.log"
       ;;
     video)
@@ -187,13 +193,17 @@ android() {
       "$adb" shell "cd $dir && chmod 755 stipple-tests && \
         STIPPLE_REQUIRE_VIDEO=1 TMPDIR=$dir \
         ./stipple-tests video:: --nocapture --test-threads 1" 2>&1 \
-        | tee "$work/video.log" || true
+        | tee "$work/video.log" || status=$?
       # Again into the decoder's own buffers (ByteBuffer mode), the
       # fallback where there's no image reader.
       "$adb" shell "cd $dir && STIPPLE_VIDEO_NO_SURFACE=1 STIPPLE_REQUIRE_VIDEO=1 TMPDIR=$dir \
         ./stipple-tests video::tests::h264 --nocapture --test-threads 1" 2>&1 \
-        | tee "$work/video-buffers.log" || true
+        | tee "$work/video-buffers.log" || status=$?
       "$adb" shell "rm -rf $dir" || true
+      if ((status != 0)); then
+        echo "gpu-mobile: the video tests exited with status $status" >&2
+        return "$status"
+      fi
       if ! grep -q '^test result: ok\.' "$work/video.log" \
         || ! grep -q '^test result: ok\.' "$work/video-buffers.log"; then
         echo "gpu-mobile: the video tests failed" >&2

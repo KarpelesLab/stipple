@@ -457,10 +457,13 @@ impl Imports {
         }
     }
 
-    /// Free every import (the context is going away).
+    /// The context is going away and will free its textures. Only the
+    /// display's images need explicit release. A different context may
+    /// already be current, so don't issue GL calls here.
     pub(super) unsafe fn clear(&mut self, dpy: EGLDisplay) {
         self.held.clear();
         for (_, mut i) in self.map.drain() {
+            i.textures.clear();
             unsafe { free(dpy, self.destroy, &mut i) };
         }
     }
