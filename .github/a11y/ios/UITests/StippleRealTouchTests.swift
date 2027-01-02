@@ -349,13 +349,26 @@ final class StippleRealTouchTests: XCTestCase {
         // up.
         do {
             var problem: String?
+            let source = text(app, "Rows tapped: ")
+            let target = text(app, "Pinch me")
             let drops = text(app, "Drops: ")
-            let before = drops.exists ? drops.label : "(missing)"
-            text(app, "Rows tapped: ").press(forDuration: 1.2, thenDragTo: text(app, "Pinch me"))
-            let (dropped, label) = waitLabel(drops, 8) { $0 != before }
-            log("after the lift: \"\(label)\" (was \"\(before)\")")
-            if !dropped {
-                problem = "the lifted text didn't drop on the pinch box (\"\(label)\")"
+            if drops.exists, let before = number(drops.label, "Drops: "),
+               source.exists, target.exists {
+                // The default gesture releases on arrival. Hold over the
+                // box so UIKit can update its drop proposal before release.
+                log("dragging from \(source.frame) to \(target.frame)")
+                source.press(
+                    forDuration: 1.2, thenDragTo: target,
+                    withVelocity: .slow, thenHoldForDuration: 1.0)
+                let (dropped, label) = waitLabel(drops, 8) {
+                    self.number($0, "Drops: ") == before + 1
+                }
+                log("after the lift: \"\(label)\" (was \"Drops: \(before)\")")
+                if !dropped {
+                    problem = "expected exactly one drop on the pinch box (\(before) -> \"\(label)\")"
+                }
+            } else {
+                problem = "missing drag source, pinch box or drop count"
             }
             report("lift and drop", problem)
         }

@@ -838,8 +838,9 @@ through the app's accessibility tree:
   paste prompt answered.)
 - **Clipboard out**: *Set clip* writes the pasteboard; after the test, CI
   reads it with `xcrun simctl pbpaste`.
-- **Drag and drop** uses a long press to lift the "Rows tapped" text onto
-  the pinch box. The test reads the new drop count from the app.
+- **Drag and drop** uses a long press to lift the "Rows tapped" text,
+  drags it slowly to the pinch box and holds it there for one second
+  before release. The app's drop count must increase by exactly one.
 - **Opening a URL** with *Open URL* (`AppHandle::open_url`) brings Safari to
   the foreground (`XCUIApplication(bundleIdentifier: "com.apple.mobilesafari")`).
   The app comes back on `activate()` with `open_url`'s `Ok`.
