@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.18](https://github.com/KarpelesLab/stipple/compare/v0.0.17...v0.0.18) - 2027-01-02
+
+### Added
+
+- *(dialog)* choose multiple filtered paths without blocking the UI
+- *(focus)* notify controls on focus, blur and window activation
+- *(images)* sample sprite sheet regions and support explicit pixmap crops
+
+### Fixed
+
+- *(gl)* release EGL contexts on thread exit and catch Android shutdown failures
+- *(gl)* resolve path coverage at exact pixel centers
+- *(d3d11)* avoid joining driver threads under the Windows loader lock
+- *(gl)* request GLSL ES 1.00 so HDR uses high precision on NVIDIA
+- *(overlays)* place dropdowns above their dialog and expose button anchors
+- *(video)* report a stream seek as soon as it is requested
+- *(a11y)* preserve empty field labels and give segmented tabs keyboard navigation
+
+### Other
+
+- *(ios)* hold the drag over the drop target before releasing
+- *(android)* drive Back with a timed virtual touchscreen swipe
+- *(d3d11)* wait for offscreen frames with a reusable event query
+- *(gl)* finish offscreen draws without copying frames back to the CPU
+
 ## [0.0.17](https://github.com/KarpelesLab/stipple/compare/v0.0.16...v0.0.17) - 2027-01-01
 
 ### Added
