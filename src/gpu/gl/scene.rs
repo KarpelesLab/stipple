@@ -275,18 +275,20 @@ void main() {\n\
 const FLAT_FS: &str = "uniform vec4 u_color;\n\
 void main() { gl_FragColor = u_color; }\n";
 
-// Resolving a supersampled path coverage: `v_aux` is the position in scratch
-// texels; four bilinear taps average the pixel's `ss`×`ss` block.
-const RESOLVE_FS: &str = "varying vec2 v_aux;\n\
-uniform sampler2D u_tex;\n\
+// Resolve each pixel's supersampled block with four bilinear taps. Locate
+// its center from the fragment and the path's integer origin: interpolated
+// coordinates can round differently when the scratch texture grows.
+const RESOLVE_FS: &str = "uniform sampler2D u_tex;\n\
 uniform vec2 u_inv;\n\
-uniform float u_tap;\n\
+uniform vec4 u_path;\n\
 uniform vec4 u_color;\n\
 void main() {\n\
-  float c = texture2D(u_tex, (v_aux + vec2(-u_tap, -u_tap)) * u_inv).r\n\
-          + texture2D(u_tex, (v_aux + vec2( u_tap, -u_tap)) * u_inv).r\n\
-          + texture2D(u_tex, (v_aux + vec2(-u_tap,  u_tap)) * u_inv).r\n\
-          + texture2D(u_tex, (v_aux + vec2( u_tap,  u_tap)) * u_inv).r;\n\
+  vec2 p = (gl_FragCoord.xy - u_path.xy) * u_path.z;\n\
+  float t = u_path.w;\n\
+  float c = texture2D(u_tex, (p + vec2(-t, -t)) * u_inv).r\n\
+          + texture2D(u_tex, (p + vec2( t, -t)) * u_inv).r\n\
+          + texture2D(u_tex, (p + vec2(-t,  t)) * u_inv).r\n\
+          + texture2D(u_tex, (p + vec2( t,  t)) * u_inv).r;\n\
   gl_FragColor = u_color * min(c * 0.25, clipcov());\n\
 }\n";
 
@@ -832,7 +834,7 @@ impl State {
             let flat = Program::new(FLAT_FS, &["u_color"])?;
             let resolve = Program::new(
                 &format!("{CLIP_FS}{RESOLVE_FS}"),
-                &["u_tex", "u_inv", "u_tap", "u_color", "u_clip"],
+                &["u_tex", "u_inv", "u_path", "u_color", "u_clip"],
             )?;
             let mut vbo = 0;
             glGenBuffers(1, &mut vbo);
@@ -1504,19 +1506,15 @@ impl State {
             glBindTexture(GL_TEXTURE_2D, scratch.tex);
             glUniform1i(r.loc("u_tex"), 0);
             glUniform2f(r.loc("u_inv"), 1.0 / vw, 1.0 / vh);
-            glUniform1f(r.loc("u_tap"), if ss > 1 { f * 0.25 } else { 0.0 });
+            glUniform4f(
+                r.loc("u_path"),
+                x0,
+                y0,
+                f,
+                if ss > 1 { f * 0.25 } else { 0.0 },
+            );
             glUniform4f(r.loc("u_color"), color[0], color[1], color[2], color[3]);
-            let s = |x: f32, y: f32| [x, y, (x - x0) * f, (y - y0) * f];
-            let v: Vec<f32> = [
-                s(x0, y0),
-                s(x1, y0),
-                s(x0, y1),
-                s(x0, y1),
-                s(x1, y0),
-                s(x1, y1),
-            ]
-            .concat();
-            self.vertices(r, &v);
+            self.vertices(r, &quad);
             glDrawArrays(GL_TRIANGLES, 0, 6);
             self.draws += 1;
             Ok(())
